@@ -126,9 +126,6 @@ jobs:
           - runner: macos-15
             target: aarch64-apple-darwin
             asset: rcr-client-macos-arm64
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-            asset: rcr-client-macos-x64
     runs-on: ${{ matrix.runner }}
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
@@ -235,5 +232,5 @@ jobs:
         run: |
           gh release create "$RELEASE_TAG" rcr-windows-x64.exe rcr-windows-x64.manifest \
             rcrrelay-windows-x64.exe rcrrelay-linux-armv7 rcrrelay-linux-arm64 rcrrelay-linux-x64 \
-            rcr-client-linux-x64.tar.gz rcr-client-macos-arm64.zip rcr-client-macos-x64.zip \
+            rcr-client-linux-x64.tar.gz rcr-client-macos-arm64.zip \
             --verify-tag --latest --title "RCRemote $RELEASE_TAG" --notes-from-tag
