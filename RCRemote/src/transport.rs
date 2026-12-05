@@ -19,9 +19,74 @@
 //!   * `UdpPunchTransport` —— UDP 打洞 + KCP 可靠层
 //!   * `QuicTransport`     —— QUIC 多路复用
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub struct ConnectAttempt {
+    cancelled: AtomicBool,
+    socket: Mutex<Option<TcpStream>>,
+}
+
+impl ConnectAttempt {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(socket) = self.socket.lock().unwrap().take() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    pub fn finish(&self) {
+        self.socket.lock().unwrap().take();
+    }
+
+    fn attach(&self, stream: &TcpStream) -> io::Result<()> {
+        let mut socket = self.socket.lock().unwrap();
+        if self.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        *socket = Some(stream.try_clone()?);
+        Ok(())
+    }
+
+    fn read_relay_reply(
+        &self,
+        stream: &mut TcpStream,
+        reply: &mut [u8],
+        wait: Duration,
+    ) -> io::Result<()> {
+        let deadline = Instant::now() + wait;
+        let mut received = 0;
+        while received < reply.len() {
+            if self.is_cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            stream.set_read_timeout(Some(remaining.min(Duration::from_millis(250))))?;
+            match stream.read(&mut reply[received..]) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(count) => received += count,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
 
 /// 连接方式，用于日志与界面提示
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,12 +133,23 @@ pub struct DirectTransport {
 
 impl DirectTransport {
     pub fn connect(addr: &str, timeout: Duration) -> std::io::Result<Self> {
+        Self::connect_with_attempt(addr, timeout, None)
+    }
+
+    fn connect_with_attempt(
+        addr: &str,
+        timeout: Duration,
+        attempt: Option<&ConnectAttempt>,
+    ) -> std::io::Result<Self> {
         use std::net::ToSocketAddrs;
         let sa = addr
             .to_socket_addrs()?
             .next()
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "无法解析地址"))?;
         let stream = TcpStream::connect_timeout(&sa, timeout)?;
+        if let Some(attempt) = attempt {
+            attempt.attach(&stream)?;
+        }
         stream.set_nodelay(true)?;
         Ok(DirectTransport { stream, peer: sa })
     }
@@ -142,6 +218,16 @@ impl RelayTransport {
         role: u8,
         timeout: Duration,
     ) -> Result<Self, String> {
+        Self::connect_with_attempt(relay_addr, room, role, timeout, None)
+    }
+
+    fn connect_with_attempt(
+        relay_addr: &str,
+        room: &str,
+        role: u8,
+        timeout: Duration,
+        attempt: Option<&ConnectAttempt>,
+    ) -> Result<Self, String> {
         use std::net::ToSocketAddrs;
         let sa = relay_addr
             .to_socket_addrs()
@@ -150,6 +236,9 @@ impl RelayTransport {
             .ok_or_else(|| "中继地址无效".to_string())?;
         let mut stream =
             TcpStream::connect_timeout(&sa, timeout).map_err(|e| format!("连中继失败: {e}"))?;
+        if let Some(attempt) = attempt {
+            attempt.attach(&stream).map_err(|e| e.to_string())?;
+        }
         stream.set_nodelay(true).ok();
         let wait = if role == 0 {
             crate::relay::WAIT_TIMEOUT + Duration::from_secs(5)
@@ -179,9 +268,12 @@ impl RelayTransport {
 
         // 两端均须等待 OK。被控端等待时间应覆盖中继的登记窗口。
         let mut resp = [0u8; 2];
-        stream
-            .read_exact(&mut resp)
-            .map_err(|e| format!("中继握手无响应: {e}"))?;
+        let reply = if let Some(attempt) = attempt {
+            attempt.read_relay_reply(&mut stream, &mut resp, wait)
+        } else {
+            stream.read_exact(&mut resp)
+        };
+        reply.map_err(|e| format!("中继握手无响应: {e}"))?;
         if &resp != b"OK" {
             return Err("中继拒绝：房间不存在或对方未上线".into());
         }
@@ -243,6 +335,27 @@ impl Endpoint {
             Endpoint::Relay { addr, room } => format!("中继 {addr} 房间 {room}"),
         }
     }
+
+    pub fn connect(
+        &self,
+        timeout: Duration,
+        is_host: bool,
+        attempt: Option<&ConnectAttempt>,
+    ) -> Result<Box<dyn Transport>, String> {
+        match self {
+            Self::Direct(addr) => DirectTransport::connect_with_attempt(addr, timeout, attempt)
+                .map(|t| Box::new(t) as Box<dyn Transport>)
+                .map_err(|e| e.to_string()),
+            Self::Relay { addr, room } => RelayTransport::connect_with_attempt(
+                addr,
+                room,
+                if is_host { 0 } else { 1 },
+                timeout.max(Duration::from_secs(30)),
+                attempt,
+            )
+            .map(|t| Box::new(t) as Box<dyn Transport>),
+        }
+    }
 }
 
 /// 按顺序尝试多个端点，返回第一个成功的连接。
@@ -258,19 +371,7 @@ pub fn connect_cascade(
     let mut last_err = String::from("没有可用端点");
     for ep in endpoints {
         log(&format!("尝试 {} …", ep.describe()));
-        let r: Result<Box<dyn Transport>, String> = match ep {
-            Endpoint::Direct(addr) => DirectTransport::connect(addr, timeout)
-                .map(|t| Box::new(t) as Box<dyn Transport>)
-                .map_err(|e| format!("{e}")),
-            Endpoint::Relay { addr, room } => {
-                let role = if is_host { 0 } else { 1 };
-                // 中继配对可能等对端上线，给更长时间
-                let t = timeout.max(Duration::from_secs(30));
-                RelayTransport::connect(addr, room, role, t)
-                    .map(|t| Box::new(t) as Box<dyn Transport>)
-            }
-        };
-        match r {
+        match ep.connect(timeout, is_host, None) {
             Ok(t) => {
                 log(&format!("已通过{}建立连接", t.kind().label()));
                 return Ok(t);

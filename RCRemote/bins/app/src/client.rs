@@ -8,6 +8,7 @@ use rcremote::codec::{self, FrameBegin, TileDesc};
 use rcremote::filetx::RecvState;
 use rcremote::net::{Conn, ConnWriter};
 use rcremote::proto::*;
+use rcremote::transport::ConnectAttempt;
 use rcremote::util;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -227,6 +228,7 @@ impl Drop for Playback {
 
 pub struct ClientHandle {
     out: Arc<Outbox>,
+    pending: Arc<ConnectAttempt>,
     disconnecting: Arc<AtomicBool>,
     clipboard: Arc<Mutex<ClipboardSync>>,
     transfers: Arc<Transfers>,
@@ -265,6 +267,15 @@ impl ClientHandle {
         }
         let mut w = Writer::new();
         w.u8(0).u16(vk).u8(u8::from(down));
+        self.send(MsgType::KeyEvent, w.finish());
+    }
+
+    pub fn send_text(&self, units: &[u16]) {
+        let mut w = Writer::new();
+        w.u8(1).u32((units.len() * 2) as u32);
+        for &unit in units {
+            w.u16(unit);
+        }
         self.send(MsgType::KeyEvent, w.finish());
     }
 
@@ -441,6 +452,10 @@ impl ClientHandle {
             self.send(MsgType::Disconnect, Vec::new());
         }
     }
+
+    pub fn cancel_connection(&self) {
+        self.pending.cancel();
+    }
 }
 
 fn emit(tx: &Sender<NetEvent>, event: NetEvent) {
@@ -456,6 +471,7 @@ pub fn start(addr: String, token: String, encrypt: bool, events: Sender<NetEvent
     let transfers = Arc::new(Transfers::default());
     let worker_transfers = transfers.clone();
     let out = Arc::new(Outbox::default());
+    let pending = Arc::new(ConnectAttempt::default());
     let disconnecting = Arc::new(AtomicBool::new(false));
     let clipboard = Arc::new(Mutex::new(ClipboardSync::new(false)));
     let worker_clipboard = clipboard.clone();
@@ -463,8 +479,14 @@ pub fn start(addr: String, token: String, encrypt: bool, events: Sender<NetEvent
     let worker_audio = audio.clone();
     let worker_out = out.clone();
     let worker_disconnect = disconnecting.clone();
+    let worker_pending = pending.clone();
     std::thread::spawn(move || {
-        let event = match connect(&addr, &token, encrypt, &events) {
+        let connection = connect(&addr, &token, encrypt, &events, &worker_pending);
+        if worker_pending.is_cancelled() {
+            worker_out.close();
+            return;
+        }
+        let event = match connection {
             Ok(conn) => {
                 emit(&events, NetEvent::Connected);
                 NetEvent::Disconnected(receive(
@@ -483,10 +505,12 @@ pub fn start(addr: String, token: String, encrypt: bool, events: Sender<NetEvent
                 NetEvent::ConnectionFailed(error)
             }
         };
+        worker_pending.finish();
         emit(&events, event);
     });
     ClientHandle {
         out,
+        pending,
         disconnecting,
         clipboard,
         transfers,
@@ -502,6 +526,7 @@ fn connect(
     token: &str,
     encrypt: bool,
     events: &Sender<NetEvent>,
+    pending: &ConnectAttempt,
 ) -> Result<Conn, String> {
     let start = Instant::now();
     let endpoints = build_endpoints(addr)?;
@@ -509,6 +534,9 @@ fn connect(
     let mut last_error = None;
     let mut transport = None;
     for endpoint in &endpoints {
+        if pending.is_cancelled() {
+            return Err("已取消连接".into());
+        }
         attempts += 1;
         let mode = match endpoint {
             rcremote::transport::Endpoint::Direct(_) => "直连",
@@ -516,12 +544,7 @@ fn connect(
         };
         let attempt_start = Instant::now();
         emit(events, NetEvent::Connecting(format!("正在尝试{mode}")));
-        match rcremote::transport::connect_cascade(
-            std::slice::from_ref(endpoint),
-            Duration::from_secs(8),
-            false,
-            &|_| {},
-        ) {
+        match endpoint.connect(Duration::from_secs(8), false, Some(pending)) {
             Ok(connected) => {
                 transport = Some(connected);
                 break;
@@ -1009,6 +1032,7 @@ mod tests {
     use super::{start, Conn, Duration, Instant, MsgType, Mutex, NetEvent, Ordering};
     use rcremote::session::authenticate_host;
     use rcremote::transport::DirectTransport;
+    use std::io::Read;
     use std::{net::TcpListener, sync::mpsc};
 
     #[test]
@@ -1037,6 +1061,18 @@ mod tests {
         let ping = host.recv_timeout(timeout).unwrap().unwrap();
         assert_eq!(ping.msg_type, MsgType::Ping as u16);
 
+        let text: Vec<_> = "你好𠮷".encode_utf16().collect();
+        handle.send_text(&text);
+        let input = host.recv_timeout(timeout).unwrap().unwrap();
+        assert_eq!(input.msg_type, MsgType::KeyEvent as u16);
+        let mut payload = super::Reader::new(&input.payload);
+        assert_eq!(payload.u8().unwrap(), 1);
+        assert_eq!(payload.u32().unwrap() as usize, text.len() * 2);
+        for unit in text {
+            assert_eq!(payload.u16().unwrap(), unit);
+        }
+        assert_eq!(payload.remaining(), 0);
+
         handle.disconnect();
         let disconnect = host.recv_timeout(timeout).unwrap().unwrap();
         assert_eq!(disconnect.msg_type, MsgType::Disconnect as u16);
@@ -1052,6 +1088,43 @@ mod tests {
             }
         }
         assert!(handle.out.closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cancelling_a_pending_relay_closes_the_socket_without_connecting() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (events_tx, events_rx) = mpsc::channel();
+        let handle = start(
+            format!("relay://{addr}/TEST"),
+            "LOCAL-TEST-TOKEN".into(),
+            true,
+            events_tx,
+        );
+        let (mut relay, _) = listener.accept().unwrap();
+        relay
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut handshake = [0; 11];
+        relay.read_exact(&mut handshake).unwrap();
+        assert_eq!(&handshake[7..], b"TEST");
+        handle.cancel_connection();
+        match relay.read(&mut [0; 1]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            result => panic!("relay socket still open: {result:?}"),
+        }
+        assert!(matches!(
+            events_rx.try_recv().unwrap(),
+            NetEvent::Connecting(_)
+        ));
+        let out = handle.out.clone();
+        drop(handle);
+        assert!(matches!(
+            events_rx.recv_timeout(Duration::from_secs(3)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        assert!(out.closed.load(Ordering::Acquire));
     }
 
     #[test]

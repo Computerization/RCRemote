@@ -35,6 +35,7 @@ mod devices;
 mod display;
 mod dxgi;
 mod hostsvc;
+mod ime;
 mod motion;
 mod paths;
 mod push;
@@ -168,15 +169,9 @@ fn main() {
             if std::env::args().count() <= 1 {
                 hide_console();
             }
-            let update = updater::check_in_background();
             if let Err(e) = ui::run(code, token) {
                 cprintln!("界面启动失败: {e}");
                 std::process::exit(1);
-            }
-            if let Ok(update) = update.try_recv() {
-                if let Err(error) = update.install_after_exit() {
-                    rcremote::warn2!("[update] install_failed error={error}");
-                }
             }
         }
     }
