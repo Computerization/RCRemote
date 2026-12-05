@@ -1,8 +1,8 @@
 # RCRemote
 
-RCRemote 是 Windows 便携远程桌面。一个可执行文件同时支持主控和被控，打开后用连接码连到另一台 Windows 电脑。
+RCRemote 是 Windows 便携远程桌面。一个可执行文件可作主控、被控或自建中继节点。打开后用连接码连到另一台 Windows 电脑。
 
-RCRemote is a portable Windows remote desktop app. One executable serves as both host and controller. Open it on both PCs and connect with a code.
+RCRemote is a portable Windows remote desktop app. One executable can act as a controller, controlled host, or self-hosted relay. Open it on both PCs and connect with a code.
 
 ## 亮点 / Highlights
 
@@ -25,6 +25,10 @@ RCRemote is a portable Windows remote desktop app. One executable serves as both
 首页「设置」可配置登录 Windows 后自动启动 RCRemote，也可手动检查更新并查看版本。Windows x64 图形版默认在打开时检查更新，下载校验完成后在正常退出时安装。[GitHub Releases](https://github.com/Computerization/RCRemote/releases)
 
 Open Settings from the home screen to start RCRemote at Windows sign-in, check for updates manually, or see the current version. The Windows x64 app checks at launch by default and installs verified updates when you close it. [GitHub Releases](https://github.com/Computerization/RCRemote/releases)
+
+跨网络连接时，三端使用 v1.4.0 或更新版本，在「设置」开启「中继功能」。节点启动服务后复制接入信息，被控端粘贴并上线，再把生成的连接码交给主控端。节点可以运行在公网 Windows 云主机、通过路由器转发 TCP 端口，或使用 TCP 内网穿透。[配置步骤](RCRemote/README.md#图形界面中继)
+
+For internet connections, enable **Relay** in Settings on all three v1.4.0 or newer apps. Start the relay, paste its invitation on the controlled host, then share the host’s connection code with the controller. Run the node on a public Windows VM or expose its TCP port through router forwarding or a TCP tunnel.
 
 ## 构建 / Build
 

@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 /// 中继或手工地址需要在地址后明确提供令牌；两者分开传给网络层。
 pub(crate) fn parse_target(input: &str) -> Result<(String, String), String> {
     let raw = input.trim();
-    if raw.starts_with("relay://") || raw.starts_with("auto://") {
+    if raw.starts_with("rcr-relay://") || raw.starts_with("relay://") || raw.starts_with("auto://")
+    {
         let mut words = raw.split_whitespace();
         let addr = words.next().unwrap();
         let token = words.next().ok_or("在中继地址后输入空格和连接令牌")?;
@@ -17,6 +18,9 @@ pub(crate) fn parse_target(input: &str) -> Result<(String, String), String> {
             return Err("连接令牌不能含空格".into());
         }
         client::build_endpoints(addr)?;
+        if addr.starts_with("rcr-relay://") && !rcremote::relay::valid_secret(token) {
+            return Err("中继连接码不完整，请重新复制".into());
+        }
         return Ok((addr.into(), token.into()));
     }
     if let Some((addr, token)) = raw.split_once(char::is_whitespace) {

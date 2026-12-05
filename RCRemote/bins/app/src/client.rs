@@ -32,7 +32,7 @@ pub struct FrameInfo {
 pub type LatestFrame = Arc<Mutex<Option<Arc<FrameInfo>>>>;
 
 pub enum NetEvent {
-    Connected,
+    Connected(rcremote::transport::TransportKind),
     Connecting(String),
     DisplayModes(crate::display::DisplayModes),
     ConnectionFailed(String),
@@ -488,7 +488,7 @@ pub fn start(addr: String, token: String, encrypt: bool, events: Sender<NetEvent
         }
         let event = match connection {
             Ok(conn) => {
-                emit(&events, NetEvent::Connected);
+                emit(&events, NetEvent::Connected(conn.kind));
                 NetEvent::Disconnected(receive(
                     conn,
                     session,
@@ -540,11 +540,17 @@ fn connect(
         attempts += 1;
         let mode = match endpoint {
             rcremote::transport::Endpoint::Direct(_) => "直连",
-            rcremote::transport::Endpoint::Relay { .. } => "中继",
+            rcremote::transport::Endpoint::Relay { .. }
+            | rcremote::transport::Endpoint::PrivateRelay { .. } => "中继",
         };
         let attempt_start = Instant::now();
         emit(events, NetEvent::Connecting(format!("正在尝试{mode}")));
-        match endpoint.connect(Duration::from_secs(8), false, Some(pending)) {
+        let timeout = if endpoints.len() > 1 && attempts == 1 {
+            Duration::from_millis(700)
+        } else {
+            Duration::from_secs(8)
+        };
+        match endpoint.connect(timeout, false, Some(pending)) {
             Ok(connected) => {
                 transport = Some(connected);
                 break;
@@ -1009,6 +1015,17 @@ pub(crate) fn build_endpoints(addr: &str) -> Result<Vec<rcremote::transport::End
             room: room.into(),
         })
     };
+    if let Some(rest) = addr.strip_prefix("rcr-relay://") {
+        let (address, room) = rest.split_once('/').ok_or("中继连接码不完整")?;
+        crate::relayui::validate_address(address)?;
+        if !rcremote::relay::valid_secret(room) {
+            return Err("中继连接码不完整，请重新复制".into());
+        }
+        return Ok(vec![Endpoint::PrivateRelay {
+            addr: address.into(),
+            room: room.into(),
+        }]);
+    }
     if let Some(rest) = addr.strip_prefix("relay://") {
         if let Some((a, room)) = rest.split_once('/') {
             return Ok(vec![relay(a, room)?]);
@@ -1053,7 +1070,7 @@ mod tests {
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap()
             {
-                NetEvent::Connected => break,
+                NetEvent::Connected(_) => break,
                 NetEvent::Connecting(_) => {}
                 _ => panic!("expected connection to finish"),
             }
@@ -1141,7 +1158,7 @@ mod tests {
         authenticate_host(&mut host, &Mutex::new(token.into()), true).unwrap();
         let timeout = Duration::from_secs(5);
         wait_event(&events_rx, timeout, |event| {
-            matches!(event, NetEvent::Connected)
+            matches!(event, NetEvent::Connected(_))
         });
 
         let root = std::env::temp_dir().join(format!("rcr-{}", rcremote::crypto::gen_token()));

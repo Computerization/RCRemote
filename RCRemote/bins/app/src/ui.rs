@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -22,7 +22,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::Ime::{GCS_RESULTSTR, IMN_OPENCANDIDATE};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{DragAcceptFiles, HDROP};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, DragAcceptFiles, RemoveWindowSubclass, SetWindowSubclass, HDROP,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const HOST_KIND_IDLE: u8 = 0;
@@ -37,6 +39,8 @@ pub struct AppState {
     pub events: Option<Receiver<NetEvent>>,
     pub status: String,
     pub settings_open: bool,
+    pub relay: crate::relayui::RelayUi,
+    pub route: rcremote::transport::TransportKind,
     pub startup: Startup,
     pub startup_error: Option<&'static str>,
     pub auto_update: bool,
@@ -77,6 +81,8 @@ impl Default for AppState {
             events: None,
             status: String::new(),
             settings_open: false,
+            relay: crate::relayui::RelayUi::default(),
+            route: rcremote::transport::TransportKind::Direct,
             startup: Startup::default(),
             startup_error: None,
             auto_update: true,
@@ -185,6 +191,7 @@ impl RenderMetrics {
 struct App {
     hwnd: HWND,
     input: HWND,
+    relay_edits: [HWND; 4],
     shared: Arc<Mutex<AppState>>,
     updates: Option<Receiver<UpdateEvent>>,
     ready_update: Option<Update>,
@@ -209,6 +216,8 @@ struct App {
 
 const EM_LIMITTEXT: u32 = 0x00C5;
 const EM_SETMARGINS: u32 = 0x00D3;
+const EM_SETREADONLY: u32 = 0x00CF;
+const EM_SETCUEBANNER: u32 = 0x1501;
 const MOTION_TIMER: usize = 2;
 const DISCONNECT_TOAST_TIMER: usize = 3;
 const DISCONNECT_TOAST_MS: u32 = 3000;
@@ -217,7 +226,6 @@ const CONNECT: u32 = WM_APP + 2;
 const TAB_FROM_EDIT: u32 = WM_APP + 3;
 static HWND_TARGET: AtomicUsize = AtomicUsize::new(0);
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
-static EDIT_PROC: OnceLock<isize> = OnceLock::new();
 static mut APP: *mut App = std::ptr::null_mut();
 
 pub fn post_redraw() {
@@ -263,28 +271,28 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
             None,
         )
         .map_err(|error| error.to_string())?;
-        let input = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("EDIT"),
-            PCWSTR::null(),
-            WS_CHILD | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32),
-            0,
-            0,
-            1,
-            1,
-            hwnd,
-            None,
-            instance,
-            None,
-        )
-        .map_err(|error| error.to_string())?;
-        let previous = SetWindowLongPtrW(input, GWLP_WNDPROC, edit_proc as *const () as isize);
-        if previous == 0 {
-            return Err("无法初始化连接输入框".into());
-        }
-        let _ = EDIT_PROC.set(previous);
-        SendMessageW(input, EM_LIMITTEXT, WPARAM(768), LPARAM(0));
+        let input = create_edit(hwnd, true, PCWSTR::null(), 768)?;
+        let relay_edits = [
+            create_edit(hwnd, false, w!("监听端口"), 5)?,
+            create_edit(hwnd, false, w!("公网地址:端口"), 259)?,
+            create_edit(hwnd, true, w!("粘贴节点接入信息"), 768)?,
+            create_edit(hwnd, true, w!("粘贴被控端连接码"), 768)?,
+        ];
         let mut initial = AppState::default();
+        initial.relay.enabled = preferences::relay_enabled();
+        match crate::relayui::Profile::load() {
+            Ok(profile) => initial.relay.profile = profile,
+            Err(_) => initial.relay.node_status = "无法读取中继配置，请重新填写".into(),
+        }
+        for (edit, text) in relay_edits.iter().zip([
+            initial.relay.profile.port.to_string(),
+            initial.relay.profile.address.clone(),
+            initial.relay.profile.invitation.clone(),
+            String::new(),
+        ]) {
+            let wide: Vec<_> = text.encode_utf16().chain([0]).collect();
+            let _ = SetWindowTextW(*edit, PCWSTR(wide.as_ptr()));
+        }
         match preferences::auto_update() {
             Ok(enabled) => initial.auto_update = enabled,
             Err(error) => {
@@ -311,6 +319,7 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
         let mut app = Box::new(App {
             hwnd,
             input,
+            relay_edits,
             shared: state.clone(),
             updates,
             ready_update: None,
@@ -370,7 +379,52 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
     }
 }
 
-unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+unsafe fn create_edit(
+    parent: HWND,
+    secret: bool,
+    cue: PCWSTR,
+    limit: usize,
+) -> Result<HWND, String> {
+    let style = ES_AUTOHSCROLL | if secret { ES_PASSWORD } else { 0 };
+    let edit = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        w!("EDIT"),
+        PCWSTR::null(),
+        WS_CHILD | WS_TABSTOP | WINDOW_STYLE(style as u32),
+        0,
+        0,
+        1,
+        1,
+        parent,
+        None,
+        GetModuleHandleW(None).map_err(|error| error.to_string())?,
+        None,
+    )
+    .map_err(|error| error.to_string())?;
+    if !SetWindowSubclass(edit, Some(edit_proc), 0, 0).as_bool() {
+        return Err("无法初始化连接输入框".into());
+    }
+    SendMessageW(edit, EM_LIMITTEXT, WPARAM(limit), LPARAM(0));
+    if !cue.is_null() {
+        SendMessageW(edit, EM_SETCUEBANNER, WPARAM(1), LPARAM(cue.0 as isize));
+    }
+    Ok(edit)
+}
+
+unsafe fn edit_text(hwnd: HWND) -> String {
+    let mut text = [0; 769];
+    let len = GetWindowTextW(hwnd, &mut text).max(0) as usize;
+    String::from_utf16_lossy(&text[..len])
+}
+
+unsafe extern "system" fn edit_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
     if msg == WM_CHAR && wp.0 == VK_ESCAPE.0 as usize {
         let _ = PostMessageW(GetParent(hwnd).unwrap_or_default(), WM_KEYDOWN, wp, lp);
         return LRESULT(0);
@@ -380,7 +434,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             GetParent(hwnd).unwrap_or_default(),
             CONNECT,
             WPARAM(0),
-            LPARAM(0),
+            LPARAM(hwnd.0 as isize),
         );
         return LRESULT(0);
     }
@@ -393,13 +447,13 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         );
         return LRESULT(0);
     }
-    let Some(&original) = EDIT_PROC.get() else {
-        return DefWindowProcW(hwnd, msg, wp, lp);
-    };
-    let proc: WNDPROC = std::mem::transmute(original);
     match msg {
-        WM_NCCALCSIZE => {
-            CallWindowProcW(proc, hwnd, msg, wp, lp);
+        WM_NCDESTROY => {
+            let _ = RemoveWindowSubclass(hwnd, Some(edit_proc), id);
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        WM_NCCALCSIZE if lp.0 != 0 => {
+            DefSubclassProc(hwnd, msg, wp, lp);
             // Both forms of WM_NCCALCSIZE begin with the proposed client RECT.
             let rect = &mut *(lp.0 as *mut RECT);
             // A single-line EDIT draws at the top of its client area. Center
@@ -417,7 +471,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         // Keep the padding clickable as part of the edit control.
         WM_NCHITTEST => LRESULT(HTCLIENT as isize),
-        _ => CallWindowProcW(proc, hwnd, msg, wp, lp),
+        _ => DefSubclassProc(hwnd, msg, wp, lp),
     }
 }
 
@@ -499,7 +553,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = InvalidateRect(hwnd, Some(&rect), false);
             }
         }
-        CONNECT => run_action(hwnd, Action::Connect),
+        CONNECT => {
+            let app = &*APP;
+            let edit = HWND(lp.0 as *mut _);
+            let action = if app.layout.relay() {
+                let state = app.shared.lock().unwrap();
+                if edit == app.relay_edits[3] && state.handle.is_none() {
+                    Some(Action::RelayConnect)
+                } else if edit == app.relay_edits[2] && state.relay.registration.is_none() {
+                    Some(Action::RegistrationToggle)
+                } else if app.relay_edits[..2].contains(&edit) && state.relay.node.is_none() {
+                    Some(Action::NodeToggle)
+                } else {
+                    None
+                }
+            } else {
+                Some(Action::Connect)
+            };
+            if let Some(action) = action {
+                run_action(hwnd, action);
+            }
+        }
+        TAB_FROM_EDIT if (*APP).layout.relay() => step_relay_focus(&mut *APP),
         TAB_FROM_EDIT => {
             SetFocus(hwnd).ok();
             let connecting = (*APP).shared.lock().unwrap().handle.is_some();
@@ -515,6 +590,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_PAINT => paint(&mut *APP),
         WM_DROPFILES => start_transfer(hwnd, controls::dropped_files(HDROP(wp.0 as *mut _))),
         WM_ERASEBKGND => return LRESULT(1),
+        WM_CTLCOLORSTATIC if (*APP).relay_edits.contains(&HWND(lp.0 as *mut _)) => {
+            SetBkColor(HDC(wp.0 as *mut _), COLORREF(GetSysColor(COLOR_WINDOW)));
+            return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
+        }
         WM_SIZE => {
             layout_window(hwnd);
             let _ = InvalidateRect(hwnd, None, false);
@@ -701,15 +780,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let key = wp.0 as u16;
-            if (*APP).layout.settings() {
+            if (*APP).layout.settings() || (*APP).layout.relay() {
                 match key {
+                    0x09 if (*APP).layout.relay() => step_relay_focus(&mut *APP),
                     0x09 => step_settings_focus(&mut *APP),
                     0x0D | 0x20 => {
                         if let Some(action) = (*APP).hover {
                             run_action(hwnd, action);
                         }
                     }
-                    0x1B => run_action(hwnd, Action::Back),
+                    0x1B => {
+                        let cancelling =
+                            (*APP).layout.relay() && (*APP).shared.lock().unwrap().handle.is_some();
+                        run_action(
+                            hwnd,
+                            if cancelling {
+                                Action::CancelConnect
+                            } else {
+                                Action::Back
+                            },
+                        );
+                    }
                     _ => return DefWindowProcW(hwnd, msg, wp, lp),
                 }
                 return LRESULT(0);
@@ -725,6 +816,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 0x09 if !connected => {
                     if matches!((*APP).hover, Some(Action::Connect | Action::CancelConnect)) {
                         set_hover(&mut *APP, Some(Action::Settings));
+                    } else if (*APP).hover == Some(Action::Settings)
+                        && (*APP).shared.lock().unwrap().relay.enabled
+                    {
+                        set_hover(&mut *APP, Some(Action::RelayPage));
                     } else {
                         SetFocus((*APP).input).ok();
                     }
@@ -847,6 +942,31 @@ unsafe fn step_settings_focus(app: &mut App) {
     set_hover(app, Some(buttons[next].action));
 }
 
+unsafe fn step_relay_focus(app: &mut App) {
+    let focused = GetFocus();
+    let mut items: Vec<_> = app.relay_edits.iter().map(|&edit| (edit, None)).collect();
+    items.extend(
+        app.layout
+            .buttons
+            .iter()
+            .filter(|button| button.enabled)
+            .map(|button| (app.hwnd, Some(button.action))),
+    );
+    let current = items
+        .iter()
+        .position(|&(hwnd, action)| hwnd == focused && (hwnd != app.hwnd || app.hover == action));
+    let backwards = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
+    let len = items.len();
+    let index = if backwards {
+        current.map_or(len - 1, |index| (index + len - 1) % len)
+    } else {
+        current.map_or(0, |index| (index + 1) % len)
+    };
+    let (hwnd, action) = items[index];
+    SetFocus(hwnd).ok();
+    set_hover(app, action);
+}
+
 unsafe fn sync_status(app: &mut App) {
     let state = app.shared.lock().unwrap();
     if state.status == app.previous_status {
@@ -859,7 +979,7 @@ unsafe fn sync_status(app: &mut App) {
 }
 
 unsafe fn layout_window(hwnd: HWND) {
-    let (edit, rect, dpi, visible, changed) = {
+    let (edit, rect, dpi, visible, changed, page_changed) = {
         let a = &mut *APP;
         let previous = a.layout.page;
         a.layout = layout_for(hwnd, a.dpi, &a.shared);
@@ -872,18 +992,66 @@ unsafe fn layout_window(hwnd: HWND) {
         let visible = a.layout.home() && (a.motion.input_ready() || !a.motion_timer);
         let changed = a.input_visible != visible;
         a.input_visible = visible;
-        (a.input, a.layout.input, a.dpi, visible, changed)
+        (
+            a.input,
+            a.layout.input,
+            a.dpi,
+            visible,
+            changed,
+            previous != a.layout.page,
+        )
     };
     if !(*APP).layout.remote() {
         cancel_composition(hwnd);
     }
-    if !visible {
-        if changed {
-            let _ = ShowWindow(edit, SW_HIDE);
-            SetFocus(hwnd).ok();
+    let app = &*APP;
+    if app.layout.relay() {
+        let (node_running, registered, connecting) = {
+            let state = app.shared.lock().unwrap();
+            (
+                state.relay.node.is_some(),
+                state.relay.registration.is_some(),
+                state.handle.is_some(),
+            )
+        };
+        for ((field, rect), read_only) in app.relay_edits.iter().zip(app.layout.relay_inputs).zip([
+            node_running,
+            node_running,
+            registered,
+            connecting,
+        ]) {
+            SendMessageW(
+                *field,
+                EM_SETREADONLY,
+                WPARAM(usize::from(read_only)),
+                LPARAM(0),
+            );
+            position_edit(*field, rect, dpi);
         }
-        return;
+    } else if page_changed {
+        for field in app.relay_edits {
+            let _ = ShowWindow(field, SW_HIDE);
+        }
     }
+    if !visible && changed {
+        let _ = ShowWindow(edit, SW_HIDE);
+    }
+    if visible {
+        position_edit(edit, rect, dpi);
+        if changed {
+            SetFocus(edit).ok();
+        }
+    } else if page_changed {
+        SetFocus(if app.layout.relay() {
+            app.relay_edits[3]
+        } else {
+            hwnd
+        })
+        .ok();
+    }
+}
+
+unsafe fn position_edit(edit: HWND, rect: RECT, dpi: u32) {
     let font = theme::font(view::scale(18, dpi), Face::Mono);
     SendMessageW(edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(0));
     SendMessageW(
@@ -901,9 +1069,6 @@ unsafe fn layout_window(hwnd: HWND) {
         rect.bottom - rect.top,
         SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
     );
-    if changed {
-        SetFocus(edit).ok();
-    }
 }
 
 fn mouse_point(lp: LPARAM) -> (i32, i32) {
@@ -1054,7 +1219,8 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                     state.switching_display = false;
                     state.status = status;
                 }
-                NetEvent::Connected => {
+                NetEvent::Connected(route) => {
+                    state.route = route;
                     state.connected = true;
                     state.settings_open = false;
                     a.disconnected_until = None;
@@ -1497,18 +1663,17 @@ unsafe fn run_action(hwnd: HWND, action: Action) {
     let a = &mut *APP;
     a.motion.press(action);
     schedule_motion(a);
-    if settings_action(a, action) {
+    if settings_action(a, action) || relay_action(a, action) {
         layout_window(hwnd);
         invalidate_chrome(&*APP);
         return;
     }
     if action == Action::Connect && a.layout.home() {
-        let mut text = [0u16; 769];
-        let n = GetWindowTextW(a.input, &mut text).max(0) as usize;
-        if n == 0 {
+        let text = edit_text(a.input);
+        if text.trim().is_empty() {
             a.shared.lock().unwrap().status = "请输入连接信息".into();
         } else {
-            crate::uiact::connect_with(&String::from_utf16_lossy(&text[..n]), a.shared.clone());
+            crate::uiact::connect_with(&text, a.shared.clone());
         }
     } else if action == Action::CancelConnect {
         let mut state = a.shared.lock().unwrap();
@@ -1596,6 +1761,81 @@ unsafe fn run_action(hwnd: HWND, action: Action) {
     invalidate_chrome(&*APP);
 }
 
+unsafe fn relay_action(app: &mut App, action: Action) -> bool {
+    use Action::*;
+    if action == RelayHelp {
+        MessageBoxW(app.hwnd,
+            w!("有公网 IP 的 Windows 云服务器：启动中继节点，填写公网地址和端口，在防火墙及云安全组放行该 TCP 端口。\n\n家用宽带有公网 IPv4：在路由器把公网 TCP 端口转发到本机监听端口。\n\n没有公网 IP：可以把节点放到 Windows 云服务器，或用 TCP 内网穿透转发到本机监听端口。公网地址填写穿透服务分配的域名和端口。\n\n接入信息只发给需要上线的被控端。主控端只需要被控端生成的连接码。"),
+            w!("中继公网接入"), MB_OK | MB_ICONINFORMATION);
+        return true;
+    }
+    if action == RelayConnect && app.layout.relay() {
+        let text = edit_text(app.relay_edits[3]);
+        if text.trim_start().starts_with("rcr-relay://")
+            || text.trim_start().starts_with("relay://")
+        {
+            crate::uiact::connect_with(&text, app.shared.clone());
+        } else {
+            app.shared.lock().unwrap().status = "请粘贴被控端复制的中继连接码".into();
+        }
+        return true;
+    }
+    if !matches!(
+        action,
+        RelayPage | NodeToggle | CopyInvitation | RegistrationToggle | CopyRelayCode
+    ) {
+        return false;
+    }
+    let mut state = app.shared.lock().unwrap();
+    if !state.relay.enabled {
+        return true;
+    }
+    match action {
+        RelayPage => {
+            if state.handle.is_none() {
+                state.status.clear();
+            }
+            state.relay.page_open = true;
+        }
+        NodeToggle => {
+            if state.relay.node.take().is_some() {
+                state.relay.node_status = "节点已停止".into();
+            } else if let Err(error) = state.relay.start_node(
+                &edit_text(app.relay_edits[0]),
+                &edit_text(app.relay_edits[1]),
+            ) {
+                state.relay.node_status = error;
+            }
+        }
+        CopyInvitation if state.relay.node.is_some() => {
+            state.relay.node_status = if crate::clipboard::set_text(&state.relay.invitation()) {
+                format!("已复制接入信息 · TCP {}", state.relay.profile.port)
+            } else {
+                "无法访问剪贴板".into()
+            };
+        }
+        RegistrationToggle => {
+            state.relay.registration_notice.clear();
+            if state.relay.registration.take().is_some() {
+                state.relay.registration_notice = "已停止上线".into();
+            } else if let Err(error) = state
+                .relay
+                .start_registration(&edit_text(app.relay_edits[2]))
+            {
+                state.relay.registration_notice = error;
+            }
+        }
+        CopyRelayCode => {
+            if let Some(host) = &mut state.relay.registration {
+                let copied = host.code().is_some_and(crate::clipboard::set_text);
+                host.copy_result = Some(copied);
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
 fn settings_action(app: &mut App, action: Action) -> bool {
     if !matches!(
         action,
@@ -1603,6 +1843,7 @@ fn settings_action(app: &mut App, action: Action) -> bool {
             | Action::Back
             | Action::ToggleStartup
             | Action::ToggleAutoUpdate
+            | Action::ToggleRelay
             | Action::CheckUpdate
             | Action::InstallUpdate
     ) {
@@ -1626,7 +1867,21 @@ fn settings_action(app: &mut App, action: Action) -> bool {
                 }
             }
         }
-        Action::Back => state.settings_open = false,
+        Action::Back => {
+            state.settings_open = false;
+            state.relay.page_open = false;
+        }
+        Action::ToggleRelay if state.settings_open => {
+            let enabled = !state.relay.enabled;
+            state.relay.settings_error = preferences::set_relay_enabled(enabled).is_err();
+            if !state.relay.settings_error {
+                state.relay.enabled = enabled;
+                if !enabled {
+                    state.relay.page_open = false;
+                    state.relay.stop();
+                }
+            }
+        }
         Action::ToggleStartup if state.settings_open => {
             let enabled = state.startup != Startup::ThisCopy;
             match preferences::set_startup(enabled) {
@@ -1773,7 +2028,7 @@ unsafe fn paint(a: &mut App) {
                 a.motion.sample(),
             );
         }
-        if layout.home()
+        if (layout.home() || layout.relay())
             && a.disconnected_until
                 .is_some_and(|until| Instant::now() < until)
         {

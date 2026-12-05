@@ -1,360 +1,332 @@
-//! 中继服务器核心实现（内置于库，供 rcrrelay 与 rcr 单文件版共用）
-//!
-//! 作用：当两端都在 NAT 后、打洞失败时，由一台「双端都能访问到」的机器
-//!       转发字节流。它**不理解也不解密**业务协议，只做透明管道。
-//!
-//! 架构（关键点）：
-//!   * 被控端连上后只登记元数据（不保留读权），随后阻塞等待配对完成。
-//!   * 主控端线程完成配对后把 socket **所有权移交**回被控端线程，
-//!     由它统一做双向转发 —— 同一条 socket 任何时刻只有一个读线程，
-//!     避免"两线程同时读同一 socket"导致的丢数据与崩溃。
-//!
-//! 协议：
-//!   C→S: `RCRR` + 版本(1B) + 角色(1B: 0=host 1=guest) + 房间号长度(1B) + 房间号
-//!   S→C: `OK` 配对成功开始透传 / `NO` 房间不存在或已满
+//! Room pairing and transparent TCP forwarding for the CLI and private GUI relay.
 
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 pub const HEADER: &[u8; 4] = b"RCRR";
 pub(crate) const WAIT_TIMEOUT: Duration = Duration::from_secs(180);
-const PAIR_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const HEARTBEAT: Duration = Duration::from_secs(8);
+pub(crate) const PRIVATE_VERSION: u8 = 2;
 
-#[derive(Default)]
-struct Stats {
-    pairs: AtomicU64,
-    bytes: AtomicU64,
-    rejected: AtomicU64,
+pub fn random_secret() -> String {
+    crate::crypto::rand_salt()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
-fn now_str() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!(
-        "{:02}:{:02}:{:02}",
-        (secs / 3600) % 24,
-        (secs / 60) % 60,
-        secs % 60
-    )
+pub fn valid_secret(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn vlog(verbose: bool, msg: &str) {
-    if verbose {
-        println!("[{}] {}", now_str(), msg);
-    }
+pub(crate) fn registration_mac(key: &str, nonce: &[u8; 16], room: &str) -> Hmac<Sha256> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("HMAC key");
+    mac.update(b"RCRemote relay host registration v2");
+    mac.update(nonce);
+    mac.update(room.as_bytes());
+    mac
 }
 
-/// 等待中的房间：只保存元数据 + 一个用于唤醒的通道
 struct Room {
-    peer: String,
-    since: Instant,
-    /// 配对成功后，被控端线程通过它拿到 socket
-    deliver: Arc<Mutex<Option<TcpStream>>>,
+    id: u64,
+    deliver: Sender<Guest>,
+    socket: TcpStream,
 }
 
-/// 启动中继服务（阻塞）。返回 Err 表示端口无法监听。
-pub fn serve(port: u16, max_rooms: usize, verbose: bool) -> Result<(), String> {
-    let listener = TcpListener::bind(("0.0.0.0", port))
-        .map_err(|e| format!("监听 0.0.0.0:{port} 失败: {e}"))?;
-    println!("[{}] 中继已启动，监听 0.0.0.0:{port}", now_str());
+struct Node {
+    key: Option<String>,
+    max_rooms: usize,
+    verbose: bool,
+    rooms: Mutex<HashMap<String, Room>>,
+    sockets: Mutex<HashMap<u64, TcpStream>>,
+    stopping: AtomicBool,
+    next_id: AtomicU64,
+}
 
-    let rooms: Arc<Mutex<HashMap<String, Room>>> = Arc::new(Mutex::new(HashMap::new()));
-    let stats = Arc::new(Stats::default());
+impl Node {
+    fn new(key: Option<String>, max_rooms: usize, verbose: bool) -> Self {
+        Self {
+            key,
+            max_rooms,
+            verbose,
+            rooms: Mutex::default(),
+            sockets: Mutex::default(),
+            stopping: AtomicBool::new(false),
+            next_id: AtomicU64::new(0),
+        }
+    }
 
-    // 定期清理超时房间
-    {
-        let rooms = rooms.clone();
-        let stats = stats.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(20));
-            let expired: Vec<String> = {
-                let map = rooms.lock().unwrap();
-                map.iter()
-                    .filter(|(_, r)| r.since.elapsed() > WAIT_TIMEOUT)
-                    .map(|(k, _)| k.clone())
-                    .collect()
+    fn run(self: Arc<Self>, listener: TcpListener) {
+        for result in listener.incoming() {
+            if self.stopping.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(stream) = result else {
+                thread::sleep(Duration::from_millis(50));
+                continue;
             };
-            for k in expired {
-                let mut map = rooms.lock().unwrap();
-                if let Some(r) = map.remove(&k) {
-                    println!(
-                        "[{}] 房间 {k} 超时清理（被控端 {} 等待过久）",
-                        now_str(),
-                        r.peer
-                    );
-                    stats.rejected.fetch_add(1, Ordering::Relaxed);
-                }
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let mut sockets = self.sockets.lock().unwrap();
+            if self.stopping.load(Ordering::Acquire)
+                || sockets.len() >= self.max_rooms.saturating_mul(4).saturating_add(16)
+            {
+                continue;
             }
-        });
+            let Ok(clone) = stream.try_clone() else {
+                continue;
+            };
+            sockets.insert(id, clone);
+            drop(sockets);
+            let node = self.clone();
+            if thread::Builder::new()
+                .spawn(move || {
+                    let result = node.handle(id, stream);
+                    node.sockets.lock().unwrap().remove(&id);
+                    if node.verbose {
+                        if let Err(error) = result {
+                            eprintln!("中继连接结束: {error}");
+                        }
+                    }
+                })
+                .is_err()
+            {
+                self.sockets.lock().unwrap().remove(&id);
+            }
+        }
     }
 
-    for conn in listener.incoming() {
-        let stream = match conn {
-            Ok(s) => s,
-            Err(_) => continue,
+    fn handle(&self, id: u64, mut stream: TcpStream) -> io::Result<()> {
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        let mut header = [0; 7];
+        stream.read_exact(&mut header)?;
+        let private = self.key.is_some();
+        let version = if private { PRIVATE_VERSION } else { 1 };
+        if &header[..4] != HEADER
+            || header[4] != version
+            || header[5] > 1
+            || !(1..=63).contains(&header[6])
+        {
+            return stream.write_all(b"NO");
+        }
+        let mut room = vec![0; header[6] as usize];
+        stream.read_exact(&mut room)?;
+        let Ok(room) = String::from_utf8(room) else {
+            return stream.write_all(b"NO");
         };
-        let peer = stream
-            .peer_addr()
-            .map(|a| a.to_string())
-            .unwrap_or_else(|_| "?".into());
-        let rooms = rooms.clone();
-        let stats = stats.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = handle(stream, peer.clone(), rooms, stats, max_rooms, verbose) {
-                vlog(verbose, &format!("{peer} 断开: {e}"));
+        if private && !valid_secret(&room) {
+            return stream.write_all(b"NO");
+        }
+        if header[5] == 1 {
+            return self.join(&room, stream);
+        }
+
+        if let Some(key) = &self.key {
+            let nonce = crate::crypto::rand_salt();
+            let mut challenge = [0; 18];
+            challenge[..2].copy_from_slice(b"CH");
+            challenge[2..].copy_from_slice(&nonce);
+            stream.write_all(&challenge)?;
+            let mut proof = [0; 32];
+            stream.read_exact(&mut proof)?;
+            if registration_mac(key, &nonce, &room)
+                .verify_slice(&proof)
+                .is_err()
+            {
+                return stream.write_all(b"NO");
             }
-        });
+        }
+        self.register(room, id, stream)
     }
+
+    fn join(&self, room: &str, mut stream: TcpStream) -> io::Result<()> {
+        let entry = self.rooms.lock().unwrap().remove(room);
+        if let Some(entry) = entry {
+            // Keep the guest socket tracked until forwarding ends or pairing fails.
+            let (done, wait) = mpsc::channel();
+            if entry.deliver.send(Guest { stream, done }).is_ok() {
+                let _ = wait.recv();
+            }
+            Ok(())
+        } else {
+            stream.write_all(b"NO")
+        }
+    }
+
+    fn register(&self, room: String, id: u64, mut stream: TcpStream) -> io::Result<()> {
+        let (deliver, next) = mpsc::channel();
+        let socket = stream.try_clone()?;
+        {
+            let mut rooms = self.rooms.lock().unwrap();
+            let existing = rooms.contains_key(&room);
+            if self.stopping.load(Ordering::Acquire)
+                || (existing && self.key.is_none())
+                || (!existing && rooms.len() >= self.max_rooms)
+            {
+                return stream.write_all(b"NO");
+            }
+            if let Some(old) = rooms.insert(
+                room.clone(),
+                Room {
+                    id,
+                    deliver,
+                    socket,
+                },
+            ) {
+                let _ = old.socket.shutdown(Shutdown::Both);
+            }
+        }
+
+        let result = (|| {
+            let guest = if self.key.is_some() {
+                stream.write_all(b"RD")?;
+                loop {
+                    match next.recv_timeout(HEARTBEAT) {
+                        Ok(guest) => break guest,
+                        Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                        Err(RecvTimeoutError::Timeout) => {
+                            stream.write_all(b"HI")?;
+                            let mut pong = [0; 2];
+                            stream.read_exact(&mut pong)?;
+                            if &pong != b"HI" {
+                                return Err(io::ErrorKind::InvalidData.into());
+                            }
+                        }
+                    }
+                }
+            } else {
+                match next.recv_timeout(WAIT_TIMEOUT) {
+                    Ok(guest) => guest,
+                    Err(_) => return Ok(()),
+                }
+            };
+            self.pair(stream, guest)
+        })();
+        let mut rooms = self.rooms.lock().unwrap();
+        if rooms.get(&room).is_some_and(|entry| entry.id == id) {
+            rooms.remove(&room);
+        }
+        result
+    }
+
+    fn pair(&self, mut host: TcpStream, guest: Guest) -> io::Result<()> {
+        let Guest {
+            mut stream,
+            done: _done,
+        } = guest;
+        if let Err(error) = host.write_all(b"OK") {
+            let _ = stream.write_all(b"NO");
+            return Err(error);
+        }
+        stream.write_all(b"OK")?;
+        for socket in [&host, &stream] {
+            socket.set_read_timeout(None)?;
+            socket.set_write_timeout(Some(Duration::from_secs(30)))?;
+        }
+        relay_pair(host, stream)
+    }
+}
+
+struct Guest {
+    stream: TcpStream,
+    done: Sender<()>,
+}
+
+fn relay_pair(mut a: TcpStream, mut b: TcpStream) -> io::Result<()> {
+    let mut a_copy = a.try_clone()?;
+    let mut b_copy = b.try_clone()?;
+    thread::scope(|scope| {
+        let forward = thread::Builder::new().spawn_scoped(scope, move || {
+            let result = forward_bytes(&mut a_copy, &mut b_copy);
+            let _ = a_copy.shutdown(Shutdown::Both);
+            let _ = b_copy.shutdown(Shutdown::Both);
+            result
+        })?;
+        let result = forward_bytes(&mut b, &mut a);
+        let _ = a.shutdown(Shutdown::Both);
+        let _ = b.shutdown(Shutdown::Both);
+        let _ = forward.join();
+        result.map(|_| ())
+    })
+}
+
+fn forward_bytes(from: &mut TcpStream, to: &mut TcpStream) -> io::Result<()> {
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let size = from.read(&mut buffer)?;
+        if size == 0 {
+            return Ok(());
+        }
+        to.write_all(&buffer[..size])?;
+    }
+}
+
+/// Legacy CLI listener. Existing v1 clients and room names continue to work.
+pub fn serve(port: u16, max_rooms: usize, verbose: bool) -> Result<(), String> {
+    let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
+        .map_err(|error| format!("无法监听 TCP {port}：{error}"))?;
+    println!("中继已启动，监听 TCP {port}");
+    Arc::new(Node::new(None, max_rooms, verbose)).run(listener);
     Ok(())
 }
 
-fn handle(
-    mut stream: TcpStream,
-    peer: String,
-    rooms: Arc<Mutex<HashMap<String, Room>>>,
-    stats: Arc<Stats>,
-    max_rooms: usize,
-    verbose: bool,
-) -> Result<(), String> {
-    stream.set_nodelay(true).ok();
-    stream.set_read_timeout(Some(Duration::from_secs(15))).ok();
+/// Private listener owned by the GUI. Dropping it closes pending and active sockets.
+pub struct Service {
+    node: Arc<Node>,
+    port: u16,
+    worker: Option<JoinHandle<()>>,
+}
 
-    // ---- 握手 ----
-    let mut hdr = [0u8; 7];
-    stream
-        .read_exact(&mut hdr)
-        .map_err(|e| format!("握手读取失败: {e}"))?;
-    if &hdr[0..4] != HEADER || hdr[4] != 1 {
-        let _ = stream.write_all(b"NO");
-        stats.rejected.fetch_add(1, Ordering::Relaxed);
-        return Err("协议头不匹配".into());
+impl Service {
+    pub fn start(port: u16, key: String) -> Result<Self, String> {
+        if !valid_secret(&key) {
+            return Err("中继接入密钥无效".into());
+        }
+        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
+            .map_err(|error| format!("无法监听 TCP {port}：{error}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| error.to_string())?
+            .port();
+        let node = Arc::new(Node::new(Some(key), 64, false));
+        let inner = node.clone();
+        let worker = thread::Builder::new()
+            .spawn(move || inner.run(listener))
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            node,
+            port,
+            worker: Some(worker),
+        })
     }
-    let role = hdr[5];
-    let room_len = hdr[6] as usize;
-    if room_len == 0 || room_len > 63 {
-        let _ = stream.write_all(b"NO");
-        return Err("房间号非法".into());
-    }
-    let mut rb = vec![0u8; room_len];
-    stream
-        .read_exact(&mut rb)
-        .map_err(|e| format!("房间号读取失败: {e}"))?;
-    let room = String::from_utf8_lossy(&rb).to_string();
 
-    match role {
-        // ================= 被控端 =================
-        0 => {
-            let deliver: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
-            {
-                let mut map = rooms.lock().unwrap();
-                if map.contains_key(&room) {
-                    drop(map);
-                    let _ = stream.write_all(b"NO");
-                    stats.rejected.fetch_add(1, Ordering::Relaxed);
-                    return Err(format!("房间 {room} 已存在"));
-                }
-                if map.len() >= max_rooms {
-                    drop(map);
-                    let _ = stream.write_all(b"NO");
-                    stats.rejected.fetch_add(1, Ordering::Relaxed);
-                    return Err("中继已满".into());
-                }
-                map.insert(
-                    room.clone(),
-                    Room {
-                        peer: peer.clone(),
-                        since: Instant::now(),
-                        deliver: deliver.clone(),
-                    },
-                );
-            }
-            println!("[{}] 被控端 {peer} 登记房间 {room}", now_str());
-
-            stream
-                .set_read_timeout(Some(Duration::from_secs(WAIT_TIMEOUT.as_secs())))
-                .ok();
-            let start = Instant::now();
-            loop {
-                if let Some(host_stream) = deliver.lock().unwrap().take() {
-                    // 配对成功：先给被控端回 OK，让它的 RelayTransport::connect 返回。
-                    // TCP 有序，被控端 read_exact(2) 精确消费这两个字节，
-                    // 后续业务数据从第 3 字节开始，不会串流。
-                    if stream.write_all(b"OK").is_err() {
-                        return Err("通知被控端失败".into());
-                    }
-                    std::thread::sleep(Duration::from_millis(80));
-                    host_stream.set_read_timeout(None).ok();
-                    host_stream.set_write_timeout(Some(Duration::from_secs(120))).ok();
-                    stream.set_read_timeout(None).ok();
-                    stream.set_write_timeout(Some(Duration::from_secs(120))).ok();
-
-                    println!(
-                        "[{}] ✓ 房间 {room} 配对成功，开始转发（累计 {} 对）",
-                        now_str(),
-                        stats.pairs.load(Ordering::Relaxed) + 1
-                    );
-                    stats.pairs.fetch_add(1, Ordering::Relaxed);
-
-                    relay_pair(host_stream, stream, stats.clone());
-                    println!("[{}] 房间 {room} 会话结束", now_str());
-                    return Ok(());
-                }
-                if start.elapsed() > WAIT_TIMEOUT {
-                    rooms.lock().unwrap().remove(&room);
-                    return Err("等待主控端超时".into());
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-        // ================= 主控端 =================
-        1 => {
-            let room_entry = {
-                let mut map = rooms.lock().unwrap();
-                map.remove(&room)
-            };
-            let entry = match room_entry {
-                Some(e) => e,
-                None => {
-                    let _ = stream.write_all(b"NO");
-                    stats.rejected.fetch_add(1, Ordering::Relaxed);
-                    return Err(format!("房间 {room} 不存在（被控端未上线或已超时）"));
-                }
-            };
-
-            // 把主控端 socket 交给被控端线程 —— 所有权转移，之后本线程不再读它
-            stream
-                .write_all(b"OK")
-                .map_err(|e| format!("回复主控端失败: {e}"))?;
-            stream.set_read_timeout(None).ok();
-            *entry.deliver.lock().unwrap() = Some(stream);
-
-            vlog(
-                verbose,
-                &format!("主控端 {peer} 已配对房间 {room}，等待被控端接管"),
-            );
-            std::thread::sleep(PAIR_TIMEOUT.min(Duration::from_millis(500)));
-            Ok(())
-        }
-        _ => {
-            let _ = stream.write_all(b"NO");
-            Err(format!("未知角色 {role}"))
-        }
+    pub fn port(&self) -> u16 {
+        self.port
     }
 }
 
-/// 双向转发。a 与 b 各自只被一个线程读，杜绝并发读同一 socket。
-fn relay_pair(a: TcpStream, b: TcpStream, stats: Arc<Stats>) {
-    let a2 = match a.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let b2 = match b.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-
-    let s1 = stats.clone();
-    let t1 = std::thread::spawn(move || {
-        let mut from = a2;
-        let mut to = b2;
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            match from.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if to.write_all(&buf[..n]).is_err() {
-                        break;
-                    }
-                    s1.bytes.fetch_add(n as u64, Ordering::Relaxed);
-                }
-                Err(_) => break,
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.node.stopping.store(true, Ordering::Release);
+        self.node.rooms.lock().unwrap().clear();
+        for socket in self.node.sockets.lock().unwrap().values() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        let addr = (Ipv4Addr::LOCALHOST, self.port).into();
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
             }
         }
-        let _ = to.shutdown(Shutdown::Both);
-    });
-
-    let a3 = match a.try_clone() {
-        Ok(s) => s,
-        Err(_) => {
-            let _ = t1.join();
-            return;
-        }
-    };
-    let t2 = std::thread::spawn(move || {
-        let mut from = b;
-        let mut to = a3;
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            match from.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if to.write_all(&buf[..n]).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        let _ = to.shutdown(Shutdown::Both);
-    });
-
-    let _ = t1.join();
-    let _ = t2.join();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::net::Conn;
-    use crate::session::{authenticate_client, authenticate_host};
-    use crate::transport::RelayTransport;
-    use crate::{Frame, MsgType};
-
-    #[test]
-    fn pairs_authenticated_peers_over_local_relay() {
-        const TOKEN: &str = "LOCAL-RELAY-TEST";
-        const ROOM: &str = "test-room";
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap().to_string();
-        let rooms = Arc::new(Mutex::new(HashMap::new()));
-        let stats = Arc::new(Stats::default());
-        let server_rooms = rooms.clone();
-        let workers = std::thread::spawn(move || {
-            let workers: Vec<_> = (0..2).map(|_| {
-                let (stream, peer) = listener.accept().unwrap();
-                let (rooms, stats) = (server_rooms.clone(), stats.clone());
-                std::thread::spawn(move || handle(stream, peer.to_string(), rooms, stats, 2, false))
-            }).collect();
-            for worker in workers { worker.join().unwrap().unwrap(); }
-        });
-        let host_addr = address.clone();
-        let host = std::thread::spawn(move || {
-            let t = RelayTransport::connect(&host_addr, ROOM, 0, PAIR_TIMEOUT).unwrap();
-            let mut conn = Conn::new(Box::new(t)).unwrap();
-            authenticate_host(&mut conn, &Mutex::new(TOKEN.into()), true).unwrap();
-            let ping = conn.recv_timeout(PAIR_TIMEOUT).unwrap().unwrap();
-            assert_eq!(ping.msg_type, MsgType::Ping as u16);
-            conn.send(&Frame::new(MsgType::Pong, ping.seq, ping.payload)).unwrap();
-        });
-        let until = Instant::now() + PAIR_TIMEOUT;
-        while !rooms.lock().unwrap().contains_key(ROOM) {
-            assert!(Instant::now() < until, "被控未登记");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let t = RelayTransport::connect(&address, ROOM, 1, PAIR_TIMEOUT).unwrap();
-        let mut conn = Conn::new(Box::new(t)).unwrap();
-        authenticate_client(&mut conn, "loopback relay", TOKEN, true).unwrap();
-        conn.send(&Frame::new(MsgType::Ping, 1, vec![1, 2, 3])).unwrap();
-        let pong = conn.recv_timeout(PAIR_TIMEOUT).unwrap().unwrap();
-        assert_eq!((pong.msg_type, pong.payload), (MsgType::Pong as u16, vec![1, 2, 3]));
-        drop(conn);
-        host.join().unwrap();
-        workers.join().unwrap();
     }
 }

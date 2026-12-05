@@ -113,7 +113,7 @@ pub fn run(cfg: Arc<ServerConfig>) -> Result<(), String> {
             ) {
                 Ok(t) => {
                     info!("已在中继登记，等待主控端接入…");
-                    return handle_client(Box::new(t), "<relay>", cfg);
+                    return handle_client(Box::new(t), "<relay>", cfg, || {});
                 }
                 Err(e) => {
                     attempt += 1;
@@ -162,7 +162,7 @@ pub fn run_listener(cfg: Arc<ServerConfig>, listener: TcpListener) -> Result<(),
                             .map(|d| Box::new(d) as Box<dyn Transport>)
                             .map_err(|e| e.to_string());
                     match t {
-                        Ok(t) => match handle_client(t, &peer.to_string(), cfg2) {
+                        Ok(t) => match handle_client(t, &peer.to_string(), cfg2, || {}) {
                             Ok(()) => info!("会话 {} 正常结束", peer),
                             Err(e) => warn2!("会话 {} 结束: {}", peer, e),
                         },
@@ -180,16 +180,18 @@ pub fn run_listener(cfg: Arc<ServerConfig>, listener: TcpListener) -> Result<(),
     Ok(())
 }
 
-fn handle_client(
+pub(crate) fn handle_client(
     transport: Box<dyn Transport>,
     peer_desc: &str,
     cfg: Arc<ServerConfig>,
+    on_authenticated: impl FnOnce(),
 ) -> Result<(), String> {
     let mut conn = Conn::new(transport).map_err(|e| e.to_string())?;
     let _ = peer_desc;
 
     let started = Instant::now();
     rcremote::session::authenticate_host(&mut conn, &cfg.token, cfg.encrypt)?;
+    on_authenticated();
     let session = conn.session_id;
     conn.send(&Frame::new(
         MsgType::DisplaySettingsAvailable,

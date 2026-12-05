@@ -90,6 +90,22 @@ pub fn set_startup(enabled: bool) -> Result<(), String> {
     result.ok().map_err(|error| error.to_string())
 }
 
+pub fn relay_enabled() -> bool {
+    crate::paths::data_root().join("relay-enabled").is_file()
+}
+
+pub fn set_relay_enabled(enabled: bool) -> io::Result<()> {
+    let path = crate::paths::data_root().join("relay-enabled");
+    if enabled {
+        std::fs::File::create(path).map(drop)
+    } else {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+}
+
 pub fn auto_update() -> io::Result<bool> {
     Ok(!crate::paths::data_root()
         .join("manual-updates")

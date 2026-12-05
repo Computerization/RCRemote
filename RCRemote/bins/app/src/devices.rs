@@ -22,6 +22,13 @@ pub struct Device {
 
 impl Device {
     pub fn label(&self) -> &str {
+        if let Some((address, _)) = self
+            .addr
+            .strip_prefix("rcr-relay://")
+            .and_then(|s| s.split_once('/'))
+        {
+            return address;
+        }
         let relay = self.addr.split_once("://").map(|(_, rest)| rest);
         relay
             .map(|rest| {
@@ -122,7 +129,7 @@ pub fn update(devices: &mut Vec<Device>, updated: Vec<Device>) -> Result<(), Str
     Ok(())
 }
 
-fn protected(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
+pub(crate) fn protected(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: bytes.len() as u32,
         pbData: bytes.as_ptr() as *mut u8,
