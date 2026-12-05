@@ -11,8 +11,6 @@ use std::time::Duration;
 
 #[derive(Default)]
 pub struct RelayUi {
-    pub enabled: bool,
-    pub settings_error: bool,
     pub profile: Profile,
     pub node: Option<Service>,
     pub node_status: String,
@@ -21,13 +19,6 @@ pub struct RelayUi {
 }
 
 impl RelayUi {
-    pub fn stop(&mut self) {
-        self.registration = None;
-        self.node = None;
-        self.node_status.clear();
-        self.registration_notice.clear();
-    }
-
     pub fn start_node(&mut self, port: &str, address: &str) -> Result<(), String> {
         let port = parse_port(port.trim()).ok_or("监听端口须为 1–65535")?;
         let address = address.trim();

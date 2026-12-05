@@ -2599,7 +2599,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rcr"
-version = "1.5.1"
+version = "1.6.0"
 dependencies = [
  "arboard",
  "flate2",
@@ -2610,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "rcr-client"
-version = "1.5.1"
+version = "1.6.0"
 dependencies = [
  "eframe",
  "fontdb",
@@ -2638,7 +2638,7 @@ dependencies = [
 
 [[package]]
 name = "rcremote"
-version = "1.5.1"
+version = "1.6.0"
 dependencies = [
  "aes-gcm",
  "flate2",

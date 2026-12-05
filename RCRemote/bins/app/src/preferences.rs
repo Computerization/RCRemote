@@ -125,20 +125,22 @@ pub fn set_startup(enabled: bool) -> Result<(), String> {
     result.ok().map_err(|error| error.to_string())
 }
 
-pub fn relay_enabled() -> bool {
-    crate::paths::data_root().join("relay-enabled").is_file()
+/// The appearance choice, saved next to the other preferences.
+pub fn appearance() -> crate::theme::Appearance {
+    match std::fs::read(crate::paths::data_root().join("appearance")).as_deref() {
+        Ok(b"light") => crate::theme::Appearance::Light,
+        Ok(b"dark") => crate::theme::Appearance::Dark,
+        _ => crate::theme::Appearance::System,
+    }
 }
 
-pub fn set_relay_enabled(enabled: bool) -> io::Result<()> {
-    let path = crate::paths::data_root().join("relay-enabled");
-    if enabled {
-        std::fs::File::create(path).map(drop)
-    } else {
-        match std::fs::remove_file(path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        }
-    }
+pub fn set_appearance(appearance: crate::theme::Appearance) -> io::Result<()> {
+    let value = match appearance {
+        crate::theme::Appearance::System => b"system".as_slice(),
+        crate::theme::Appearance::Light => b"light",
+        crate::theme::Appearance::Dark => b"dark",
+    };
+    std::fs::write(crate::paths::data_root().join("appearance"), value)
 }
 
 pub fn auto_update() -> io::Result<bool> {
