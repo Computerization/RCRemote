@@ -11,6 +11,7 @@ pub enum Action {
     Copy,
     Renew,
     Connect,
+    CancelConnect,
     Devices,
     Fullscreen,
     Monitor,
@@ -144,12 +145,17 @@ impl Layout {
                 host_ready,
             );
             input = rc(r, top + p(158), guest.right - p(22), top + p(199));
+            let connecting = state.handle.is_some();
             add(
-                Connect,
+                if connecting { CancelConnect } else { Connect },
                 rc(r, baseline, r + p(144), baseline + p(42)),
-                "连接远端",
+                if connecting {
+                    "取消连接"
+                } else {
+                    "连接远端"
+                },
                 true,
-                state.handle.is_none(),
+                true,
             );
             add(
                 Devices,
@@ -259,6 +265,17 @@ pub fn chrome(
             &state.status
         };
         let fields = rc(p(20), footer.top + p(3), w - p(20), h - p(2));
+        let mut details_bounds = rc(fields.left, fields.top + p(26), fields.right, fields.bottom);
+        if let Some(message) = &state.update_notice {
+            let notice = rc(
+                fields.right - p(266),
+                details_bounds.top,
+                fields.right,
+                fields.bottom,
+            );
+            draw_update_notice(dc, notice, message, layout.dpi);
+            details_bounds.right = notice.left - p(12);
+        }
         reveal(dc, fields, progress(t, 76, 250), p(18), || {
             line(
                 rc(fields.left, fields.top, fields.right, fields.top + p(25)),
@@ -267,13 +284,7 @@ pub fn chrome(
                 16,
                 Face::Bold,
             );
-            line(
-                rc(fields.left, fields.top + p(26), fields.right, fields.bottom),
-                details,
-                INK,
-                15,
-                Face::Body,
-            );
+            line(details_bounds, details, INK, 15, Face::Body);
         });
         for (i, b) in layout.buttons.iter().enumerate() {
             let delay = (i as u64 % 7) * 38;
@@ -454,11 +465,12 @@ pub fn chrome(
             INK,
         );
         fill(dc, input, WHITE);
-        for b in layout
-            .buttons
-            .iter()
-            .filter(|b| matches!(b.action, Action::Connect | Action::Devices))
-        {
+        for b in layout.buttons.iter().filter(|b| {
+            matches!(
+                b.action,
+                Action::Connect | Action::CancelConnect | Action::Devices
+            )
+        }) {
             draw_button(dc, b, false, hover, motion, layout.dpi);
         }
     });
@@ -523,13 +535,19 @@ pub fn chrome(
     fill(dc, rc(0, layout.footer.top, w, layout.footer.top + 1), INK);
     let footer = rc(p(32), layout.footer.top, w - p(32), h);
     reveal(dc, footer, progress(t, 152, 310), p(16), || {
+        let mut host_right = footer.right - p(112);
+        if let Some(message) = &state.update_notice {
+            let notice = rc(
+                host_right - p(266),
+                footer.top + p(8),
+                host_right,
+                footer.bottom - p(7),
+            );
+            draw_update_notice(dc, notice, message, layout.dpi);
+            host_right = notice.left - p(12);
+        }
         line(
-            rc(
-                footer.left,
-                footer.top,
-                footer.right - p(112),
-                footer.bottom,
-            ),
+            rc(footer.left, footer.top, host_right, footer.bottom),
             &state.host_status,
             INK,
             16,
@@ -545,6 +563,19 @@ pub fn chrome(
             DT_RIGHT,
         );
     });
+}
+
+fn draw_update_notice(dc: HDC, rect: RECT, message: &str, dpi: u32) {
+    fill(dc, rect, ACCENT);
+    type_line(
+        dc,
+        rect,
+        message,
+        INK,
+        scale(15, dpi),
+        Face::Bold,
+        DT_CENTER,
+    );
 }
 
 pub fn disconnect_toast_bounds(layout: &Layout) -> RECT {

@@ -2,9 +2,8 @@
 //!
 //! 单独成模块是为了让 ui.rs 只管绘制，网络细节集中在这里。
 
-use crate::client::{self, NetEvent};
+use crate::client;
 use crate::ui::AppState;
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 /// 中继或手工地址需要在地址后明确提供令牌；两者分开传给网络层。
@@ -40,7 +39,7 @@ pub(crate) fn parse_target(input: &str) -> Result<(String, String), String> {
     Ok((addr, info.token))
 }
 
-pub fn connect_with(raw: &str, events: Sender<NetEvent>, state: Arc<Mutex<AppState>>) {
+pub fn connect_with(raw: &str, state: Arc<Mutex<AppState>>) {
     if raw.trim().is_empty() {
         return;
     }
@@ -50,7 +49,9 @@ pub fn connect_with(raw: &str, events: Sender<NetEvent>, state: Arc<Mutex<AppSta
     }
     match parse_target(raw) {
         Ok((addr, token)) => {
+            let (events, receiver) = std::sync::mpsc::channel();
             st.status = "正在连接".into();
+            st.events = Some(receiver);
             st.handle = Some(client::start(addr, token, true, events));
         }
         Err(error) => st.status = error,

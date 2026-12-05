@@ -6,11 +6,12 @@ use crate::devices::{self, Device};
 use crate::motion::Motion;
 use crate::telemetry::Timing;
 use crate::theme::{self, Face};
+use crate::updater::{self, Update, UpdateEvent};
 use crate::view::{self, Action, Layout};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
@@ -18,6 +19,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::Ime::{GCS_RESULTSTR, IMN_OPENCANDIDATE};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{DragAcceptFiles, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -31,7 +33,9 @@ pub struct AppState {
     pub host_kind: u8,
     pub host_session: Option<(std::net::Ipv4Addr, u16, Arc<Mutex<String>>)>,
     pub handle: Option<ClientHandle>,
+    pub events: Option<Receiver<NetEvent>>,
     pub status: String,
+    pub update_notice: Option<String>,
     pub shared_files: Option<Vec<(String, u64)>>,
     devices: Vec<Device>,
     pub connected: bool,
@@ -64,7 +68,9 @@ impl Default for AppState {
             host_kind: HOST_KIND_IDLE,
             host_session: None,
             handle: None,
+            events: None,
             status: String::new(),
+            update_notice: None,
             shared_files: None,
             devices: Vec::new(),
             connected: false,
@@ -169,13 +175,16 @@ struct App {
     hwnd: HWND,
     input: HWND,
     shared: Arc<Mutex<AppState>>,
-    tx: Sender<NetEvent>,
-    rx: Receiver<NetEvent>,
+    updates: Receiver<UpdateEvent>,
+    ready_update: Option<Update>,
     dpi: u32,
     layout: Layout,
     hover: Option<Action>,
     keys: BTreeSet<u16>,
     buttons: BTreeSet<u8>,
+    moving_window: bool,
+    composing: bool,
+    ime_anchor: Option<POINT>,
     frame: Option<Arc<FrameInfo>>,
     back: Option<BackBuffer>,
     saved: WINDOWPLACEMENT,
@@ -264,7 +273,6 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
         }
         let _ = EDIT_PROC.set(previous);
         SendMessageW(input, EM_LIMITTEXT, WPARAM(768), LPARAM(0));
-        let (tx, rx) = std::sync::mpsc::channel();
         let mut initial = AppState::default();
         match devices::load() {
             Ok(saved) => initial.devices = saved,
@@ -277,13 +285,16 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
             hwnd,
             input,
             shared: state.clone(),
-            tx: tx.clone(),
-            rx,
+            updates: updater::check_in_background(),
+            ready_update: None,
             dpi,
             layout,
             hover: None,
             keys: BTreeSet::new(),
             buttons: BTreeSet::new(),
+            moving_window: false,
+            composing: false,
+            ime_anchor: None,
             frame: None,
             back: None,
             saved: WINDOWPLACEMENT::default(),
@@ -301,9 +312,10 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
         layout_window(hwnd);
         DragAcceptFiles(hwnd, true);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        post_redraw();
         SetTimer(hwnd, 1, 1000, None);
         if !initial_code.trim().is_empty() {
-            crate::uiact::connect_with(&initial_code, tx, state);
+            crate::uiact::connect_with(&initial_code, state);
         }
 
         let mut msg = MSG::default();
@@ -316,11 +328,26 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
             DispatchMessageW(&msg);
         }
         APP = std::ptr::null_mut();
+        if let Some(update) = app.ready_update.take() {
+            if let Err(error) = update.install_after_exit() {
+                rcremote::warn2!("[update] install_failed error={error}");
+                MessageBoxW(
+                    None,
+                    w!("无法安装更新。请重新打开 RCRemote 再试，或从 GitHub 下载新版。"),
+                    w!("RCRemote 更新"),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+        }
         Ok(())
     }
 }
 
 unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_CHAR && wp.0 == VK_ESCAPE.0 as usize {
+        let _ = PostMessageW(GetParent(hwnd).unwrap_or_default(), WM_KEYDOWN, wp, lp);
+        return LRESULT(0);
+    }
     if msg == WM_CHAR && wp.0 == 13 {
         let _ = PostMessageW(
             GetParent(hwnd).unwrap_or_default(),
@@ -427,12 +454,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WAKE => {
             WAKE_PENDING.store(false, Ordering::Release);
+            let had_remote_capture = !(*APP).buttons.is_empty();
             let (chrome, canvas, leave_fullscreen) = drain_events(&mut *APP);
+            let update_changed = drain_updates(&mut *APP);
             if leave_fullscreen {
                 toggle_fullscreen(hwnd);
             }
-            if GetCapture() == hwnd && (*APP).buttons.is_empty() {
-                ReleaseCapture().ok();
+            if had_remote_capture && (*APP).buttons.is_empty() && GetCapture() == hwnd {
+                let _ = ReleaseCapture();
             }
             if chrome {
                 layout_window(hwnd);
@@ -442,11 +471,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let rect = (*APP).layout.canvas;
                 let _ = InvalidateRect(hwnd, Some(&rect), false);
             }
+            if update_changed && !chrome {
+                invalidate_chrome(&*APP);
+            }
         }
         CONNECT => run_action(hwnd, Action::Connect),
         TAB_FROM_EDIT => {
             SetFocus(hwnd).ok();
-            set_hover(&mut *APP, Some(Action::Connect));
+            let connecting = (*APP).shared.lock().unwrap().handle.is_some();
+            set_hover(
+                &mut *APP,
+                Some(if connecting {
+                    Action::CancelConnect
+                } else {
+                    Action::Connect
+                }),
+            );
         }
         WM_PAINT => paint(&mut *APP),
         WM_DROPFILES => start_transfer(hwnd, controls::dropped_files(HDROP(wp.0 as *mut _))),
@@ -467,6 +507,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 r.bottom - r.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+        }
+        WM_ENTERSIZEMOVE => {
+            (*APP).moving_window = true;
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_EXITSIZEMOVE => {
+            (*APP).moving_window = false;
+            return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_TIMER if wp.0 == MOTION_TIMER => {
             if !(*APP).layout.remote && !(*APP).input_visible && (*APP).motion.input_ready() {
@@ -551,6 +599,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     SetFocus(hwnd).ok();
                 }
                 let app = &mut *APP;
+                if button == 0 {
+                    app.ime_anchor = Some(POINT {
+                        x: point.0,
+                        y: point.1,
+                    });
+                }
                 app.buttons.insert(button);
                 if let Some(handle) = &app.shared.lock().unwrap().handle {
                     handle.send_mouse_button(button, true);
@@ -583,11 +637,43 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_CAPTURECHANGED => release_buttons(&mut *APP),
         WM_KILLFOCUS => {
+            let had_remote_capture = !(*APP).buttons.is_empty();
             release_keys(&mut *APP);
             release_buttons(&mut *APP);
-            if GetCapture() == hwnd {
+            if had_remote_capture && GetCapture() == hwnd {
                 ReleaseCapture().ok();
             }
+            cancel_composition(hwnd);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_IME_STARTCOMPOSITION if remote_input_enabled(&*APP) => {
+            (*APP).composing = true;
+            crate::ime::position(hwnd, ime_anchor(&*APP));
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_IME_NOTIFY if wp.0 == IMN_OPENCANDIDATE as usize && (*APP).composing => {
+            crate::ime::position(hwnd, ime_anchor(&*APP));
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_IME_COMPOSITION if lp.0 & GCS_RESULTSTR.0 as isize != 0 => {
+            if remote_input_enabled(&*APP) {
+                if let Some(text) = crate::ime::result(hwnd) {
+                    send_ime_text(&*APP, &text);
+                    let flags = lp.0 & !(GCS_RESULTSTR.0 as isize);
+                    if flags != 0 {
+                        return DefWindowProcW(hwnd, msg, wp, LPARAM(flags));
+                    }
+                    return LRESULT(0);
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_IME_CHAR if (*APP).layout.remote => {
+            send_ime_text(&*APP, &[wp.0 as u16]);
+        }
+        WM_IME_ENDCOMPOSITION => {
+            (*APP).composing = false;
+            return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let key = wp.0 as u16;
@@ -596,12 +682,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 (state.connected, state.fullscreen, state.view_only)
             };
             match key {
+                _ if connected && ((*APP).composing || key == VK_PROCESSKEY.0) => {
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                }
                 0x09 if !connected => {
                     SetFocus((*APP).input).ok();
                 }
                 0x0D if !connected => run_action(hwnd, (*APP).hover.unwrap_or(Action::Connect)),
                 0x72 if connected => toggle_fullscreen(hwnd),
                 0x1B if fullscreen => toggle_fullscreen(hwnd),
+                0x1B if !connected => run_action(hwnd, Action::CancelConnect),
                 0x73 if connected => run_action(hwnd, Action::QualityUp),
                 0x74 if connected => run_action(hwnd, Action::QualityDown),
                 _ if connected && !view_only => {
@@ -624,11 +714,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DESTROY => {
             HWND_TARGET.store(0, Ordering::Release);
+            drain_updates(&mut *APP);
             release_keys(&mut *APP);
             release_buttons(&mut *APP);
-            if let Some(h) = &(*APP).shared.lock().unwrap().handle {
-                h.disconnect();
+            let state = (*APP).shared.lock().unwrap();
+            if let Some(h) = &state.handle {
+                if state.connected {
+                    h.disconnect();
+                } else {
+                    h.cancel_connection();
+                }
             }
+            drop(state);
             rcremote::util::request_shutdown();
             let _ = KillTimer(hwnd, 1);
             let _ = KillTimer(hwnd, MOTION_TIMER);
@@ -706,6 +803,7 @@ unsafe fn layout_window(hwnd: HWND) {
         let previous = a.layout.remote;
         a.layout = layout_for(hwnd, a.dpi, &a.shared);
         if previous != a.layout.remote {
+            a.ime_anchor = None;
             a.hover = None;
             a.motion.enter();
             schedule_motion(a);
@@ -715,6 +813,9 @@ unsafe fn layout_window(hwnd: HWND) {
         a.input_visible = visible;
         (a.input, a.layout.input, a.dpi, visible, changed)
     };
+    if !(*APP).layout.remote {
+        cancel_composition(hwnd);
+    }
     if !visible {
         if changed {
             let _ = ShowWindow(edit, SW_HIDE);
@@ -770,6 +871,9 @@ fn fit(area: RECT, w: u32, h: u32) -> Option<RECT> {
 }
 
 fn forward_position(a: &App, (x, y): (i32, i32), captured: bool) -> bool {
+    if a.moving_window {
+        return false;
+    }
     let Some(frame) = &a.frame else {
         return false;
     };
@@ -813,6 +917,57 @@ fn release_buttons(a: &mut App) {
     }
 }
 
+fn remote_input_enabled(a: &App) -> bool {
+    let state = a.shared.lock().unwrap();
+    state.connected && !state.view_only && !a.moving_window
+}
+
+fn ime_anchor(a: &App) -> POINT {
+    let area = a.layout.canvas;
+    let pad = view::scale(12, a.dpi);
+    let point = a.ime_anchor.unwrap_or(POINT {
+        x: area.left + pad,
+        y: area.top + pad,
+    });
+    POINT {
+        x: point.x.clamp(area.left, (area.right - pad).max(area.left)),
+        y: point.y.clamp(area.top, (area.bottom - pad).max(area.top)),
+    }
+}
+
+fn send_ime_text(a: &App, text: &[u16]) {
+    let state = a.shared.lock().unwrap();
+    if state.connected && !state.view_only && !a.moving_window {
+        if let Some(handle) = &state.handle {
+            handle.send_text(text);
+        }
+    }
+}
+
+unsafe fn cancel_composition(hwnd: HWND) {
+    if std::mem::take(&mut (*APP).composing) {
+        crate::ime::cancel(hwnd);
+    }
+}
+
+fn drain_updates(a: &mut App) -> bool {
+    let mut changed = false;
+    while let Ok(event) = a.updates.try_recv() {
+        let message = match event {
+            UpdateEvent::Downloading(version) => format!("正在下载 {version}"),
+            UpdateEvent::Ready(update) => {
+                let message = format!("{} 已就绪，退出时安装", update.version);
+                a.ready_update = Some(update);
+                message
+            }
+            UpdateEvent::Failed(version) => format!("{version} 下载失败，重开可重试"),
+        };
+        a.shared.lock().unwrap().update_notice = Some(message);
+        changed = true;
+    }
+    changed
+}
+
 fn drain_events(a: &mut App) -> (bool, bool, bool) {
     let mut chrome = false;
     let mut canvas = false;
@@ -820,7 +975,11 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
     let mut events_seen = false;
     {
         let mut state = a.shared.lock().unwrap();
-        while let Ok(event) = a.rx.try_recv() {
+        while let Some(event) = state
+            .events
+            .as_ref()
+            .and_then(|events| events.try_recv().ok())
+        {
             events_seen = true;
             if !matches!(&event, NetEvent::Frame(_)) {
                 chrome = true;
@@ -898,6 +1057,7 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                     state.display_modes = None;
                     state.switching_display = false;
                     state.handle = None;
+                    state.events = None;
                     state.shared_files = None;
                     state.audio = false;
                     state.remote_size = (0, 0);
@@ -1172,7 +1332,7 @@ unsafe fn open_devices(hwnd: HWND) {
             };
             let input = device.input.clone();
             drop(state);
-            crate::uiact::connect_with(&input, app.tx.clone(), app.shared.clone());
+            crate::uiact::connect_with(&input, app.shared.clone());
             return;
         }
         Command::RemoveDevice(index) => {
@@ -1260,6 +1420,15 @@ unsafe fn run_action(hwnd: HWND, action: Action) {
         toggle_fullscreen(hwnd);
         return;
     }
+    if matches!(action, Action::Disconnect | Action::ViewOnly) {
+        let had_remote_capture = !(*APP).buttons.is_empty();
+        release_buttons(&mut *APP);
+        release_keys(&mut *APP);
+        if had_remote_capture && GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+        cancel_composition(hwnd);
+    }
     let a = &mut *APP;
     a.motion.press(action);
     schedule_motion(a);
@@ -1269,12 +1438,19 @@ unsafe fn run_action(hwnd: HWND, action: Action) {
         if n == 0 {
             a.shared.lock().unwrap().status = "请输入连接信息".into();
         } else {
-            crate::uiact::connect_with(
-                &String::from_utf16_lossy(&text[..n]),
-                a.tx.clone(),
-                a.shared.clone(),
-            );
+            crate::uiact::connect_with(&String::from_utf16_lossy(&text[..n]), a.shared.clone());
         }
+    } else if action == Action::CancelConnect {
+        let mut state = a.shared.lock().unwrap();
+        if !state.connected {
+            if let Some(handle) = state.handle.take() {
+                state.events = None;
+                handle.cancel_connection();
+                state.status.clear();
+            }
+        }
+        drop(state);
+        set_hover(a, None);
     } else if action == Action::Renew {
         crate::hostsvc::regenerate(&a.shared);
     } else if action == Action::Copy {
@@ -1289,10 +1465,6 @@ unsafe fn run_action(hwnd: HWND, action: Action) {
             .into();
         }
     } else {
-        if matches!(action, Action::Disconnect | Action::ViewOnly) {
-            release_buttons(a);
-            release_keys(a);
-        }
         {
             let mut s = a.shared.lock().unwrap();
             if action == Action::ClipboardSync {

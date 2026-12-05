@@ -5,7 +5,7 @@ use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 
 const RELEASES: &str = "https://github.com/Computerization/RCRemote/releases";
 const MANIFEST: &str = "rcr-windows-x64.manifest";
@@ -13,43 +13,69 @@ const ASSET: &str = "rcr-windows-x64.exe";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 pub struct Update {
-    version: [u32; 3],
+    pub version: String,
     executable: Vec<u8>,
 }
 
-pub fn check_in_background() -> Receiver<Update> {
+pub enum UpdateEvent {
+    Downloading(String),
+    Ready(Update),
+    Failed(String),
+}
+
+pub fn check_in_background() -> Receiver<UpdateEvent> {
     let (tx, rx) = mpsc::channel();
     if cfg!(target_arch = "x86_64") {
-        std::thread::spawn(move || match check() {
-            Ok(Some(update)) => {
-                let [major, minor, patch] = update.version;
-                rcremote::info!("[update] ready version={major}.{minor}.{patch}");
-                let _ = tx.send(update);
+        std::thread::spawn(move || {
+            if let Err(error) = check(&tx) {
+                rcremote::warn2!("[update] check_failed error={error}");
             }
-            Ok(None) => {}
-            Err(error) => rcremote::warn2!("[update] check_failed error={error}"),
         });
     }
     rx
 }
 
-fn check() -> Result<Option<Update>, String> {
+fn emit(tx: &Sender<UpdateEvent>, event: UpdateEvent) {
+    if tx.send(event).is_ok() {
+        crate::ui::post_redraw();
+    }
+}
+
+fn check(tx: &Sender<UpdateEvent>) -> Result<(), String> {
     let Some(manifest) = download(&format!("{RELEASES}/latest/download/{MANIFEST}"), 1024)? else {
-        return Ok(None);
+        return Ok(());
     };
     let (version, expected_sha256) = parse_manifest(&manifest)?;
     let installed = version_tuple(rcremote::VERSION_STR).ok_or("invalid app version")?;
     if version <= installed {
-        return Ok(None);
+        return Ok(());
     }
     let [major, minor, patch] = version;
-    let url = format!("{RELEASES}/download/v{major}.{minor}.{patch}/{ASSET}");
-    let executable = download(&url, 32 * 1024 * 1024)?.ok_or("release asset missing")?;
-    verify_executable(&executable, &expected_sha256)?;
-    Ok(Some(Update {
-        version,
-        executable,
-    }))
+    let version = format!("v{major}.{minor}.{patch}");
+    let url = format!("{RELEASES}/download/{version}/{ASSET}");
+    emit(tx, UpdateEvent::Downloading(version.clone()));
+    let result = download(&url, 32 * 1024 * 1024).and_then(|asset| {
+        let executable = asset.ok_or("release asset missing")?;
+        verify_executable(&executable, &expected_sha256)?;
+        Ok(executable)
+    });
+    match result {
+        Ok(executable) => {
+            rcremote::info!("[update] ready version={version}");
+            emit(
+                tx,
+                UpdateEvent::Ready(Update {
+                    version,
+                    executable,
+                }),
+            );
+            Ok(())
+        }
+        Err(error) => {
+            emit(tx, UpdateEvent::Failed(version));
+            Err(error)
+        }
+    }
 }
 
 fn version_tuple(version: &str) -> Option<[u32; 3]> {
