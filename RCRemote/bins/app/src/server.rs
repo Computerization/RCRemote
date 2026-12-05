@@ -2,15 +2,16 @@
 //!
 //! 线程模型：
 //!   accept 线程 → 每会话 2 线程（采集推送 push / 控制接收）
-//!   读写分离：Conn 内部 reader 独占、writer 加锁，避免阻塞读拖慢发送
+//!   会话鉴权后拆分读写端，控制接收与画面推送并行。
 
 use rcremote::codec;
 use rcremote::input::{vk_to_scancode, InputInjector, KeyMsg, MouseMsg};
-use rcremote::net::Conn;
-use rcremote::transport::{DirectTransport, Transport};
+use rcremote::net::{Conn, ConnWriter};
 use rcremote::proto::*;
+use rcremote::transport::{DirectTransport, Transport};
 use rcremote::util;
 use rcremote::{info, warn2};
+use std::collections::BTreeSet;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -78,6 +79,8 @@ pub struct SessionState {
     pub want_keyframe: bool,
     pub paused: bool,
     pub injector: InputInjector,
+    keys_down: BTreeSet<u16>,
+    buttons_down: BTreeSet<u8>,
     pub origin: (i32, i32),
     pub size: (i32, i32),
     pub alive: Arc<AtomicBool>,
@@ -88,7 +91,7 @@ pub struct SessionState {
 pub fn run(cfg: Arc<ServerConfig>) -> Result<(), String> {
     // ---- 中继模式：主动连中继并登记房间 ----
     if let (Some(relay_addr), Some(room)) = (&cfg.relay_addr, &cfg.relay_room) {
-        info!("中继模式：连接 {relay_addr}，房间 {room}");
+        info!("中继模式：连接 {relay_addr}");
         let mut attempt = 0u32;
         loop {
             match rcremote::transport::RelayTransport::connect(
@@ -98,7 +101,7 @@ pub fn run(cfg: Arc<ServerConfig>) -> Result<(), String> {
                 Duration::from_secs(15),
             ) {
                 Ok(t) => {
-                    info!("已在中继登记房间 {room}，等待主控端接入…");
+                    info!("已在中继登记，等待主控端接入…");
                     return handle_client(Box::new(t), "<relay>", cfg);
                 }
                 Err(e) => {
@@ -143,9 +146,10 @@ pub fn run_listener(cfg: Arc<ServerConfig>, listener: TcpListener) -> Result<(),
                 let active2 = active.clone();
                 active2.fetch_add(1, Ordering::SeqCst);
                 std::thread::spawn(move || {
-                    let t: Result<Box<dyn Transport>, String> = DirectTransport::from_stream(s, peer)
-                        .map(|d| Box::new(d) as Box<dyn Transport>)
-                        .map_err(|e| e.to_string());
+                    let t: Result<Box<dyn Transport>, String> =
+                        DirectTransport::from_stream(s, peer)
+                            .map(|d| Box::new(d) as Box<dyn Transport>)
+                            .map_err(|e| e.to_string());
                     match t {
                         Ok(t) => match handle_client(t, &peer.to_string(), cfg2) {
                             Ok(()) => info!("会话 {} 正常结束", peer),
@@ -171,10 +175,13 @@ fn handle_client(
     cfg: Arc<ServerConfig>,
 ) -> Result<(), String> {
     let mut conn = Conn::new(transport).map_err(|e| e.to_string())?;
-    let peer = peer_desc.to_string();
+    let _ = peer_desc;
 
+    let started = Instant::now();
     rcremote::session::authenticate_host(&mut conn, &cfg.token, cfg.encrypt)?;
-    info!("{} 鉴权通过，开始会话", peer);
+    let session = conn.session_id;
+    info!("[host:{session:016x}] connected transport={:?} encrypted={} auth_ms={} fps={} bitrate_kbps={}",
+        conn.kind, cfg.encrypt, started.elapsed().as_millis(), cfg.fps, cfg.bitrate_kbps);
 
     // ---- 会话状态 ----
     let alive = Arc::new(AtomicBool::new(true));
@@ -188,88 +195,120 @@ fn handle_client(
         want_keyframe: true,
         paused: false,
         injector: InputInjector::new(),
+        keys_down: BTreeSet::new(),
+        buttons_down: BTreeSet::new(),
         origin: (0, 0),
         size: crate::capture::GdiCapturer::virtual_desktop(),
         alive: alive.clone(),
         recv: rcremote::filetx::RecvState::new(recv_dir),
     }));
 
-    let conn = Arc::new(Mutex::new(conn));
+    let (mut reader, writer) = conn.into_split();
+    let writer = Arc::new(Mutex::new(writer));
     let stats = Arc::new(Stats::default());
 
     let push_ctx = crate::push::PushCtx {
         cfg: cfg.clone(),
         state: state.clone(),
-        conn: conn.clone(),
+        writer: writer.clone(),
         stats: stats.clone(),
+        session,
     };
+    let capture_alive = alive.clone();
     let cap_thread = std::thread::spawn(move || {
-        if let Err(e) = crate::push::run(push_ctx) {
-            warn2!("采集线程退出: {e}");
-        }
+        let result = crate::push::run(push_ctx);
+        capture_alive.store(false, Ordering::Release);
+        result
     });
 
     // ---- 控制接收主循环 ----
     let mut last_rx = Instant::now();
     let mut last_stat = Instant::now();
-    loop {
-        if !alive.load(Ordering::SeqCst) || util::is_shutdown() {
-            break;
+    let mut controls = 0;
+    let mut dispatch = crate::telemetry::Timing::default();
+    let reason = loop {
+        if util::is_shutdown() {
+            break "程序退出".to_string();
         }
-        let got = {
-            let mut c = conn.lock().unwrap();
-            match c.recv() {
-                Ok(v) => Ok(v),
-                Err(e) => Err(e.to_string()),
-            }
-        };
-        match got {
+        if !alive.load(Ordering::Acquire) {
+            break "采集结束".to_string();
+        }
+        match reader.recv() {
             Ok(Some(frame)) => {
                 last_rx = Instant::now();
-                if handle_control(frame, &state, &conn, &cfg).is_err() {
-                    break;
+                let input = matches!(
+                    MsgType::from_u16(frame.msg_type),
+                    Some(
+                        MsgType::MouseMove
+                            | MsgType::MouseButton
+                            | MsgType::MouseWheel
+                            | MsgType::KeyEvent
+                    )
+                );
+                let started = Instant::now();
+                if let Err(reason) = handle_control(frame, &state, &writer, session) {
+                    break reason;
+                }
+                if input {
+                    controls += 1;
+                    dispatch.record(started.elapsed());
                 }
             }
             Ok(None) => {
                 if last_rx.elapsed() > Duration::from_secs(20) {
-                    warn2!("心跳超时，断开 {}", peer);
-                    break;
-                }
-                if last_stat.elapsed() > Duration::from_millis(1000) {
-                    last_stat = Instant::now();
-                    let mut w = Writer::new();
-                    w.u64(stats.frames.load(Ordering::Relaxed));
-                    w.u64(stats.bytes.load(Ordering::Relaxed));
-                    // 追加段（v1.1）：实测帧率 / 实测码率 / 限速标志 / 丢弃块数。
-                    // 老客户端把 payload 读到 u64,u64 就停了，多余字节会被忽略，
-                    // 所以这个扩展是向前兼容的。
-                    w.u32(stats.real_fps.load(Ordering::Relaxed) as u32);
-                    w.u32(stats.real_kbps.load(Ordering::Relaxed) as u32);
-                    w.u8(stats.limited.load(Ordering::Relaxed) as u8);
-                    w.u64(stats.dropped.load(Ordering::Relaxed));
-                    let _ = conn
-                        .lock()
-                        .unwrap()
-                        .send(&Frame::new(MsgType::Stat, 0, w.finish()));
+                    break "心跳超时".to_string();
                 }
             }
-            Err(e) => {
-                info!("连接断开: {e}");
-                break;
+            Err(e) => break e.to_string(),
+        }
+
+        if last_stat.elapsed() >= Duration::from_secs(1) {
+            if let Ok(mut tx) = writer.try_lock() {
+                last_stat = Instant::now();
+                let mut w = Writer::new();
+                w.u64(stats.frames.load(Ordering::Relaxed));
+                w.u64(stats.bytes.load(Ordering::Relaxed));
+                w.u32(stats.real_fps.load(Ordering::Relaxed) as u32);
+                w.u32(stats.real_kbps.load(Ordering::Relaxed) as u32);
+                w.u8(stats.limited.load(Ordering::Relaxed) as u8);
+                w.u64(stats.dropped.load(Ordering::Relaxed));
+                let _ = tx.send(&Frame::new(MsgType::Stat, 0, w.finish()));
             }
         }
-    }
+    };
 
-    alive.store(false, Ordering::SeqCst);
-    let _ = cap_thread.join();
+    alive.store(false, Ordering::Release);
+    reader.shutdown();
+    {
+        let mut s = state.lock().unwrap();
+        for vk in std::mem::take(&mut s.keys_down) {
+            let (scancode, extended) = vk_to_scancode(vk);
+            s.injector.inject_key(KeyMsg::Up {
+                vk,
+                scancode,
+                extended,
+            });
+        }
+        for button in std::mem::take(&mut s.buttons_down) {
+            s.injector.inject_mouse(MouseMsg::Button {
+                button,
+                down: false,
+            });
+        }
+    }
+    if let Ok(Err(e)) = cap_thread.join() {
+        warn2!("[host:{session:016x}] stream_ended error={e}");
+    }
+    info!("[host:{session:016x}] disconnected seconds={:.1} frames={} controls={controls} input_dispatch_ms={dispatch} reason={reason}",
+        started.elapsed().as_secs_f64(), stats.frames.load(Ordering::Relaxed));
     Ok(())
 }
 
 fn handle_control(
     f: Frame,
     state: &Arc<Mutex<SessionState>>,
-    conn: &Arc<Mutex<Conn>>,
-    _cfg: &Arc<ServerConfig>,
+    writer: &Mutex<ConnWriter>,
+    session: u64,
 ) -> Result<(), String> {
     let mt = match MsgType::from_u16(f.msg_type) {
         Some(m) => m,
@@ -279,7 +318,7 @@ fn handle_control(
         MsgType::Ping => {
             let mut w = Writer::new();
             w.u64(util::now_ms());
-            let _ = conn
+            let _ = writer
                 .lock()
                 .unwrap()
                 .send(&Frame::new(MsgType::Pong, f.seq, w.finish()));
@@ -290,7 +329,11 @@ fn handle_control(
             let x = r.i32()?;
             let y = r.i32()?;
             let mut s = state.lock().unwrap();
-            let (w, h) = s.size;
+            let (width, height) = s.size;
+            let (origin_x, origin_y) = s.origin;
+            let (virtual_x, virtual_y, w, h) = crate::capture::virtual_bounds();
+            let x = origin_x - virtual_x + x.clamp(0, width.saturating_sub(1).max(0));
+            let y = origin_y - virtual_y + y.clamp(0, height.saturating_sub(1).max(0));
             s.injector.inject_mouse(MouseMsg::Move {
                 x,
                 y,
@@ -304,6 +347,11 @@ fn handle_control(
             let button = r.u8()?;
             let down = r.u8()? == 1;
             let mut s = state.lock().unwrap();
+            if down {
+                s.buttons_down.insert(button);
+            } else {
+                s.buttons_down.remove(&button);
+            }
             s.injector.inject_mouse(MouseMsg::Button { button, down });
         }
         MsgType::MouseWheel => {
@@ -323,11 +371,19 @@ fn handle_control(
                 let down = r.u8()? == 1;
                 let (sc, ext) = vk_to_scancode(vk);
                 if down {
-                    s.injector
-                        .inject_key(KeyMsg::Down { vk, scancode: sc, extended: ext });
+                    s.keys_down.insert(vk);
+                    s.injector.inject_key(KeyMsg::Down {
+                        vk,
+                        scancode: sc,
+                        extended: ext,
+                    });
                 } else {
-                    s.injector
-                        .inject_key(KeyMsg::Up { vk, scancode: sc, extended: ext });
+                    s.keys_down.remove(&vk);
+                    s.injector.inject_key(KeyMsg::Up {
+                        vk,
+                        scancode: sc,
+                        extended: ext,
+                    });
                 }
             } else {
                 let n = r.u32()? as usize;
@@ -347,14 +403,14 @@ fn handle_control(
             // 这样 v1.0 的主控端连上来也不会把用户的限速设置清零。
             let bitrate = r.u32().ok().map(|v| v.min(1_000_000));
             let mut s = state.lock().unwrap();
+            s.want_keyframe |= s.quality != q;
             s.quality = q;
             s.fps = fps;
             if let Some(b) = bitrate {
                 s.bitrate_kbps = b;
             }
-            s.want_keyframe = true;
             info!(
-                "画质={q} 帧率={fps} 码率={}",
+                "[host:{session:016x}] settings quality={q} fps={fps} bitrate={}",
                 if s.bitrate_kbps == 0 {
                     "不限".to_string()
                 } else {
@@ -371,7 +427,7 @@ fn handle_control(
             let mut s = state.lock().unwrap();
             s.monitor = idx;
             s.want_keyframe = true;
-            info!("切换显示器 -> {idx}");
+            info!("[host:{session:016x}] switch_monitor index={idx}");
         }
         MsgType::CtrlAltDel => {
             #[cfg(windows)]
@@ -399,20 +455,23 @@ fn handle_control(
             }
         }
         MsgType::ClipboardRequest => {
-            let Some(text) = crate::clipboard::get_text() else { return Ok(()); };
+            let Some(text) = crate::clipboard::get_text() else {
+                return Ok(());
+            };
             let mut w = Writer::new();
             w.str(&text);
-            let _ = conn
-                .lock()
-                .unwrap()
-                .send(&Frame::new(MsgType::ClipboardSync, f.seq, w.finish()));
+            let _ =
+                writer
+                    .lock()
+                    .unwrap()
+                    .send(&Frame::new(MsgType::ClipboardSync, f.seq, w.finish()));
         }
         MsgType::FileOffer => {
             let result = state.lock().unwrap().recv.begin(&f.payload);
             let mut w = Writer::new();
             match result {
                 Ok((name, size)) => {
-                    info!("接收文件: {} ({} 字节)", name, size);
+                    info!("[host:{session:016x}] file_accepted bytes={size}");
                     w.u8(1).str(&name);
                 }
                 Err(e) => {
@@ -420,7 +479,11 @@ fn handle_control(
                     w.u8(0).str(&e);
                 }
             }
-            let _ = conn.lock().unwrap().send(&Frame::new(MsgType::FileAccept, f.seq, w.finish()));
+            let _ =
+                writer
+                    .lock()
+                    .unwrap()
+                    .send(&Frame::new(MsgType::FileAccept, f.seq, w.finish()));
         }
         MsgType::FileChunk => {
             let mut s = state.lock().unwrap();
@@ -429,12 +492,10 @@ fn handle_control(
                 warn2!("写入文件块失败: {e}");
             }
         }
-        MsgType::FileDone => {
-            match state.lock().unwrap().recv.finish(&f.payload) {
-                Ok(p) => info!("文件已保存: {}", p.display()),
-                Err(e) => warn2!("文件接收不完整: {e}"),
-            }
-        }
+        MsgType::FileDone => match state.lock().unwrap().recv.finish(&f.payload) {
+            Ok(_) => info!("[host:{session:016x}] file_saved"),
+            Err(e) => warn2!("文件接收不完整: {e}"),
+        },
         MsgType::FileCancel => {
             state.lock().unwrap().recv.cancel();
             info!("对端取消了文件传输");

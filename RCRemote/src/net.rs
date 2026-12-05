@@ -1,8 +1,7 @@
 //! 传输层：长度框 + 可选加密，架在 `Transport` 抽象之上
 //!
 //! 设计要点：
-//! * **读写分离**：reader 独占，writer 加锁。早期版本两者共用一个 Mutex，
-//!   控制线程 150ms 的阻塞读会长时间独占锁，把帧率卡在 ~4fps。
+//! * 握手完成后可拆分收发端，画面发送和输入接收各自持有密码状态。
 //! * **底层可插拔**：通过 `Transport` trait 支持直连 / 中继 / （后续）打洞，
 //!   上层协议完全不感知。
 //! * 读缓冲上限 64MB，防恶意长度导致 OOM。
@@ -11,19 +10,31 @@ use crate::crypto::{CipherRx, CipherTx};
 use crate::proto::{decode, Frame};
 use crate::transport::{Transport, TransportKind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub struct Conn {
-    reader: Box<dyn Transport>,
-    writer: Arc<Mutex<Box<dyn Transport>>>,
-    rb: Vec<u8>,
-    rx: CipherRx,
-    tx: CipherTx,
+    reader: ConnReader,
+    writer: ConnWriter,
     pub sent_bytes: Arc<AtomicU64>,
     pub recv_bytes: u64,
     pub peer_desc: String,
     pub kind: TransportKind,
+    pub session_id: u64,
+}
+
+pub struct ConnReader {
+    transport: Box<dyn Transport>,
+    rb: Vec<u8>,
+    consumed: usize,
+    cipher: CipherRx,
+    recv_bytes: u64,
+}
+
+pub struct ConnWriter {
+    transport: Box<dyn Transport>,
+    cipher: CipherTx,
+    sent_bytes: Arc<AtomicU64>,
 }
 
 impl Conn {
@@ -36,22 +47,35 @@ impl Conn {
         let writer = transport.try_clone_write()?;
         let mut reader = transport;
         reader.set_read_timeout(Some(Duration::from_millis(8)))?;
+        let sent_bytes = Arc::new(AtomicU64::new(0));
         Ok(Conn {
-            reader,
-            writer: Arc::new(Mutex::new(writer)),
-            rb: Vec::with_capacity(128 * 1024),
-            rx: CipherRx::disabled(),
-            tx: CipherTx::disabled(),
-            sent_bytes: Arc::new(AtomicU64::new(0)),
+            reader: ConnReader {
+                transport: reader,
+                rb: Vec::with_capacity(128 * 1024),
+                consumed: 0,
+                cipher: CipherRx::disabled(),
+                recv_bytes: 0,
+            },
+            writer: ConnWriter {
+                transport: writer,
+                cipher: CipherTx::disabled(),
+                sent_bytes: sent_bytes.clone(),
+            },
+            sent_bytes,
             recv_bytes: 0,
             peer_desc,
             kind,
+            session_id: 0,
         })
     }
 
     pub fn set_cipher_pair(&mut self, rx: CipherRx, tx: CipherTx) {
-        self.rx = rx;
-        self.tx = tx;
+        self.reader.cipher = rx;
+        self.writer.cipher = tx;
+    }
+
+    pub fn into_split(self) -> (ConnReader, ConnWriter) {
+        (self.reader, self.writer)
     }
 
     pub fn sent_counter(&self) -> Arc<AtomicU64> {
@@ -62,35 +86,64 @@ impl Conn {
         &self.peer_desc
     }
 
-    /// 发送一帧（写通道独立加锁，不阻塞读）
+    pub fn send(&mut self, f: &Frame) -> std::io::Result<()> {
+        self.writer.send(f)
+    }
+
+    pub fn recv(&mut self) -> std::io::Result<Option<Frame>> {
+        let result = self.reader.recv();
+        self.recv_bytes = self.reader.recv_bytes;
+        result
+    }
+
+    pub fn recv_timeout(&mut self, timeout: Duration) -> std::io::Result<Option<Frame>> {
+        let result = self.reader.recv_timeout(timeout);
+        self.recv_bytes = self.reader.recv_bytes;
+        result
+    }
+
+    pub fn shutdown(&self) {
+        self.reader.shutdown();
+        self.writer.transport.shutdown();
+    }
+}
+
+impl ConnWriter {
+    pub fn shutdown(&self) {
+        self.transport.shutdown();
+    }
+
     pub fn send(&mut self, f: &Frame) -> std::io::Result<()> {
         let mut raw = Vec::with_capacity(f.encoded_len());
         f.encode(&mut raw);
-        let out = self.tx.seal(&raw, b"RCR");
-        if out.is_empty() && self.tx.enabled {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "加密失败",
-            ));
+        let out = self.cipher.seal(&raw, b"RCR");
+        if out.is_empty() && self.cipher.enabled {
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, "加密失败"));
         }
         let mut framed = Vec::with_capacity(4 + out.len());
         framed.extend_from_slice(&(out.len() as u32).to_le_bytes());
         framed.extend_from_slice(&out);
-        let mut w = self.writer.lock().unwrap();
-        w.write_all(&framed)?;
+        self.transport.write_all(&framed)?;
         self.sent_bytes
             .fetch_add(framed.len() as u64, Ordering::Relaxed);
         Ok(())
     }
+}
 
-    /// 非阻塞式取帧；无数据返回 Ok(None)
+impl ConnReader {
+    /// 读取一条消息，等待超时且消息尚未收全时返回 `Ok(None)`。
     pub fn recv(&mut self) -> std::io::Result<Option<Frame>> {
         if let Some(f) = self.try_parse()? {
             return Ok(Some(f));
         }
+        if self.consumed != 0 {
+            self.rb.copy_within(self.consumed.., 0);
+            self.rb.truncate(self.rb.len() - self.consumed);
+            self.consumed = 0;
+        }
         let mut tmp = [0u8; 64 * 1024];
         loop {
-            match self.reader.read(&mut tmp) {
+            match self.transport.read(&mut tmp) {
                 Ok(0) => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
@@ -136,28 +189,26 @@ impl Conn {
     }
 
     fn try_parse(&mut self) -> std::io::Result<Option<Frame>> {
-        if self.rb.len() < 4 {
+        let unread = &self.rb[self.consumed..];
+        if unread.len() < 4 {
             return Ok(None);
         }
-        let n = u32::from_le_bytes([self.rb[0], self.rb[1], self.rb[2], self.rb[3]]) as usize;
+        let n = u32::from_le_bytes(unread[..4].try_into().unwrap()) as usize;
         if n > 32 * 1024 * 1024 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("帧长度 {n} 超限"),
             ));
         }
-        if self.rb.len() < 4 + n {
+        if unread.len() < 4 + n {
             return Ok(None);
         }
-        let body = self.rb[4..4 + n].to_vec();
-        // 用 copy_within 避免 drain 的整段搬移
-        self.rb.copy_within(4 + n.., 0);
-        let newlen = self.rb.len() - (4 + n);
-        self.rb.truncate(newlen);
+        let body = &unread[4..4 + n];
+        self.consumed += 4 + n;
 
         let plain = self
-            .rx
-            .open(&body, b"RCR")
+            .cipher
+            .open(body, b"RCR")
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         match decode(&plain) {
             Ok(Some((f, used))) => {
@@ -178,10 +229,7 @@ impl Conn {
     }
 
     pub fn shutdown(&self) {
-        self.reader.shutdown();
-        if let Ok(w) = self.writer.lock() {
-            w.shutdown();
-        }
+        self.transport.shutdown();
     }
 }
 

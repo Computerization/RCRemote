@@ -40,45 +40,22 @@ fn parse_target(input: &str) -> Result<(String, String), String> {
     Ok((addr, info.token))
 }
 
-pub fn connect_with(raw: &str, ev_tx: Sender<NetEvent>, state: Arc<Mutex<AppState>>) {
+pub fn connect_with(raw: &str, events: Sender<NetEvent>, state: Arc<Mutex<AppState>>) {
     if raw.trim().is_empty() {
         return;
     }
+    let mut st = state.lock().unwrap();
+    if st.handle.is_some() {
+        return;
+    }
     match parse_target(raw) {
-        Ok((addr, token)) => launch(addr, token, ev_tx, state),
-        Err(e) => {
-            let mut st = state.lock().unwrap();
-            st.status = format!("连接码无效: {e}");
-            st.error = Some(format!("连接码无效: {e}"));
-            st.error_until = std::time::Instant::now() + std::time::Duration::from_secs(6);
-            drop(st);
-            crate::ui::post_redraw();
+        Ok((addr, token)) => {
+            st.status = "正在连接".into();
+            st.handle = Some(client::start(addr, token, true, events));
         }
+        Err(error) => st.status = error,
     }
-}
-
-fn launch(addr: String, token: String, ev_tx: Sender<NetEvent>, state: Arc<Mutex<AppState>>) {
-    {
-        let mut st = state.lock().unwrap();
-        st.status = format!("正在连接 {addr}");
-    }
-    crate::ui::post_redraw();
-
-    match client::start(addr, token, true, ev_tx) {
-        Ok(h) => {
-            let mut st = state.lock().unwrap();
-            st.handle = Some(h);
-            st.error = None;
-            drop(st);
-        }
-        Err(e) => {
-            let mut st = state.lock().unwrap();
-            st.status = format!("连接失败: {e}");
-            st.error = Some(format!("连接失败: {e}"));
-            st.error_until = std::time::Instant::now() + std::time::Duration::from_secs(6);
-            drop(st);
-        }
-    }
+    drop(st);
     crate::ui::post_redraw();
 }
 

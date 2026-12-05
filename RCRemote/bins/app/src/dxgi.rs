@@ -84,25 +84,23 @@ impl DxgiCapturer {
     pub fn new(monitor_index: usize) -> Result<Self, String> {
         unsafe {
             let (device, context) = create_device()?;
-            let dxgi_device: IDXGIDevice = device
-                .cast()
-                .map_err(|e| format!("IDXGIDevice: {e}"))?;
+            let dxgi_device: IDXGIDevice =
+                device.cast().map_err(|e| format!("IDXGIDevice: {e}"))?;
             let adapter = dxgi_device
                 .GetAdapter()
                 .map_err(|e| format!("GetAdapter: {e}"))?;
             let output = pick_output(&adapter, monitor_index)?;
             let desc = output.GetDesc().map_err(|e| format!("GetDesc: {e}"))?;
-            let out1: IDXGIOutput1 = output
-                .cast()
-                .map_err(|e| format!("IDXGIOutput1: {e}"))?;
+            if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
+                return Err("此输出的旋转模式需使用 GDI 采集".into());
+            }
+            let out1: IDXGIOutput1 = output.cast().map_err(|e| format!("IDXGIOutput1: {e}"))?;
             let dupl = out1
                 .DuplicateOutput(&device)
                 .map_err(|e| format!("DuplicateOutput 失败: {e}"))?;
 
-            let width =
-                (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1);
-            let height =
-                (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1);
+            let width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1);
+            let height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1);
             let staging = create_staging(&device, width, height)?;
             let stride = width as usize * 4;
 
@@ -158,9 +156,13 @@ impl DxgiCapturer {
                     self.lost = true;
                     return Err("DXGI access lost（分辨率/会话切换）".into());
                 }
-                return Ok(false);
+                return Err(format!("AcquireNextFrame: {err}"));
             }
 
+            if self.have_frame && frame_info.LastPresentTime == 0 {
+                let _ = self.dupl.ReleaseFrame();
+                return Ok(false);
+            }
             let res = match resource {
                 Some(r) => r,
                 None => {
@@ -265,19 +267,28 @@ impl DxgiCapturer {
 }
 
 fn pick_output(adapter: &IDXGIAdapter, monitor_index: usize) -> Result<IDXGIOutput, String> {
+    let monitors = crate::capture::enumerate_monitor_infos();
+    let target = monitors.get(monitor_index).ok_or("找不到指定的显示器")?;
     unsafe {
-        let mut outputs = Vec::new();
-        let mut idx = 0u32;
-        while let Ok(o) = adapter.EnumOutputs(idx) {
-            outputs.push(o);
-            idx += 1;
+        let mut index = 0;
+        while let Ok(output) = adapter.EnumOutputs(index) {
+            let desc = output.GetDesc().map_err(|error| error.to_string())?;
+            let position = desc.DesktopCoordinates;
+            if desc.AttachedToDesktop.as_bool()
+                && (position.left, position.top, position.right, position.bottom)
+                    == (
+                        target.x,
+                        target.y,
+                        target.x + target.width,
+                        target.y + target.height,
+                    )
+            {
+                return Ok(output);
+            }
+            index += 1;
         }
-        if outputs.is_empty() {
-            return Err("找不到可用显示输出".into());
-        }
-        let pick = monitor_index.min(outputs.len() - 1);
-        Ok(outputs.swap_remove(pick))
     }
+    Err("当前图形适配器没有指定的显示输出".into())
 }
 
 fn create_staging(

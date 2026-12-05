@@ -88,7 +88,13 @@ impl RateLimiter {
     }
 
     pub fn set_kbps(&mut self, kbps: u32) {
-        self.bytes_per_sec = kbps as u64 * 1000 / 8;
+        let bytes_per_sec = kbps as u64 * 1000 / 8;
+        if self.bytes_per_sec == bytes_per_sec {
+            return;
+        }
+        self.refill();
+        self.last = Instant::now();
+        self.bytes_per_sec = bytes_per_sec;
         // 桶容量取 0.4 秒额度：够放一个关键帧，又不至于长时间攒出大爆发
         self.capacity = (self.bytes_per_sec as f64 * 0.4).max(256.0 * 1024.0);
         if self.bytes_per_sec == 0 {
