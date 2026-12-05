@@ -35,6 +35,7 @@ pub struct FrameAssembler {
     pub height: usize,
     /// 当前画面。用 Arc 持有以便零拷贝送出
     canvas: Option<Arc<Vec<u8>>>,
+    format: Option<u8>,
     /// 上一次成功合成的帧号，用于检测丢帧
     pub last_frame_id: Option<u32>,
     pub need_keyframe: bool,
@@ -50,6 +51,7 @@ impl FrameAssembler {
             width: 0,
             height: 0,
             canvas: None,
+            format: None,
             last_frame_id: None,
             need_keyframe: true,
             lost_frames: 0,
@@ -119,10 +121,16 @@ impl FrameAssembler {
         if w > 16384 || h > 16384 || w * h > MAX_FRAME_PIXELS {
             return Err(format!("分辨率超限 {w}x{h}"));
         }
-        if begin.fmt != codec::FMT_RGB565 || !matches!(begin.mode, 0 | 1) {
+        if !matches!(begin.fmt, codec::FMT_RGB565 | codec::FMT_BGRA) || !matches!(begin.mode, 0 | 1)
+        {
             return Err("不支持的帧格式".into());
         }
         self.ensure(w, h);
+        if self.format != Some(begin.fmt) && begin.mode == FrameMode::Tiles as u8 {
+            self.need_keyframe = true;
+            return Ok(None);
+        }
+        let bytes_per_pixel = if begin.fmt == codec::FMT_BGRA { 4 } else { 2 };
 
         // 丢帧检测
         if let Some(prev) = self.last_frame_id {
@@ -143,7 +151,7 @@ impl FrameAssembler {
         self.need_keyframe = true;
 
         if begin.mode == FrameMode::Full as u8 {
-            let expect = w * h * 2;
+            let expect = w * h * bytes_per_pixel;
             let raw = if payload.len() == expect {
                 payload.to_vec()
             } else {
@@ -153,7 +161,11 @@ impl FrameAssembler {
                 return Err(format!("整帧尺寸不符 {} != {}", raw.len(), expect));
             }
             let canvas = self.canvas_mut();
-            rgb565_to_bgra(&raw, canvas);
+            if begin.fmt == codec::FMT_BGRA {
+                canvas.copy_from_slice(&raw);
+            } else {
+                rgb565_to_bgra(&raw, canvas);
+            }
         } else {
             let canvas_stride = w * 4;
             let mut decoded = Vec::with_capacity(tiles.len());
@@ -166,29 +178,43 @@ impl FrameAssembler {
                 }
                 let body = &payload[s..e];
                 let (tw, th) = (t.w as usize, t.h as usize);
-                if tw == 0 || th == 0 || t.x as usize + tw > w || t.y as usize + th > h || tw * th > remaining {
+                if tw == 0
+                    || th == 0
+                    || t.x as usize + tw > w
+                    || t.y as usize + th > h
+                    || tw * th > remaining
+                {
                     return Err("块尺寸或坐标越界".into());
                 }
                 remaining -= tw * th;
-                let expect = tw * th * 2;
+                let expect = tw * th * bytes_per_pixel;
                 // decompress_any：自动识别 RLE / zlib / 原始，
                 // 这样新旧两版协议的数据都能吃
                 decoded.push(codec::decompress_any(body, expect)?);
             }
             let canvas = self.canvas_mut();
             for (t, raw) in tiles.iter().zip(decoded) {
-                codec::blit_tile_rgb565(
-                    canvas,
-                    canvas_stride,
-                    t.x as usize,
-                    t.y as usize,
-                    t.w as usize,
-                    t.h as usize,
-                    &raw,
-                )?;
+                if begin.fmt == codec::FMT_BGRA {
+                    let line = t.w as usize * 4;
+                    for (dy, source) in raw.chunks_exact(line).enumerate() {
+                        let start = (t.y as usize + dy) * canvas_stride + t.x as usize * 4;
+                        canvas[start..start + line].copy_from_slice(source);
+                    }
+                } else {
+                    codec::blit_tile_rgb565(
+                        canvas,
+                        canvas_stride,
+                        t.x as usize,
+                        t.y as usize,
+                        t.w as usize,
+                        t.h as usize,
+                        &raw,
+                    )?;
+                }
             }
         }
 
+        self.format = Some(begin.fmt);
         self.last_frame_id = Some(begin.frame_id);
         self.need_keyframe = false;
         // 零拷贝交出：只加引用计数

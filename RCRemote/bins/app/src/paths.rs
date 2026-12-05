@@ -35,7 +35,11 @@ fn is_writable(dir: &PathBuf) -> bool {
         return false;
     }
     let probe = dir.join(format!(".write_probe-{}", rcremote::crypto::gen_token()));
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
         Ok(file) => {
             drop(file);
             let _ = std::fs::remove_file(&probe);
@@ -90,10 +94,15 @@ pub fn received_dir() -> PathBuf {
     data_root().join("received")
 }
 
+pub fn shared_dir() -> PathBuf {
+    data_root().join("shared")
+}
+
 /// 启动时调用一次：把目录建好，这样后面各处 Write 不会因为目录不存在而失败
 pub fn ensure_dirs() {
     let _ = std::fs::create_dir_all(logs_dir());
     let _ = std::fs::create_dir_all(received_dir());
+    let _ = std::fs::create_dir_all(shared_dir());
 }
 
 #[cfg(test)]

@@ -8,8 +8,10 @@ RCRemote is a portable Windows remote desktop app. One executable serves as both
 
 - **开箱即用 / Ready to run** — 双击即可使用，两端共用同一个程序。 Run the same portable app on both PCs, with no installer required.
 - **连接灵活 / Flexible connections** — 同一局域网可加密直连，不同网络可走自建中继。 Connect securely over a LAN or use your own relay across networks.
-- **按需调整 / Adjustable viewing** — 控制台集中提供全屏、切屏、画质和带宽调节，并显示实际帧率和延迟。 The console brings fullscreen, display switching, and stream settings together with live frame rate and latency.
-- **日常远程操作 / Everyday controls** — 支持键盘、鼠标拖拽、横向滚轮和双向文本剪贴板。 Use your keyboard, mouse drag and horizontal scroll, and exchange clipboard text.
+- **画面随手调 / Adjustable viewing** — 在会话中切换全屏、单屏或全部屏幕，按需开启真彩，查看实时帧率和延迟。 Switch between fullscreen, individual displays, and all displays, enable true color, and check live frame rate and latency.
+- **一端复制，另一端粘贴 / Shared clipboard** — 双向自动同步文本，复制后可直接在另一端粘贴。 Copy text on either PC and paste it on the other.
+- **文件和声音 / Files and audio** — 拖入文件即可发送，从远端共享文件夹下载文件，并在本机播放远端声音。 Drop files into the session to upload, download from the host’s shared folder, and listen to its system audio.
+- **收藏设备 / Device favorites** — 保存常用连接，支持为已配置的局域网设备发送唤醒请求。 Save frequently used connections and wake configured devices on your LAN.
 
 ## 使用 / Usage
 

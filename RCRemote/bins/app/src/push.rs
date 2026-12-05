@@ -64,6 +64,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     // DXGI 静止时也能用最后一次抓屏补齐未发出的块。
     let mut pending = Vec::new();
     let mut cursor = (0, 0);
+    let mut last_format = codec::FMT_RGB565;
     let mut limiter = RateLimiter::new(ctx.cfg.bitrate_kbps);
     let mut next_frame = Instant::now();
     let mut last_report = Instant::now();
@@ -71,7 +72,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut last_fps = 0;
 
     loop {
-        let (alive, fps, quality, bitrate, paused, monitor) = {
+        let (alive, fps, quality, bitrate, paused, monitor, true_color) = {
             let s = ctx.state.lock().unwrap();
             (
                 s.alive.load(Ordering::Acquire),
@@ -80,6 +81,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 s.bitrate_kbps,
                 s.paused,
                 s.monitor,
+                s.true_color,
             )
         };
         if !alive || util::is_shutdown() {
@@ -105,6 +107,14 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 if state.monitor == monitor {
                     state.monitor = cap.monitor_index;
                 }
+                drop(state);
+                let mut message = Writer::new();
+                message.str(&format!("无法切换屏幕  /  {e}"));
+                ctx.writer
+                    .lock()
+                    .unwrap()
+                    .send(&Frame::new(MsgType::Error, 0, message.finish()))
+                    .map_err(|error| error.to_string())?;
             }
         }
         if paused {
@@ -142,7 +152,12 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         let width = cap.width as usize;
         let height = cap.height as usize;
         let stride = cap.stride;
-        let requested = ctx.state.lock().unwrap().want_keyframe;
+        let format = if true_color && width * height * 4 <= rcremote::assembler::MAX_FRAME_BYTES {
+            codec::FMT_BGRA
+        } else {
+            codec::FMT_RGB565
+        };
+        let requested = ctx.state.lock().unwrap().want_keyframe || format != last_format;
         let data = match grabbed {
             Ok(Some(data)) => {
                 cap.recycle(std::mem::take(&mut pending));
@@ -167,18 +182,26 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
 
         let full = {
             let mut state = ctx.state.lock().unwrap();
-            std::mem::take(&mut state.want_keyframe) || previous.len() != data.len()
+            std::mem::take(&mut state.want_keyframe)
+                || previous.len() != data.len()
+                || format != last_format
         };
         let start = Instant::now();
         let (tiles, payload, dirty_count) = if full {
-            let mut rgb = Vec::with_capacity(width * height * 2);
-            codec::bgra_to_rgb565(&data, width * height, &mut rgb);
             let level = (quality * 8 / 100 + 1).min(3);
-            let comp = codec::compress(&rgb, codec::adaptive_level(level, width * height));
-            let payload = if comp.len() + 128 < rgb.len() {
+            let level = codec::adaptive_level(level, width * height);
+            let mut rgb = Vec::new();
+            let source = if format == codec::FMT_BGRA {
+                data.as_slice()
+            } else {
+                codec::bgra_to_rgb565(&data, width * height, &mut rgb);
+                &rgb
+            };
+            let comp = codec::compress(source, level);
+            let payload = if comp.len() + 128 < source.len() {
                 comp
             } else {
-                rgb
+                source.to_vec()
             };
             (Vec::new(), payload, 0)
         } else {
@@ -194,7 +217,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             let first = dirty.partition_point(|&(x, y, _, _)| (y, x) < cursor);
             dirty.rotate_left(first);
             let (tiles, payload) =
-                encode_tiles(&data, stride, &dirty, limiter.allowance(), workers);
+                encode_tiles(&data, stride, &dirty, limiter.allowance(), workers, format);
             (tiles, payload, count)
         };
 
@@ -211,7 +234,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             width: width as u16,
             height: height as u16,
             stride: stride as u32,
-            fmt: codec::FMT_RGB565,
+            fmt: format,
             chunks: payload.len().div_ceil(ctx.cfg.chunk_size) as u16,
             comp: 1,
             crc: util::crc32(&payload),
@@ -238,6 +261,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             return Err(error);
         }
         window.send.record(sent.elapsed());
+        last_format = format;
         window.full += u64::from(full);
         window.bytes += payload.len() as u64;
         limiter.consume(payload.len());
@@ -269,6 +293,7 @@ fn encode_tiles(
     dirty: &[(usize, usize, usize, usize)],
     budget: usize,
     workers: usize,
+    format: u8,
 ) -> (Vec<TileDesc>, Vec<u8>) {
     let mut tiles = Vec::new();
     let mut payload = Vec::new();
@@ -285,8 +310,16 @@ fn encode_tiles(
     let strips: Vec<_> = batch
         .iter()
         .map(|&(x, y, w, h)| {
-            let mut rgb = Vec::with_capacity(w * h * 2);
-            codec::extract_tile_rgb565(data, stride, x, y, w, h, &mut rgb);
+            let mut rgb = Vec::new();
+            if format == codec::FMT_BGRA {
+                rgb.reserve(w * h * 4);
+                for row in y..y + h {
+                    let start = row * stride + x * 4;
+                    rgb.extend_from_slice(&data[start..start + w * 4]);
+                }
+            } else {
+                codec::extract_tile_rgb565(data, stride, x, y, w, h, &mut rgb);
+            }
             rgb
         })
         .collect();
@@ -380,14 +413,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn true_color_preserves_pixels_and_switching_requires_a_keyframe() {
+        let mut assembler = rcremote::assembler::FrameAssembler::new();
+        let original = [12, 23, 34, 255, 45, 56, 67, 255];
+        let updated = [12, 23, 34, 255, 96, 87, 78, 255];
+        let mut begin = FrameBegin {
+            frame_id: 1,
+            width: 2,
+            height: 1,
+            stride: 8,
+            fmt: codec::FMT_BGRA,
+            chunks: 1,
+            comp: 1,
+            crc: 0,
+            monitor: 0,
+            ts_ms: 0,
+            mode: FrameMode::Full as u8,
+            tile: codec::TILE as u16,
+            tile_count: 0,
+        };
+        let first = assembler.assemble(&begin, &[], &original).unwrap().unwrap();
+        assert_eq!(first.as_slice(), original);
+        let (tiles, payload) =
+            encode_tiles(&updated, 8, &[(1, 0, 1, 1)], usize::MAX, 1, codec::FMT_BGRA);
+        begin.frame_id += 1;
+        begin.mode = FrameMode::Tiles as u8;
+        begin.tile_count = 1;
+        assert_eq!(
+            assembler
+                .assemble(&begin, &tiles, &payload)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            updated
+        );
+        assert_eq!(first.as_slice(), original);
+        begin.fmt = codec::FMT_RGB565;
+        begin.frame_id += 1;
+        assert!(assembler
+            .assemble(&begin, &tiles, &payload)
+            .unwrap()
+            .is_none());
+        begin.mode = FrameMode::Full as u8;
+        begin.tile_count = 0;
+        assert!(assembler.assemble(&begin, &[], &[0; 4]).unwrap().is_some());
+    }
+
+    #[test]
     fn deferred_pixels_remain_dirty() {
         let width = codec::TILE * 2;
         let stride = width * 4;
         let mut previous = vec![0; stride * 2];
         let current = vec![255; stride * 2];
         let dirty = codec::detect_dirty_tiles(&previous, &current, stride, width, 2, codec::TILE);
-        let (_, bytes) = encode_tiles(&current, stride, &dirty[..1], usize::MAX, 1);
-        let (limited, _) = encode_tiles(&current, stride, &dirty, bytes.len(), 1);
+        let (_, bytes) = encode_tiles(
+            &current,
+            stride,
+            &dirty[..1],
+            usize::MAX,
+            1,
+            codec::FMT_RGB565,
+        );
+        let (limited, _) =
+            encode_tiles(&current, stride, &dirty, bytes.len(), 1, codec::FMT_RGB565);
         assert_eq!(limited.len(), 1);
         update_sent_tiles(&mut previous, &current, stride, &limited);
         assert_eq!(

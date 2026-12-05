@@ -1,14 +1,18 @@
 //! 主控的输入发送与接收解码独立运行，绘制只取最新的完整画布。
 
+use crate::clip_sync::ClipboardSync;
 use crate::telemetry::Timing;
+use crate::transfer::{self, DOWNLOAD_FLAG};
 use rcremote::assembler::{FrameAssembler, MAX_FRAME_BYTES};
 use rcremote::codec::{self, FrameBegin, TileDesc};
+use rcremote::filetx::RecvState;
 use rcremote::net::{Conn, ConnWriter};
 use rcremote::proto::*;
 use rcremote::util;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,6 +22,7 @@ pub struct FrameInfo {
     pub stride: usize,
     pub data: Arc<Vec<u8>>,
     pub monitor: u8,
+    pub true_color: bool,
     pub session: u64,
     pub frame_id: u32,
     pub ready_at: Instant,
@@ -38,7 +43,19 @@ pub enum NetEvent {
     Frame(LatestFrame),
     Disconnected(String),
     Error(String),
-    Clipboard(String),
+    FileStatus {
+        session: u64,
+        message: String,
+    },
+    SharedFiles {
+        session: u64,
+        files: Vec<(String, u64)>,
+    },
+    AudioFailed {
+        session: u64,
+        id: u32,
+        message: &'static str,
+    },
     Stat {
         fps: u32,
         kbps: u32,
@@ -54,8 +71,10 @@ pub enum NetEvent {
 
 struct Outgoing {
     kind: MsgType,
+    seq: u32,
     payload: Vec<u8>,
     queued: Instant,
+    flushed: Option<SyncSender<()>>,
 }
 
 fn queue_message(queue: &mut VecDeque<Outgoing>, message: Outgoing) -> bool {
@@ -83,6 +102,14 @@ struct Outbox {
 
 impl Outbox {
     fn send(&self, kind: MsgType, payload: Vec<u8>) {
+        self.send_tagged(kind, 0, payload);
+    }
+
+    fn send_tagged(&self, kind: MsgType, seq: u32, payload: Vec<u8>) {
+        self.enqueue(kind, seq, payload, None);
+    }
+
+    fn enqueue(&self, kind: MsgType, seq: u32, payload: Vec<u8>, flushed: Option<SyncSender<()>>) {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
@@ -95,8 +122,10 @@ impl Outbox {
             &mut queue,
             Outgoing {
                 kind,
+                seq,
                 payload,
                 queued,
+                flushed,
             },
         ) {
             self.merged.fetch_add(1, Ordering::Relaxed);
@@ -104,9 +133,18 @@ impl Outbox {
         self.ready.notify_one();
     }
 
+    fn write_bulk(&self, kind: MsgType, seq: u32, payload: Vec<u8>) -> Result<(), String> {
+        let (flushed_tx, flushed_rx) = mpsc::sync_channel(1);
+        self.enqueue(kind, seq, payload, Some(flushed_tx));
+        flushed_rx
+            .recv_timeout(Duration::from_secs(9))
+            .map_err(|_| "发送文件的连接已中断".into())
+    }
+
     fn close(&self) {
-        let _queue = self.queue.lock().unwrap();
+        let mut queue = self.queue.lock().unwrap();
         self.closed.store(true, Ordering::Release);
+        queue.clear();
         self.ready.notify_one();
     }
 
@@ -124,13 +162,16 @@ impl Outbox {
             }
             let message = queue.pop_front().unwrap();
             drop(queue);
-            let mut seq = 0;
+            let mut seq = message.seq;
             if message.kind == MsgType::Ping {
                 seq = u32::from_le_bytes(message.payload[..4].try_into().unwrap());
             }
             let elapsed = message.queued.elapsed();
             if let Err(error) = writer.send(&Frame::new(message.kind, seq, message.payload)) {
                 break Err(error.to_string());
+            }
+            if let Some(flushed) = message.flushed {
+                let _ = flushed.send(());
             }
             if message.kind == MsgType::Disconnect {
                 break Ok(());
@@ -147,9 +188,51 @@ impl Outbox {
     }
 }
 
+#[derive(Default)]
+struct Transfers {
+    replies: Mutex<Option<(u32, Sender<crate::transfer::Reply>)>>,
+    download: Mutex<Option<IncomingFile>>,
+    next: AtomicU32,
+    cancel: AtomicBool,
+}
+
+impl Transfers {
+    fn next_id(&self) -> u32 {
+        self.next.fetch_add(1, Ordering::Relaxed) % (DOWNLOAD_FLAG - 1) + 1
+    }
+}
+
+struct IncomingFile {
+    id: u32,
+    name: String,
+    recv: RecvState,
+    last: Instant,
+    size: Option<u64>,
+    received: u64,
+    percent: u64,
+}
+
+struct Playback {
+    id: u32,
+    running: Arc<AtomicBool>,
+    packets: SyncSender<Vec<u8>>,
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+    }
+}
+
 pub struct ClientHandle {
     out: Arc<Outbox>,
     disconnecting: Arc<AtomicBool>,
+    clipboard: Arc<Mutex<ClipboardSync>>,
+    transfers: Arc<Transfers>,
+    audio: Arc<Mutex<Option<Playback>>>,
+    audio_id: AtomicU32,
+    events: Sender<NetEvent>,
+    pub session: u64,
 }
 
 impl ClientHandle {
@@ -176,14 +259,28 @@ impl ClientHandle {
     }
 
     pub fn send_key(&self, vk: u16, down: bool) {
+        if down && matches!(vk, 0x56 | 0x2D) {
+            flush_clipboard(&self.out, &self.clipboard, true);
+        }
         let mut w = Writer::new();
         w.u8(0).u16(vk).u8(u8::from(down));
         self.send(MsgType::KeyEvent, w.finish());
     }
 
-    pub fn set_quality(&self, quality: u32, fps: u32, kbps: u32) {
+    pub fn set_quality(
+        &self,
+        quality: u32,
+        fps: u32,
+        kbps: u32,
+        true_color: bool,
+        lock_after_disconnect: bool,
+    ) {
         let mut w = Writer::new();
-        w.u32(quality).u32(fps).u32(kbps);
+        w.u32(quality)
+            .u32(fps)
+            .u32(kbps)
+            .u8(u8::from(true_color))
+            .u8(u8::from(lock_after_disconnect));
         self.send(MsgType::SetQuality, w.finish());
     }
 
@@ -195,22 +292,140 @@ impl ClientHandle {
         self.send(MsgType::RequestKeyFrame, Vec::new());
     }
 
-    pub fn send_clipboard(&self, value: &str) {
-        let mut w = Writer::new();
-        w.str(value);
-        self.send(MsgType::ClipboardSync, w.finish());
+    pub fn set_clipboard_sync(&self, enabled: bool) {
+        let mut clipboard = self.clipboard.lock().unwrap();
+        clipboard.set_enabled(enabled);
+        self.send(MsgType::ClipboardMode, vec![u8::from(enabled)]);
     }
 
-    pub fn request_clipboard(&self) {
-        self.send(MsgType::ClipboardRequest, Vec::new());
+    pub fn set_audio(&self, enabled: bool) {
+        let id = self
+            .audio_id
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        let mut audio = self.audio.lock().unwrap();
+        *audio = enabled.then(|| {
+            let (packets, rx) = mpsc::sync_channel(4);
+            let running = Arc::new(AtomicBool::new(true));
+            let worker = running.clone();
+            let events = self.events.clone();
+            let session = self.session;
+            std::thread::spawn(move || {
+                if let Err(error) = crate::audio::play(&worker, rx) {
+                    rcremote::warn2!("[client] audio_playback_error {error}");
+                    if worker.load(Ordering::Acquire) {
+                        emit(
+                            &events,
+                            NetEvent::AudioFailed {
+                                session,
+                                id,
+                                message: "本机无法播放远端声音",
+                            },
+                        );
+                    }
+                }
+            });
+            Playback {
+                id,
+                running,
+                packets,
+            }
+        });
+        self.out
+            .send_tagged(MsgType::AudioMode, id, vec![u8::from(enabled)]);
     }
 
-    pub fn ctrl_alt_del(&self) {
-        self.send(MsgType::CtrlAltDel, Vec::new());
+    pub fn audio_failed(&self, id: u32) -> bool {
+        if self.audio_id.load(Ordering::Relaxed) == id {
+            self.set_audio(false);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn transferring(&self) -> bool {
+        self.transfers.replies.lock().unwrap().is_some()
+            || self.transfers.download.lock().unwrap().is_some()
+    }
+
+    pub fn cancel_files(&self) {
+        self.transfers.cancel.store(true, Ordering::Release);
+        if let Some(job) = self.transfers.download.lock().unwrap().take() {
+            self.out
+                .send_tagged(MsgType::FileCancel, job.id, Vec::new());
+            self.file_status("文件下载已取消".into());
+        }
+    }
+
+    pub fn query_shared_files(&self) {
+        self.send(MsgType::FileQuery, Vec::new());
+    }
+
+    pub fn download_file(&self, name: String) -> bool {
+        if self.transferring() {
+            return false;
+        }
+        let id = self.transfers.next_id() | DOWNLOAD_FLAG;
+        let mut download = self.transfers.download.lock().unwrap();
+        *download = Some(IncomingFile {
+            id,
+            name: name.clone(),
+            recv: RecvState::new(crate::paths::received_dir()),
+            last: Instant::now(),
+            size: None,
+            received: 0,
+            percent: 0,
+        });
+        self.out
+            .send_tagged(MsgType::FileRequest, id, name.into_bytes());
+        true
+    }
+
+    fn file_status(&self, message: String) {
+        emit(
+            &self.events,
+            NetEvent::FileStatus {
+                session: self.session,
+                message,
+            },
+        );
+    }
+
+    pub fn send_files(&self, paths: Vec<PathBuf>) -> bool {
+        if paths.is_empty() || self.transferring() {
+            return false;
+        }
+        let (replies_tx, replies_rx) = mpsc::channel();
+        let mut replies = self.transfers.replies.lock().unwrap();
+        if replies.is_some() {
+            return false;
+        }
+        self.transfers.cancel.store(false, Ordering::Release);
+        let id = self.transfers.next_id();
+        *replies = Some((id, replies_tx));
+        let transfers = self.transfers.clone();
+        let out = self.out.clone();
+        let events = self.events.clone();
+        let session = self.session;
+        std::thread::spawn(move || {
+            let message = crate::transfer::run(
+                paths,
+                |kind, payload| out.write_bulk(kind, id, payload),
+                replies_rx,
+                || out.send_tagged(MsgType::FileCancel, id, Vec::new()),
+                &transfers.cancel,
+                |message| emit(&events, NetEvent::FileStatus { session, message }),
+            );
+            *transfers.replies.lock().unwrap() = None;
+            emit(&events, NetEvent::FileStatus { session, message });
+        });
+        true
     }
 
     pub fn disconnect(&self) {
         if !self.disconnecting.swap(true, Ordering::AcqRel) {
+            self.cancel_files();
             self.send(MsgType::Disconnect, Vec::new());
         }
     }
@@ -223,15 +438,33 @@ fn emit(tx: &Sender<NetEvent>, event: NetEvent) {
 }
 
 pub fn start(addr: String, token: String, encrypt: bool, events: Sender<NetEvent>) -> ClientHandle {
+    static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+    let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+    let handle_events = events.clone();
+    let transfers = Arc::new(Transfers::default());
+    let worker_transfers = transfers.clone();
     let out = Arc::new(Outbox::default());
     let disconnecting = Arc::new(AtomicBool::new(false));
+    let clipboard = Arc::new(Mutex::new(ClipboardSync::new(false)));
+    let worker_clipboard = clipboard.clone();
+    let audio = Arc::new(Mutex::new(None));
+    let worker_audio = audio.clone();
     let worker_out = out.clone();
     let worker_disconnect = disconnecting.clone();
     std::thread::spawn(move || {
         let event = match connect(&addr, &token, encrypt, &events) {
             Ok(conn) => {
                 emit(&events, NetEvent::Connected);
-                NetEvent::Disconnected(receive(conn, worker_out, &worker_disconnect, &events))
+                NetEvent::Disconnected(receive(
+                    conn,
+                    session,
+                    worker_out,
+                    &worker_disconnect,
+                    &events,
+                    &worker_clipboard,
+                    &worker_transfers,
+                    &worker_audio,
+                ))
             }
             Err(error) => {
                 worker_out.close();
@@ -240,7 +473,16 @@ pub fn start(addr: String, token: String, encrypt: bool, events: Sender<NetEvent
         };
         emit(&events, event);
     });
-    ClientHandle { out, disconnecting }
+    ClientHandle {
+        out,
+        disconnecting,
+        clipboard,
+        transfers,
+        events: handle_events,
+        session,
+        audio,
+        audio_id: AtomicU32::new(0),
+    }
 }
 
 fn connect(
@@ -322,11 +564,22 @@ struct IncomingFrame {
     chunks: usize,
 }
 
+fn flush_clipboard(out: &Outbox, clipboard: &Mutex<ClipboardSync>, flush: bool) {
+    let mut clipboard = clipboard.lock().unwrap();
+    if let Some(data) = clipboard.poll(flush) {
+        out.send(MsgType::ClipboardSync, data);
+    }
+}
+
 fn receive(
     conn: Conn,
+    event_session: u64,
     out: Arc<Outbox>,
     disconnecting: &AtomicBool,
     events: &Sender<NetEvent>,
+    clipboard: &Mutex<ClipboardSync>,
+    transfers: &Transfers,
+    audio: &Mutex<Option<Playback>>,
 ) -> String {
     let session = conn.session_id;
     let (mut reader, writer) = conn.into_split();
@@ -344,7 +597,6 @@ fn receive(
     let mut last_ping = start - Duration::from_secs(2);
     let mut ping_seq = 0u32;
     let mut rtt = None;
-    let mut last_clip_req = start;
     let mut last_recovery = start - Duration::from_secs(1);
     let mut window = ReceiveWindow::default();
     let mut total_frames = 0u64;
@@ -359,9 +611,23 @@ fn receive(
             ping = Some((ping_seq, last_ping));
             out.send(MsgType::Ping, u64::from(ping_seq).to_le_bytes().to_vec());
         }
-        if last_clip_req.elapsed() >= Duration::from_secs(20) {
-            last_clip_req = Instant::now();
-            out.send(MsgType::ClipboardRequest, Vec::new());
+        flush_clipboard(&out, clipboard, false);
+        {
+            let mut download = transfers.download.lock().unwrap();
+            if download
+                .as_ref()
+                .is_some_and(|job| job.last.elapsed() >= Duration::from_secs(60))
+            {
+                let job = download.take().unwrap();
+                out.send_tagged(MsgType::FileCancel, job.id, Vec::new());
+                emit(
+                    events,
+                    NetEvent::FileStatus {
+                        session: event_session,
+                        message: "文件下载超时".into(),
+                    },
+                );
+            }
         }
         if report.elapsed() >= Duration::from_secs(2) {
             let elapsed = report.elapsed();
@@ -456,6 +722,7 @@ fn receive(
                                 stride: assembler.width * 4,
                                 data: canvas,
                                 monitor: b.monitor,
+                                true_color: b.fmt == codec::FMT_BGRA,
                                 session,
                                 frame_id: b.frame_id,
                                 ready_at,
@@ -508,11 +775,59 @@ fn receive(
                 }
             }
             Some(MsgType::Ping) => out.send(MsgType::Pong, util::now_ms().to_le_bytes().to_vec()),
-            Some(MsgType::ClipboardSync) => {
-                if let Ok(value) = Reader::new(&f.payload).str() {
-                    emit(events, NetEvent::Clipboard(value));
+            Some(MsgType::AudioData) => {
+                let audio = audio.lock().unwrap();
+                if let Some(selected) = audio.as_ref().filter(|selected| selected.id == f.seq) {
+                    if f.payload.len() <= 128 * 1024 + 4 {
+                        let _ = selected.packets.try_send(f.payload);
+                    }
                 }
             }
+            Some(MsgType::AudioMode) if f.payload == [0] => {
+                emit(
+                    events,
+                    NetEvent::AudioFailed {
+                        session: event_session,
+                        id: f.seq,
+                        message: "被控端无法捕获系统声音",
+                    },
+                );
+            }
+            Some(MsgType::FileList) => {
+                if let Some(files) = transfer::decode_list(&f.payload) {
+                    emit(
+                        events,
+                        NetEvent::SharedFiles {
+                            session: event_session,
+                            files,
+                        },
+                    );
+                }
+            }
+            Some(
+                kind @ (MsgType::FileOffer
+                | MsgType::FileChunk
+                | MsgType::FileDone
+                | MsgType::FileResult),
+            ) if f.seq & DOWNLOAD_FLAG != 0 => {
+                if let Some(message) = download_frame(&transfers.download, &out, kind, f) {
+                    emit(
+                        events,
+                        NetEvent::FileStatus {
+                            session: event_session,
+                            message,
+                        },
+                    );
+                }
+            }
+            Some(kind @ (MsgType::FileAccept | MsgType::FileResult)) => {
+                if let Some((id, tx)) = &*transfers.replies.lock().unwrap() {
+                    if *id == f.seq {
+                        let _ = tx.send(crate::transfer::reply(kind, &f.payload));
+                    }
+                }
+            }
+            Some(MsgType::ClipboardSync) => clipboard.lock().unwrap().receive(&f.payload),
             Some(MsgType::Stat) => {
                 let mut r = Reader::new(&f.payload);
                 if let (Ok(_), Ok(_), Ok(fps), Ok(kbps)) = (r.u64(), r.u64(), r.u32(), r.u32()) {
@@ -547,6 +862,9 @@ fn receive(
         }
     };
 
+    transfers.cancel.store(true, Ordering::Release);
+    transfers.download.lock().unwrap().take();
+    audio.lock().unwrap().take();
     out.close();
     reader.shutdown();
     let write_result = write_thread.join();
@@ -560,6 +878,83 @@ fn receive(
         start.elapsed().as_secs_f64()
     );
     reason
+}
+
+fn download_frame(
+    active: &Mutex<Option<IncomingFile>>,
+    out: &Outbox,
+    kind: MsgType,
+    frame: Frame,
+) -> Option<String> {
+    let mut active = active.lock().unwrap();
+    let file = active.as_mut().filter(|job| job.id == frame.seq)?;
+    file.last = Instant::now();
+    let id = file.id;
+    match kind {
+        MsgType::FileOffer if file.size.is_none() => {
+            let offered = Reader::new(&frame.payload).str().ok();
+            let size = if offered.as_deref() == Some(file.name.as_str()) {
+                file.recv.begin(&frame.payload).ok().map(|(_, size)| size)
+            } else {
+                None
+            };
+            let message = if let Some(size) = size {
+                file.size = Some(size);
+                "正在下载文件  /  0%"
+            } else {
+                active.take();
+                "无法保存下载文件，请检查接收文件夹是否存在同名文件"
+            };
+            out.send_tagged(
+                MsgType::FileAccept,
+                id,
+                transfer::response(size.is_some(), message, true),
+            );
+            Some(message.into())
+        }
+        MsgType::FileChunk => {
+            if let Ok(bytes) = file.recv.write_chunk(&frame.payload) {
+                file.received += bytes as u64;
+                let percent = file.received.saturating_mul(100) / file.size.unwrap_or(0).max(1);
+                if percent == file.percent {
+                    return None;
+                }
+                file.percent = percent;
+                Some(format!("正在下载文件  /  {percent}%"))
+            } else {
+                active.take();
+                out.send_tagged(
+                    MsgType::FileResult,
+                    id,
+                    transfer::response(false, "本机文件写入失败", false),
+                );
+                Some("本机文件写入失败".into())
+            }
+        }
+        MsgType::FileDone => {
+            let saved = file.recv.finish(&frame.payload).is_ok();
+            active.take();
+            let message = if saved {
+                "文件已保存到本机接收文件夹"
+            } else {
+                "下载文件校验失败"
+            };
+            out.send_tagged(
+                MsgType::FileResult,
+                id,
+                transfer::response(saved, message, false),
+            );
+            Some(message.into())
+        }
+        MsgType::FileResult => {
+            let transfer::Reply::Failed(error) = transfer::reply(kind, &frame.payload) else {
+                return None;
+            };
+            active.take();
+            Some(error)
+        }
+        _ => None,
+    }
 }
 
 /// 解析中继和直连地址；格式有误时不悄悄退成另一个目标。
@@ -641,6 +1036,137 @@ mod tests {
         }
         assert!(handle.out.closed.load(Ordering::Acquire));
     }
+
+    #[test]
+    fn encrypted_file_session_handles_multiple_chunks_and_cancels_download() {
+        use super::{transfer, Frame, Reader, RecvState, Writer};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = "LOCAL-TEST-TOKEN";
+        let (events_tx, events_rx) = mpsc::channel();
+        let handle = start(addr.to_string(), token.into(), true, events_tx);
+        let (stream, peer) = listener.accept().unwrap();
+        let transport = DirectTransport::from_stream(stream, peer).unwrap();
+        let mut host = Conn::new(Box::new(transport)).unwrap();
+        authenticate_host(&mut host, &Mutex::new(token.into()), true).unwrap();
+        let timeout = Duration::from_secs(5);
+        wait_event(&events_rx, timeout, |event| {
+            matches!(event, NetEvent::Connected)
+        });
+
+        let root = std::env::temp_dir().join(format!("rcr-{}", rcremote::crypto::gen_token()));
+        let name = format!("{}.bin", root.file_name().unwrap().to_string_lossy());
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join(&name);
+        let host_dest = root.join("saved");
+        let content: Vec<u8> = (0..(rcremote::filetx::FILE_CHUNK * 2 + 17))
+            .map(|n| (n % 249) as u8)
+            .collect();
+        std::fs::write(&path, &content).unwrap();
+        let mut host_receiver = RecvState::new(host_dest.clone());
+        let receive = |host: &mut Conn, expected: MsgType| loop {
+            let frame = host.recv_timeout(timeout).unwrap().unwrap();
+            if frame.msg_type == MsgType::Ping as u16 {
+                continue;
+            }
+            assert_eq!(frame.msg_type, expected as u16);
+            break frame;
+        };
+        assert!(handle.send_files(vec![path.clone()]));
+        let offer = receive(&mut host, MsgType::FileOffer);
+        host_receiver.begin(&offer.payload).unwrap();
+        host.send(&Frame::new(
+            MsgType::FileAccept,
+            offer.seq,
+            transfer::response(true, "", true),
+        ))
+        .unwrap();
+        for _ in 0..3 {
+            let chunk = receive(&mut host, MsgType::FileChunk);
+            assert_eq!(chunk.seq, offer.seq);
+            host_receiver.write_chunk(&chunk.payload).unwrap();
+        }
+        let done = receive(&mut host, MsgType::FileDone);
+        let stored = host_receiver.finish(&done.payload).unwrap();
+        assert_eq!(std::fs::read(&stored).unwrap(), content);
+        host.send(&Frame::new(
+            MsgType::FileResult,
+            offer.seq,
+            transfer::response(true, "", false),
+        ))
+        .unwrap();
+        wait_event(
+            &events_rx,
+            timeout,
+            |event| matches!(event, NetEvent::FileStatus { message, .. } if message.starts_with("已保存到远端")),
+        );
+        assert!(!handle.transferring());
+
+        assert!(handle.download_file(name.clone()));
+        let request = receive(&mut host, MsgType::FileRequest);
+        assert_eq!(request.payload, name.as_bytes());
+        host.send(&Frame::new(
+            MsgType::FileOffer,
+            request.seq,
+            offer.payload.clone(),
+        ))
+        .unwrap();
+        let accepted = receive(&mut host, MsgType::FileAccept);
+        assert_eq!(Reader::new(&accepted.payload).u8().unwrap(), 1);
+        let local = crate::paths::received_dir().join(&name);
+        assert!(local.exists());
+        handle.cancel_files();
+        assert_eq!(receive(&mut host, MsgType::FileCancel).seq, request.seq);
+        assert!(!local.exists());
+
+        assert!(handle.download_file(name.clone()));
+        let next = receive(&mut host, MsgType::FileRequest);
+        assert_ne!(next.seq, request.seq);
+        host.send(&Frame::new(
+            MsgType::FileResult,
+            request.seq,
+            transfer::response(false, "stale", false),
+        ))
+        .unwrap();
+        host.send(&Frame::new(MsgType::FileOffer, next.seq, offer.payload))
+            .unwrap();
+        assert_eq!(receive(&mut host, MsgType::FileAccept).seq, next.seq);
+        for (index, bytes) in content.chunks(rcremote::filetx::FILE_CHUNK).enumerate() {
+            let mut chunk = Writer::new();
+            chunk.u32(index as u32).bytes(bytes);
+            host.send(&Frame::new(MsgType::FileChunk, next.seq, chunk.finish()))
+                .unwrap();
+        }
+        host.send(&Frame::new(MsgType::FileDone, next.seq, done.payload))
+            .unwrap();
+        let result = receive(&mut host, MsgType::FileResult);
+        assert_eq!(result.seq, next.seq);
+        assert_eq!(result.payload[0], 1);
+        assert_eq!(std::fs::read(&local).unwrap(), content);
+        handle.disconnect();
+        assert_eq!(receive(&mut host, MsgType::Disconnect).seq, 0);
+        std::fs::remove_file(local).unwrap();
+        std::fs::remove_file(stored).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(host_dest).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    fn wait_event(
+        events: &mpsc::Receiver<NetEvent>,
+        timeout: Duration,
+        found: impl Fn(&NetEvent) -> bool,
+    ) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let event = events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if found(&event) {
+                return;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -666,8 +1192,10 @@ mod input_tests {
                 &mut queue,
                 Outgoing {
                     kind,
+                    seq: 0,
                     payload: vec![index as u8],
                     queued: Instant::now(),
+                    flushed: None,
                 },
             );
         }

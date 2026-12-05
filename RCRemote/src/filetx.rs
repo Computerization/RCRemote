@@ -96,18 +96,38 @@ pub fn resolve_dest(dest_dir: &Path, name: &str) -> Result<PathBuf, String> {
 
 /// 计算文件大小与滚动 CRC（分块读，避免大文件吃内存）
 pub fn file_crc(path: &Path) -> std::io::Result<(u64, u32)> {
-    let mut f = File::open(path)?;
-    let mut buf = vec![0u8; 1024 * 1024];
-    let mut total = 0u64;
-    let mut acc: u32 = 0;
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
+    checksum(&mut File::open(path)?)
+}
+
+pub fn read_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<usize> {
+    let mut read = 0;
+    while read < buffer.len() {
+        match reader.read(&mut buffer[read..]) {
+            Ok(0) => break,
+            Ok(amount) => read += amount,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {},
+            Err(error) => return Err(error),
         }
+    }
+    Ok(read)
+}
+
+pub fn checksum(reader: &mut impl Read) -> std::io::Result<(u64, u32)> {
+    checksum_until(reader, || false)
+}
+
+pub fn checksum_until(reader: &mut impl Read, cancelled: impl Fn() -> bool) -> std::io::Result<(u64, u32)> {
+    let mut buf = vec![0u8; FILE_CHUNK];
+    let mut total = 0;
+    let mut acc = 0u32;
+    loop {
+        if cancelled() {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "file transfer cancelled"));
+        }
+        let n = read_chunk(reader, &mut buf)?;
+        if n == 0 { break; }
         total += n as u64;
-        let c = util::crc32(&buf[..n]);
-        acc = acc.rotate_left(5) ^ c;
+        acc = acc.rotate_left(5) ^ util::crc32(&buf[..n]);
     }
     Ok((total, acc))
 }
@@ -144,7 +164,7 @@ pub fn send_file(conn: &Arc<Mutex<Conn>>, src: &Path, limiter: &util::RateLimite
                 .send(&Frame::new(MsgType::FileCancel, 0, Vec::new()));
             return Err("已取消".into());
         }
-        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        let n = read_chunk(&mut f, &mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
         }

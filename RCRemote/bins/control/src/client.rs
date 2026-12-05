@@ -113,9 +113,7 @@ impl ClientHandle {
     pub fn request_clipboard(&self) {
         self.send(MsgType::ClipboardRequest, Vec::new());
     }
-    pub fn ctrl_alt_del(&self) {
-        self.send(MsgType::CtrlAltDel, Vec::new());
-    }
+
     pub fn disconnect(&self) {
         self.send(MsgType::Disconnect, Vec::new());
     }

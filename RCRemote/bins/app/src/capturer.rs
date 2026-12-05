@@ -242,7 +242,7 @@ impl Capturer {
     }
 
     pub fn switch_monitor(&mut self, index: usize) -> Result<(), String> {
-        if !self.force_gdi {
+        if !self.force_gdi && index != usize::from(rcremote::proto::ALL_MONITORS) {
             if let Ok(d) = DxgiCapturer::new(index) {
                 self.width = d.width;
                 self.height = d.height;

@@ -1,11 +1,14 @@
 //! Win32 window lifecycle, local controls and remote input.
 
 use crate::client::{ClientHandle, FrameInfo, NetEvent};
+use crate::controls::{self, Command};
+use crate::devices::{self, Device};
 use crate::motion::Motion;
 use crate::telemetry::Timing;
 use crate::theme::{self, Face};
 use crate::view::{self, Action, Layout};
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,6 +19,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{DragAcceptFiles, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const HOST_KIND_IDLE: u8 = 0;
@@ -28,7 +32,15 @@ pub struct AppState {
     pub host_session: Option<(std::net::Ipv4Addr, u16, Arc<Mutex<String>>)>,
     pub handle: Option<ClientHandle>,
     pub status: String,
+    pub shared_files: Option<Vec<(String, u64)>>,
+    devices: Vec<Device>,
     pub connected: bool,
+    pub clipboard_sync: bool,
+    pub audio: bool,
+    pub true_color: bool,
+    pub actual_true_color: bool,
+    pub view_only: bool,
+    pub lock_after_disconnect: bool,
     pub fps: u32,
     pub kbps: u32,
     pub rtt: Option<u32>,
@@ -52,7 +64,15 @@ impl Default for AppState {
             host_session: None,
             handle: None,
             status: String::new(),
+            shared_files: None,
+            devices: Vec::new(),
             connected: false,
+            clipboard_sync: true,
+            audio: false,
+            true_color: false,
+            actual_true_color: false,
+            view_only: false,
+            lock_after_disconnect: false,
             fps: 0,
             kbps: 0,
             rtt: None,
@@ -158,7 +178,6 @@ struct App {
     back: Option<BackBuffer>,
     saved: WINDOWPLACEMENT,
     metrics: RenderMetrics,
-    last_clip: String,
     input_visible: bool,
     motion: Motion,
     motion_timer: bool,
@@ -241,7 +260,12 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
         let _ = EDIT_PROC.set(previous);
         SendMessageW(input, EM_LIMITTEXT, WPARAM(768), LPARAM(0));
         let (tx, rx) = std::sync::mpsc::channel();
-        let state = Arc::new(Mutex::new(AppState::default()));
+        let mut initial = AppState::default();
+        match devices::load() {
+            Ok(saved) => initial.devices = saved,
+            Err(error) => initial.status = format!("无法读取收藏设备  /  {error}"),
+        }
+        let state = Arc::new(Mutex::new(initial));
         let dpi = GetDpiForWindow(hwnd).max(96);
         let layout = layout_for(hwnd, dpi, &state);
         let mut app = Box::new(App {
@@ -259,7 +283,6 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
             back: None,
             saved: WINDOWPLACEMENT::default(),
             metrics: RenderMetrics::new(),
-            last_clip: String::new(),
             input_visible: false,
             motion: Motion::new(animations_enabled()),
             motion_timer: false,
@@ -270,6 +293,7 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
         crate::hostsvc::start(state.clone(), token);
         schedule_motion(&mut app);
         layout_window(hwnd);
+        DragAcceptFiles(hwnd, true);
         let _ = ShowWindow(hwnd, SW_SHOW);
         SetTimer(hwnd, 1, 1000, None);
         if !initial_code.trim().is_empty() {
@@ -360,6 +384,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             set_hover(&mut *APP, Some(Action::Connect));
         }
         WM_PAINT => paint(&mut *APP),
+        WM_DROPFILES => start_transfer(hwnd, controls::dropped_files(HDROP(wp.0 as *mut _))),
         WM_ERASEBKGND => return LRESULT(1),
         WM_SIZE => {
             layout_window(hwnd);
@@ -490,9 +515,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let key = wp.0 as u16;
-            let (connected, fullscreen) = {
+            let (connected, fullscreen, view_only) = {
                 let state = (*APP).shared.lock().unwrap();
-                (state.connected, state.fullscreen)
+                (state.connected, state.fullscreen, state.view_only)
             };
             match key {
                 0x09 if !connected => {
@@ -503,7 +528,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 0x1B if fullscreen => toggle_fullscreen(hwnd),
                 0x73 if connected => run_action(hwnd, Action::QualityUp),
                 0x74 if connected => run_action(hwnd, Action::QualityDown),
-                _ if connected => {
+                _ if connected && !view_only => {
                     let app = &mut *APP;
                     if let Some(handle) = &app.shared.lock().unwrap().handle {
                         handle.send_key(key, true);
@@ -678,7 +703,7 @@ fn forward_position(a: &App, (x, y): (i32, i32), captured: bool) -> bool {
         return false;
     }
     let state = a.shared.lock().unwrap();
-    if !state.connected || frame.monitor != state.monitor {
+    if !state.connected || state.view_only || frame.monitor != state.monitor {
         return false;
     }
     let Some(handle) = &state.handle else {
@@ -715,7 +740,6 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
     let mut chrome = false;
     let mut canvas = false;
     let mut leave_fullscreen = false;
-    let mut clipboard = None;
     let mut events_seen = false;
     {
         let mut state = a.shared.lock().unwrap();
@@ -731,9 +755,12 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                     state.status.clear();
                     a.frame = None;
                     a.metrics = RenderMetrics::new();
-                    a.last_clip.clear();
                     if let Some(h) = &state.handle {
-                        h.set_quality(state.quality, state.target_fps, state.bitrate_kbps);
+                        apply_stream_settings(&state);
+                        h.set_clipboard_sync(state.clipboard_sync && !state.view_only);
+                        if !state.view_only {
+                            h.query_shared_files();
+                        }
                     }
                 }
                 NetEvent::ScreenInfo {
@@ -753,6 +780,7 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                     if let Some(frame) = latest.lock().unwrap().take() {
                         state.remote_size = (frame.width, frame.height);
                         state.monitor = frame.monitor;
+                        state.actual_true_color = frame.true_color;
                         a.frame = Some(frame);
                         canvas = true;
                     }
@@ -765,6 +793,8 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                     };
                     state.connected = false;
                     state.handle = None;
+                    state.shared_files = None;
+                    state.audio = false;
                     state.remote_size = (0, 0);
                     state.fps = 0;
                     state.kbps = 0;
@@ -772,16 +802,46 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                     state.limited = false;
                     state.deferred = 0;
                     state.monitors = 0;
+                    state.actual_true_color = false;
+                    state.lock_after_disconnect = false;
                     state.monitor = 0;
                     a.frame = None;
                     a.keys.clear();
                     a.buttons.clear();
                     leave_fullscreen = state.fullscreen;
                 }
-                NetEvent::Clipboard(text) => {
-                    if text != a.last_clip {
-                        a.last_clip = text.clone();
-                        clipboard = Some(text);
+                NetEvent::FileStatus { session, message } => {
+                    if state.connected
+                        && state.handle.as_ref().is_some_and(|h| h.session == session)
+                    {
+                        state.status = message;
+                    }
+                }
+                NetEvent::SharedFiles { session, files } => {
+                    if state.handle.as_ref().is_some_and(|h| h.session == session) {
+                        if state.status == "正在刷新远端共享文件" {
+                            state.status = if files.is_empty() {
+                                "远端共享文件夹为空"
+                            } else {
+                                "远端共享文件已更新，在文件菜单中选择下载"
+                            }
+                            .into();
+                        }
+                        state.shared_files = Some(files);
+                    }
+                }
+                NetEvent::AudioFailed {
+                    session,
+                    id,
+                    message,
+                } => {
+                    if state
+                        .handle
+                        .as_ref()
+                        .is_some_and(|h| h.session == session && h.audio_failed(id))
+                    {
+                        state.audio = false;
+                        state.status = message.into();
                     }
                 }
                 NetEvent::Stat { fps, kbps, rtt } => {
@@ -802,42 +862,277 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
             }
         }
     }
-    if let Some(text) = clipboard {
-        crate::clipboard::set_text(&text);
-    }
     (chrome || !events_seen, canvas, leave_fullscreen)
 }
 
-fn next_fps(current: u32, up: bool) -> u32 {
-    let presets = [15, 24, 30, 45, 60, 90, 120];
-    if up {
-        presets
-            .into_iter()
-            .find(|&f| f > current)
-            .unwrap_or(current)
-    } else {
-        presets
-            .into_iter()
-            .rev()
-            .find(|&f| f < current)
-            .unwrap_or(current)
+fn apply_stream_settings(state: &AppState) {
+    if let Some(handle) = &state.handle {
+        handle.set_quality(
+            state.quality,
+            state.target_fps,
+            state.bitrate_kbps,
+            state.true_color,
+            state.lock_after_disconnect,
+        );
     }
 }
 
-fn next_bitrate(current: u32, up: bool) -> u32 {
-    let presets = [2_000, 5_000, 10_000, 20_000, 50_000, 0];
-    let index = presets
-        .iter()
-        .position(|&value| value == current)
-        .unwrap_or(3);
-    presets[if up {
-        (index + 1).min(presets.len() - 1)
-    } else {
-        index.saturating_sub(1)
-    }]
+unsafe fn start_transfer(hwnd: HWND, paths: Vec<PathBuf>) {
+    if APP.is_null() || paths.is_empty() {
+        return;
+    }
+    {
+        let mut state = (*APP).shared.lock().unwrap();
+        if !state.connected || state.view_only {
+            return;
+        }
+        if paths.iter().any(|path| !path.is_file()) {
+            state.status = "请选择文件。文件夹可以压缩后发送".into();
+        } else if let Some(handle) = &state.handle {
+            state.status = if handle.send_files(paths) {
+                "正在准备文件".into()
+            } else {
+                "已有文件正在发送".into()
+            };
+        }
+    }
+    sync_status(&mut *APP);
+    invalidate_chrome(&*APP);
+    let _ = hwnd;
+}
+
+unsafe fn open_session_menu(hwnd: HWND, action: Action) {
+    let (menu, anchor, shared_files) = {
+        let app = &*APP;
+        let state = app.shared.lock().unwrap();
+        let Some(menu) = controls::session_menu(action, &state) else {
+            return;
+        };
+        let Some(button) = app.layout.buttons.iter().find(|b| b.action == action) else {
+            return;
+        };
+        let files = if action == Action::Files {
+            state.shared_files.clone()
+        } else {
+            None
+        };
+        (
+            menu,
+            POINT {
+                x: button.rect.left,
+                y: button.rect.bottom + 2,
+            },
+            files,
+        )
+    };
+    let command = menu.select(hwnd, anchor);
+    if APP.is_null() || !(*APP).shared.lock().unwrap().connected {
+        return;
+    }
+    match command {
+        Some(Command::Action(action)) => run_action(hwnd, action),
+        Some(Command::Monitor(index)) => {
+            let state = (*APP).shared.lock().unwrap();
+            if let Some(handle) = &state.handle {
+                handle.select_monitor(index);
+            }
+        }
+        Some(Command::Fps(fps)) => {
+            let mut state = (*APP).shared.lock().unwrap();
+            state.target_fps = fps;
+            apply_stream_settings(&state);
+        }
+        Some(Command::Bandwidth(kbps)) => {
+            let mut state = (*APP).shared.lock().unwrap();
+            state.bitrate_kbps = kbps;
+            apply_stream_settings(&state);
+        }
+        Some(Command::Download(index)) => {
+            let name =
+                shared_files.and_then(|files| files.get(index).map(|(name, _)| name.clone()));
+            let mut state = (*APP).shared.lock().unwrap();
+            if let (Some(name), Some(handle)) = (name, &state.handle) {
+                if !state.view_only && handle.download_file(name) {
+                    state.status = "远端正在准备文件".into();
+                }
+            }
+        }
+        _ => {}
+    }
+    invalidate_chrome(&*APP);
+}
+
+unsafe fn open_devices(hwnd: HWND) {
+    let (menu, anchor) = {
+        let app = &*APP;
+        let state = app.shared.lock().unwrap();
+        let Some(button) = app
+            .layout
+            .buttons
+            .iter()
+            .find(|b| b.action == Action::Devices)
+        else {
+            return;
+        };
+        let Some(mut menu) = controls::Menu::new() else {
+            return;
+        };
+        menu.item(
+            "收藏当前连接信息",
+            false,
+            GetWindowTextLengthW(app.input) > 0,
+            Command::Bookmark,
+        );
+        menu.item(
+            "打开本机共享文件夹",
+            false,
+            true,
+            Command::Action(Action::SharedFolder),
+        );
+        if !state.devices.is_empty() {
+            menu.separator();
+        }
+        for (index, device) in state.devices.iter().enumerate() {
+            let lan = device.lan_address().is_some();
+            menu.group(
+                device.label(),
+                &[
+                    ("连接", true, Command::ConnectDevice(index)),
+                    ("识别唤醒网卡", lan, Command::DiscoverDevice(index)),
+                    (
+                        "局域网唤醒",
+                        lan && device.mac.is_some(),
+                        Command::WakeDevice(index),
+                    ),
+                    ("移除收藏", true, Command::RemoveDevice(index)),
+                ],
+            );
+        }
+        (
+            menu,
+            POINT {
+                x: button.rect.left,
+                y: button.rect.bottom + 2,
+            },
+        )
+    };
+    let Some(command) = menu.select(hwnd, anchor) else {
+        return;
+    };
+    if APP.is_null() {
+        return;
+    }
+    if matches!(command, Command::Action(Action::SharedFolder)) {
+        run_action(hwnd, Action::SharedFolder);
+        return;
+    }
+    let app = &mut *APP;
+    let mut state = app.shared.lock().unwrap();
+    if state.handle.is_some() {
+        return;
+    }
+    match command {
+        Command::Bookmark => {
+            let mut text = [0u16; 769];
+            let n = GetWindowTextW(app.input, &mut text).max(0) as usize;
+            state.status = match devices::bookmark(
+                &mut state.devices,
+                &String::from_utf16_lossy(&text[..n]),
+            ) {
+                Ok(()) => "已收藏设备".into(),
+                Err(error) => error,
+            };
+        }
+        Command::ConnectDevice(index) => {
+            let Some(device) = state.devices.get(index) else {
+                return;
+            };
+            let input = device.input.clone();
+            drop(state);
+            crate::uiact::connect_with(&input, app.tx.clone(), app.shared.clone());
+            return;
+        }
+        Command::RemoveDevice(index) => {
+            if index >= state.devices.len() {
+                return;
+            }
+            let mut updated = state.devices.clone();
+            updated.remove(index);
+            state.status = match devices::update(&mut state.devices, updated) {
+                Ok(()) => "已移除收藏".into(),
+                Err(error) => error,
+            };
+        }
+        Command::DiscoverDevice(index) | Command::WakeDevice(index) => {
+            let Some(device) = state.devices.get(index).cloned() else {
+                return;
+            };
+            let Some(target) = device.lan_address() else {
+                return;
+            };
+            let shared = app.shared.clone();
+            state.status = "正在访问局域网设备".into();
+            std::thread::spawn(move || {
+                let status = match command {
+                    Command::DiscoverDevice(_) => devices::discover(target).and_then(|mac| {
+                        let mut state = shared.lock().unwrap();
+                        let mut updated = state.devices.clone();
+                        let saved = updated
+                            .iter_mut()
+                            .find(|saved| saved.addr == device.addr)
+                            .ok_or("设备已移除")?;
+                        saved.mac = Some(mac);
+                        devices::update(&mut state.devices, updated)?;
+                        Ok("已保存唤醒网卡")
+                    }),
+                    _ => device
+                        .mac
+                        .ok_or("请先识别唤醒网卡".into())
+                        .and_then(|mac| devices::wake(target, mac))
+                        .map(|()| "已发送局域网唤醒请求"),
+                };
+                let mut state = shared.lock().unwrap();
+                if state.handle.is_none() {
+                    state.status = status.map(str::to_string).unwrap_or_else(|error| error);
+                }
+                drop(state);
+                post_redraw();
+            });
+        }
+        _ => {}
+    }
+    drop(state);
+    sync_status(app);
+    invalidate_chrome(app);
 }
 
 unsafe fn run_action(hwnd: HWND, action: Action) {
+    if action == Action::Devices {
+        open_devices(hwnd);
+        return;
+    }
+    if matches!(
+        action,
+        Action::Monitor | Action::Picture | Action::Operations | Action::Files
+    ) {
+        open_session_menu(hwnd, action);
+        return;
+    }
+    if action == Action::SendFiles {
+        let paths = controls::pick_files(hwnd);
+        start_transfer(hwnd, paths);
+        return;
+    }
+    if matches!(action, Action::ReceivedFolder | Action::SharedFolder) {
+        let path = if action == Action::ReceivedFolder {
+            crate::paths::received_dir()
+        } else {
+            crate::paths::shared_dir()
+        };
+        let _ = std::fs::create_dir_all(&path);
+        let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+        return;
+    }
     if action == Action::Fullscreen {
         toggle_fullscreen(hwnd);
         return;
@@ -871,12 +1166,24 @@ unsafe fn run_action(hwnd: HWND, action: Action) {
             .into();
         }
     } else {
-        if action == Action::Disconnect {
+        if matches!(action, Action::Disconnect | Action::ViewOnly) {
             release_buttons(a);
             release_keys(a);
         }
         {
             let mut s = a.shared.lock().unwrap();
+            if action == Action::ClipboardSync {
+                s.clipboard_sync = !s.clipboard_sync;
+            }
+            if action == Action::Audio {
+                s.audio = !s.audio;
+            }
+            if action == Action::ViewOnly {
+                s.view_only = !s.view_only;
+            }
+            if action == Action::RefreshFiles {
+                s.status = "正在刷新远端共享文件".into();
+            }
             let setting = match action {
                 Action::QualityUp => {
                     s.quality = (s.quality + 6).min(100);
@@ -886,32 +1193,33 @@ unsafe fn run_action(hwnd: HWND, action: Action) {
                     s.quality = s.quality.saturating_sub(6).max(20);
                     true
                 }
-                Action::FpsUp | Action::FpsDown => {
-                    s.target_fps = next_fps(s.target_fps, action == Action::FpsUp);
+                Action::TrueColor => {
+                    s.true_color = !s.true_color;
                     true
                 }
-                Action::BitrateUp | Action::BitrateDown => {
-                    s.bitrate_kbps = next_bitrate(s.bitrate_kbps, action == Action::BitrateUp);
+                Action::LockAfterDisconnect => {
+                    s.lock_after_disconnect = !s.lock_after_disconnect;
                     true
                 }
                 _ => false,
             };
+            if setting {
+                apply_stream_settings(&s);
+            }
             if let Some(h) = &s.handle {
-                if setting {
-                    h.set_quality(s.quality, s.target_fps, s.bitrate_kbps);
-                }
                 match action {
-                    Action::Monitor if s.monitors > 1 => {
-                        h.select_monitor(((s.monitor as usize + 1) % s.monitors) as u8)
-                    }
                     Action::Refresh => h.request_keyframe(),
-                    Action::ClipboardOut => {
-                        if let Some(text) = crate::clipboard::get_text() {
-                            h.send_clipboard(&text);
+                    Action::ClipboardSync | Action::ViewOnly => {
+                        h.set_clipboard_sync(s.clipboard_sync && !s.view_only);
+                        if s.view_only {
+                            h.cancel_files();
+                        } else if action == Action::ViewOnly {
+                            h.query_shared_files();
                         }
                     }
-                    Action::ClipboardIn => h.request_clipboard(),
-                    Action::SecureKeys => h.ctrl_alt_del(),
+                    Action::RefreshFiles => h.query_shared_files(),
+                    Action::Audio => h.set_audio(s.audio),
+                    Action::CancelFiles => h.cancel_files(),
                     Action::Disconnect => h.disconnect(),
                     _ => {}
                 }

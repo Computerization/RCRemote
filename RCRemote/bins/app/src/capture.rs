@@ -131,14 +131,34 @@ pub struct GdiCapturer {
 
 unsafe impl Send for GdiCapturer {}
 
+fn geometry(monitor_index: usize) -> Result<(i32, i32, i32, i32), String> {
+    if monitor_index == usize::from(rcremote::proto::ALL_MONITORS) {
+        let (x, y, w, h) = virtual_bounds();
+        if w <= 0
+            || h <= 0
+            || w > 16384
+            || h > 16384
+            || w as usize * h as usize > rcremote::assembler::MAX_FRAME_PIXELS
+        {
+            return Err("全部屏幕的合计分辨率超出采集范围".into());
+        }
+        return Ok((x, y, w, h));
+    }
+    let monitors = enumerate_monitor_infos();
+    let monitor = monitors.get(monitor_index).ok_or("no monitor")?;
+    Ok((
+        monitor.x,
+        monitor.y,
+        monitor.width.max(1),
+        monitor.height.max(1),
+    ))
+}
+
 impl GdiCapturer {
     pub fn new(monitor_index: usize) -> Result<Self, String> {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let monitors = enumerate_monitor_infos();
-            let m = monitors.get(monitor_index).ok_or("no monitor")?;
-            let (w, h) = (m.width.max(1), m.height.max(1));
-            let origin = (m.x, m.y);
+            let (x, y, w, h) = geometry(monitor_index)?;
             let mut cap = GdiCapturer {
                 hdc_screen: HDC::default(),
                 hdc_mem: HDC::default(),
@@ -148,7 +168,7 @@ impl GdiCapturer {
                 height: h,
                 stride: (w as usize) * 4,
                 buf: Vec::new(),
-                origin,
+                origin: (x, y),
                 monitor_index,
             };
             cap.alloc()?;
@@ -179,14 +199,11 @@ impl GdiCapturer {
     /// 重建 GDI 资源（桌面切换 / 会话解锁后 HDC 可能失效）
     pub fn reinit(&mut self) -> Result<(), String> {
         unsafe {
-            let idx = self.monitor_index;
+            let (x, y, w, h) = geometry(self.monitor_index)?;
             self.release();
-            let monitors = enumerate_monitor_infos();
-            let m = monitors.get(idx).ok_or("no monitor")?;
-            self.width = m.width.max(1);
-            self.height = m.height.max(1);
-            self.origin = (m.x, m.y);
-            self.monitor_index = idx;
+            self.width = w;
+            self.height = h;
+            self.origin = (x, y);
             self.alloc()
         }
     }
@@ -211,6 +228,11 @@ impl GdiCapturer {
 
     /// 截一帧到内部缓冲（BGRA，上下正序）
     pub fn grab(&mut self) -> Result<&[u8], String> {
+        if self.monitor_index == usize::from(rcremote::proto::ALL_MONITORS)
+            && virtual_bounds() != (self.origin.0, self.origin.1, self.width, self.height)
+        {
+            return Err("屏幕布局发生变化".into());
+        }
         unsafe {
             let ok = BitBlt(
                 self.hdc_mem,

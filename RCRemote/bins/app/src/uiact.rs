@@ -8,7 +8,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 /// 中继或手工地址需要在地址后明确提供令牌；两者分开传给网络层。
-fn parse_target(input: &str) -> Result<(String, String), String> {
+pub(crate) fn parse_target(input: &str) -> Result<(String, String), String> {
     let raw = input.trim();
     if raw.starts_with("relay://") || raw.starts_with("auto://") {
         let mut words = raw.split_whitespace();
