@@ -14,6 +14,7 @@
 /build/*
 !/build/make_icon.py
 rcr*.log
+rcrrelay.key
 
 /*.zip
 

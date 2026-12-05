@@ -11,7 +11,7 @@ RCRemote 是 Windows x64 的便携远程桌面。双方都运行同一个程序�
 
 ## 图形界面中继
 
-三端使用同一个 v1.4.0 或更新版本，在「设置」开启「中继功能」，再从首页进入「中继」。
+Windows 主控端和被控端使用 v1.4.0 或更新版本，在「设置」开启「中继功能」，再从首页进入「中继」。Windows 节点也可以用同一个程序。Linux 节点见下节。
 
 1. **中继节点**填写监听端口和两端能访问的公网地址，然后「启动节点」和「复制接入信息」。例如本机监听 `9100`，公网入口可以是 `relay.example.net:31000`。
 2. **被控端**粘贴节点接入信息，点「被控端上线」。出现「已上线 · 等待主控连接」后，复制连接码并交给主控端。网络恢复后程序会重新登记，会话结束后也会重新上线，原连接码随当前登记保留。停止上线或退出后，下一次上线会换新码。
@@ -25,13 +25,39 @@ RCRemote 是 Windows x64 的便携远程桌面。双方都运行同一个程序�
 
 | 部署位置 | 配置 |
 | --- | --- |
-| 有公网 IPv4 的 Windows 云主机 | 在云安全组和 Windows 防火墙放行节点监听的 TCP 端口。公网地址填写实例的公网 IP 或域名和端口。 |
+| 有公网 IPv4 的云主机 | 在云安全组和系统防火墙放行节点监听的 TCP 端口。公网地址填写实例的公网 IP 或域名和端口。 |
 | 有公网 IPv4 的家用网络 | 在路由器把公网 TCP 端口转发到节点电脑的监听端口。公网地址填写路由器的公网 IP 或域名和外部端口。 |
-| 没有公网 IPv4，例如运营商 CGNAT | 可以把节点直接放在有公网 IP 的 Windows 云主机，也可以用 frp 等工具把公网的原始 TCP 端口转发到节点的本地监听端口。公网地址填写穿透服务分配的域名和端口。 |
+| 没有公网 IPv4，例如运营商 CGNAT | 可以把节点直接放在有公网 IP 的云主机，也可以用 frp 等工具把公网的原始 TCP 端口转发到节点的本地监听端口。公网地址填写穿透服务分配的域名和端口。 |
 
 在另一条网络验证节点地址和端口是否可达。主控和被控均主动连接节点，两端一般无需做入站端口映射。中继延迟主要取决于两端到节点的路径，跨网部署时可用会话状态栏的 RTT 比较不同节点的位置。
 
-## 命令行中继
+## Linux 与树莓派中继
+
+树莓派 3B+ 可以使用 32 位或 64 位 Raspberry Pi OS。运行 `getconf LONG_BIT` 看系统位数，然后从 [GitHub Releases](https://github.com/Computerization/RCRemote/releases/latest) 下载对应的中继。
+
+| 系统 | 下载文件 |
+| --- | --- |
+| 树莓派 32 位系统（ARMv7 及以上） | `rcrrelay-linux-armv7` |
+| 树莓派 64 位系统或其他 ARM64 Linux | `rcrrelay-linux-arm64` |
+| x86-64 Linux | `rcrrelay-linux-x64` |
+
+以 32 位树莓派和 SakuraFrp 为例：
+
+1. 在树莓派上把 SakuraFrp 的 TCP 隧道指向 `127.0.0.1:9100`。记下 SakuraFrp 分配的域名和公网端口。
+2. 在下载目录运行下面的命令，把 `relay.example.net:31000` 换成实际入口。若通过公网 IP 或路由器转发接入，填相应的公网地址和端口。
+
+   ```sh
+   chmod +x rcrrelay-linux-armv7
+   ./rcrrelay-linux-armv7 --port 9100 --public-address relay.example.net:31000
+   ```
+
+3. 把终端输出的整行 `RCR-NODE …` 粘贴到 Windows 被控端的「中继」页，点「被控端上线」，再把生成的连接码交给主控端。
+
+程序默认在当前目录生成 `rcrrelay.key`，也可用 `--key-file` 指定路径。保留该文件并使用同一公网入口，重启后可以继续使用原来的节点接入信息。请仅把接入信息发给你授权的被控端。
+
+On Raspberry Pi OS, run `getconf LONG_BIT` and select ARMv7 for 32-bit or ARM64 for 64-bit. For a TCP tunnel on the same Pi, point it at `127.0.0.1:9100` and pass the tunnel’s public host and port to `--public-address`. Use the printed `RCR-NODE` invitation in the Windows host’s Relay page. Keep `rcrrelay.key` to reuse the invitation after restart.
+
+## 旧版命令行中继
 
 旧版命令行模式使用独立协议，适用于可信网络。将中继放在主控端、被控端都能访问的主机上。在中继主机运行：
 

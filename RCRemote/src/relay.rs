@@ -4,7 +4,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -26,6 +26,29 @@ pub fn random_secret() -> String {
 
 pub fn valid_secret(value: &str) -> bool {
     value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn validate_address(address: &str) -> Result<(), String> {
+    let valid = address.rsplit_once(':').is_some_and(|(host, port)| {
+        !host.is_empty()
+            && address.len() <= 259
+            && port.parse::<u16>().is_ok_and(|port| port != 0)
+            && host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .map_or_else(
+                    || {
+                        host.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+                    },
+                    |ip| ip.parse::<Ipv6Addr>().is_ok(),
+                )
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err("请输入 域名:端口 或 IP:端口".into())
+    }
 }
 
 pub(crate) fn registration_mac(key: &str, nonce: &[u8; 16], room: &str) -> Hmac<Sha256> {
@@ -280,7 +303,7 @@ pub fn serve(port: u16, max_rooms: usize, verbose: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Private listener owned by the GUI. Dropping it closes pending and active sockets.
+/// Private listener. Dropping it closes pending and active sockets.
 pub struct Service {
     node: Arc<Node>,
     port: u16,
@@ -289,6 +312,15 @@ pub struct Service {
 
 impl Service {
     pub fn start(port: u16, key: String) -> Result<Self, String> {
+        Self::start_with_options(port, key, 64, false)
+    }
+
+    pub fn start_with_options(
+        port: u16,
+        key: String,
+        max_rooms: usize,
+        verbose: bool,
+    ) -> Result<Self, String> {
         if !valid_secret(&key) {
             return Err("中继接入密钥无效".into());
         }
@@ -298,7 +330,7 @@ impl Service {
             .local_addr()
             .map_err(|error| error.to_string())?
             .port();
-        let node = Arc::new(Node::new(Some(key), 64, false));
+        let node = Arc::new(Node::new(Some(key), max_rooms, verbose));
         let inner = node.clone();
         let worker = thread::Builder::new()
             .spawn(move || inner.run(listener))
@@ -312,6 +344,13 @@ impl Service {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    pub fn wait(mut self) -> Result<(), String> {
+        if let Some(worker) = self.worker.take() {
+            worker.join().map_err(|_| "中继线程异常退出".to_string())?;
+        }
+        Ok(())
     }
 }
 
