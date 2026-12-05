@@ -30,6 +30,7 @@ mod client;
 mod console;
 mod dxgi;
 mod hostsvc;
+mod motion;
 mod paths;
 mod push;
 mod server;
