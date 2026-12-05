@@ -55,7 +55,16 @@ impl RelayUi {
         let mut profile = self.profile.clone();
         profile.invitation = input.trim().into();
         profile.save()?;
-        self.registration = Some(Registration::start(address.to_string(), key.to_string())?);
+        // A node on this machine is reachable without hairpinning through its public endpoint.
+        let endpoint = self
+            .node
+            .as_ref()
+            .filter(|_| address == self.profile.address && key == self.profile.key)
+            .map_or_else(
+                || address.to_owned(),
+                |node| format!("127.0.0.1:{}", node.port()),
+            );
+        self.registration = Some(Registration::start(address, endpoint, key.to_owned())?);
         self.profile = profile;
         Ok(())
     }
@@ -88,7 +97,11 @@ pub fn validate_address(address: &str) -> Result<(), String> {
     }
 }
 
-fn parse_invitation(input: &str) -> Result<(&str, &str), String> {
+pub(crate) fn is_node_invitation(input: &str) -> bool {
+    input.split_whitespace().next() == Some("RCR-NODE")
+}
+
+pub(crate) fn parse_invitation(input: &str) -> Result<(&str, &str), String> {
     let mut words = input.split_whitespace();
     if let (Some("RCR-NODE"), Some(address), Some(key), None) =
         (words.next(), words.next(), words.next(), words.next())
@@ -179,7 +192,7 @@ pub struct Registration {
 }
 
 impl Registration {
-    fn start(address: String, key: String) -> Result<Self, String> {
+    fn start(address: &str, endpoint: String, key: String) -> Result<Self, String> {
         let room = random_secret();
         let token = random_secret();
         let code = format!("rcr-relay://{address}/{room} {token}");
@@ -200,7 +213,7 @@ impl Registration {
                 while !inner_attempt.is_cancelled() {
                     update(RegistrationStatus::Connecting);
                     let transport = RelayTransport::connect_private(
-                        &address,
+                        &endpoint,
                         &room,
                         Some(&key),
                         &inner_attempt,
