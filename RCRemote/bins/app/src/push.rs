@@ -226,8 +226,17 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             tile_count: tiles.len() as u16,
         };
         window.encode.record(start.elapsed());
+        if !ctx.state.lock().unwrap().alive.load(Ordering::Acquire) {
+            break;
+        }
         let sent = Instant::now();
-        send_frame(&ctx.writer, begin, &tiles, &payload, ctx.cfg.chunk_size)?;
+        if let Err(error) = send_frame(&ctx.writer, begin, &tiles, &payload, ctx.cfg.chunk_size) {
+            if !ctx.state.lock().unwrap().alive.load(Ordering::Acquire) || util::is_shutdown() {
+                break;
+            }
+            window.report(&ctx, last_report.elapsed(), cap.backend_name());
+            return Err(error);
+        }
         window.send.record(sent.elapsed());
         window.full += u64::from(full);
         window.bytes += payload.len() as u64;
