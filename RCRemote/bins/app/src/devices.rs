@@ -3,7 +3,7 @@
 use rcremote::proto::{Reader, Writer};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::core::w;
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::NetworkManagement::IpHelper::SendARP;
@@ -91,9 +91,13 @@ pub fn save(devices: &[Device]) -> Result<(), String> {
             writer.u8(0);
         }
     }
-    let encrypted = protected(&writer.finish(), true)?;
-    let path = path();
-    let scratch = path.with_file_name(format!("devices-{}.tmp", rcremote::crypto::gen_token()));
+    save_protected(&path(), &writer.finish())
+}
+
+pub(crate) fn save_protected(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let encrypted = protected(bytes, true)?;
+    let mut scratch = path.to_path_buf();
+    scratch.set_extension(format!("{}.tmp", rcremote::crypto::gen_token()));
     std::fs::write(&scratch, encrypted).map_err(|error| error.to_string())?;
     if let Err(error) = std::fs::rename(&scratch, path) {
         let _ = std::fs::remove_file(scratch);

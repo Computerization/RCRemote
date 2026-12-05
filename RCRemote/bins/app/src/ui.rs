@@ -9,7 +9,7 @@ use crate::telemetry::Timing;
 use crate::theme::{self, Face};
 use crate::tray;
 use crate::updater::{self, Update, UpdateEvent, UpdateStatus};
-use crate::view::{self, Action, Layout};
+use crate::view::{self, Action, Layout, Page};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -34,12 +34,13 @@ pub const HOST_KIND_LISTEN: u8 = 1;
 pub struct AppState {
     pub host_code: String,
     pub host_status: String,
+    pub host_notice: Option<&'static str>,
     pub host_kind: u8,
     pub host_session: Option<(std::net::Ipv4Addr, u16, Arc<Mutex<String>>)>,
     pub handle: Option<ClientHandle>,
     pub events: Option<Receiver<NetEvent>>,
     pub status: String,
-    pub settings_open: bool,
+    pub page: Page,
     pub relay: crate::relayui::RelayUi,
     pub route: rcremote::transport::TransportKind,
     pub startup: Startup,
@@ -77,12 +78,13 @@ impl Default for AppState {
         Self {
             host_code: String::new(),
             host_status: "正在启动被控服务".into(),
+            host_notice: None,
             host_kind: HOST_KIND_IDLE,
             host_session: None,
             handle: None,
             events: None,
             status: String::new(),
-            settings_open: false,
+            page: Page::Home,
             relay: crate::relayui::RelayUi::default(),
             route: rcremote::transport::TransportKind::Direct,
             startup: Startup::default(),
@@ -194,7 +196,7 @@ impl RenderMetrics {
 struct App {
     hwnd: HWND,
     input: HWND,
-    relay_edits: [HWND; 4],
+    relay_edits: [HWND; 3],
     shared: Arc<Mutex<AppState>>,
     updates: Option<Receiver<UpdateEvent>>,
     ready_update: Option<Update>,
@@ -279,12 +281,11 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
             None,
         )
         .map_err(|error| error.to_string())?;
-        let input = create_edit(hwnd, true, PCWSTR::null(), 768)?;
+        let input = create_edit(hwnd, true, w!("粘贴对方发来的连接码"), 768)?;
         let relay_edits = [
             create_edit(hwnd, false, w!("监听端口"), 5)?,
             create_edit(hwnd, false, w!("公网地址:端口"), 259)?,
             create_edit(hwnd, true, w!("粘贴节点接入信息"), 768)?,
-            create_edit(hwnd, true, w!("粘贴被控端连接码"), 768)?,
         ];
         let mut initial = AppState::default();
         initial.close_behavior = CloseBehavior::load();
@@ -297,7 +298,6 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
             initial.relay.profile.port.to_string(),
             initial.relay.profile.address.clone(),
             initial.relay.profile.invitation.clone(),
-            String::new(),
         ]) {
             set_edit_text(*edit, &text);
         }
@@ -615,41 +615,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         CONNECT => {
             let app = &*APP;
             let edit = HWND(lp.0 as *mut _);
-            let action = if app.layout.relay() {
+            let action = {
                 let state = app.shared.lock().unwrap();
-                if edit == app.relay_edits[3] && state.handle.is_none() {
-                    Some(Action::RelayConnect)
-                } else if edit == app.relay_edits[2] && state.relay.registration.is_none() {
-                    Some(Action::RegistrationToggle)
-                } else if app.relay_edits[..2].contains(&edit) && state.relay.node.is_none() {
-                    Some(Action::NodeToggle)
-                } else {
-                    None
+                match app.layout.page {
+                    Page::Home if edit == app.input && state.handle.is_none() => {
+                        Some(Action::Connect)
+                    }
+                    Page::RelayHost
+                        if edit == app.relay_edits[2] && state.relay.registration.is_none() =>
+                    {
+                        Some(Action::RegistrationToggle)
+                    }
+                    Page::RelayNode
+                        if app.relay_edits[..2].contains(&edit) && state.relay.node.is_none() =>
+                    {
+                        Some(Action::NodeToggle)
+                    }
+                    _ => None,
                 }
-            } else {
-                Some(Action::Connect)
             };
             if let Some(action) = action {
                 run_action(hwnd, action);
             }
         }
-        TAB_FROM_EDIT if (*APP).layout.relay() => step_relay_focus(&mut *APP),
-        TAB_FROM_EDIT => {
-            SetFocus(hwnd).ok();
-            let connecting = (*APP).shared.lock().unwrap().handle.is_some();
-            set_hover(
-                &mut *APP,
-                Some(if connecting {
-                    Action::CancelConnect
-                } else {
-                    Action::Connect
-                }),
-            );
-        }
+        TAB_FROM_EDIT if !(*APP).layout.remote() => step_focus(&mut *APP),
         WM_PAINT => paint(&mut *APP),
         WM_DROPFILES => start_transfer(hwnd, controls::dropped_files(HDROP(wp.0 as *mut _))),
         WM_ERASEBKGND => return LRESULT(1),
-        WM_CTLCOLORSTATIC if (*APP).relay_edits.contains(&HWND(lp.0 as *mut _)) => {
+        WM_CTLCOLORSTATIC
+            if (*APP).input == HWND(lp.0 as *mut _)
+                || (*APP).relay_edits.contains(&HWND(lp.0 as *mut _)) =>
+        {
             SetBkColor(HDC(wp.0 as *mut _), COLORREF(GetSysColor(COLOR_WINDOW)));
             return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
         }
@@ -841,25 +837,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let key = wp.0 as u16;
             if (*APP).layout.settings() || (*APP).layout.relay() {
                 match key {
-                    0x09 if (*APP).layout.relay() => step_relay_focus(&mut *APP),
-                    0x09 => step_settings_focus(&mut *APP),
+                    0x09 => step_focus(&mut *APP),
                     0x0D | 0x20 => {
                         if let Some(action) = (*APP).hover {
                             run_action(hwnd, action);
                         }
                     }
-                    0x1B => {
-                        let cancelling =
-                            (*APP).layout.relay() && (*APP).shared.lock().unwrap().handle.is_some();
-                        run_action(
-                            hwnd,
-                            if cancelling {
-                                Action::CancelConnect
-                            } else {
-                                Action::Back
-                            },
-                        );
-                    }
+                    0x1B => run_action(hwnd, Action::Back),
                     _ => return DefWindowProcW(hwnd, msg, wp, lp),
                 }
                 return LRESULT(0);
@@ -872,18 +856,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 _ if connected && ((*APP).composing || key == VK_PROCESSKEY.0) => {
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }
-                0x09 if !connected => {
-                    if matches!((*APP).hover, Some(Action::Connect | Action::CancelConnect)) {
-                        set_hover(&mut *APP, Some(Action::Settings));
-                    } else if (*APP).hover == Some(Action::Settings)
-                        && (*APP).shared.lock().unwrap().relay.enabled
-                    {
-                        set_hover(&mut *APP, Some(Action::RelayPage));
-                    } else {
-                        SetFocus((*APP).input).ok();
+                0x09 if !connected => step_focus(&mut *APP),
+                0x0D | 0x20 if !connected => {
+                    if let Some(action) = (*APP).hover {
+                        run_action(hwnd, action);
                     }
                 }
-                0x0D if !connected => run_action(hwnd, (*APP).hover.unwrap_or(Action::Connect)),
                 0x72 if connected => toggle_fullscreen(hwnd),
                 0x1B if fullscreen => toggle_fullscreen(hwnd),
                 0x1B if !connected => run_action(hwnd, Action::CancelConnect),
@@ -1037,29 +1015,19 @@ unsafe fn set_hover(app: &mut App, hover: Option<Action>) {
     invalidate_chrome(app);
 }
 
-unsafe fn step_settings_focus(app: &mut App) {
-    let buttons: Vec<_> = app
-        .layout
-        .buttons
-        .iter()
-        .filter(|button| button.enabled)
-        .collect();
-    let backwards = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
-    let current = buttons
-        .iter()
-        .position(|button| Some(button.action) == app.hover);
-    let next = match (current, backwards) {
-        (None, false) => 0,
-        (None, true) => buttons.len() - 1,
-        (Some(index), false) => (index + 1) % buttons.len(),
-        (Some(index), true) => (index + buttons.len() - 1) % buttons.len(),
-    };
-    set_hover(app, Some(buttons[next].action));
-}
-
-unsafe fn step_relay_focus(app: &mut App) {
+unsafe fn step_focus(app: &mut App) {
     let focused = GetFocus();
-    let mut items: Vec<_> = app.relay_edits.iter().map(|&edit| (edit, None)).collect();
+    let mut items = Vec::new();
+    if app.input_visible {
+        items.push((app.input, None));
+    }
+    items.extend(
+        app.relay_edits
+            .iter()
+            .zip(app.layout.relay_inputs)
+            .filter(|(_, rect)| rect.is_some())
+            .map(|(&edit, _)| (edit, None)),
+    );
     items.extend(
         app.layout
             .buttons
@@ -1067,6 +1035,9 @@ unsafe fn step_relay_focus(app: &mut App) {
             .filter(|button| button.enabled)
             .map(|button| (app.hwnd, Some(button.action))),
     );
+    if items.is_empty() {
+        return;
+    }
     let current = items
         .iter()
         .position(|&(hwnd, action)| hwnd == focused && (hwnd != app.hwnd || app.hover == action));
@@ -1120,31 +1091,28 @@ unsafe fn layout_window(hwnd: HWND) {
         cancel_composition(hwnd);
     }
     let app = &*APP;
-    if app.layout.relay() {
-        let (node_running, registered, connecting) = {
-            let state = app.shared.lock().unwrap();
-            (
-                state.relay.node.is_some(),
-                state.relay.registration.is_some(),
-                state.handle.is_some(),
-            )
-        };
-        for ((field, rect), read_only) in app.relay_edits.iter().zip(app.layout.relay_inputs).zip([
-            node_running,
-            node_running,
-            registered,
-            connecting,
-        ]) {
+    let (node_running, registered, connecting) = {
+        let state = app.shared.lock().unwrap();
+        (
+            state.relay.node.is_some(),
+            state.relay.registration.is_some(),
+            state.handle.is_some(),
+        )
+    };
+    for ((&field, rect), read_only) in app.relay_edits.iter().zip(app.layout.relay_inputs).zip([
+        node_running,
+        node_running,
+        registered,
+    ]) {
+        if let Some(rect) = rect {
             SendMessageW(
-                *field,
+                field,
                 EM_SETREADONLY,
                 WPARAM(usize::from(read_only)),
                 LPARAM(0),
             );
-            position_edit(*field, rect, dpi);
-        }
-    } else if page_changed {
-        for field in app.relay_edits {
+            position_edit(field, rect, dpi);
+        } else if page_changed {
             let _ = ShowWindow(field, SW_HIDE);
         }
     }
@@ -1152,17 +1120,23 @@ unsafe fn layout_window(hwnd: HWND) {
         let _ = ShowWindow(edit, SW_HIDE);
     }
     if visible {
+        SendMessageW(
+            edit,
+            EM_SETREADONLY,
+            WPARAM(usize::from(connecting)),
+            LPARAM(0),
+        );
         position_edit(edit, rect, dpi);
         if changed {
             SetFocus(edit).ok();
         }
     } else if page_changed {
-        SetFocus(if app.layout.relay() {
-            app.relay_edits[3]
-        } else {
-            hwnd
-        })
-        .ok();
+        let focus = match app.layout.page {
+            Page::RelayHost if !registered => app.relay_edits[2],
+            Page::RelayNode if !node_running => app.relay_edits[0],
+            _ => hwnd,
+        };
+        SetFocus(focus).ok();
     }
 }
 
@@ -1337,7 +1311,7 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                 NetEvent::Connected(route) => {
                     state.route = route;
                     state.connected = true;
-                    state.settings_open = false;
+                    state.page = Page::Home;
                     a.disconnected_until = None;
                     state.status.clear();
                     a.frame = None;
@@ -1606,16 +1580,10 @@ unsafe fn open_devices(hwnd: HWND) {
             return;
         };
         menu.item(
-            "收藏当前连接信息",
+            "收藏当前连接码",
             false,
             GetWindowTextLengthW(app.input) > 0,
             Command::Bookmark,
-        );
-        menu.item(
-            "打开本机共享文件夹",
-            false,
-            true,
-            Command::Action(Action::SharedFolder),
         );
         if !state.devices.is_empty() {
             menu.separator();
@@ -1649,10 +1617,6 @@ unsafe fn open_devices(hwnd: HWND) {
         return;
     };
     if APP.is_null() {
-        return;
-    }
-    if matches!(command, Command::Action(Action::SharedFolder)) {
-        run_action(hwnd, Action::SharedFolder);
         return;
     }
     let app = &mut *APP;
@@ -1735,6 +1699,49 @@ unsafe fn open_devices(hwnd: HWND) {
     invalidate_chrome(app);
 }
 
+unsafe fn open_local_options(hwnd: HWND) {
+    let (menu, anchor) = {
+        let app = &*APP;
+        let state = app.shared.lock().unwrap();
+        let Some(button) = app
+            .layout
+            .buttons
+            .iter()
+            .find(|b| b.action == Action::LocalOptions)
+        else {
+            return;
+        };
+        let Some(mut menu) = controls::Menu::new() else {
+            return;
+        };
+        for (label, action) in [
+            ("打开本机共享文件夹", Action::SharedFolder),
+            ("打开本机接收文件夹", Action::ReceivedFolder),
+        ] {
+            menu.item(label, false, true, Command::Action(action));
+        }
+        menu.separator();
+        menu.item(
+            "更换局域网连接码…",
+            false,
+            !state.host_code.is_empty(),
+            Command::Action(Action::Renew),
+        );
+        (
+            menu,
+            POINT {
+                x: button.rect.left,
+                y: button.rect.bottom + 2,
+            },
+        )
+    };
+    if let Some(Command::Action(action)) = menu.select(hwnd, anchor) {
+        if !APP.is_null() {
+            run_action(hwnd, action);
+        }
+    }
+}
+
 unsafe fn run_action(hwnd: HWND, action: Action) {
     if action == Action::CloseBehavior {
         choose_close_behavior(hwnd, true);
@@ -1745,9 +1752,27 @@ unsafe fn run_action(hwnd: HWND, action: Action) {
         open_devices(hwnd);
         return;
     }
+    if action == Action::LocalOptions {
+        open_local_options(hwnd);
+        return;
+    }
+    if matches!(action, Action::Renew | Action::RenewRelayCode)
+        && MessageBoxW(
+            hwnd,
+            w!("更换后，之前分享的连接码将失效。"),
+            if action == Action::Renew {
+                w!("更换局域网连接码？")
+            } else {
+                w!("更换中继连接码？")
+            },
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        ) != IDYES
+    {
+        return;
+    }
     if matches!(
         action,
-        Action::Monitor | Action::Picture | Action::Operations | Action::Files
+        Action::Monitor | Action::Resolution | Action::Picture | Action::Operations | Action::Files
     ) {
         open_session_menu(hwnd, action);
         return;
@@ -1788,10 +1813,21 @@ unsafe fn run_action(hwnd: HWND, action: Action) {
         invalidate_chrome(&*APP);
         return;
     }
-    if (action == Action::Connect && a.layout.home())
-        || (action == Action::RelayConnect && a.layout.relay())
-    {
+    if action == Action::Connect && a.layout.home() {
         submit_connection(a);
+    } else if action == Action::PasteCode && a.layout.home() {
+        if let Some(code) = crate::clipboard::get_text().filter(|text| !text.trim().is_empty()) {
+            let code = code.trim();
+            if code.encode_utf16().count() <= 768 {
+                set_edit_text(a.input, code);
+                SetFocus(a.input).ok();
+                a.shared.lock().unwrap().status.clear();
+            } else {
+                a.shared.lock().unwrap().status = "剪贴板内容太长，请只复制连接码".into();
+            }
+        } else {
+            a.shared.lock().unwrap().status = "请先复制对方发来的连接码".into();
+        }
     } else if action == Action::CancelConnect {
         let mut state = a.shared.lock().unwrap();
         if !state.connected {
@@ -1809,12 +1845,11 @@ unsafe fn run_action(hwnd: HWND, action: Action) {
         let code = a.shared.lock().unwrap().host_code.clone();
         if !code.is_empty() {
             let copied = crate::clipboard::set_text(&code);
-            a.shared.lock().unwrap().status = if copied {
-                "已复制本机连接码"
+            a.shared.lock().unwrap().host_notice = Some(if copied {
+                "已复制局域网连接码"
             } else {
                 "无法访问剪贴板"
-            }
-            .into();
+            });
         }
     } else {
         {
@@ -1880,9 +1915,7 @@ unsafe fn run_action(hwnd: HWND, action: Action) {
 
 unsafe fn submit_connection(app: &mut App) {
     use crate::relayui::{is_node_invitation, parse_invitation};
-    let relay = app.layout.relay();
-    let source = if relay { app.relay_edits[3] } else { app.input };
-    let text = edit_text(source);
+    let text = edit_text(app.input);
     let raw = text.trim();
     if is_node_invitation(raw) {
         {
@@ -1895,36 +1928,27 @@ unsafe fn submit_connection(app: &mut App) {
                 return;
             }
             if !state.relay.enabled {
-                state.status = "检测到节点接入信息，请先在设置开启中继功能".into();
+                state.status = "这是节点接入信息，请先在「设置」开启中继".into();
                 return;
             }
             if state.relay.registration.is_some() {
                 state.status = "这是节点接入信息。切换节点前，请先停止本机上线".into();
                 return;
             }
-            state.relay.page_open = true;
-            state.relay.registration_notice = "接入信息已填入，点「被控端上线」".into();
+            state.page = Page::RelayHost;
+            state.relay.registration_notice.clear();
             state.status.clear();
         }
         let target = app.relay_edits[2];
         let hwnd = app.hwnd;
         set_edit_text(target, raw);
-        set_edit_text(source, "");
+        set_edit_text(app.input, "");
         layout_window(hwnd);
         SetFocus(target).ok();
-    } else if relay
-        && !["rcr-relay://", "relay://", "auto://"]
-            .iter()
-            .any(|prefix| raw.starts_with(prefix))
-    {
-        app.shared.lock().unwrap().status = if rcremote::relay::valid_secret(raw) {
-            "只收到一段密钥，请复制完整的节点接入信息或被控端连接码"
-        } else {
-            "请粘贴被控端复制的中继连接码"
-        }
-        .into();
     } else if raw.is_empty() {
-        app.shared.lock().unwrap().status = "请输入连接信息".into();
+        app.shared.lock().unwrap().status = "请粘贴对方发来的连接码".into();
+    } else if rcremote::relay::valid_secret(raw) {
+        app.shared.lock().unwrap().status = "只有一段密钥，请复制完整的连接码".into();
     } else {
         crate::uiact::connect_with(raw, app.shared.clone());
     }
@@ -1940,7 +1964,13 @@ unsafe fn relay_action(app: &mut App, action: Action) -> bool {
     }
     if !matches!(
         action,
-        RelayPage | NodeToggle | CopyInvitation | RegistrationToggle | CopyRelayCode
+        RelayHostPage
+            | RelayNodePage
+            | NodeToggle
+            | CopyInvitation
+            | RegistrationToggle
+            | CopyRelayCode
+            | RenewRelayCode
     ) {
         return false;
     }
@@ -1949,13 +1979,9 @@ unsafe fn relay_action(app: &mut App, action: Action) -> bool {
         return true;
     }
     match action {
-        RelayPage => {
-            if state.handle.is_none() {
-                state.status.clear();
-            }
-            state.relay.page_open = true;
-        }
-        NodeToggle => {
+        RelayHostPage => state.page = Page::RelayHost,
+        RelayNodePage => state.page = Page::RelayNode,
+        NodeToggle if state.page == Page::RelayNode => {
             if state.relay.node.take().is_some() {
                 state.relay.node_status = "节点已停止".into();
             } else if let Err(error) = state.relay.start_node(
@@ -1965,14 +1991,14 @@ unsafe fn relay_action(app: &mut App, action: Action) -> bool {
                 state.relay.node_status = error;
             }
         }
-        CopyInvitation if state.relay.node.is_some() => {
+        CopyInvitation if state.page == Page::RelayNode && state.relay.node.is_some() => {
             state.relay.node_status = if crate::clipboard::set_text(&state.relay.invitation()) {
                 format!("已复制接入信息 · TCP {}", state.relay.profile.port)
             } else {
                 "无法访问剪贴板".into()
             };
         }
-        RegistrationToggle => {
+        RegistrationToggle if state.page == Page::RelayHost => {
             state.relay.registration_notice.clear();
             if state.relay.registration.take().is_some() {
                 state.relay.registration_notice = "已停止上线".into();
@@ -1983,11 +2009,21 @@ unsafe fn relay_action(app: &mut App, action: Action) -> bool {
                 state.relay.registration_notice = error;
             }
         }
-        CopyRelayCode => {
+        CopyRelayCode if state.page == Page::RelayHost => {
+            state.relay.registration_notice.clear();
             if let Some(host) = &mut state.relay.registration {
                 let copied = host.code().is_some_and(crate::clipboard::set_text);
                 host.copy_result = Some(copied);
             }
+        }
+        RenewRelayCode if state.page == Page::RelayHost => {
+            state.relay.registration_notice = match state.relay.renew_registration_code() {
+                Ok(()) => "已更换中继连接码，旧码已失效".into(),
+                Err(error) => {
+                    rcremote::warn2!("[relay] renew_access_failed error={error}");
+                    "无法保存新码，已保留原中继连接码".into()
+                }
+            };
         }
         _ => {}
     }
@@ -2013,7 +2049,7 @@ fn settings_action(app: &mut App, action: Action) -> bool {
     }
     match action {
         Action::Settings => {
-            state.settings_open = true;
+            state.page = Page::Settings;
             match preferences::startup() {
                 Ok(startup) => {
                     state.startup = startup;
@@ -2026,21 +2062,23 @@ fn settings_action(app: &mut App, action: Action) -> bool {
             }
         }
         Action::Back => {
-            state.settings_open = false;
-            state.relay.page_open = false;
+            state.page = if state.page == Page::RelayNode {
+                Page::Settings
+            } else {
+                Page::Home
+            };
         }
-        Action::ToggleRelay if state.settings_open => {
+        Action::ToggleRelay if state.page == Page::Settings => {
             let enabled = !state.relay.enabled;
             state.relay.settings_error = preferences::set_relay_enabled(enabled).is_err();
             if !state.relay.settings_error {
                 state.relay.enabled = enabled;
                 if !enabled {
-                    state.relay.page_open = false;
                     state.relay.stop();
                 }
             }
         }
-        Action::ToggleStartup if state.settings_open => {
+        Action::ToggleStartup if state.page == Page::Settings => {
             let enabled = state.startup != Startup::ThisCopy;
             match preferences::set_startup(enabled) {
                 Ok(()) => {
@@ -2057,7 +2095,9 @@ fn settings_action(app: &mut App, action: Action) -> bool {
                 }
             }
         }
-        Action::ToggleAutoUpdate if state.settings_open && cfg!(target_arch = "x86_64") => {
+        Action::ToggleAutoUpdate
+            if state.page == Page::Settings && cfg!(target_arch = "x86_64") =>
+        {
             let enabled = !state.auto_update;
             match preferences::set_auto_update(enabled) {
                 Ok(()) => {
@@ -2070,11 +2110,11 @@ fn settings_action(app: &mut App, action: Action) -> bool {
                 }
             }
         }
-        Action::CheckUpdate if state.settings_open && state.update_status.can_check() => {
+        Action::CheckUpdate if state.page == Page::Settings && state.update_status.can_check() => {
             state.update_status = UpdateStatus::Checking;
             app.updates = Some(updater::check_in_background());
         }
-        Action::InstallUpdate if state.settings_open && app.ready_update.is_some() => {
+        Action::InstallUpdate if state.page == Page::Settings && app.ready_update.is_some() => {
             let _ = unsafe { PostMessageW(app.hwnd, QUIT_FOR_UPDATE, WPARAM(0), LPARAM(0)) };
         }
         _ => {}

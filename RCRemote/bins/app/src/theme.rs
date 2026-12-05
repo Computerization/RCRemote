@@ -20,7 +20,6 @@ pub const CANVAS: u32 = rgb(8, 9, 8);
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub enum Face {
-    Label,
     Body,
     Bold,
     Display,
@@ -51,15 +50,14 @@ pub fn font(size: i32, face: Face) -> HFONT {
             .or_insert_with(|| unsafe {
                 let family = match face {
                     Face::Mono => w!("Consolas"),
-                    Face::Label | Face::Display => w!("Bahnschrift"),
+                    Face::Display => w!("Bahnschrift"),
                     Face::Body | Face::Bold => w!("Microsoft YaHei UI"),
                 };
                 let weight = match face {
                     Face::Display | Face::Bold => 700,
-                    Face::Label => 600,
                     _ => 400,
                 };
-                let width = if matches!(face, Face::Display | Face::Label) {
+                let width = if face == Face::Display {
                     size * 3 / 5
                 } else {
                     0
@@ -161,18 +159,6 @@ pub fn clipped_corner(dc: HDC, rect: RECT, cut: i32, color: u32) {
         let _ = Polygon(dc, &points);
         SelectObject(dc, old_pen);
         SelectObject(dc, old_brush);
-        let _ = DeleteObject(brush);
-    }
-}
-
-pub fn hatch(dc: HDC, rect: RECT, foreground: u32, background: u32) {
-    unsafe {
-        let brush = CreateHatchBrush(HS_BDIAGONAL, COLORREF(foreground));
-        let old = SetBkColor(dc, COLORREF(background));
-        let mode = SetBkMode(dc, OPAQUE);
-        FillRect(dc, &rect, brush);
-        SetBkMode(dc, BACKGROUND_MODE(mode as u32));
-        SetBkColor(dc, old);
         let _ = DeleteObject(brush);
     }
 }

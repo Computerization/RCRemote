@@ -2,11 +2,41 @@
 
 use crate::server::{self, ServerConfig};
 use crate::ui::{AppState, HOST_KIND_IDLE, HOST_KIND_LISTEN};
+use crate::{devices, paths};
 use rcremote::conncode;
+use rcremote::proto::{Reader, Writer};
 use std::net::{Ipv4Addr, TcpListener};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 type SharedState = Arc<Mutex<AppState>>;
+const PORTS: std::ops::RangeInclusive<u16> = 9000..=9010;
+
+fn access_path() -> PathBuf {
+    paths::data_root().join("lan-access.dpapi")
+}
+
+fn load_access() -> Result<Option<(u16, String)>, String> {
+    let encrypted = match std::fs::read(access_path()) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let clear = devices::protected(&encrypted, false)?;
+    let mut reader = Reader::new(&clear);
+    let port = reader.u16()?;
+    let token = reader.str()?;
+    if !PORTS.contains(&port) || token.is_empty() || reader.remaining() != 0 {
+        return Err("本机连接码记录格式有误".into());
+    }
+    Ok(Some((port, token)))
+}
+
+fn save_access(port: u16, token: &str) -> Result<(), String> {
+    let mut writer = Writer::new();
+    writer.u16(port).str(token);
+    devices::save_protected(&access_path(), &writer.finish())
+}
 
 fn code(ip: Ipv4Addr, port: u16, token: &str) -> String {
     conncode::encode_compact(ip, port, token)
@@ -18,13 +48,24 @@ fn mark_failed(state: &SharedState, error: &str) {
     st.host_code.clear();
     st.host_kind = HOST_KIND_IDLE;
     st.host_status = format!("监听失败: {error}");
+    st.host_notice = None;
     drop(st);
     crate::ui::post_redraw();
 }
 
 pub fn start(state: SharedState, initial_token: String) {
-    let listener =
-        (9000..=9010).find_map(|port| TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).ok());
+    let (saved, mut notice) = match load_access() {
+        Ok(saved) => (saved, None),
+        Err(error) => {
+            rcremote::warn2!("[host] read_access_failed error={error}");
+            (None, Some("本机连接码无法读取，本次使用临时码"))
+        }
+    };
+    let preferred = saved.as_ref().map(|(port, _)| *port);
+    let listener = preferred
+        .into_iter()
+        .chain(PORTS.filter(|port| Some(*port) != preferred))
+        .find_map(|port| TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).ok());
     let Some(listener) = listener else {
         mark_failed(&state, "无法绑定 9000–9010 端口");
         return;
@@ -35,7 +76,16 @@ pub fn start(state: SharedState, initial_token: String) {
     };
     let ip = rcremote::nat::local_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
     let token = if initial_token.is_empty() {
-        rcremote::crypto::gen_token()
+        let token = saved
+            .map(|(_, token)| token)
+            .unwrap_or_else(rcremote::crypto::gen_token);
+        if notice.is_none() && preferred != Some(port) {
+            if let Err(error) = save_access(port, &token) {
+                rcremote::warn2!("[host] save_access_failed error={error}");
+                notice = Some("本机连接码无法保存");
+            }
+        }
+        token
     } else {
         initial_token
     };
@@ -48,6 +98,7 @@ pub fn start(state: SharedState, initial_token: String) {
         let mut st = state.lock().unwrap();
         st.host_code = code(ip, port, &token);
         st.host_status = format!("等待连接 · 端口 {port}");
+        st.host_notice = notice;
         st.host_kind = HOST_KIND_LISTEN;
         st.host_session = Some((ip, port, cfg.token.clone()));
     }
@@ -73,11 +124,17 @@ pub fn regenerate(state: &SharedState) {
                 break token;
             }
         };
+        if let Err(error) = save_access(*port, &token) {
+            rcremote::warn2!("[host] renew_access_failed error={error}");
+            drop(current);
+            st.host_notice = Some("无法保存新码，已保留原连接码");
+            return;
+        }
         let replacement = code(*ip, *port, &token);
         *current = token;
         drop(current);
         st.host_code = replacement;
-        st.status = "已换新码；旧码不能建立新连接".into();
+        st.host_notice = Some("已换新码，旧码已失效");
     }
     drop(st);
     crate::ui::post_redraw();
