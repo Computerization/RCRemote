@@ -114,7 +114,7 @@ pub fn type_line(
     face: Face,
     align: DRAW_TEXT_FORMAT,
 ) {
-    if rect.right <= rect.left || rect.bottom <= rect.top {
+    if label.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
         return;
     }
     unsafe {

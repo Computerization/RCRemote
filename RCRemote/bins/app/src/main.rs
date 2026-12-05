@@ -40,6 +40,7 @@ mod motion;
 mod paths;
 mod preferences;
 mod push;
+mod relayui;
 mod server;
 mod telemetry;
 mod theme;

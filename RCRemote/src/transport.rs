@@ -211,6 +211,95 @@ pub struct RelayTransport {
 pub const RELAY_HEADER: &[u8; 4] = crate::relay::HEADER;
 
 impl RelayTransport {
+    /// Private registration waits for authenticated admission and a controller.
+    /// The corresponding controller connects with no node key and a random room.
+    pub fn connect_private(
+        addr: &str,
+        room: &str,
+        key: Option<&str>,
+        attempt: &ConnectAttempt,
+        registered: impl FnOnce(),
+    ) -> Result<Self, String> {
+        use std::net::ToSocketAddrs;
+
+        if !crate::relay::valid_secret(room) {
+            return Err("中继房间码无效".into());
+        }
+        let timeout = Duration::from_secs(5);
+        let addresses = addr.to_socket_addrs().map_err(|_| "无法解析中继地址")?;
+        let deadline = Instant::now() + timeout;
+        let mut sockets = addresses.filter_map(|address| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || attempt.is_cancelled() {
+                return None;
+            }
+            TcpStream::connect_timeout(&address, left)
+                .ok()
+                .map(|socket| (socket, address))
+        });
+        let (mut stream, peer) = sockets
+            .next()
+            .ok_or("无法连接中继节点，请检查地址和 TCP 端口")?;
+        attempt.attach(&stream).map_err(|error| error.to_string())?;
+        stream
+            .set_nodelay(true)
+            .map_err(|error| error.to_string())?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|error| error.to_string())?;
+
+        let mut packet = Vec::with_capacity(7 + room.len());
+        packet.extend_from_slice(RELAY_HEADER);
+        packet.extend_from_slice(&[
+            crate::relay::PRIVATE_VERSION,
+            u8::from(key.is_none()),
+            room.len() as u8,
+        ]);
+        packet.extend_from_slice(room.as_bytes());
+        stream.write_all(&packet).map_err(|_| "无法发送中继握手")?;
+
+        let read_reply = |stream: &mut TcpStream, reply: &mut [u8], duration| {
+            attempt
+                .read_relay_reply(stream, reply, duration)
+                .map_err(|_| "中继连接中断或握手超时".to_string())
+        };
+        let mut reply = [0; 2];
+        read_reply(&mut stream, &mut reply, timeout)?;
+        if let Some(key) = key {
+            if &reply != b"CH" {
+                return Err("节点拒绝登记，请确认节点已升级并开启图形界面中继".into());
+            }
+            let mut nonce = [0; 16];
+            read_reply(&mut stream, &mut nonce, timeout)?;
+            use hmac::Mac;
+            let proof = crate::relay::registration_mac(key, &nonce, room)
+                .finalize()
+                .into_bytes();
+            stream
+                .write_all(&proof)
+                .map_err(|_| "无法发送中继登记凭据")?;
+            read_reply(&mut stream, &mut reply, timeout)?;
+            if &reply != b"RD" {
+                return Err("中继拒绝登记，请检查接入信息或节点容量".into());
+            }
+            registered();
+            loop {
+                read_reply(&mut stream, &mut reply, Duration::from_secs(20))?;
+                if &reply != b"HI" {
+                    break;
+                }
+                stream.write_all(b"HI").map_err(|_| "中继心跳失败")?;
+            }
+        }
+        if &reply != b"OK" {
+            return Err("被控端当前不可连接，请确认对方正在等待主控".into());
+        }
+        stream
+            .set_read_timeout(None)
+            .map_err(|error| error.to_string())?;
+        Ok(Self { stream, peer })
+    }
+
     /// role: 0 = 被控端(host)，1 = 主控端(guest)
     pub fn connect(
         relay_addr: &str,
@@ -325,14 +414,23 @@ pub enum Endpoint {
     /// 直接地址（局域网 IP、公网 IP、域名皆可）
     Direct(String),
     /// 中继（地址 + 房间号）
-    Relay { addr: String, room: String },
+    Relay {
+        addr: String,
+        room: String,
+    },
+    PrivateRelay {
+        addr: String,
+        room: String,
+    },
 }
 
 impl Endpoint {
     pub fn describe(&self) -> String {
         match self {
             Endpoint::Direct(a) => format!("直连 {a}"),
-            Endpoint::Relay { addr, room } => format!("中继 {addr} 房间 {room}"),
+            Endpoint::Relay { addr, .. } | Endpoint::PrivateRelay { addr, .. } => {
+                format!("中继 {addr}")
+            }
         }
     }
 
@@ -346,6 +444,14 @@ impl Endpoint {
             Self::Direct(addr) => DirectTransport::connect_with_attempt(addr, timeout, attempt)
                 .map(|t| Box::new(t) as Box<dyn Transport>)
                 .map_err(|e| e.to_string()),
+            Self::PrivateRelay { addr, room } => {
+                if is_host {
+                    return Err("私有中继被控端需要接入凭据".into());
+                }
+                let local = ConnectAttempt::default();
+                RelayTransport::connect_private(addr, room, None, attempt.unwrap_or(&local), || {})
+                    .map(|t| Box::new(t) as Box<dyn Transport>)
+            }
             Self::Relay { addr, room } => RelayTransport::connect_with_attempt(
                 addr,
                 room,
