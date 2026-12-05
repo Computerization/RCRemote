@@ -214,7 +214,7 @@ impl Layout {
                 add(
                     InstallUpdate,
                     control(settings_rows[2]),
-                    "退出并安装",
+                    "安装并重启",
                     true,
                     true,
                 );
@@ -902,7 +902,7 @@ fn draw_settings(
         UpdateStatus::Checking => "正在检查更新".into(),
         UpdateStatus::Current => "已是最新版本".into(),
         UpdateStatus::Downloading(version) => format!("正在下载 {version}"),
-        UpdateStatus::Ready(version) => format!("{version} 已就绪，退出时安装"),
+        UpdateStatus::Ready(version) => format!("{version} 已就绪，退出时安装并重新打开"),
         UpdateStatus::Failed => "获取更新失败，请重试".into(),
         UpdateStatus::Unsupported => "自动更新适用于 Windows x64".into(),
     };

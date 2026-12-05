@@ -22,9 +22,9 @@ RCRemote is a portable Windows remote desktop app. One executable can act as a c
 - **中文**　两端打开程序，把被控端的连接码粘贴到主控端。[使用说明与中继配置](RCRemote/README.md)
 - **English**　Open the app on both PCs and paste the host’s connection code into the controller.
 
-首页「设置」可配置登录 Windows 后自动启动 RCRemote，也可手动检查更新并查看版本。Windows x64 图形版默认在打开时检查更新，下载校验完成后在正常退出时安装。[GitHub Releases](https://github.com/Computerization/RCRemote/releases)
+首页「设置」可配置登录 Windows 后自动启动 RCRemote，也可手动检查更新并查看版本。Windows x64 图形版默认在打开时检查更新，下载校验完成后在正常退出时安装，并自动重新打开。[GitHub Releases](https://github.com/Computerization/RCRemote/releases)
 
-Open Settings from the home screen to start RCRemote at Windows sign-in, check for updates manually, or see the current version. The Windows x64 app checks at launch by default and installs verified updates when you close it. [GitHub Releases](https://github.com/Computerization/RCRemote/releases)
+Open Settings from the home screen to start RCRemote at Windows sign-in, check for updates manually, or see the current version. The Windows x64 app checks at launch by default and installs verified updates when you close it, then reopens automatically. [GitHub Releases](https://github.com/Computerization/RCRemote/releases)
 
 跨网络连接时，三端使用 v1.4.0 或更新版本，在「设置」开启「中继功能」。节点启动服务后复制接入信息，被控端粘贴并上线，再把生成的连接码交给主控端。节点可以运行在公网 Windows 云主机、通过路由器转发 TCP 端口，或使用 TCP 内网穿透。[配置步骤](RCRemote/README.md#图形界面中继)
 
