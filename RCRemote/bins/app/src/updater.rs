@@ -17,21 +17,42 @@ pub struct Update {
     executable: Vec<u8>,
 }
 
-pub enum UpdateEvent {
+#[derive(Default)]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    Current,
     Downloading(String),
+    Ready(String),
+    Failed,
+    Unsupported,
+}
+
+impl UpdateStatus {
+    pub fn can_check(&self) -> bool {
+        matches!(self, Self::Idle | Self::Current | Self::Failed)
+    }
+}
+
+pub enum UpdateEvent {
+    Status(UpdateStatus),
     Ready(Update),
-    Failed(String),
 }
 
 pub fn check_in_background() -> Receiver<UpdateEvent> {
     let (tx, rx) = mpsc::channel();
-    if cfg!(target_arch = "x86_64") {
-        std::thread::spawn(move || {
-            if let Err(error) = check(&tx) {
+    std::thread::spawn(move || {
+        let event = match check(&tx) {
+            Ok(Some(update)) => UpdateEvent::Ready(update),
+            Ok(None) => UpdateEvent::Status(UpdateStatus::Current),
+            Err(error) => {
                 rcremote::warn2!("[update] check_failed error={error}");
+                UpdateEvent::Status(UpdateStatus::Failed)
             }
-        });
-    }
+        };
+        emit(&tx, event);
+    });
     rx
 }
 
@@ -41,41 +62,28 @@ fn emit(tx: &Sender<UpdateEvent>, event: UpdateEvent) {
     }
 }
 
-fn check(tx: &Sender<UpdateEvent>) -> Result<(), String> {
-    let Some(manifest) = download(&format!("{RELEASES}/latest/download/{MANIFEST}"), 1024)? else {
-        return Ok(());
-    };
+fn check(tx: &Sender<UpdateEvent>) -> Result<Option<Update>, String> {
+    let manifest = download(&format!("{RELEASES}/latest/download/{MANIFEST}"), 1024)?
+        .ok_or("release manifest missing")?;
     let (version, expected_sha256) = parse_manifest(&manifest)?;
     let installed = version_tuple(rcremote::VERSION_STR).ok_or("invalid app version")?;
     if version <= installed {
-        return Ok(());
+        return Ok(None);
     }
     let [major, minor, patch] = version;
     let version = format!("v{major}.{minor}.{patch}");
     let url = format!("{RELEASES}/download/{version}/{ASSET}");
-    emit(tx, UpdateEvent::Downloading(version.clone()));
-    let result = download(&url, 32 * 1024 * 1024).and_then(|asset| {
-        let executable = asset.ok_or("release asset missing")?;
-        verify_executable(&executable, &expected_sha256)?;
-        Ok(executable)
-    });
-    match result {
-        Ok(executable) => {
-            rcremote::info!("[update] ready version={version}");
-            emit(
-                tx,
-                UpdateEvent::Ready(Update {
-                    version,
-                    executable,
-                }),
-            );
-            Ok(())
-        }
-        Err(error) => {
-            emit(tx, UpdateEvent::Failed(version));
-            Err(error)
-        }
-    }
+    emit(
+        tx,
+        UpdateEvent::Status(UpdateStatus::Downloading(version.clone())),
+    );
+    let executable = download(&url, 32 * 1024 * 1024)?.ok_or("release asset missing")?;
+    verify_executable(&executable, &expected_sha256)?;
+    rcremote::info!("[update] ready version={version}");
+    Ok(Some(Update {
+        version,
+        executable,
+    }))
 }
 
 fn version_tuple(version: &str) -> Option<[u32; 3]> {

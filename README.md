@@ -22,9 +22,9 @@ RCRemote is a portable Windows remote desktop app. One executable serves as both
 - **中文**　两端打开程序，把被控端的连接码粘贴到主控端。[使用说明与中继配置](RCRemote/README.md)
 - **English**　Open the app on both PCs and paste the host’s connection code into the controller.
 
-Windows x64 图形版启动时会从 GitHub Releases 检查更新，下载完成后在正常退出时安装。下次打开即使用新版。[GitHub Releases](https://github.com/Computerization/RCRemote/releases)
+首页「设置」可配置登录 Windows 后自动启动 RCRemote，也可手动检查更新并查看版本。Windows x64 图形版默认在打开时检查更新，下载校验完成后在正常退出时安装。[GitHub Releases](https://github.com/Computerization/RCRemote/releases)
 
-The Windows x64 app checks GitHub Releases at launch and installs a downloaded update when you close the app. The next launch uses the updated version. [GitHub Releases](https://github.com/Computerization/RCRemote/releases)
+Open Settings from the home screen to start RCRemote at Windows sign-in, check for updates manually, or see the current version. The Windows x64 app checks at launch by default and installs verified updates when you close it. [GitHub Releases](https://github.com/Computerization/RCRemote/releases)
 
 ## 构建 / Build
 
