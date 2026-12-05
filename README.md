@@ -13,10 +13,18 @@ RCRemote is a portable Windows remote desktop app. One executable serves as both
 - **文件和声音 / Files and audio** — 拖入文件即可发送，从远端共享文件夹下载文件，并在本机播放远端声音。 Drop files into the session to upload, download from the host’s shared folder, and listen to its system audio.
 - **收藏设备 / Device favorites** — 保存常用连接，支持为已配置的局域网设备发送唤醒请求。 Save frequently used connections and wake configured devices on your LAN.
 
+## 下载 / Download
+
+[下载 Windows x64 便携版 / Download for Windows x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64.exe)
+
 ## 使用 / Usage
 
 - **中文**　两端打开程序，把被控端的连接码粘贴到主控端。[使用说明与中继配置](RCRemote/README.md)
 - **English**　Open the app on both PCs and paste the host’s connection code into the controller.
+
+Windows x64 图形版启动时会从 GitHub Releases 检查更新，下载完成后在正常退出时安装。下次打开即使用新版。[GitHub Releases](https://github.com/Computerization/RCRemote/releases)
+
+The Windows x64 app checks GitHub Releases at launch and installs a downloaded update when you close the app. The next launch uses the updated version. [GitHub Releases](https://github.com/Computerization/RCRemote/releases)
 
 ## 构建 / Build
 

@@ -35,6 +35,7 @@ pub struct AppState {
     pub shared_files: Option<Vec<(String, u64)>>,
     devices: Vec<Device>,
     pub connected: bool,
+    pub display_settings_available: bool,
     pub clipboard_sync: bool,
     pub audio: bool,
     pub true_color: bool,
@@ -67,6 +68,7 @@ impl Default for AppState {
             shared_files: None,
             devices: Vec::new(),
             connected: false,
+            display_settings_available: false,
             clipboard_sync: true,
             audio: false,
             true_color: false,
@@ -182,11 +184,14 @@ struct App {
     motion: Motion,
     motion_timer: bool,
     previous_status: String,
+    disconnected_until: Option<Instant>,
 }
 
 const EM_LIMITTEXT: u32 = 0x00C5;
 const EM_SETMARGINS: u32 = 0x00D3;
 const MOTION_TIMER: usize = 2;
+const DISCONNECT_TOAST_TIMER: usize = 3;
+const DISCONNECT_TOAST_MS: u32 = 3000;
 const WAKE: u32 = WM_APP + 1;
 const CONNECT: u32 = WM_APP + 2;
 const TAB_FROM_EDIT: u32 = WM_APP + 3;
@@ -287,6 +292,7 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
             motion: Motion::new(animations_enabled()),
             motion_timer: false,
             previous_status: String::new(),
+            disconnected_until: None,
         });
         APP = &mut *app;
         HWND_TARGET.store(hwnd.0 as usize, Ordering::Release);
@@ -337,7 +343,66 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
     let proc: WNDPROC = std::mem::transmute(original);
-    CallWindowProcW(proc, hwnd, msg, wp, lp)
+    match msg {
+        WM_NCCALCSIZE => {
+            CallWindowProcW(proc, hwnd, msg, wp, lp);
+            // Both forms of WM_NCCALCSIZE begin with the proposed client RECT.
+            let rect = &mut *(lp.0 as *mut RECT);
+            // A single-line EDIT draws at the top of its client area. Center
+            // the native line and caret by reserving padding outside that area.
+            if let Some(height) = edit_line_height(hwnd) {
+                let padding = (rect.bottom - rect.top - height).max(0) / 2;
+                rect.top += padding;
+                rect.bottom -= padding;
+            }
+            LRESULT(0)
+        }
+        WM_NCPAINT => {
+            paint_edit_padding(hwnd);
+            LRESULT(0)
+        }
+        // Keep the padding clickable as part of the edit control.
+        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+        _ => CallWindowProcW(proc, hwnd, msg, wp, lp),
+    }
+}
+
+unsafe fn edit_line_height(hwnd: HWND) -> Option<i32> {
+    let dc = GetDC(hwnd);
+    if dc.is_invalid() {
+        return None;
+    }
+    let font = HFONT(SendMessageW(hwnd, WM_GETFONT, WPARAM(0), LPARAM(0)).0 as *mut _);
+    let old = SelectObject(dc, font);
+    let mut metrics = TEXTMETRICW::default();
+    let measured = GetTextMetricsW(dc, &mut metrics).as_bool();
+    if !old.is_invalid() {
+        SelectObject(dc, old);
+    }
+    ReleaseDC(hwnd, dc);
+    measured.then_some(metrics.tmHeight)
+}
+
+unsafe fn paint_edit_padding(hwnd: HWND) {
+    let mut window = RECT::default();
+    let mut client = RECT::default();
+    let mut origin = POINT::default();
+    if GetWindowRect(hwnd, &mut window).is_err()
+        || GetClientRect(hwnd, &mut client).is_err()
+        || !ClientToScreen(hwnd, &mut origin).as_bool()
+    {
+        return;
+    }
+    let dc = GetWindowDC(hwnd);
+    if dc.is_invalid() {
+        return;
+    }
+    let x = origin.x - window.left;
+    let y = origin.y - window.top;
+    ExcludeClipRect(dc, x, y, x + client.right, y + client.bottom);
+    let bounds = theme::rc(0, 0, window.right - window.left, window.bottom - window.top);
+    FillRect(dc, &bounds, GetSysColorBrush(COLOR_WINDOW));
+    ReleaseDC(hwnd, dc);
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -411,6 +476,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if !motion_active(&*APP) {
                 let _ = KillTimer(hwnd, MOTION_TIMER);
                 (*APP).motion_timer = false;
+            }
+        }
+        WM_TIMER if wp.0 == DISCONNECT_TOAST_TIMER => {
+            let a = &mut *APP;
+            if a.disconnected_until
+                .is_none_or(|until| Instant::now() >= until)
+            {
+                a.disconnected_until = None;
+                let _ = KillTimer(hwnd, DISCONNECT_TOAST_TIMER);
+                let rect = view::disconnect_toast_bounds(&a.layout);
+                let _ = InvalidateRect(hwnd, Some(&rect), false);
             }
         }
         WM_TIMER => (*APP).metrics.report(),
@@ -556,6 +632,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             rcremote::util::request_shutdown();
             let _ = KillTimer(hwnd, 1);
             let _ = KillTimer(hwnd, MOTION_TIMER);
+            let _ = KillTimer(hwnd, DISCONNECT_TOAST_TIMER);
             PostQuitMessage(0);
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -660,7 +737,7 @@ unsafe fn layout_window(hwnd: HWND) {
         rect.top,
         rect.right - rect.left,
         rect.bottom - rect.top,
-        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
     );
     if changed {
         SetFocus(edit).ok();
@@ -752,6 +829,7 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                 NetEvent::Connecting(status) | NetEvent::Error(status) => state.status = status,
                 NetEvent::Connected => {
                     state.connected = true;
+                    a.disconnected_until = None;
                     state.status.clear();
                     a.frame = None;
                     a.metrics = RenderMetrics::new();
@@ -763,6 +841,7 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                         }
                     }
                 }
+                NetEvent::DisplaySettingsAvailable => state.display_settings_available = true,
                 NetEvent::ScreenInfo {
                     w,
                     h,
@@ -786,12 +865,22 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                     }
                 }
                 NetEvent::Disconnected(reason) | NetEvent::ConnectionFailed(reason) => {
-                    state.status = if state.connected {
-                        format!("连接已结束  /  {reason}")
+                    if state.connected {
+                        state.status.clear();
+                        let timer = unsafe {
+                            SetTimer(a.hwnd, DISCONNECT_TOAST_TIMER, DISCONNECT_TOAST_MS, None)
+                        };
+                        if timer != 0 {
+                            a.disconnected_until = Some(
+                                Instant::now()
+                                    + Duration::from_millis(u64::from(DISCONNECT_TOAST_MS)),
+                            );
+                        }
                     } else {
-                        reason
-                    };
+                        state.status = reason;
+                    }
                     state.connected = false;
+                    state.display_settings_available = false;
                     state.handle = None;
                     state.shared_files = None;
                     state.audio = false;
@@ -935,6 +1024,14 @@ unsafe fn open_session_menu(hwnd: HWND, action: Action) {
             let state = (*APP).shared.lock().unwrap();
             if let Some(handle) = &state.handle {
                 handle.select_monitor(index);
+            }
+        }
+        Some(Command::DisplaySettings) => {
+            let state = (*APP).shared.lock().unwrap();
+            if state.display_settings_available && !state.view_only {
+                if let Some(handle) = &state.handle {
+                    handle.open_display_settings();
+                }
             }
         }
         Some(Command::Fps(fps)) => {
@@ -1334,6 +1431,12 @@ unsafe fn paint(a: &mut App) {
                 a.hover,
                 a.motion.sample(),
             );
+        }
+        if !layout.remote
+            && a.disconnected_until
+                .is_some_and(|until| Instant::now() < until)
+        {
+            view::disconnect_toast(dc, layout);
         }
         let painted = a.back.is_none()
             || BitBlt(

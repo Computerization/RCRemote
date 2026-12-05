@@ -250,7 +250,7 @@ pub fn chrome(
             )
         };
         let tuning = format!(
-            "{screen}  /  {color}  /  {} FPS  /  {br}  /  {operation}",
+            "{screen}  /  {color}  /  目标 {} FPS  /  {br}  /  {operation}",
             state.target_fps
         );
         let details = if state.status.is_empty() {
@@ -545,6 +545,27 @@ pub fn chrome(
             DT_RIGHT,
         );
     });
+}
+
+pub fn disconnect_toast_bounds(layout: &Layout) -> RECT {
+    let p = |n| scale(n, layout.dpi);
+    let x = layout.window.right / 2;
+    let y = layout.footer.top - p(8);
+    rc(x - p(56), y - p(34), x + p(56), y)
+}
+
+pub fn disconnect_toast(dc: HDC, layout: &Layout) {
+    let rect = disconnect_toast_bounds(layout);
+    fill(dc, rect, INK);
+    type_line(
+        dc,
+        rect,
+        "已断开",
+        WHITE,
+        scale(16, layout.dpi),
+        Face::Bold,
+        DT_CENTER,
+    );
 }
 
 fn draw_button(

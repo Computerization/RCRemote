@@ -14,6 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub enum Command {
     Action(Action),
     Monitor(u8),
+    DisplaySettings,
     Fps(u32),
     Bandwidth(u32),
     Bookmark,
@@ -148,6 +149,16 @@ pub fn session_menu(action: Action, state: &AppState) -> Option<Menu> {
                 Command::Action(TrueColor),
             );
             menu.item("刷新画面", false, true, Command::Action(Refresh));
+            menu.item(
+                if state.display_settings_available {
+                    "远端分辨率…"
+                } else {
+                    "远端分辨率（需更新被控端）"
+                },
+                false,
+                state.display_settings_available && !state.view_only,
+                Command::DisplaySettings,
+            );
             menu.separator();
             for fps in [24, 30, 45, 60, 90, 120, 144] {
                 menu.item(
