@@ -332,20 +332,6 @@ fn handle_control(
             s.want_keyframe = true;
             info!("切换显示器 -> {idx}");
         }
-        MsgType::CtrlAltDel => {
-            #[cfg(windows)]
-            unsafe {
-                use windows::core::{s, w};
-                use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-                if let Ok(h) = LoadLibraryW(w!("sas.dll")) {
-                    if let Some(p) = GetProcAddress(h, s!("SendSAS")) {
-                        let f: unsafe extern "system" fn(i32) = std::mem::transmute(p);
-                        f(0);
-                        info!("已发送 Ctrl+Alt+Del");
-                    }
-                }
-            }
-        }
         MsgType::Disconnect => {
             let s = state.lock().unwrap();
             s.alive.store(false, Ordering::SeqCst);

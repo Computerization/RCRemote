@@ -4,6 +4,8 @@
 //!   accept 线程 → 每会话 2 线程（采集推送 push / 控制接收）
 //!   会话鉴权后拆分读写端，控制接收与画面推送并行。
 
+use crate::clip_sync::ClipboardSync;
+use crate::transfer::{self, Reply, DOWNLOAD_FLAG};
 use rcremote::codec;
 use rcremote::input::{vk_to_scancode, InputInjector, KeyMsg, MouseMsg};
 use rcremote::net::{Conn, ConnWriter};
@@ -14,6 +16,7 @@ use rcremote::{info, warn2};
 use std::collections::BTreeSet;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -76,6 +79,8 @@ pub struct SessionState {
     /// 码率上限 kbps，0 = 不限
     pub bitrate_kbps: u32,
     pub monitor: usize,
+    pub true_color: bool,
+    lock_after_disconnect: bool,
     pub want_keyframe: bool,
     pub paused: bool,
     pub injector: InputInjector,
@@ -86,6 +91,13 @@ pub struct SessionState {
     pub alive: Arc<AtomicBool>,
     /// 接收文件落地目录
     pub recv: rcremote::filetx::RecvState,
+    receiving_file: Option<u32>,
+}
+
+struct Download {
+    id: u32,
+    cancelled: Arc<AtomicBool>,
+    replies: Sender<Reply>,
 }
 
 pub fn run(cfg: Arc<ServerConfig>) -> Result<(), String> {
@@ -192,6 +204,8 @@ fn handle_client(
         fps: cfg.fps,
         bitrate_kbps: cfg.bitrate_kbps,
         monitor: 0,
+        true_color: false,
+        lock_after_disconnect: false,
         want_keyframe: true,
         paused: false,
         injector: InputInjector::new(),
@@ -201,6 +215,7 @@ fn handle_client(
         size: crate::capture::GdiCapturer::virtual_desktop(),
         alive: alive.clone(),
         recv: rcremote::filetx::RecvState::new(recv_dir),
+        receiving_file: None,
     }));
 
     let (mut reader, writer) = conn.into_split();
@@ -225,6 +240,10 @@ fn handle_client(
     let mut last_rx = Instant::now();
     let mut last_stat = Instant::now();
     let mut controls = 0;
+    let mut clipboard = ClipboardSync::new(false);
+    let mut clipboard_mode = None;
+    let download = Arc::new(Mutex::new(None::<Download>));
+    let mut audio = None;
     let mut dispatch = crate::telemetry::Timing::default();
     let reason = loop {
         if util::is_shutdown() {
@@ -232,6 +251,16 @@ fn handle_client(
         }
         if !alive.load(Ordering::Acquire) {
             break "采集结束".to_string();
+        }
+        if let Some(payload) = clipboard.poll(false) {
+            if let Err(error) =
+                writer
+                    .lock()
+                    .unwrap()
+                    .send(&Frame::new(MsgType::ClipboardSync, 0, payload))
+            {
+                break error.to_string();
+            }
         }
         match reader.recv() {
             Ok(Some(frame)) => {
@@ -246,6 +275,63 @@ fn handle_client(
                     )
                 );
                 let started = Instant::now();
+                match MsgType::from_u16(frame.msg_type) {
+                    Some(MsgType::ClipboardMode) => {
+                        if let [mode @ 0..=1] = frame.payload.as_slice() {
+                            let enabled = *mode == 1;
+                            clipboard_mode = Some(enabled);
+                            clipboard.set_enabled(enabled);
+                        }
+                        continue;
+                    }
+                    Some(MsgType::ClipboardSync) if clipboard_mode.is_some() => {
+                        clipboard.receive(&frame.payload);
+                        continue;
+                    }
+                    Some(MsgType::ClipboardRequest) if clipboard_mode.is_some() => continue,
+                    Some(MsgType::AudioMode) => {
+                        if let [mode @ 0..=1] = frame.payload.as_slice() {
+                            if let Some(previous) = audio.take() {
+                                let previous: Arc<AtomicBool> = previous;
+                                previous.store(false, Ordering::Release);
+                            }
+                            if *mode == 1 {
+                                audio = Some(start_audio(writer.clone(), frame.seq, session));
+                            }
+                        }
+                        continue;
+                    }
+                    Some(MsgType::FileQuery) if frame.payload.is_empty() => {
+                        let files = transfer::list_shared(&crate::paths::shared_dir());
+                        let list =
+                            Frame::new(MsgType::FileList, frame.seq, transfer::encode_list(&files));
+                        if let Err(error) = writer.lock().unwrap().send(&list) {
+                            break error.to_string();
+                        }
+                        continue;
+                    }
+                    Some(MsgType::FileRequest) if frame.seq & DOWNLOAD_FLAG != 0 => {
+                        start_download(frame, &download, &writer);
+                        continue;
+                    }
+                    Some(
+                        kind @ (MsgType::FileAccept | MsgType::FileResult | MsgType::FileCancel),
+                    ) if frame.seq & DOWNLOAD_FLAG != 0 => {
+                        let mut active = download.lock().unwrap();
+                        if let Some(job) = active.as_ref().filter(|job| job.id == frame.seq) {
+                            if kind == MsgType::FileCancel {
+                                job.cancelled.store(true, Ordering::Release);
+                            } else {
+                                let _ = job.replies.send(transfer::reply(kind, &frame.payload));
+                                if kind == MsgType::FileResult {
+                                    active.take();
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
                 if let Err(reason) = handle_control(frame, &state, &writer, session) {
                     break reason;
                 }
@@ -278,6 +364,12 @@ fn handle_client(
     };
 
     alive.store(false, Ordering::Release);
+    if let Some(playing) = audio {
+        playing.store(false, Ordering::Release);
+    }
+    if let Some(job) = download.lock().unwrap().take() {
+        job.cancelled.store(true, Ordering::Release);
+    }
     reader.shutdown();
     {
         let mut s = state.lock().unwrap();
@@ -295,6 +387,10 @@ fn handle_client(
                 down: false,
             });
         }
+    }
+    if state.lock().unwrap().lock_after_disconnect {
+        let locked = unsafe { windows::Win32::System::Shutdown::LockWorkStation() }.is_ok();
+        info!("[host:{session:016x}] lock_requested submitted={locked}");
     }
     if let Ok(Err(e)) = cap_thread.join() {
         warn2!("[host:{session:016x}] stream_ended error={e}");
@@ -402,7 +498,16 @@ fn handle_control(
             // 第三个字段是码率上限，旧客户端不发 —— 读不到就保持原值不动，
             // 这样 v1.0 的主控端连上来也不会把用户的限速设置清零。
             let bitrate = r.u32().ok().map(|v| v.min(1_000_000));
+            let true_color = r.u8().ok().map(|mode| mode == 1);
+            let lock_after_disconnect = r.u8().ok().map(|mode| mode == 1);
             let mut s = state.lock().unwrap();
+            if let Some(true_color) = true_color {
+                s.want_keyframe |= s.true_color != true_color;
+                s.true_color = true_color;
+            }
+            if let Some(lock) = lock_after_disconnect {
+                s.lock_after_disconnect = lock;
+            }
             s.want_keyframe |= s.quality != q;
             s.quality = q;
             s.fps = fps;
@@ -429,20 +534,6 @@ fn handle_control(
             s.want_keyframe = true;
             info!("[host:{session:016x}] switch_monitor index={idx}");
         }
-        MsgType::CtrlAltDel => {
-            #[cfg(windows)]
-            unsafe {
-                use windows::core::{s, w};
-                use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-                if let Ok(h) = LoadLibraryW(w!("sas.dll")) {
-                    if let Some(p) = GetProcAddress(h, s!("SendSAS")) {
-                        let f: unsafe extern "system" fn(i32) = std::mem::transmute(p);
-                        f(0);
-                        info!("已发送 Ctrl+Alt+Del");
-                    }
-                }
-            }
-        }
         MsgType::Disconnect => {
             let s = state.lock().unwrap();
             s.alive.store(false, Ordering::SeqCst);
@@ -451,7 +542,7 @@ fn handle_control(
         MsgType::ClipboardSync => {
             let mut r = Reader::new(&f.payload);
             if let Ok(text) = r.str() {
-                crate::clipboard::set_text(&text);
+                crate::clipboard::set_synchronized_text(&text, crate::clipboard::sequence_number());
             }
         }
         MsgType::ClipboardRequest => {
@@ -467,16 +558,24 @@ fn handle_control(
                     .send(&Frame::new(MsgType::ClipboardSync, f.seq, w.finish()));
         }
         MsgType::FileOffer => {
-            let result = state.lock().unwrap().recv.begin(&f.payload);
+            let result = {
+                let mut state = state.lock().unwrap();
+                let result = state.recv.begin(&f.payload);
+                if result.is_ok() {
+                    state.receiving_file = Some(f.seq);
+                }
+                result
+            };
             let mut w = Writer::new();
             match result {
                 Ok((name, size)) => {
                     info!("[host:{session:016x}] file_accepted bytes={size}");
-                    w.u8(1).str(&name);
+                    w.u8(1).str(&name).u8(1);
                 }
                 Err(e) => {
-                    warn2!("拒绝接收文件: {e}");
-                    w.u8(0).str(&e);
+                    warn2!("[host:{session:016x}] file_offer_rejected");
+                    let _ = e;
+                    w.u8(0).str("远端无法接收文件，可能存在同名文件");
                 }
             }
             let _ =
@@ -486,19 +585,51 @@ fn handle_control(
                     .send(&Frame::new(MsgType::FileAccept, f.seq, w.finish()));
         }
         MsgType::FileChunk => {
-            let mut s = state.lock().unwrap();
-            if let Err(e) = s.recv.write_chunk(&f.payload) {
-                s.recv.cancel();
-                warn2!("写入文件块失败: {e}");
+            let error = {
+                let mut state = state.lock().unwrap();
+                if !accepts_file_frame(state.receiving_file, f.seq) {
+                    return Ok(());
+                }
+                let failed = state.recv.write_chunk(&f.payload).err();
+                if failed.is_some() {
+                    state.receiving_file = None;
+                    state.recv.cancel();
+                }
+                failed
+            };
+            if error.is_some() {
+                warn2!("[host:{session:016x}] file_chunk_rejected");
+                send_file_result(writer, f.seq, false, "写入远端文件失败")?;
             }
         }
-        MsgType::FileDone => match state.lock().unwrap().recv.finish(&f.payload) {
-            Ok(_) => info!("[host:{session:016x}] file_saved"),
-            Err(e) => warn2!("文件接收不完整: {e}"),
-        },
+        MsgType::FileDone => {
+            let saved = {
+                let mut state = state.lock().unwrap();
+                if !accepts_file_frame(state.receiving_file, f.seq) {
+                    return Ok(());
+                }
+                state.receiving_file = None;
+                state.recv.finish(&f.payload).is_ok()
+            };
+            if saved {
+                info!("[host:{session:016x}] file_saved");
+            } else {
+                warn2!("[host:{session:016x}] file_integrity_check_failed");
+            }
+            send_file_result(
+                writer,
+                f.seq,
+                saved,
+                if saved { "" } else { "远端校验失败" },
+            )?;
+        }
         MsgType::FileCancel => {
-            state.lock().unwrap().recv.cancel();
-            info!("对端取消了文件传输");
+            let mut state = state.lock().unwrap();
+            if accepts_file_frame(state.receiving_file, f.seq) {
+                state.receiving_file = None;
+                state.recv.cancel();
+                info!("对端取消了文件传输");
+            }
         }
         MsgType::Stat => {}
         other => {
@@ -510,3 +641,111 @@ fn handle_control(
 
 #[allow(dead_code)]
 fn _unused(_: codec::FrameBegin) {}
+
+fn send_file_result(
+    writer: &Mutex<ConnWriter>,
+    seq: u32,
+    saved: bool,
+    message: &str,
+) -> Result<(), String> {
+    writer
+        .lock()
+        .unwrap()
+        .send(&Frame::new(
+            MsgType::FileResult,
+            seq,
+            transfer::response(saved, message, false),
+        ))
+        .map_err(|error| error.to_string())
+}
+
+fn accepts_file_frame(active: Option<u32>, id: u32) -> bool {
+    // The original sender put chunk numbers in the frame header after an offer with seq 0.
+    matches!(active, Some(0)) || active == Some(id)
+}
+
+fn start_audio(writer: Arc<Mutex<ConnWriter>>, id: u32, session: u64) -> Arc<AtomicBool> {
+    let running = Arc::new(AtomicBool::new(true));
+    let worker = running.clone();
+    std::thread::spawn(move || {
+        info!("[host:{session:016x}] audio_capture_requested");
+        let result = crate::audio::capture(&worker, |payload| {
+            if let Ok(mut writer) = writer.try_lock() {
+                if writer
+                    .send(&Frame::new(MsgType::AudioData, id, payload))
+                    .is_err()
+                {
+                    worker.store(false, Ordering::Release);
+                }
+            }
+        });
+        if let Err(error) = result {
+            warn2!("[host:{session:016x}] audio_capture_error {error}");
+            if worker.load(Ordering::Acquire) {
+                let _ = writer
+                    .lock()
+                    .unwrap()
+                    .send(&Frame::new(MsgType::AudioMode, id, vec![0]));
+            }
+        }
+    });
+    running
+}
+
+fn start_download(
+    frame: Frame,
+    active: &Arc<Mutex<Option<Download>>>,
+    writer: &Arc<Mutex<ConnWriter>>,
+) {
+    let path = std::str::from_utf8(&frame.payload)
+        .ok()
+        .and_then(|name| transfer::shared_file(&crate::paths::shared_dir(), name));
+    let mut active_job = active.lock().unwrap();
+    if active_job
+        .as_ref()
+        .is_some_and(|job| !job.cancelled.load(Ordering::Acquire))
+    {
+        drop(active_job);
+        let _ = send_file_result(writer, frame.seq, false, "远端正在准备另一个文件");
+        return;
+    }
+    let Some(path) = path else {
+        drop(active_job);
+        let _ = send_file_result(writer, frame.seq, false, "远端共享文件已移除");
+        return;
+    };
+    let id = frame.seq;
+    let (tx, rx) = mpsc::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    *active_job = Some(Download {
+        id,
+        cancelled: cancelled.clone(),
+        replies: tx,
+    });
+    let active = active.clone();
+    let writer = writer.clone();
+    std::thread::spawn(move || {
+        let result = transfer::send_one(
+            &path,
+            &|kind, data| {
+                writer
+                    .lock()
+                    .unwrap()
+                    .send(&Frame::new(kind, id, data))
+                    .map_err(|error| error.to_string())
+            },
+            &rx,
+            &cancelled,
+            |_, _| {},
+        );
+        {
+            let mut active = active.lock().unwrap();
+            if active.as_ref().is_some_and(|job| job.id == id) {
+                active.take();
+            }
+        }
+        if result.is_err() && !cancelled.load(Ordering::Acquire) {
+            let _ = send_file_result(&writer, id, false, "远端文件发送失败");
+        }
+    });
+}

@@ -2,7 +2,7 @@
 //!
 //! 功能：
 //! * 启动即有连接栏，地址/令牌可直接输入
-//! * F1~F12 快捷键（全屏 / 切屏 / 画质 / 剪贴板 / Ctrl+Alt+Del / 关键帧）
+//! * F1~F12 快捷键（全屏 / 切屏 / 画质 / 剪贴板 / 关键帧）
 //! * 双缓冲 + StretchDIBits 直接缩放，避免闪烁和额外拷贝
 
 #![cfg(windows)]
@@ -372,7 +372,7 @@ fn handle_keydown(a: &mut App, vk: u16) {
 
     match VIRTUAL_KEY(vk) {
         VIRTUAL_KEY(0x70) => {
-            st.status = "快捷键: F2全屏 F3自适应 F4画质+ F5画质- F6切屏 F7 Ctrl+Alt+Del F8剪贴板 F9关键帧 F10统计 F11重连 F12断开 Tab输入栏".into()
+            st.status = "快捷键: F2全屏 F3自适应 F4画质+ F5画质- F6切屏 F8剪贴板 F9关键帧 F10统计 F11重连 F12断开 Tab输入栏".into()
         }
         VIRTUAL_KEY(0x71) => {
             drop(st);
@@ -401,12 +401,6 @@ fn handle_keydown(a: &mut App, vk: u16) {
                     h.select_monitor(next);
                 }
                 st.status = format!("切换显示器 -> {}", next + 1);
-            }
-        }
-        VIRTUAL_KEY(0x76) => {
-            if let Some(h) = &st.handle {
-                h.ctrl_alt_del();
-                st.status = "已发送 Ctrl+Alt+Del".into();
             }
         }
         VIRTUAL_KEY(0x77) => {

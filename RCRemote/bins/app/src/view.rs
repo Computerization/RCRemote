@@ -11,18 +11,25 @@ pub enum Action {
     Copy,
     Renew,
     Connect,
+    Devices,
     Fullscreen,
     Monitor,
     Refresh,
+    Picture,
+    Operations,
+    Files,
+    SendFiles,
+    CancelFiles,
+    ReceivedFolder,
+    SharedFolder,
+    RefreshFiles,
+    ViewOnly,
+    TrueColor,
+    LockAfterDisconnect,
     QualityUp,
     QualityDown,
-    FpsUp,
-    FpsDown,
-    BitrateUp,
-    BitrateDown,
-    ClipboardOut,
-    ClipboardIn,
-    SecureKeys,
+    ClipboardSync,
+    Audio,
     Disconnect,
 }
 
@@ -76,61 +83,37 @@ impl Layout {
         let mut guest = RECT::default();
 
         if remote {
-            let rows = [
-                [
-                    (
-                        Fullscreen,
-                        if state.fullscreen {
-                            "退出全屏"
-                        } else {
-                            "全屏"
-                        },
-                        88,
-                        false,
-                        true,
-                    ),
-                    (Monitor, "切屏", 56, false, state.monitors > 1),
-                    (Refresh, "刷新", 56, false, true),
-                    (ClipboardOut, "发送剪贴板", 100, false, true),
-                    (ClipboardIn, "接收剪贴板", 100, false, true),
-                    (SecureKeys, "Ctrl+Alt+Del", 104, false, true),
-                    (Disconnect, "断开", 72, true, true),
-                ],
-                [
-                    (QualityDown, "画质 −", 76, false, state.quality > 20),
-                    (QualityUp, "画质 +", 76, false, state.quality < 100),
-                    (FpsDown, "帧率 −", 76, false, state.target_fps > 15),
-                    (FpsUp, "帧率 +", 76, false, state.target_fps < 120),
-                    (
-                        BitrateDown,
-                        "码率 −",
-                        76,
-                        false,
-                        state.bitrate_kbps != 2_000,
-                    ),
-                    (BitrateUp, "码率 +", 76, false, state.bitrate_kbps != 0),
-                    (Disconnect, "", 0, false, false),
-                ],
-            ];
-            let compact = w < p(1260);
             let mut x = p(20);
-            let mut y = p(12);
-            for (row, items) in rows.into_iter().enumerate() {
-                if row > 0 && compact {
-                    x = p(20);
-                    y += p(42);
-                }
-                for (action, label, width, primary, enabled) in items {
-                    if width == 0 {
-                        continue;
-                    }
-                    let rect = rc(x, y, x + p(width), y + p(34));
-                    add(action, rect, label, primary, enabled);
-                    x = rect.right + p(6);
-                }
-                x += p(14);
+            let options = [
+                (
+                    Fullscreen,
+                    if state.fullscreen {
+                        "退出全屏"
+                    } else {
+                        "全屏"
+                    },
+                    92,
+                    false,
+                    true,
+                ),
+                (Monitor, "屏幕 ▾", 88, false, state.monitors > 0),
+                (Picture, "画面 ▾", 88, false, true),
+                (Operations, "操作 ▾", 88, false, true),
+                (Files, "文件 ▾", 88, false, true),
+            ];
+            for (action, label, width, primary, enabled) in options {
+                let rect = rc(x, p(12), x + p(width), p(46));
+                add(action, rect, label, primary, enabled);
+                x = rect.right + p(6);
             }
-            header.bottom = if compact { p(100) } else { p(58) };
+            add(
+                Disconnect,
+                rc(w - p(110), p(12), w - p(20), p(46)),
+                "断开",
+                true,
+                true,
+            );
+            header.bottom = p(58);
             footer.top = h - p(56);
             canvas = rc(0, header.bottom, w, footer.top);
         } else {
@@ -166,6 +149,13 @@ impl Layout {
                 rc(r, baseline, r + p(144), baseline + p(42)),
                 "连接远端",
                 true,
+                state.handle.is_none(),
+            );
+            add(
+                Devices,
+                rc(r + p(152), baseline, r + p(264), baseline + p(42)),
+                "设备 ▾",
+                false,
                 state.handle.is_none(),
             );
         }
@@ -238,11 +228,29 @@ pub fn chrome(
             "{resolution}  /  接收 {} FPS  /  {bitrate}  /  RTT {rtt}{limit}",
             state.fps
         );
+        let color = if state.actual_true_color {
+            "真彩"
+        } else {
+            "标准色彩"
+        };
+        let operation = if state.view_only {
+            "仅观看"
+        } else if state.clipboard_sync {
+            "剪贴板同步"
+        } else {
+            "剪贴板关闭"
+        };
+        let screen = if state.monitor == rcremote::proto::ALL_MONITORS {
+            "全部屏幕".into()
+        } else {
+            format!(
+                "屏幕 {}/{}",
+                state.monitor as usize + 1,
+                state.monitors.max(1)
+            )
+        };
         let tuning = format!(
-            "显示器 {} / {}   │   画质 {}   │   目标 {} FPS   │   上限 {br}",
-            state.monitor as usize + 1,
-            state.monitors.max(1),
-            state.quality,
+            "{screen}  /  {color}  /  {} FPS  /  {br}  /  {operation}",
             state.target_fps
         );
         let details = if state.status.is_empty() {
@@ -386,7 +394,7 @@ pub fn chrome(
         for b in layout
             .buttons
             .iter()
-            .filter(|b| b.action != Action::Connect)
+            .filter(|b| matches!(b.action, Action::Copy | Action::Renew))
         {
             draw_button(dc, b, true, hover, motion, layout.dpi);
         }
@@ -449,7 +457,7 @@ pub fn chrome(
         for b in layout
             .buttons
             .iter()
-            .filter(|b| b.action == Action::Connect)
+            .filter(|b| matches!(b.action, Action::Connect | Action::Devices))
         {
             draw_button(dc, b, false, hover, motion, layout.dpi);
         }

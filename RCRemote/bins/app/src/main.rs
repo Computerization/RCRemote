@@ -23,11 +23,15 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod audio;
 mod capture;
 mod capturer;
 use rcremote::clipboard;
 mod client;
+mod clip_sync;
 mod console;
+mod controls;
+mod devices;
 mod dxgi;
 mod hostsvc;
 mod motion;
@@ -35,6 +39,7 @@ mod paths;
 mod push;
 mod server;
 mod telemetry;
+mod transfer;
 mod theme;
 mod ui;
 mod uiact;

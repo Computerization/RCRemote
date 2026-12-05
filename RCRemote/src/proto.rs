@@ -19,6 +19,7 @@
 use crate::{MAX_PAYLOAD, MAGIC, PROTO_VERSION};
 
 pub const HEADER_LEN: usize = 16;
+pub const ALL_MONITORS: u8 = u8::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
@@ -46,19 +47,25 @@ pub enum MsgType {
     KeyEvent = 23,
     ClipboardSync = 24,
     ClipboardRequest = 25,
+    ClipboardMode = 26,
 
     FileOffer = 30,
     FileAccept = 31,
     FileChunk = 32,
     FileDone = 33,
     FileCancel = 34,
+    FileResult = 35,
+    FileQuery = 36,
+    FileList = 37,
+    FileRequest = 38,
 
     Stat = 40,
     Error = 41,
     Chat = 42,
     MonitorList = 43,
     SelectMonitor = 44,
-    CtrlAltDel = 45,
+    AudioMode = 46,
+    AudioData = 47,
 }
 
 impl MsgType {
@@ -86,17 +93,23 @@ impl MsgType {
             23 => KeyEvent,
             24 => ClipboardSync,
             25 => ClipboardRequest,
+            26 => ClipboardMode,
             30 => FileOffer,
             31 => FileAccept,
             32 => FileChunk,
             33 => FileDone,
             34 => FileCancel,
+            35 => FileResult,
+            36 => FileQuery,
+            37 => FileList,
+            38 => FileRequest,
             40 => Stat,
             41 => Error,
             42 => Chat,
             43 => MonitorList,
             44 => SelectMonitor,
-            45 => CtrlAltDel,
+            46 => AudioMode,
+            47 => AudioData,
             _ => return None,
         })
     }
