@@ -2,6 +2,7 @@
 
 use crate::{devices, paths, server, ui::post_redraw};
 use rcremote::proto::{Reader, Writer};
+pub use rcremote::relay::validate_address;
 use rcremote::relay::{random_secret, valid_secret, Service};
 use rcremote::transport::{ConnectAttempt, RelayTransport};
 use std::sync::{Arc, Mutex};
@@ -72,29 +73,6 @@ impl RelayUi {
 
 fn parse_port(value: &str) -> Option<u16> {
     value.parse().ok().filter(|&port| port != 0)
-}
-
-pub fn validate_address(address: &str) -> Result<(), String> {
-    let valid = address.rsplit_once(':').is_some_and(|(host, port)| {
-        !host.is_empty()
-            && address.len() <= 259
-            && parse_port(port).is_some()
-            && host
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .map_or_else(
-                    || {
-                        host.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
-                    },
-                    |ip| ip.parse::<std::net::Ipv6Addr>().is_ok(),
-                )
-    });
-    if valid {
-        Ok(())
-    } else {
-        Err("请输入 域名:端口 或 IP:端口".into())
-    }
 }
 
 pub(crate) fn is_node_invitation(input: &str) -> bool {

@@ -38,10 +38,71 @@ jobs:
           Copy-Item -LiteralPath target/x86_64-pc-windows-msvc/release/rcr.exe -Destination $asset
           $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
           @($version, $hash) | Set-Content -LiteralPath rcr-windows-x64.manifest -Encoding ascii
-      - name: Publish GitHub Release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rcr-windows
+          path: |
+            rcr-windows-x64.exe
+            rcr-windows-x64.manifest
+          if-no-files-found: error
+
+  linux-relay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      - name: Install Linux targets and ARM emulators
         run: |
-          gh release create $env:RELEASE_TAG rcr-windows-x64.exe rcr-windows-x64.manifest --verify-tag --latest --title "RCRemote $env:RELEASE_TAG" --notes-from-tag
-          if ($LASTEXITCODE) { throw 'GitHub Release publication failed.' }
+          rustup target add armv7-unknown-linux-musleabihf aarch64-unknown-linux-musl x86_64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user
+      - name: Build and test the standalone relays
+        run: |
+          mkdir -p relay-assets
+          for spec in \
+            'armv7-unknown-linux-musleabihf armv7 qemu-arm' \
+            'aarch64-unknown-linux-musl arm64 qemu-aarch64' \
+            'x86_64-unknown-linux-musl x64'; do
+            read -r target name runner <<< "$spec"
+            RUSTFLAGS='-C linker=rust-lld -C linker-flavor=ld.lld' \
+              cargo build --release --locked -p rcrrelay --target "$target"
+            binary="$PWD/relay-assets/rcrrelay-linux-$name"
+            install -m 755 "target/$target/release/rcrrelay" "$binary"
+            if readelf -W -l "$binary" | grep -q INTERP; then
+              echo "$binary requires a dynamic loader" >&2
+              exit 1
+            fi
+            if [[ -n "$runner" ]]; then
+              export RCR_RELAY_TEST_RUNNER="$runner"
+            else
+              unset RCR_RELAY_TEST_RUNNER
+            fi
+            RCR_RELAY_TEST_BINARY="$binary" cargo test --locked -p rcrrelay --test private_cli
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rcr-linux-relay
+          path: relay-assets/
+          if-no-files-found: error
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [windows-x64, linux-relay]
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rcr-*
+          merge-multiple: true
+      - name: Publish GitHub Release
+        run: |
+          gh release create "$RELEASE_TAG" rcr-windows-x64.exe rcr-windows-x64.manifest \
+            rcrrelay-linux-armv7 rcrrelay-linux-arm64 rcrrelay-linux-x64 \
+            --verify-tag --latest --title "RCRemote $RELEASE_TAG" --notes-from-tag
