@@ -202,11 +202,13 @@ impl Update {
     }
 }
 
-// Windows holds the running executable open. Wait for exit, then replace it on
-// the same volume and retain a backup until Windows reports success.
+// Windows holds the executable open until the app exits. Keep the old binary
+// until the replacement has started so a launch failure can be rolled back.
 const INSTALL_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
 $dir = $env:RCR_UPDATE_DIR
+$current = $env:RCR_UPDATE_CURRENT
+$appDir = [IO.Path]::GetDirectoryName($current)
 $staged = [IO.Path]::Combine($dir, 'rcr.new')
 $backup = [IO.Path]::Combine($dir, 'rcr.old')
 try {
@@ -214,8 +216,19 @@ try {
     if ($process -and !$process.WaitForExit(15000)) {
         throw 'Timed out waiting for RCRemote to close'
     }
-    [IO.File]::Replace($staged, $env:RCR_UPDATE_CURRENT, $backup)
+    [IO.File]::Replace($staged, $current, $backup)
+    try {
+        $reopened = Start-Process -FilePath $current -WorkingDirectory $appDir -WindowStyle Normal -PassThru
+    } catch {
+        $launchError = $_
+        [IO.File]::Replace($backup, $current, $staged)
+        Start-Process -FilePath $current -WorkingDirectory $appDir -WindowStyle Normal
+        throw $launchError
+    }
     [IO.File]::Delete($backup)
+    try {
+        Add-Content -LiteralPath $env:RCR_UPDATE_LOG -Value ('[update] restarted pid=' + $reopened.Id) -Encoding UTF8
+    } catch {}
 } catch {
     $line = '[update] install_failed error=' + $_.Exception.GetBaseException().Message
     try { Add-Content -LiteralPath $env:RCR_UPDATE_LOG -Value $line -Encoding UTF8 } catch {}
