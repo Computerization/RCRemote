@@ -4,7 +4,6 @@ use rcremote::filetx::{checksum_until, read_chunk, sanitize_filename, FILE_CHUNK
 use rcremote::proto::{MsgType, Reader, Writer};
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -12,7 +11,6 @@ use std::time::Duration;
 
 pub const DOWNLOAD_FLAG: u32 = 1 << 31;
 pub const MAX_SHARED_FILES: usize = 200;
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 pub fn list_shared(dir: &Path) -> Vec<(String, u64)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -40,7 +38,16 @@ fn valid_shared_name(name: &str) -> bool {
 }
 
 fn shareable(metadata: &std::fs::Metadata) -> bool {
-    metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
 }
 
 pub fn shared_file(dir: &Path, name: &str) -> Option<PathBuf> {

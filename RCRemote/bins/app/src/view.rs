@@ -22,6 +22,7 @@ pub enum Action {
     CheckUpdate,
     InstallUpdate,
     ToggleRelay,
+    CloseBehavior,
     RelayPage,
     RelayHelp,
     NodeToggle,
@@ -76,7 +77,7 @@ pub struct Layout {
     pub header: RECT,
     host: RECT,
     guest: RECT,
-    settings_rows: [RECT; 4],
+    settings_rows: [RECT; 5],
     relay_rows: [RECT; 3],
     pub relay_inputs: [RECT; 4],
     pub footer: RECT,
@@ -117,7 +118,7 @@ impl Layout {
         let mut input = RECT::default();
         let mut host = RECT::default();
         let mut guest = RECT::default();
-        let mut settings_rows = [RECT::default(); 4];
+        let mut settings_rows = [RECT::default(); 5];
         let mut relay_rows = [RECT::default(); 3];
         let mut relay_inputs = [RECT::default(); 4];
 
@@ -161,10 +162,11 @@ impl Layout {
             let left = (w - width) / 2;
             let right = left + width;
             settings_rows = [
-                rc(left, p(120), right, p(202)),
-                rc(left, p(224), right, p(306)),
-                rc(left, p(306), right, p(400)),
-                rc(left, p(418), right, p(500)),
+                rc(left, p(108), right, p(182)),
+                rc(left, p(190), right, p(264)),
+                rc(left, p(264), right, p(338)),
+                rc(left, p(346), right, p(420)),
+                rc(left, p(428), right, p(502)),
             ];
             let control = |row: RECT| {
                 let y = (row.top + row.bottom - p(38)) / 2;
@@ -198,6 +200,13 @@ impl Layout {
                 },
                 false,
                 !matches!(state.update_status, UpdateStatus::Unsupported),
+            );
+            add(
+                CloseBehavior,
+                control(settings_rows[4]),
+                "更改",
+                false,
+                true,
             );
             add(
                 ToggleRelay,
@@ -921,6 +930,7 @@ fn draw_settings(
                 "已关闭"
             },
         ),
+        ("关闭窗口时", state.close_behavior.label()),
     ]) {
         fill(dc, *row, WHITE);
         let left = row.left + p(20);

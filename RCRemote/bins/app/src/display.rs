@@ -2,8 +2,11 @@
 
 use rcremote::assembler::MAX_FRAME_PIXELS;
 use rcremote::proto::{Reader, Writer};
+#[cfg(windows)]
 use std::collections::BTreeSet;
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -27,6 +30,7 @@ impl Resolution {
         w != 0 && h != 0 && w <= 16384 && h <= 16384 && w * h <= MAX_FRAME_PIXELS
     }
 
+    #[cfg(windows)]
     fn of(mode: &DEVMODEW) -> Option<Self> {
         let resolution = Self(
             mode.dmPelsWidth.try_into().ok()?,
@@ -65,6 +69,7 @@ impl DisplayModes {
         writer.finish()
     }
 
+    #[cfg(windows)]
     pub fn enumerate(monitor: u8, monitors: &[crate::capture::MonitorInfo]) -> Self {
         let mut modes = BTreeSet::new();
         if monitor == rcremote::proto::ALL_MONITORS {
@@ -89,10 +94,12 @@ impl DisplayModes {
     }
 }
 
+#[cfg(windows)]
 fn device_name(name: &str) -> Vec<u16> {
     name.encode_utf16().chain(Some(0)).collect()
 }
 
+#[cfg(windows)]
 fn read_mode(device: &[u16], index: ENUM_DISPLAY_SETTINGS_MODE) -> Option<DEVMODEW> {
     let mut mode = DEVMODEW {
         dmSize: std::mem::size_of::<DEVMODEW>() as u16,
@@ -103,6 +110,7 @@ fn read_mode(device: &[u16], index: ENUM_DISPLAY_SETTINGS_MODE) -> Option<DEVMOD
         .then_some(mode)
 }
 
+#[cfg(windows)]
 fn candidates<'a>(device: &'a [u16], active: &'a DEVMODEW) -> impl Iterator<Item = DEVMODEW> + 'a {
     let orientation = unsafe { active.Anonymous1.Anonymous2.dmDisplayOrientation };
     (0..)
@@ -113,6 +121,7 @@ fn candidates<'a>(device: &'a [u16], active: &'a DEVMODEW) -> impl Iterator<Item
         })
 }
 
+#[cfg(windows)]
 fn change(device: &[u16], mut mode: DEVMODEW, flags: CDS_TYPE) -> DISP_CHANGE {
     mode.dmFields &= DM_PELSWIDTH
         | DM_PELSHEIGHT
@@ -123,12 +132,14 @@ fn change(device: &[u16], mut mode: DEVMODEW, flags: CDS_TYPE) -> DISP_CHANGE {
     unsafe { ChangeDisplaySettingsExW(PCWSTR(device.as_ptr()), Some(&mode), None, flags, None) }
 }
 
+#[cfg(windows)]
 pub struct DisplayChange {
     device: Vec<u16>,
     original: Option<DEVMODEW>,
     pub target: Resolution,
 }
 
+#[cfg(windows)]
 impl DisplayChange {
     pub fn apply(monitor: u8, target: Resolution) -> Result<Option<Self>, String> {
         if monitor == rcremote::proto::ALL_MONITORS {
@@ -192,6 +203,7 @@ impl DisplayChange {
     }
 }
 
+#[cfg(windows)]
 impl Drop for DisplayChange {
     fn drop(&mut self) {
         self.restore_original();

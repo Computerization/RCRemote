@@ -1,5 +1,6 @@
 //! Change-driven text sync for an authenticated session.
 
+#[cfg(windows)]
 use rcremote::clipboard;
 use rcremote::proto::{Reader, Writer};
 use std::time::{Duration, Instant};
@@ -13,9 +14,12 @@ pub trait Clipboard {
     fn write(&mut self, sequence: u32, text: &str) -> bool;
 }
 
-pub struct WindowsClipboard;
+#[cfg(windows)]
+#[derive(Default)]
+pub struct SystemClipboard;
 
-impl Clipboard for WindowsClipboard {
+#[cfg(windows)]
+impl Clipboard for SystemClipboard {
     fn sequence(&self) -> u32 {
         clipboard::sequence_number()
     }
@@ -29,7 +33,81 @@ impl Clipboard for WindowsClipboard {
     }
 }
 
-pub struct ClipboardSync<C = WindowsClipboard> {
+#[cfg(not(windows))]
+#[derive(Default)]
+pub struct SystemClipboard(std::sync::Mutex<NativeClipboard>);
+
+#[cfg(not(windows))]
+#[derive(Default)]
+struct NativeClipboard {
+    handle: Option<arboard::Clipboard>,
+    generation: u32,
+    text: Option<String>,
+    remote: bool,
+}
+
+#[cfg(not(windows))]
+impl NativeClipboard {
+    fn observe(&mut self) {
+        let Some(clipboard) = &mut self.handle else {
+            self.handle = arboard::Clipboard::new().ok();
+            return;
+        };
+        let text = match clipboard.get_text() {
+            Ok(text) => Some(text),
+            Err(arboard::Error::ContentNotAvailable) => None,
+            Err(_) => return,
+        };
+        if text != self.text {
+            self.generation = self.generation.wrapping_add(1);
+            self.text = text;
+            self.remote = false;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Clipboard for SystemClipboard {
+    fn sequence(&self) -> u32 {
+        let mut clipboard = self.0.lock().unwrap();
+        clipboard.observe();
+        clipboard.generation
+    }
+
+    fn read_after(&self, sequence: u32) -> Option<(u32, Option<String>)> {
+        let mut clipboard = self.0.lock().unwrap();
+        clipboard.observe();
+        (clipboard.generation != sequence).then(|| {
+            let text = if clipboard.remote {
+                None
+            } else {
+                clipboard.text.clone()
+            };
+            (clipboard.generation, text)
+        })
+    }
+
+    fn write(&mut self, sequence: u32, text: &str) -> bool {
+        let clipboard = self.0.get_mut().unwrap();
+        clipboard.observe();
+        if sequence != clipboard.generation {
+            return false;
+        }
+        if clipboard
+            .handle
+            .as_mut()
+            .is_some_and(|handle| handle.set_text(text).is_ok())
+        {
+            clipboard.generation = clipboard.generation.wrapping_add(1);
+            clipboard.text = Some(text.into());
+            clipboard.remote = true;
+            return true;
+        }
+        false
+    }
+}
+
+pub struct ClipboardSync<C = SystemClipboard> {
     clipboard: C,
     enabled: bool,
     seen: u32,
@@ -37,9 +115,9 @@ pub struct ClipboardSync<C = WindowsClipboard> {
     pending: Option<(u32, String)>,
 }
 
-impl ClipboardSync<WindowsClipboard> {
+impl ClipboardSync<SystemClipboard> {
     pub fn new(enabled: bool) -> Self {
-        Self::with_clipboard(enabled, WindowsClipboard)
+        Self::with_clipboard(enabled, SystemClipboard::default())
     }
 }
 
