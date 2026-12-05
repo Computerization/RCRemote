@@ -7,6 +7,18 @@
 
 #![cfg(windows)]
 
+pub fn virtual_bounds() -> (i32, i32, i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    }
+}
+
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::*;
@@ -178,20 +190,6 @@ impl GdiCapturer {
             self.alloc()
         }
     }
-    pub fn switch_monitor(&mut self, index: usize) -> Result<(), String> {
-        unsafe {
-            let monitors = enumerate_monitor_infos();
-            let m = monitors.get(index).ok_or("monitor index out of range")?;
-            let (w, h, x, y) = (m.width.max(1), m.height.max(1), m.x, m.y);
-            self.release();
-            self.width = w;
-            self.height = h;
-            self.origin = (x, y);
-            self.monitor_index = index;
-            self.alloc()
-        }
-    }
-
     unsafe fn release(&mut self) {
         if !self.hdc_mem.is_invalid() {
             if !self.old_bmp.is_invalid() {

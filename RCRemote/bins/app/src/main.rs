@@ -33,9 +33,11 @@ mod hostsvc;
 mod paths;
 mod push;
 mod server;
+mod telemetry;
 mod theme;
-mod uiact;
 mod ui;
+mod uiact;
+mod view;
 
 fn main() {
     // 先接上父控制台再干别的：--version / --help 这类"只打印就退出"的用法
@@ -58,7 +60,8 @@ fn main() {
     while i < args.len() {
         let option = args[i].as_str();
         let value = |index: usize| {
-            args.get(index).filter(|value| !value.trim().is_empty() && !value.starts_with('-'))
+            args.get(index)
+                .filter(|value| !value.trim().is_empty() && !value.starts_with('-'))
                 .unwrap_or_else(|| arg_error(&format!("{option} 缺少参数")))
         };
         match option {
@@ -80,7 +83,10 @@ fn main() {
             }
             "--port" | "-p" => {
                 i += 1;
-                port = value(i).parse().ok().filter(|p| *p != 0)
+                port = value(i)
+                    .parse()
+                    .ok()
+                    .filter(|p| *p != 0)
                     .unwrap_or_else(|| arg_error("端口须为 1–65535 的整数"));
                 relay_port = port;
             }
@@ -109,8 +115,21 @@ fn main() {
     }
 
     paths::ensure_dirs();
-    rcremote::util::set_log_level(1);
+    rcremote::util::set_log_level(if std::env::var_os("RCR_DEBUG").is_some() {
+        2
+    } else {
+        1
+    });
     rcremote::util::set_log_file(&paths::logs_dir().join("rcr.log"));
+    rcremote::info!(
+        "[app] started version={} mode={}",
+        rcremote::VERSION_STR,
+        if mode.is_empty() {
+            "gui"
+        } else {
+            mode.as_str()
+        }
+    );
 
     if hide {
         hide_console();
@@ -232,7 +251,6 @@ fn hide_console() {
         }
     }
 }
-
 
 fn arg_error(message: &str) -> ! {
     cprintln!("{message}");

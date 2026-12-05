@@ -414,11 +414,17 @@ pub fn compress_tiles_parallel(
 /// 解 fast 格式；按首字节的显式标记分派
 fn decompress_fast(data: &[u8], expect: usize) -> Result<Vec<u8>, String> {
     if data.first() == Some(&RAW_MAGIC) {
-        return if data.len() - 1 == expect { Ok(data[1..].to_vec()) } else { Err("RAW 尺寸不符".into()) };
+        return if data.len() - 1 == expect {
+            Ok(data[1..].to_vec())
+        } else {
+            Err("RAW 尺寸不符".into())
+        };
     }
     let header = data.get(1..5).ok_or("RLE 头不完整")?;
     let lo_len = u32::from_le_bytes(header.try_into().unwrap()) as usize;
-    let (lo_data, hi_data) = data[5..].split_at_checked(lo_len).ok_or("RLE 平面长度错误")?;
+    let (lo_data, hi_data) = data[5..]
+        .split_at_checked(lo_len)
+        .ok_or("RLE 平面长度错误")?;
     let lo = rle_decode_plane(lo_data, expect.div_ceil(2))?;
     let hi = rle_decode_plane(hi_data, expect / 2)?;
     let mut out = Vec::with_capacity(expect);
@@ -533,7 +539,6 @@ pub fn detect_dirty_tiles(
         }
         return out;
     }
-    let row_bytes = tile * 4;
     let mut ty = 0;
     while ty < h {
         let th = tile.min(h - ty);
@@ -544,7 +549,7 @@ pub fn detect_dirty_tiles(
             'rows: for y in 0..th {
                 let off = (ty + y) * stride + tx * 4;
                 let end = off + tw * 4;
-                if off + row_bytes <= prev.len() && prev[off..end] != cur[off..end] {
+                if end <= prev.len() && prev[off..end] != cur[off..end] {
                     dirty = true;
                     break 'rows;
                 }
@@ -585,7 +590,9 @@ pub fn decompress(data: &[u8], expect: usize) -> Result<Vec<u8>, String> {
     let mut d = ZlibDecoder::new(data).take(expect.saturating_add(1) as u64);
     let mut out = Vec::with_capacity(expect);
     d.read_to_end(&mut out).map_err(|e| e.to_string())?;
-    if out.len() != expect { return Err("zlib 解压尺寸不符".into()); }
+    if out.len() != expect {
+        return Err("zlib 解压尺寸不符".into());
+    }
     Ok(out)
 }
 

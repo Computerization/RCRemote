@@ -62,6 +62,7 @@ pub fn authenticate_client(
     if !accepted {
         return Err(format!("鉴权失败：{message}"));
     }
+    conn.session_id = u64::from_le_bytes(salt[..8].try_into().unwrap());
     Ok(version)
 }
 
@@ -106,5 +107,6 @@ pub fn authenticate_host(
     if !accepted {
         return Err("鉴权失败".into());
     }
+    conn.session_id = u64::from_le_bytes(salt[..8].try_into().unwrap());
     Ok(())
 }

@@ -43,10 +43,6 @@ pub struct Capturer {
 }
 
 impl Capturer {
-    pub fn new(monitor: usize) -> Result<Self, String> {
-        Self::new_with(monitor, false)
-    }
-
     pub fn new_with(monitor: usize, force_gdi: bool) -> Result<Self, String> {
         if !force_gdi {
             // 桌面复制被他人占用是暂时的，启动阶段也重试几轮再决定降级
@@ -125,6 +121,9 @@ impl Capturer {
         let r = self.grab_inner();
         match &r {
             Ok(Some(_)) => self.consecutive_failures = 0,
+            Ok(None) if matches!(self.inner, Backend::Dxgi(Some(_))) => {
+                self.consecutive_failures = 0;
+            }
             _ => self.consecutive_failures = self.consecutive_failures.saturating_add(1),
         }
         r
@@ -139,7 +138,7 @@ impl Capturer {
                 }
             }
             Backend::Gdi(g) => {
-                if buf.len() == g.buf.len() {
+                if buf.len() == self.stride * self.height as usize {
                     g.buf = buf;
                 }
             }
@@ -164,12 +163,16 @@ impl Capturer {
                         Err(e) => {
                             self.dxgi_failures += 1;
                             if self.dxgi_failures >= DXGI_RETRY {
-                                Self::throttle(&mut self.last_log, format!(
-                                    "DXGI 重建失败 {DXGI_RETRY} 次（{e}），降级 GDI"
-                                ));
+                                Self::throttle(
+                                    &mut self.last_log,
+                                    format!("DXGI 重建失败 {DXGI_RETRY} 次（{e}），降级 GDI"),
+                                );
                                 return self.fallback_to_gdi();
                             }
-                            Self::throttle(&mut self.last_log, format!("DXGI 重建失败({e})，稍后重试"));
+                            Self::throttle(
+                                &mut self.last_log,
+                                format!("DXGI 重建失败({e})，稍后重试"),
+                            );
                             std::thread::sleep(Duration::from_millis(200));
                             return Ok(None);
                         }
@@ -188,26 +191,40 @@ impl Capturer {
                     }
                 }
             }
-            Backend::Gdi(g) => match g.grab() {
-                Ok(_) => Ok(Some(std::mem::take(&mut g.buf))),
-                Err(e) => {
-                    Self::throttle(&mut self.last_log, format!("GDI 抓屏失败({e})，重建采集资源"));
-                    if g.reinit().is_err() {
-                        // 重建都失败就当作"本轮没拿到画面"，让上层按失败计数处理，
-                        // 而不是在这里无限重试刷屏。
-                        std::thread::sleep(Duration::from_millis(300));
-                        return Ok(None);
-                    }
-                    match g.grab() {
-                        Ok(_) => Ok(Some(std::mem::take(&mut g.buf))),
-                        Err(e2) => {
-                            Self::throttle(&mut self.last_log, format!("GDI 抓屏仍然失败: {e2}"));
+            Backend::Gdi(g) => {
+                g.buf.resize(g.stride * g.height as usize, 0);
+                match g.grab() {
+                    Ok(_) => Ok(Some(std::mem::take(&mut g.buf))),
+                    Err(e) => {
+                        Self::throttle(
+                            &mut self.last_log,
+                            format!("GDI 抓屏失败({e})，重建采集资源"),
+                        );
+                        if g.reinit().is_err() {
+                            // 重建都失败就当作"本轮没拿到画面"，让上层按失败计数处理，
+                            // 而不是在这里无限重试刷屏。
                             std::thread::sleep(Duration::from_millis(300));
-                            Ok(None)
+                            return Ok(None);
+                        }
+                        self.width = g.width;
+                        self.height = g.height;
+                        self.stride = g.stride;
+                        self.origin = g.origin;
+                        self.needs_keyframe = true;
+                        match g.grab() {
+                            Ok(_) => Ok(Some(std::mem::take(&mut g.buf))),
+                            Err(e2) => {
+                                Self::throttle(
+                                    &mut self.last_log,
+                                    format!("GDI 抓屏仍然失败: {e2}"),
+                                );
+                                std::thread::sleep(Duration::from_millis(300));
+                                Ok(None)
+                            }
                         }
                     }
                 }
-            },
+            }
         }
     }
 
@@ -238,8 +255,7 @@ impl Capturer {
                 return Ok(());
             }
         }
-        let mut g = GdiCapturer::new(index)?;
-        g.switch_monitor(index)?;
+        let g = GdiCapturer::new(index)?;
         self.width = g.width;
         self.height = g.height;
         self.stride = g.stride;
@@ -247,24 +263,6 @@ impl Capturer {
         self.monitor_index = g.monitor_index;
         self.inner = Backend::Gdi(g);
         self.needs_keyframe = true;
-        Ok(())
-    }
-
-    /// 当前后端一旦长期失败，尝试整体重建（DXGI 也重新试一次）
-    pub fn recover(&mut self) -> Result<(), String> {
-        let idx = self.monitor_index;
-        let c = Capturer::new_with(idx, false)?;
-        self.inner = c.inner;
-        self.width = c.width;
-        self.height = c.height;
-        self.stride = c.stride;
-        self.origin = c.origin;
-        self.monitor_index = c.monitor_index;
-        self.force_gdi = c.force_gdi;
-        self.needs_keyframe = true;
-        self.consecutive_failures = 0;
-        self.dxgi_failures = 0;
-        rcremote::info!("采集器已整体重建");
         Ok(())
     }
 

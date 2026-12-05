@@ -242,3 +242,61 @@ fn malformed_delta_does_not_change_canvas_and_requires_new_keyframe() {
     begin.height = 16384;
     assert!(asm.assemble(&begin, &[], &[]).is_err());
 }
+
+#[test]
+fn split_transport_keeps_encrypted_order_and_shared_session_id() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let host = std::thread::spawn(move || {
+        let mut conn = wrap(listener.accept().unwrap().0);
+        authenticate_host(&mut conn, &Mutex::new(OLD.into()), true).unwrap();
+        let session = conn.session_id;
+        let (mut rx, mut tx) = conn.into_split();
+        let write = std::thread::spawn(move || {
+            for n in 0..32 {
+                tx.send(&Frame::new(
+                    MsgType::FrameChunk,
+                    n,
+                    vec![n as u8; 96 * 1024],
+                ))
+                .unwrap();
+            }
+        });
+        for n in 0..32 {
+            let input = rx.recv_timeout(TIME).unwrap().unwrap();
+            assert_eq!((input.msg_type, input.seq), (MsgType::MouseMove as u16, n));
+        }
+        write.join().unwrap();
+        session
+    });
+    let mut conn = wrap(TcpStream::connect(addr).unwrap());
+    authenticate_client(&mut conn, "loopback", OLD, true).unwrap();
+    let session = conn.session_id;
+    let (mut rx, mut tx) = conn.into_split();
+    let write = std::thread::spawn(move || {
+        for n in 0..32 {
+            tx.send(&Frame::new(MsgType::MouseMove, n, vec![0; 8]))
+                .unwrap();
+        }
+    });
+    for n in 0..32 {
+        let frame = rx.recv_timeout(TIME).unwrap().unwrap();
+        assert_eq!((frame.msg_type, frame.seq), (MsgType::FrameChunk as u16, n));
+        assert_eq!(frame.payload, vec![n as u8; 96 * 1024]);
+    }
+    write.join().unwrap();
+    assert_eq!(session, host.join().unwrap());
+}
+
+#[test]
+fn dirty_detection_covers_the_last_partial_tile() {
+    let width = codec::TILE + 3;
+    let stride = width * 4;
+    let previous = vec![0; stride * 2];
+    let mut next = previous.clone();
+    next[stride * 2 - 4] = 255;
+    assert_eq!(
+        codec::detect_dirty_tiles(&previous, &next, stride, width, 2, codec::TILE),
+        [(codec::TILE, 0, 3, 2)]
+    );
+}

@@ -112,6 +112,7 @@ impl Transport for DirectTransport {
     fn try_clone_write(&self) -> std::io::Result<Box<dyn Transport>> {
         let s = self.stream.try_clone()?;
         s.set_nodelay(true)?;
+        s.set_write_timeout(Some(Duration::from_secs(8)))?;
         Ok(Box::new(DirectTransport {
             stream: s,
             peer: self.peer,
@@ -150,9 +151,17 @@ impl RelayTransport {
         let mut stream =
             TcpStream::connect_timeout(&sa, timeout).map_err(|e| format!("连中继失败: {e}"))?;
         stream.set_nodelay(true).ok();
-        let wait = if role == 0 { crate::relay::WAIT_TIMEOUT + Duration::from_secs(5) } else { timeout };
-        stream.set_read_timeout(Some(wait)).map_err(|e| e.to_string())?;
-        stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+        let wait = if role == 0 {
+            crate::relay::WAIT_TIMEOUT + Duration::from_secs(5)
+        } else {
+            timeout
+        };
+        stream
+            .set_read_timeout(Some(wait))
+            .map_err(|e| e.to_string())?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|e| e.to_string())?;
 
         let room_bytes = room.as_bytes();
         if room_bytes.is_empty() || room_bytes.len() > 63 {
