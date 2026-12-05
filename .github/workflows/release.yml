@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -11,15 +17,19 @@ permissions:
 jobs:
   windows-x64:
     runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
       - name: Build and prepare update assets
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $version = (Select-String -LiteralPath RCRemote/Cargo.toml -Pattern '^version = "(\d+\.\d+\.\d+)"$').Matches.Groups[1].Value
           $appVersion = (Select-String -LiteralPath RCRemote/bins/app/Cargo.toml -Pattern '^version = "(\d+\.\d+\.\d+)"$').Matches.Groups[1].Value
-          if (!$version -or $appVersion -ne $version -or $env:GITHUB_REF_NAME -ne "v$version") {
+          if (!$version -or $appVersion -ne $version -or $env:RELEASE_TAG -ne "v$version") {
             throw 'The tag and both Cargo package versions must match.'
           }
           cargo build --release --locked -p rcr --target x86_64-pc-windows-msvc
@@ -33,5 +43,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME rcr-windows-x64.exe rcr-windows-x64.manifest --verify-tag --latest --title "RCRemote $env:GITHUB_REF_NAME" --notes-from-tag
+          gh release create $env:RELEASE_TAG rcr-windows-x64.exe rcr-windows-x64.manifest --verify-tag --latest --title "RCRemote $env:RELEASE_TAG" --notes-from-tag
           if ($LASTEXITCODE) { throw 'GitHub Release publication failed.' }
