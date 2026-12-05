@@ -1,0 +1,283 @@
+//! 线协议定义
+//!
+//! 帧格式:
+//! ```text
+//! +--------+--------+--------+--------+
+//! | magic  u32 (LE)              'RCR1'|
+//! +--------+--------+--------+--------+
+//! | version u16   | msg_type u16        |
+//! +--------+--------+--------+--------+
+//! | seq      u32                        |
+//! +--------+--------+--------+--------+
+//! | payload_len u32                     |
+//! +--------+--------+--------+--------+
+//! | payload ...                         |
+//! +-------------------------------------+
+//! ```
+//! 16 字节定长头，之后是负载。
+
+use crate::{MAX_PAYLOAD, MAGIC, PROTO_VERSION};
+
+pub const HEADER_LEN: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum MsgType {
+    Hello = 1,
+    HelloAck = 2,
+    Auth = 3,
+    AuthResult = 4,
+    Ping = 5,
+    Pong = 6,
+    Disconnect = 7,
+
+    ScreenInfo = 10,
+    FrameBegin = 11,
+    FrameChunk = 12,
+    FrameEnd = 13,
+    FrameAck = 14,
+    TileDesc = 17,
+    RequestKeyFrame = 15,
+    SetQuality = 16,
+
+    MouseMove = 20,
+    MouseButton = 21,
+    MouseWheel = 22,
+    KeyEvent = 23,
+    ClipboardSync = 24,
+    ClipboardRequest = 25,
+
+    FileOffer = 30,
+    FileAccept = 31,
+    FileChunk = 32,
+    FileDone = 33,
+    FileCancel = 34,
+
+    Stat = 40,
+    Error = 41,
+    Chat = 42,
+    MonitorList = 43,
+    SelectMonitor = 44,
+    CtrlAltDel = 45,
+}
+
+impl MsgType {
+    pub fn from_u16(v: u16) -> Option<MsgType> {
+        use MsgType::*;
+        Some(match v {
+            1 => Hello,
+            2 => HelloAck,
+            3 => Auth,
+            4 => AuthResult,
+            5 => Ping,
+            6 => Pong,
+            7 => Disconnect,
+            10 => ScreenInfo,
+            11 => FrameBegin,
+            12 => FrameChunk,
+            13 => FrameEnd,
+            14 => FrameAck,
+            17 => TileDesc,
+            15 => RequestKeyFrame,
+            16 => SetQuality,
+            20 => MouseMove,
+            21 => MouseButton,
+            22 => MouseWheel,
+            23 => KeyEvent,
+            24 => ClipboardSync,
+            25 => ClipboardRequest,
+            30 => FileOffer,
+            31 => FileAccept,
+            32 => FileChunk,
+            33 => FileDone,
+            34 => FileCancel,
+            40 => Stat,
+            41 => Error,
+            42 => Chat,
+            43 => MonitorList,
+            44 => SelectMonitor,
+            45 => CtrlAltDel,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Frame {
+    pub msg_type: u16,
+    pub seq: u32,
+    pub payload: Vec<u8>,
+}
+
+impl Frame {
+    pub fn new(msg_type: MsgType, seq: u32, payload: Vec<u8>) -> Self {
+        Frame { msg_type: msg_type as u16, seq, payload }
+    }
+
+    /// 序列化为字节流（含头）
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.reserve(HEADER_LEN + self.payload.len());
+        out.extend_from_slice(&MAGIC.to_le_bytes());
+        out.extend_from_slice(&PROTO_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.msg_type.to_le_bytes());
+        out.extend_from_slice(&self.seq.to_le_bytes());
+        out.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.payload);
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        HEADER_LEN + self.payload.len()
+    }
+}
+
+/// 从缓冲区解析一帧；返回 (帧, 消耗字节)，数据不足返回 None
+pub fn decode(buf: &[u8]) -> Result<Option<(Frame, usize)>, String> {
+    if buf.len() < HEADER_LEN {
+        return Ok(None);
+    }
+    let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if magic != MAGIC {
+        return Err(format!("bad magic 0x{magic:08x}"));
+    }
+    let version = u16::from_le_bytes([buf[4], buf[5]]);
+    if version != PROTO_VERSION {
+        return Err(format!("protocol mismatch: peer={version} local={PROTO_VERSION}"));
+    }
+    let msg_type = u16::from_le_bytes([buf[6], buf[7]]);
+    let seq = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    let plen = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) as usize;
+    if plen > MAX_PAYLOAD {
+        return Err(format!("payload too large: {plen}"));
+    }
+    let total = HEADER_LEN + plen;
+    if buf.len() < total {
+        return Ok(None);
+    }
+    Ok(Some((
+        Frame { msg_type, seq, payload: buf[HEADER_LEN..total].to_vec() },
+        total,
+    )))
+}
+
+// ------------------------- 负载编解码辅助 -------------------------
+
+pub struct Writer {
+    pub buf: Vec<u8>,
+}
+
+impl Default for Writer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Writer {
+    pub fn new() -> Self {
+        Writer { buf: Vec::with_capacity(256) }
+    }
+    pub fn u8(&mut self, v: u8) -> &mut Self {
+        self.buf.push(v);
+        self
+    }
+    pub fn u16(&mut self, v: u16) -> &mut Self {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    pub fn i16(&mut self, v: i16) -> &mut Self {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    pub fn u32(&mut self, v: u32) -> &mut Self {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    pub fn i32(&mut self, v: i32) -> &mut Self {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    pub fn u64(&mut self, v: u64) -> &mut Self {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    pub fn f32(&mut self, v: f32) -> &mut Self {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    pub fn bytes(&mut self, v: &[u8]) -> &mut Self {
+        self.buf.extend_from_slice(v);
+        self
+    }
+    /// 长字符串：u32 长度 + UTF-8
+    pub fn str(&mut self, s: &str) -> &mut Self {
+        self.u32(s.len() as u32);
+        self.buf.extend_from_slice(s.as_bytes());
+        self
+    }
+    pub fn finish(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+pub struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(buf: &'a [u8]) -> Self {
+        Reader { buf, pos: 0 }
+    }
+    pub fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+    pub fn u8(&mut self) -> Result<u8, String> {
+        if self.remaining() < 1 {
+            return Err("eof u8".into());
+        }
+        let v = self.buf[self.pos];
+        self.pos += 1;
+        Ok(v)
+    }
+    pub fn u16(&mut self) -> Result<u16, String> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+    pub fn i16(&mut self) -> Result<i16, String> {
+        Ok(self.u16()? as i16)
+    }
+    pub fn u32(&mut self) -> Result<u32, String> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    pub fn i32(&mut self) -> Result<i32, String> {
+        Ok(self.u32()? as i32)
+    }
+    pub fn u64(&mut self) -> Result<u64, String> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+    pub fn f32(&mut self) -> Result<f32, String> {
+        Ok(f32::from_bits(self.u32()?))
+    }
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if self.remaining() < n {
+            return Err(format!("eof: need {n} have {}", self.remaining()));
+        }
+        let s = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+    pub fn str(&mut self) -> Result<String, String> {
+        let n = self.u32()? as usize;
+        if n > self.remaining() {
+            return Err("eof str".into());
+        }
+        let b = self.take(n)?;
+        Ok(String::from_utf8_lossy(b).into_owned())
+    }
+    pub fn rest(&mut self) -> &'a [u8] {
+        let s = &self.buf[self.pos..];
+        self.pos = self.buf.len();
+        s
+    }
+}

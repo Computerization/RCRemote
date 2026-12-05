@@ -1,0 +1,294 @@
+﻿//! 码率控制（Rate Control）
+//!
+//! 为什么必须做这件事：
+//!   之前的实现只有「画质 10-100」一个旋钮，它映射到 zlib 压缩级别 1-9。
+//!   问题在于 **zlib 级别只影响压缩率，不影响输出大小上限**：
+//!   用户开到 4K@60fps 时，一帧整屏可能是几 MB，zlib 压完仍有几百 KB，
+//!   60fps 就是二三十 Mbps —— 家用宽带上行根本扛不住，
+//!   而且是「网络越差越塞更多数据」的正反馈，最终把连接彻底堵死。
+//!
+//! 正确的做法是给输出定义一个**字节预算**，再让编码端在预算内做取舍。
+//! 业界叫 rate control，这里实现一个够用且好解释的版本。
+//!
+//! ## 三个旋钮的语义分层
+//!
+//! | 旋钮 | 作用 | 用户视角 |
+//! |------|------|----------|
+//! | 目标帧率 | 每秒最多推多少帧 | "我要多流畅" |
+//! | 码率上限 | 每秒最多推多少字节 | "我的网能吃多少" |
+//! | 画质 | 同等码率下清晰度与残影的取舍 | "我要多清晰" |
+//!
+//! 三者是「帧率 × 每帧预算 = 码率」的约束关系，码率是硬上限。
+//!
+//! ## 实现策略（按优先级）
+//!
+//! 1. **令牌桶**：把「字节/秒」换成「每时刻可用额度」，允许突发（关键帧）
+//!    而不破坏长期平均。桶容量 = 0.4 秒的额度，避免关键帧被一刀切掉。
+//! 2. **帧级预算**：取到额度后才决定本帧怎么编码。
+//! 3. **降级顺序**（预算不够时按此顺序牺牲）：
+//!    a. 提高压缩级别（省带宽，代价是 CPU）—— 只在预算紧张时做
+//!    b. 超预算的脏块丢弃（保持画面其余部分流畅更新）
+//!    c. 整帧模式下降低采样/压缩级别
+//! 4. **超发处理**：如果整帧（关键帧）本身超预算，仍然允许发送，
+//!    但从桶里扣（可能透支），后续几帧自动降配额。否则首帧永远发不出去。
+//!
+//! ## 为什么不按「丢帧」来控速
+//!
+//! 远程控制与视频播放不同：用户是在**实时操作**。丢整帧会让鼠标响应跳变。
+//! 所以这里优先丢「脏块」而不是丢帧 —— 画面局部不更新，但操作反馈照旧流畅。
+
+use std::time::{Duration, Instant};
+
+/// 码率上限的几种预设，0 表示不限速
+pub const BITRATE_PRESETS_KBPS: &[u32] = &[
+    0,      // 不限
+    2_000,  // 2 Mbps   —— 弱网/移动热点
+    5_000,  // 5 Mbps   —— 家用上行常见档
+    10_000, // 10 Mbps  —— 千兆内网 / 优质宽带
+    20_000, // 20 Mbps  —— 4K 30fps 推荐
+    50_000, // 50 Mbps  —— 4K 60fps 推荐
+];
+
+pub fn preset_label(kbps: u32) -> String {
+    if kbps == 0 {
+        "不限".to_string()
+    } else if kbps >= 1000 {
+        let m = kbps as f32 / 1000.0;
+        if (m - m.round()).abs() < 0.05 {
+            format!("{} Mbps", m.round() as u32)
+        } else {
+            format!("{m:.1} Mbps")
+        }
+    } else {
+        format!("{kbps} kbps")
+    }
+}
+
+/// 令牌桶
+pub struct RateLimiter {
+    /// 每秒字节数，0 = 不限
+    bytes_per_sec: u64,
+    /// 当前额度（字节）
+    budget: f64,
+    /// 桶容量（字节），决定允许的突发量
+    capacity: f64,
+    last: Instant,
+}
+
+impl RateLimiter {
+    pub fn new(kbps: u32) -> Self {
+        let mut r = RateLimiter {
+            bytes_per_sec: 0,
+            budget: 0.0,
+            capacity: 0.0,
+            last: Instant::now(),
+        };
+        r.set_kbps(kbps);
+        r
+    }
+
+    pub fn set_kbps(&mut self, kbps: u32) {
+        self.bytes_per_sec = kbps as u64 * 1000 / 8;
+        // 桶容量取 0.4 秒额度：够放一个关键帧，又不至于长时间攒出大爆发
+        self.capacity = (self.bytes_per_sec as f64 * 0.4).max(256.0 * 1024.0);
+        if self.bytes_per_sec == 0 {
+            self.capacity = f64::INFINITY;
+            self.budget = f64::INFINITY;
+        } else {
+            self.budget = self.budget.min(self.capacity);
+        }
+    }
+
+    pub fn kbps(&self) -> u32 {
+        (self.bytes_per_sec * 8 / 1000) as u32
+    }
+
+    pub fn unlimited(&self) -> bool {
+        self.bytes_per_sec == 0
+    }
+
+    /// 按时间补充额度
+    fn refill(&mut self) {
+        if self.unlimited() {
+            return;
+        }
+        let dt = self.last.elapsed().as_secs_f64();
+        self.last = Instant::now();
+        self.budget = (self.budget + self.bytes_per_sec as f64 * dt).min(self.capacity);
+    }
+
+    /// 本帧可用额度（字节）。调用一次后需要再 `consume` 实际用量。
+    pub fn allowance(&mut self) -> usize {
+        if self.unlimited() {
+            return usize::MAX;
+        }
+        self.refill();
+        self.budget.max(0.0) as usize
+    }
+
+    /// 实际发送后扣额度。允许透支到负值，后续帧会因此收紧。
+    pub fn consume(&mut self, bytes: usize) {
+        if self.unlimited() {
+            return;
+        }
+        self.budget -= bytes as f64;
+        // 透支下限：不允许欠超过一个桶，否则恢复太慢
+        let floor = -self.capacity;
+        if self.budget < floor {
+            self.budget = floor;
+        }
+    }
+
+    /// 桶是否已经空到需要"省着点用"
+    pub fn tight(&mut self) -> bool {
+        if self.unlimited() {
+            return false;
+        }
+        self.refill();
+        self.budget < self.capacity * 0.25
+    }
+
+    /// 等到有至少 n 字节额度（最多等 timeout），返回实际拿到的额度
+    pub fn wait_for(&mut self, n: usize, timeout: Duration) -> usize {
+        if self.unlimited() {
+            return usize::MAX;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let a = self.allowance();
+            if a >= n || Instant::now() >= deadline {
+                return a;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+}
+
+/// 一帧的编码决策
+#[derive(Debug, Clone, Copy)]
+pub struct FramePlan {
+    /// 本帧允许发送的负载字节上限
+    pub budget: usize,
+    /// zlib 压缩级别
+    pub level: u32,
+    /// 是否在预算不足时丢弃部分脏块
+    pub drop_excess_tiles: bool,
+}
+
+/// 根据额度、画质、分辨率算本帧怎么编
+///
+/// `base_level` 来自画质旋钮（1-9），`allowance` 来自令牌桶。
+pub fn plan_frame(
+    allowance: usize,
+    pixels: usize,
+    base_level: u32,
+    is_keyframe: bool,
+    fps: u32,
+) -> FramePlan {
+    // 每帧预算 = 本时刻额度（令牌桶已按时间补充，天然等于「允许的最大突发」）
+    let budget = allowance;
+
+    // 压缩级别：预算紧张时提高压缩率（省带宽优先），宽裕时用用户设定
+    let level = if is_keyframe {
+        // 关键帧本身大，且必须完整送达 —— 用低级别保证速度
+        crate::codec::adaptive_level(base_level.min(3), pixels)
+    } else if budget < 64 * 1024 {
+        // 额度很紧：尽量压小
+        (base_level + 2).min(9)
+    } else {
+        base_level
+    };
+
+    // 只在有明确码率上限且额度不足以容纳常见脏块量时才丢块。
+    // 经验值：1080p 一屏脏块编码后约 100-400KB，4K 约 4 倍。
+    let typical_frame = (pixels / 2).max(32 * 1024);
+    let drop_excess_tiles = budget != usize::MAX && budget < typical_frame;
+
+    let _ = fps;
+    FramePlan {
+        budget,
+        level,
+        drop_excess_tiles,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlimited_never_blocks() {
+        let mut r = RateLimiter::new(0);
+        assert!(r.unlimited());
+        assert_eq!(r.allowance(), usize::MAX);
+        r.consume(100 * 1024 * 1024);
+        assert_eq!(r.allowance(), usize::MAX);
+    }
+
+    #[test]
+    fn budget_refills_over_time() {
+        // 8 Mbps = 1MB/s
+        let mut r = RateLimiter::new(8_000);
+        let a = r.allowance();
+        r.consume(a);
+        let a0 = r.allowance();
+        std::thread::sleep(Duration::from_millis(120));
+        let a1 = r.allowance();
+        assert!(a1 > a0, "额度应随时间增长: {a0} -> {a1}");
+    }
+
+    #[test]
+    fn consume_drives_negative_but_capped() {
+        let mut r = RateLimiter::new(8_000);
+        // 透支远超桶容量
+        r.consume(100 * 1024 * 1024);
+        let a = r.allowance();
+        assert_eq!(a, 0, "透支后额度应为 0");
+    }
+
+    #[test]
+    fn set_kbps_switch_to_unlimited() {
+        let mut r = RateLimiter::new(2_000);
+        let a = r.allowance();
+        r.consume(a);
+        r.set_kbps(0);
+        assert!(r.unlimited());
+        assert_eq!(r.allowance(), usize::MAX);
+    }
+
+    #[test]
+    fn preset_labels() {
+        assert_eq!(preset_label(0), "不限");
+        assert_eq!(preset_label(2_000), "2 Mbps");
+        assert_eq!(preset_label(5_000), "5 Mbps");
+        assert_eq!(preset_label(800), "800 kbps");
+    }
+
+    #[test]
+    fn tight_detects_low_budget() {
+        let mut r = RateLimiter::new(8_000);
+        let a = r.allowance();
+        r.consume(a);
+        assert!(r.tight());
+    }
+
+    #[test]
+    fn plan_raises_level_when_tight() {
+        let p = plan_frame(32 * 1024, 1920 * 1080, 3, false, 60);
+        assert!(p.level > 3, "额度紧张时应收紧压缩级别: {}", p.level);
+        assert!(p.drop_excess_tiles);
+    }
+
+    #[test]
+    fn plan_keeps_level_when_roomy() {
+        let p = plan_frame(4 * 1024 * 1024, 1920 * 1080, 3, false, 60);
+        assert_eq!(p.level, 3);
+        assert!(!p.drop_excess_tiles);
+    }
+
+    #[test]
+    fn keyframe_uses_low_level_even_if_tight() {
+        let p = plan_frame(32 * 1024, 3840 * 2160, 8, true, 60);
+        assert!(p.level <= 3, "关键帧应优先速度: {}", p.level);
+    }
+}

@@ -1,0 +1,26 @@
+[package]
+name = "rcap"
+version = "1.0.0"
+edition = "2021"
+
+[[bin]]
+name = "rcap"
+path = "src/main.rs"
+
+[[bin]]
+name = "rprof"
+path = "src/prof.rs"
+
+[dependencies]
+rcremote = { path = "../../../.." }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_HiDpi",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[workspace]

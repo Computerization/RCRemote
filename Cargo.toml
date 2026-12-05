@@ -1,0 +1,10 @@
+[workspace]
+members = ["RCRemote", "RCRemote/bins/app", "RCRemote/bins/desktop", "RCRemote/bins/control", "RCRemote/bins/control/tests/client", "RCRemote/bins/netdiag", "RCRemote/bins/relay"]
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = false
