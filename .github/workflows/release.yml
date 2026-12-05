@@ -86,9 +86,38 @@ jobs:
           path: relay-assets/
           if-no-files-found: error
 
+  windows-relay:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      - name: Build the standalone relay for older Windows
+        shell: pwsh
+        env:
+          # The older Windows target needs its standard library built from source.
+          RUSTC_BOOTSTRAP: '1'
+          RUSTFLAGS: '-C target-feature=+crt-static'
+        run: |
+          rustup component add rust-src
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo -Z build-std=std,panic_abort build --release --locked -p rcrrelay --target x86_64-win7-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath target/x86_64-win7-windows-msvc/release/rcrrelay.exe -Destination rcrrelay-windows-x64.exe
+      - name: Verify private relay connections
+        shell: pwsh
+        run: |
+          $env:RCR_RELAY_TEST_BINARY = (Resolve-Path -LiteralPath 'rcrrelay-windows-x64.exe').Path
+          cargo test --locked -p rcrrelay --test private_cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rcr-windows-relay
+          path: rcrrelay-windows-x64.exe
+          if-no-files-found: error
+
   publish:
     runs-on: ubuntu-latest
-    needs: [windows-x64, linux-relay]
+    needs: [windows-x64, linux-relay, windows-relay]
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       GH_TOKEN: ${{ github.token }}
@@ -104,5 +133,5 @@ jobs:
       - name: Publish GitHub Release
         run: |
           gh release create "$RELEASE_TAG" rcr-windows-x64.exe rcr-windows-x64.manifest \
-            rcrrelay-linux-armv7 rcrrelay-linux-arm64 rcrrelay-linux-x64 \
+            rcrrelay-windows-x64.exe rcrrelay-linux-armv7 rcrrelay-linux-arm64 rcrrelay-linux-x64 \
             --verify-tag --latest --title "RCRemote $RELEASE_TAG" --notes-from-tag
