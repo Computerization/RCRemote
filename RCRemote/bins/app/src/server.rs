@@ -69,8 +69,6 @@ pub struct Stats {
     pub real_kbps: AtomicU64,
     /// 是否正被码率限制（1=是）
     pub limited: AtomicU64,
-    /// 累计因预算丢弃的脏块数
-    pub dropped: AtomicU64,
 }
 
 pub struct SessionState {
@@ -79,6 +77,7 @@ pub struct SessionState {
     /// 码率上限 kbps，0 = 不限
     pub bitrate_kbps: u32,
     pub monitor: usize,
+    pub display_request: Option<(u8, crate::display::Resolution)>,
     pub true_color: bool,
     lock_after_disconnect: bool,
     pub want_keyframe: bool,
@@ -210,6 +209,7 @@ fn handle_client(
         fps: cfg.fps,
         bitrate_kbps: cfg.bitrate_kbps,
         monitor: 0,
+        display_request: None,
         true_color: false,
         lock_after_disconnect: false,
         want_keyframe: true,
@@ -363,7 +363,7 @@ fn handle_client(
                 w.u32(stats.real_fps.load(Ordering::Relaxed) as u32);
                 w.u32(stats.real_kbps.load(Ordering::Relaxed) as u32);
                 w.u8(stats.limited.load(Ordering::Relaxed) as u8);
-                w.u64(stats.dropped.load(Ordering::Relaxed));
+                w.u64(0); // The legacy deferred-tile counter is always zero.
                 let _ = tx.send(&Frame::new(MsgType::Stat, 0, w.finish()));
             }
         }
@@ -560,6 +560,13 @@ fn handle_control(
         }
         MsgType::RequestKeyFrame => {
             state.lock().unwrap().want_keyframe = true;
+        }
+        MsgType::SetDisplayMode if f.payload.len() == 5 => {
+            let mut reader = Reader::new(&f.payload);
+            let monitor = reader.u8()?;
+            if let Ok(resolution) = crate::display::Resolution::read(&mut reader) {
+                state.lock().unwrap().display_request = Some((monitor, resolution));
+            }
         }
         MsgType::SelectMonitor => {
             let mut r = Reader::new(&f.payload);

@@ -33,7 +33,7 @@ pub type LatestFrame = Arc<Mutex<Option<Arc<FrameInfo>>>>;
 pub enum NetEvent {
     Connected,
     Connecting(String),
-    DisplaySettingsAvailable,
+    DisplayModes(crate::display::DisplayModes),
     ConnectionFailed(String),
     ScreenInfo {
         w: u32,
@@ -293,8 +293,11 @@ impl ClientHandle {
         self.send(MsgType::SelectMonitor, vec![idx]);
     }
 
-    pub fn open_display_settings(&self) {
-        self.send(MsgType::OpenDisplaySettings, Vec::new());
+    pub fn set_display_mode(&self, monitor: u8, resolution: crate::display::Resolution) {
+        let mut writer = Writer::new();
+        writer.u8(monitor);
+        resolution.write(&mut writer);
+        self.send(MsgType::SetDisplayMode, writer.finish());
     }
 
     pub fn request_keyframe(&self) {
@@ -756,8 +759,10 @@ fn receive(
                     }
                 }
             }
-            Some(MsgType::DisplaySettingsAvailable) if f.payload.is_empty() => {
-                emit(events, NetEvent::DisplaySettingsAvailable);
+            Some(MsgType::DisplayModes) => {
+                if let Ok(modes) = crate::display::DisplayModes::read(&f.payload) {
+                    emit(events, NetEvent::DisplayModes(modes));
+                }
             }
             Some(MsgType::ScreenInfo) => {
                 let mut r = Reader::new(&f.payload);

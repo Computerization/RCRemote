@@ -35,7 +35,8 @@ pub struct AppState {
     pub shared_files: Option<Vec<(String, u64)>>,
     devices: Vec<Device>,
     pub connected: bool,
-    pub display_settings_available: bool,
+    pub display_modes: Option<crate::display::DisplayModes>,
+    pub switching_display: bool,
     pub clipboard_sync: bool,
     pub audio: bool,
     pub true_color: bool,
@@ -46,7 +47,6 @@ pub struct AppState {
     pub kbps: u32,
     pub rtt: Option<u32>,
     pub limited: bool,
-    pub deferred: u64,
     pub quality: u32,
     pub target_fps: u32,
     pub bitrate_kbps: u32,
@@ -68,7 +68,8 @@ impl Default for AppState {
             shared_files: None,
             devices: Vec::new(),
             connected: false,
-            display_settings_available: false,
+            display_modes: None,
+            switching_display: false,
             clipboard_sync: true,
             audio: false,
             true_color: false,
@@ -79,7 +80,6 @@ impl Default for AppState {
             kbps: 0,
             rtt: None,
             limited: false,
-            deferred: 0,
             quality: 78,
             target_fps: 30,
             bitrate_kbps: 20_000,
@@ -826,7 +826,11 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                 chrome = true;
             }
             match event {
-                NetEvent::Connecting(status) | NetEvent::Error(status) => state.status = status,
+                NetEvent::Connecting(status) => state.status = status,
+                NetEvent::Error(status) => {
+                    state.switching_display = false;
+                    state.status = status;
+                }
                 NetEvent::Connected => {
                     state.connected = true;
                     a.disconnected_until = None;
@@ -841,7 +845,11 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                         }
                     }
                 }
-                NetEvent::DisplaySettingsAvailable => state.display_settings_available = true,
+                NetEvent::DisplayModes(modes) => {
+                    if modes.monitor == state.monitor {
+                        state.display_modes = Some(modes);
+                    }
+                }
                 NetEvent::ScreenInfo {
                     w,
                     h,
@@ -854,6 +862,13 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                     state.remote_size = (w, h);
                     state.monitor = monitor;
                     state.monitors = monitors;
+                    state.display_modes = None;
+                    if state.switching_display {
+                        state.switching_display = false;
+                        if state.status == "正在切换远端分辨率" {
+                            state.status.clear();
+                        }
+                    }
                 }
                 NetEvent::Frame(latest) => {
                     if let Some(frame) = latest.lock().unwrap().take() {
@@ -880,7 +895,8 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                         state.status = reason;
                     }
                     state.connected = false;
-                    state.display_settings_available = false;
+                    state.display_modes = None;
+                    state.switching_display = false;
                     state.handle = None;
                     state.shared_files = None;
                     state.audio = false;
@@ -889,7 +905,6 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                     state.kbps = 0;
                     state.rtt = None;
                     state.limited = false;
-                    state.deferred = 0;
                     state.monitors = 0;
                     state.actual_true_color = false;
                     state.lock_after_disconnect = false;
@@ -945,8 +960,9 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                     dropped,
                 } => {
                     state.limited = limited;
-                    state.deferred = dropped;
-                    rcremote::dbg2!("host stats fps={fps} kbps={kbps} deferred={dropped}");
+                    rcremote::dbg2!(
+                        "host stats fps={fps} kbps={kbps} legacy_deferred_tiles={dropped}"
+                    );
                 }
             }
         }
@@ -1026,11 +1042,20 @@ unsafe fn open_session_menu(hwnd: HWND, action: Action) {
                 handle.select_monitor(index);
             }
         }
-        Some(Command::DisplaySettings) => {
-            let state = (*APP).shared.lock().unwrap();
-            if state.display_settings_available && !state.view_only {
+        Some(Command::Resolution(monitor, mode)) => {
+            let mut state = (*APP).shared.lock().unwrap();
+            if !state.view_only
+                && !state.switching_display
+                && state.monitor == monitor
+                && state
+                    .display_modes
+                    .as_ref()
+                    .is_some_and(|modes| modes.modes.contains(&mode))
+            {
                 if let Some(handle) = &state.handle {
-                    handle.open_display_settings();
+                    handle.set_display_mode(monitor, mode);
+                    state.switching_display = true;
+                    state.status = "正在切换远端分辨率".into();
                 }
             }
         }
@@ -1094,14 +1119,15 @@ unsafe fn open_devices(hwnd: HWND) {
             menu.group(
                 device.label(),
                 &[
-                    ("连接", true, Command::ConnectDevice(index)),
-                    ("识别唤醒网卡", lan, Command::DiscoverDevice(index)),
+                    ("连接", false, true, Command::ConnectDevice(index)),
+                    ("识别唤醒网卡", false, lan, Command::DiscoverDevice(index)),
                     (
                         "局域网唤醒",
+                        false,
                         lan && device.mac.is_some(),
                         Command::WakeDevice(index),
                     ),
-                    ("移除收藏", true, Command::RemoveDevice(index)),
+                    ("移除收藏", false, true, Command::RemoveDevice(index)),
                 ],
             );
         }

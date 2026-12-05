@@ -220,9 +220,9 @@ pub fn chrome(
             format!("{} kbps", state.kbps)
         };
         let limit = if state.limited {
-            format!("  /  限速 · 延后 {} 块", state.deferred)
+            "  /  码率受限"
         } else {
-            String::new()
+            ""
         };
         let data = format!(
             "{resolution}  /  接收 {} FPS  /  {bitrate}  /  RTT {rtt}{limit}",

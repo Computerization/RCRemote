@@ -1,4 +1,4 @@
-﻿//! 码率控制（Rate Control）
+//! 码率控制（Rate Control）
 //!
 //! 为什么必须做这件事：
 //!   之前的实现只有「画质 10-100」一个旋钮，它映射到 zlib 压缩级别 1-9。
@@ -27,15 +27,12 @@
 //! 2. **帧级预算**：取到额度后才决定本帧怎么编码。
 //! 3. **降级顺序**（预算不够时按此顺序牺牲）：
 //!    a. 提高压缩级别（省带宽，代价是 CPU）—— 只在预算紧张时做
-//!    b. 超预算的脏块丢弃（保持画面其余部分流畅更新）
+//!    b. 超预算时等待完整更新的发送额度
 //!    c. 整帧模式下降低采样/压缩级别
 //! 4. **超发处理**：如果整帧（关键帧）本身超预算，仍然允许发送，
 //!    但从桶里扣（可能透支），后续几帧自动降配额。否则首帧永远发不出去。
 //!
-//! ## 为什么不按「丢帧」来控速
-//!
-//! 远程控制与视频播放不同：用户是在**实时操作**。丢整帧会让鼠标响应跳变。
-//! 所以这里优先丢「脏块」而不是丢帧 —— 画面局部不更新，但操作反馈照旧流畅。
+//! 完整更新保留同一次采集的画面，带宽不足时延迟发送。
 
 use std::time::{Duration, Instant};
 
@@ -132,17 +129,21 @@ impl RateLimiter {
         self.budget.max(0.0) as usize
     }
 
-    /// 实际发送后扣额度。允许透支到负值，后续帧会因此收紧。
+    /// Wait for the whole update, even when only part of it would fit now.
+    /// Oversized frames borrow the excess once the bucket is full.
+    pub fn can_send_frame(&mut self, bytes: usize) -> bool {
+        if self.unlimited() {
+            return true;
+        }
+        self.allowance() >= bytes.min(self.capacity as usize)
+    }
+
+    /// 实际发送后扣额度。大帧允许透支，后续按实际字节数补回。
     pub fn consume(&mut self, bytes: usize) {
         if self.unlimited() {
             return;
         }
         self.budget -= bytes as f64;
-        // 透支下限：不允许欠超过一个桶，否则恢复太慢
-        let floor = -self.capacity;
-        if self.budget < floor {
-            self.budget = floor;
-        }
     }
 
     /// 桶是否已经空到需要"省着点用"
@@ -244,12 +245,17 @@ mod tests {
     }
 
     #[test]
-    fn consume_drives_negative_but_capped() {
+    fn oversized_update_waits_for_a_full_bucket_and_carries_all_debt() {
         let mut r = RateLimiter::new(8_000);
         // 透支远超桶容量
-        r.consume(100 * 1024 * 1024);
-        let a = r.allowance();
-        assert_eq!(a, 0, "透支后额度应为 0");
+        let capacity = r.capacity as usize;
+        let size = capacity * 3;
+        assert!(!r.can_send_frame(size));
+        r.budget = r.capacity;
+        assert!(r.can_send_frame(size));
+        r.consume(size);
+        assert_eq!(r.budget, -2.0 * r.capacity);
+        assert!(!r.can_send_frame(1));
     }
 
     #[test]

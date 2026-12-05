@@ -32,6 +32,7 @@ mod clip_sync;
 mod console;
 mod controls;
 mod devices;
+mod display;
 mod dxgi;
 mod hostsvc;
 mod motion;
