@@ -559,7 +559,13 @@ fn draw_button(
             DT_CENTER,
         )
     };
-    let base = if dark { DECK } else { WHITE };
+    let base = if !dark {
+        WHITE
+    } else if b.action == Action::Copy || b.action == Action::Renew {
+        INK
+    } else {
+        DECK
+    };
     let color = if dark { WHITE } else { INK };
     let active = b.enabled && (b.primary || hover == Some(b.action));
     clipped_corner(dc, b.rect, cut, base);
