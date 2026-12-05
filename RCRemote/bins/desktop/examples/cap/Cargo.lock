@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "rcremote"
-version = "1.3.3"
+version = "1.3.4"
 dependencies = [
  "aes-gcm",
  "flate2",

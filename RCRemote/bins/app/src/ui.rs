@@ -4,9 +4,10 @@ use crate::client::{ClientHandle, FrameInfo, NetEvent};
 use crate::controls::{self, Command};
 use crate::devices::{self, Device};
 use crate::motion::Motion;
+use crate::preferences::{self, Startup};
 use crate::telemetry::Timing;
 use crate::theme::{self, Face};
-use crate::updater::{self, Update, UpdateEvent};
+use crate::updater::{self, Update, UpdateEvent, UpdateStatus};
 use crate::view::{self, Action, Layout};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -35,7 +36,12 @@ pub struct AppState {
     pub handle: Option<ClientHandle>,
     pub events: Option<Receiver<NetEvent>>,
     pub status: String,
-    pub update_notice: Option<String>,
+    pub settings_open: bool,
+    pub startup: Startup,
+    pub startup_error: Option<&'static str>,
+    pub auto_update: bool,
+    pub auto_update_error: bool,
+    pub update_status: UpdateStatus,
     pub shared_files: Option<Vec<(String, u64)>>,
     devices: Vec<Device>,
     pub connected: bool,
@@ -70,7 +76,12 @@ impl Default for AppState {
             handle: None,
             events: None,
             status: String::new(),
-            update_notice: None,
+            settings_open: false,
+            startup: Startup::default(),
+            startup_error: None,
+            auto_update: true,
+            auto_update_error: false,
+            update_status: UpdateStatus::default(),
             shared_files: None,
             devices: Vec::new(),
             connected: false,
@@ -175,7 +186,7 @@ struct App {
     hwnd: HWND,
     input: HWND,
     shared: Arc<Mutex<AppState>>,
-    updates: Receiver<UpdateEvent>,
+    updates: Option<Receiver<UpdateEvent>>,
     ready_update: Option<Update>,
     dpi: u32,
     layout: Layout,
@@ -274,6 +285,22 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
         let _ = EDIT_PROC.set(previous);
         SendMessageW(input, EM_LIMITTEXT, WPARAM(768), LPARAM(0));
         let mut initial = AppState::default();
+        match preferences::auto_update() {
+            Ok(enabled) => initial.auto_update = enabled,
+            Err(error) => {
+                initial.auto_update_error = true;
+                rcremote::warn2!("[settings] read_update_preference_failed error={error}");
+            }
+        }
+        let updates = if !cfg!(target_arch = "x86_64") {
+            initial.update_status = UpdateStatus::Unsupported;
+            None
+        } else if initial.auto_update {
+            initial.update_status = UpdateStatus::Checking;
+            Some(updater::check_in_background())
+        } else {
+            None
+        };
         match devices::load() {
             Ok(saved) => initial.devices = saved,
             Err(error) => initial.status = format!("无法读取收藏设备  /  {error}"),
@@ -285,7 +312,7 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
             hwnd,
             input,
             shared: state.clone(),
-            updates: updater::check_in_background(),
+            updates,
             ready_update: None,
             dpi,
             layout,
@@ -463,16 +490,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if had_remote_capture && (*APP).buttons.is_empty() && GetCapture() == hwnd {
                 let _ = ReleaseCapture();
             }
-            if chrome {
+            if chrome || (update_changed && !(*APP).layout.remote()) {
                 layout_window(hwnd);
                 sync_status(&mut *APP);
                 let _ = InvalidateRect(hwnd, None, false);
             } else if canvas {
                 let rect = (*APP).layout.canvas;
                 let _ = InvalidateRect(hwnd, Some(&rect), false);
-            }
-            if update_changed && !chrome {
-                invalidate_chrome(&*APP);
             }
         }
         CONNECT => run_action(hwnd, Action::Connect),
@@ -517,7 +541,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         WM_TIMER if wp.0 == MOTION_TIMER => {
-            if !(*APP).layout.remote && !(*APP).input_visible && (*APP).motion.input_ready() {
+            if (*APP).layout.home() && !(*APP).input_visible && (*APP).motion.input_ready() {
                 layout_window(hwnd);
             }
             invalidate_chrome(&*APP);
@@ -668,7 +692,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
-        WM_IME_CHAR if (*APP).layout.remote => {
+        WM_IME_CHAR if (*APP).layout.remote() => {
             send_ime_text(&*APP, &[wp.0 as u16]);
         }
         WM_IME_ENDCOMPOSITION => {
@@ -677,6 +701,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let key = wp.0 as u16;
+            if (*APP).layout.settings() {
+                match key {
+                    0x09 => step_settings_focus(&mut *APP),
+                    0x0D | 0x20 => {
+                        if let Some(action) = (*APP).hover {
+                            run_action(hwnd, action);
+                        }
+                    }
+                    0x1B => run_action(hwnd, Action::Back),
+                    _ => return DefWindowProcW(hwnd, msg, wp, lp),
+                }
+                return LRESULT(0);
+            }
             let (connected, fullscreen, view_only) = {
                 let state = (*APP).shared.lock().unwrap();
                 (state.connected, state.fullscreen, state.view_only)
@@ -686,7 +723,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }
                 0x09 if !connected => {
-                    SetFocus((*APP).input).ok();
+                    if matches!((*APP).hover, Some(Action::Connect | Action::CancelConnect)) {
+                        set_hover(&mut *APP, Some(Action::Settings));
+                    } else {
+                        SetFocus((*APP).input).ok();
+                    }
                 }
                 0x0D if !connected => run_action(hwnd, (*APP).hover.unwrap_or(Action::Connect)),
                 0x72 if connected => toggle_fullscreen(hwnd),
@@ -757,7 +798,7 @@ unsafe fn animations_enabled() -> bool {
 }
 
 fn motion_active(app: &App) -> bool {
-    let connecting = !app.layout.remote && app.shared.lock().unwrap().handle.is_some();
+    let connecting = app.layout.home() && app.shared.lock().unwrap().handle.is_some();
     app.motion.active(connecting)
 }
 
@@ -768,7 +809,7 @@ unsafe fn schedule_motion(app: &mut App) {
 }
 
 unsafe fn invalidate_chrome(app: &App) {
-    if app.layout.remote {
+    if app.layout.remote() {
         let _ = InvalidateRect(app.hwnd, Some(&app.layout.header), false);
         let _ = InvalidateRect(app.hwnd, Some(&app.layout.footer), false);
     } else {
@@ -786,6 +827,26 @@ unsafe fn set_hover(app: &mut App, hover: Option<Action>) {
     invalidate_chrome(app);
 }
 
+unsafe fn step_settings_focus(app: &mut App) {
+    let buttons: Vec<_> = app
+        .layout
+        .buttons
+        .iter()
+        .filter(|button| button.enabled)
+        .collect();
+    let backwards = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
+    let current = buttons
+        .iter()
+        .position(|button| Some(button.action) == app.hover);
+    let next = match (current, backwards) {
+        (None, false) => 0,
+        (None, true) => buttons.len() - 1,
+        (Some(index), false) => (index + 1) % buttons.len(),
+        (Some(index), true) => (index + buttons.len() - 1) % buttons.len(),
+    };
+    set_hover(app, Some(buttons[next].action));
+}
+
 unsafe fn sync_status(app: &mut App) {
     let state = app.shared.lock().unwrap();
     if state.status == app.previous_status {
@@ -800,20 +861,20 @@ unsafe fn sync_status(app: &mut App) {
 unsafe fn layout_window(hwnd: HWND) {
     let (edit, rect, dpi, visible, changed) = {
         let a = &mut *APP;
-        let previous = a.layout.remote;
+        let previous = a.layout.page;
         a.layout = layout_for(hwnd, a.dpi, &a.shared);
-        if previous != a.layout.remote {
+        if previous != a.layout.page {
             a.ime_anchor = None;
             a.hover = None;
             a.motion.enter();
             schedule_motion(a);
         }
-        let visible = !a.layout.remote && (a.motion.input_ready() || !a.motion_timer);
+        let visible = a.layout.home() && (a.motion.input_ready() || !a.motion_timer);
         let changed = a.input_visible != visible;
         a.input_visible = visible;
         (a.input, a.layout.input, a.dpi, visible, changed)
     };
-    if !(*APP).layout.remote {
+    if !(*APP).layout.remote() {
         cancel_composition(hwnd);
     }
     if !visible {
@@ -952,17 +1013,20 @@ unsafe fn cancel_composition(hwnd: HWND) {
 
 fn drain_updates(a: &mut App) -> bool {
     let mut changed = false;
-    while let Ok(event) = a.updates.try_recv() {
-        let message = match event {
-            UpdateEvent::Downloading(version) => format!("正在下载 {version}"),
+    while let Some(event) = a
+        .updates
+        .as_ref()
+        .and_then(|updates| updates.try_recv().ok())
+    {
+        let status = match event {
+            UpdateEvent::Status(status) => status,
             UpdateEvent::Ready(update) => {
-                let message = format!("{} 已就绪，退出时安装", update.version);
+                let status = UpdateStatus::Ready(update.version.clone());
                 a.ready_update = Some(update);
-                message
+                status
             }
-            UpdateEvent::Failed(version) => format!("{version} 下载失败，重开可重试"),
         };
-        a.shared.lock().unwrap().update_notice = Some(message);
+        a.shared.lock().unwrap().update_status = status;
         changed = true;
     }
     changed
@@ -992,6 +1056,7 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                 }
                 NetEvent::Connected => {
                     state.connected = true;
+                    state.settings_open = false;
                     a.disconnected_until = None;
                     state.status.clear();
                     a.frame = None;
@@ -1432,7 +1497,12 @@ unsafe fn run_action(hwnd: HWND, action: Action) {
     let a = &mut *APP;
     a.motion.press(action);
     schedule_motion(a);
-    if action == Action::Connect {
+    if settings_action(a, action) {
+        layout_window(hwnd);
+        invalidate_chrome(&*APP);
+        return;
+    }
+    if action == Action::Connect && a.layout.home() {
         let mut text = [0u16; 769];
         let n = GetWindowTextW(a.input, &mut text).max(0) as usize;
         if n == 0 {
@@ -1526,6 +1596,79 @@ unsafe fn run_action(hwnd: HWND, action: Action) {
     invalidate_chrome(&*APP);
 }
 
+fn settings_action(app: &mut App, action: Action) -> bool {
+    if !matches!(
+        action,
+        Action::Settings
+            | Action::Back
+            | Action::ToggleStartup
+            | Action::ToggleAutoUpdate
+            | Action::CheckUpdate
+            | Action::InstallUpdate
+    ) {
+        return false;
+    }
+    let mut state = app.shared.lock().unwrap();
+    if state.connected {
+        return true;
+    }
+    match action {
+        Action::Settings => {
+            state.settings_open = true;
+            match preferences::startup() {
+                Ok(startup) => {
+                    state.startup = startup;
+                    state.startup_error = None;
+                }
+                Err(error) => {
+                    state.startup_error = Some("无法读取开机自启状态");
+                    rcremote::warn2!("[settings] read_startup_failed error={error}");
+                }
+            }
+        }
+        Action::Back => state.settings_open = false,
+        Action::ToggleStartup if state.settings_open => {
+            let enabled = state.startup != Startup::ThisCopy;
+            match preferences::set_startup(enabled) {
+                Ok(()) => {
+                    state.startup = if enabled {
+                        Startup::ThisCopy
+                    } else {
+                        Startup::Off
+                    };
+                    state.startup_error = None;
+                }
+                Err(error) => {
+                    state.startup_error = Some("无法保存开机自启设置");
+                    rcremote::warn2!("[settings] write_startup_failed error={error}");
+                }
+            }
+        }
+        Action::ToggleAutoUpdate if state.settings_open && cfg!(target_arch = "x86_64") => {
+            let enabled = !state.auto_update;
+            match preferences::set_auto_update(enabled) {
+                Ok(()) => {
+                    state.auto_update = enabled;
+                    state.auto_update_error = false;
+                }
+                Err(error) => {
+                    state.auto_update_error = true;
+                    rcremote::warn2!("[settings] write_update_preference_failed error={error}");
+                }
+            }
+        }
+        Action::CheckUpdate if state.settings_open && state.update_status.can_check() => {
+            state.update_status = UpdateStatus::Checking;
+            app.updates = Some(updater::check_in_background());
+        }
+        Action::InstallUpdate if state.settings_open && app.ready_update.is_some() => {
+            let _ = unsafe { PostMessageW(app.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+        _ => {}
+    }
+    true
+}
+
 unsafe fn toggle_fullscreen(hwnd: HWND) {
     let (was_fullscreen, saved) = {
         let a = &mut *APP;
@@ -1600,7 +1743,7 @@ unsafe fn paint(a: &mut App) {
         let area = layout.canvas;
         let clip = ps.rcPaint;
         let mut sample = None;
-        if layout.remote && RectVisible(target, &area).as_bool() {
+        if layout.remote() && RectVisible(target, &area).as_bool() {
             let start = Instant::now();
             theme::fill(dc, area, theme::CANVAS);
             if let Some(f) = &a.frame {
@@ -1621,7 +1764,7 @@ unsafe fn paint(a: &mut App) {
                 );
             }
         }
-        if !layout.remote || clip.top < area.top || clip.bottom > area.bottom {
+        if !layout.remote() || clip.top < area.top || clip.bottom > area.bottom {
             view::chrome(
                 dc,
                 layout,
@@ -1630,7 +1773,7 @@ unsafe fn paint(a: &mut App) {
                 a.motion.sample(),
             );
         }
-        if !layout.remote
+        if layout.home()
             && a.disconnected_until
                 .is_some_and(|until| Instant::now() < until)
         {

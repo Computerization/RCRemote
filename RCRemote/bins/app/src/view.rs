@@ -1,8 +1,10 @@
-//! Layout and drawing for the Windows home screen and remote console.
+//! Layout and drawing for the Windows home screen, settings and remote console.
 
 use crate::motion::{progress, MotionFrame};
+use crate::preferences::Startup;
 use crate::theme::*;
 use crate::ui::AppState;
+use crate::updater::UpdateStatus;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::*;
 
@@ -13,6 +15,12 @@ pub enum Action {
     Connect,
     CancelConnect,
     Devices,
+    Settings,
+    Back,
+    ToggleStartup,
+    ToggleAutoUpdate,
+    CheckUpdate,
+    InstallUpdate,
     Fullscreen,
     Monitor,
     Refresh,
@@ -42,16 +50,24 @@ pub struct Button {
     pub enabled: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Home,
+    Settings,
+    Remote,
+}
+
 pub struct Layout {
     pub window: RECT,
     pub canvas: RECT,
     pub input: RECT,
     pub buttons: Vec<Button>,
     pub dpi: u32,
-    pub remote: bool,
+    pub page: Page,
     pub header: RECT,
     host: RECT,
     guest: RECT,
+    settings_rows: [RECT; 3],
     pub footer: RECT,
 }
 
@@ -64,7 +80,13 @@ impl Layout {
         use Action::*;
         let p = |n| scale(n, dpi);
         let (w, h) = (window.right, window.bottom);
-        let remote = state.connected;
+        let page = if state.connected {
+            Page::Remote
+        } else if state.settings_open {
+            Page::Settings
+        } else {
+            Page::Home
+        };
         let mut buttons = Vec::new();
         let mut add = |action, rect, label, primary, enabled| {
             buttons.push(Button {
@@ -82,8 +104,9 @@ impl Layout {
         let mut input = RECT::default();
         let mut host = RECT::default();
         let mut guest = RECT::default();
+        let mut settings_rows = [RECT::default(); 3];
 
-        if remote {
+        if page == Page::Remote {
             let mut x = p(20);
             let options = [
                 (
@@ -117,6 +140,66 @@ impl Layout {
             header.bottom = p(58);
             footer.top = h - p(56);
             canvas = rc(0, header.bottom, w, footer.top);
+        } else if page == Page::Settings {
+            header.bottom = p(92);
+            let width = (w - pad * 2).min(p(960));
+            let left = (w - width) / 2;
+            let right = left + width;
+            settings_rows = [
+                rc(left, p(120), right, p(202)),
+                rc(left, p(224), right, p(306)),
+                rc(left, p(306), right, p(400)),
+            ];
+            let control = |row: RECT| {
+                let y = (row.top + row.bottom - p(38)) / 2;
+                rc(right - p(172), y, right - p(20), y + p(38))
+            };
+            add(
+                Back,
+                rc(w - p(152), p(27), w - pad, p(65)),
+                "返回首页",
+                false,
+                true,
+            );
+            add(
+                ToggleStartup,
+                control(settings_rows[0]),
+                match state.startup {
+                    Startup::Off => "开启",
+                    Startup::ThisCopy => "关闭",
+                    Startup::OtherCopy => "使用当前版本",
+                },
+                false,
+                true,
+            );
+            add(
+                ToggleAutoUpdate,
+                control(settings_rows[1]),
+                if state.auto_update {
+                    "关闭"
+                } else {
+                    "开启"
+                },
+                false,
+                !matches!(state.update_status, UpdateStatus::Unsupported),
+            );
+            if matches!(state.update_status, UpdateStatus::Ready(_)) {
+                add(
+                    InstallUpdate,
+                    control(settings_rows[2]),
+                    "退出并安装",
+                    true,
+                    true,
+                );
+            } else {
+                add(
+                    CheckUpdate,
+                    control(settings_rows[2]),
+                    "检查更新",
+                    true,
+                    state.update_status.can_check(),
+                );
+            }
         } else {
             let width = (w - pad * 2).min(p(1180));
             let left = (w - width) / 2;
@@ -164,6 +247,17 @@ impl Layout {
                 false,
                 state.handle.is_none(),
             );
+            add(
+                Settings,
+                rc(w - p(168), p(37), w - pad, p(73)),
+                if matches!(state.update_status, UpdateStatus::Ready(_)) {
+                    "设置 · 有更新"
+                } else {
+                    "设置"
+                },
+                false,
+                true,
+            );
         }
 
         Self {
@@ -171,13 +265,26 @@ impl Layout {
             header,
             host,
             guest,
+            settings_rows,
             canvas,
             input,
             buttons,
             footer,
             dpi,
-            remote,
+            page,
         }
+    }
+
+    pub fn home(&self) -> bool {
+        self.page == Page::Home
+    }
+
+    pub fn settings(&self) -> bool {
+        self.page == Page::Settings
+    }
+
+    pub fn remote(&self) -> bool {
+        self.page == Page::Remote
     }
 
     pub fn hit(&self, point: (i32, i32)) -> Option<Action> {
@@ -209,7 +316,7 @@ pub fn chrome(
     let h = layout.window.bottom;
     let t = motion.scene_ms;
     fill(dc, layout.header, INK);
-    if layout.remote {
+    if layout.remote() {
         let footer = layout.footer;
         fill(dc, footer, PAPER);
         fill(dc, rc(0, footer.top, w, footer.top + 1), INK);
@@ -265,17 +372,7 @@ pub fn chrome(
             &state.status
         };
         let fields = rc(p(20), footer.top + p(3), w - p(20), h - p(2));
-        let mut details_bounds = rc(fields.left, fields.top + p(26), fields.right, fields.bottom);
-        if let Some(message) = &state.update_notice {
-            let notice = rc(
-                fields.right - p(266),
-                details_bounds.top,
-                fields.right,
-                fields.bottom,
-            );
-            draw_update_notice(dc, notice, message, layout.dpi);
-            details_bounds.right = notice.left - p(12);
-        }
+        let details_bounds = rc(fields.left, fields.top + p(26), fields.right, fields.bottom);
         reveal(dc, fields, progress(t, 76, 250), p(18), || {
             line(
                 rc(fields.left, fields.top, fields.right, fields.top + p(25)),
@@ -303,7 +400,12 @@ pub fn chrome(
     }
 
     fill(dc, rc(0, layout.header.bottom, w, h), PAPER);
-    let title = rc(p(32), p(12), (w - p(180)).min(p(405)), p(106));
+    if layout.settings() {
+        draw_settings(dc, layout, state, hover, motion);
+        return;
+    }
+
+    let title = rc(p(32), p(12), (w - p(316)).min(p(405)), p(106));
     let title_motion = progress(t, 0, 245);
     reveal(dc, title, title_motion, p(32), || {
         line(
@@ -334,11 +436,20 @@ pub fn chrome(
     } else {
         ("本机可连接", ACCENT)
     };
-    let badge = rc(w - p(164), p(37), w - p(32), p(73));
+    let badge = rc(w - p(312), p(37), w - p(180), p(73));
     reveal(dc, badge, progress(t, 76, 245), p(22), || {
         fill(dc, badge, background);
         type_line(dc, badge, status_label, INK, p(16), Face::Bold, DT_CENTER);
     });
+    if let Some(button) = layout
+        .buttons
+        .iter()
+        .find(|button| button.action == Action::Settings)
+    {
+        reveal(dc, button.rect, progress(t, 76, 245), p(22), || {
+            draw_button(dc, button, true, hover, motion, layout.dpi);
+        });
+    }
 
     let local = layout.host;
     let remote = layout.guest;
@@ -535,19 +646,13 @@ pub fn chrome(
     fill(dc, rc(0, layout.footer.top, w, layout.footer.top + 1), INK);
     let footer = rc(p(32), layout.footer.top, w - p(32), h);
     reveal(dc, footer, progress(t, 152, 310), p(16), || {
-        let mut host_right = footer.right - p(112);
-        if let Some(message) = &state.update_notice {
-            let notice = rc(
-                host_right - p(266),
-                footer.top + p(8),
-                host_right,
-                footer.bottom - p(7),
-            );
-            draw_update_notice(dc, notice, message, layout.dpi);
-            host_right = notice.left - p(12);
-        }
         line(
-            rc(footer.left, footer.top, host_right, footer.bottom),
+            rc(
+                footer.left,
+                footer.top,
+                footer.right - p(112),
+                footer.bottom,
+            ),
             &state.host_status,
             INK,
             16,
@@ -565,17 +670,86 @@ pub fn chrome(
     });
 }
 
-fn draw_update_notice(dc: HDC, rect: RECT, message: &str, dpi: u32) {
-    fill(dc, rect, ACCENT);
-    type_line(
+fn draw_settings(
+    dc: HDC,
+    layout: &Layout,
+    state: &AppState,
+    hover: Option<Action>,
+    motion: MotionFrame,
+) {
+    let p = |n| scale(n, layout.dpi);
+    let title = rc(p(32), p(20), layout.window.right - p(168), p(72));
+    type_line(dc, title, "设置", WHITE, p(36), Face::Bold, DT_LEFT);
+    let startup = state.startup_error.unwrap_or(match state.startup {
+        Startup::Off => "关闭 · 登录 Windows 后手动打开",
+        Startup::ThisCopy => "开启 · 登录 Windows 后自动打开",
+        Startup::OtherCopy => "当前由另一份 RCRemote 自启",
+    });
+    let automatic = if state.auto_update_error {
+        "无法读取或保存此设置"
+    } else if state.auto_update {
+        "已开启"
+    } else {
+        "已关闭"
+    };
+    let update = match &state.update_status {
+        UpdateStatus::Idle => "可以手动从 GitHub 检查新版".into(),
+        UpdateStatus::Checking => "正在检查更新".into(),
+        UpdateStatus::Current => "已是最新版本".into(),
+        UpdateStatus::Downloading(version) => format!("正在下载 {version}"),
+        UpdateStatus::Ready(version) => format!("{version} 已就绪，退出时安装"),
+        UpdateStatus::Failed => "获取更新失败，请重试".into(),
+        UpdateStatus::Unsupported => "自动更新适用于 Windows x64".into(),
+    };
+    let version = format!("软件更新 · v{}", rcremote::VERSION_STR);
+    for (row, (label, detail)) in layout.settings_rows.iter().zip([
+        ("开机自启", startup),
+        ("启动时检查更新", automatic),
+        (&version, &update),
+    ]) {
+        fill(dc, *row, WHITE);
+        let left = row.left + p(20);
+        let right = row.right - p(188);
+        type_line(
+            dc,
+            rc(left, row.top + p(14), right, row.top + p(42)),
+            label,
+            INK,
+            p(18),
+            Face::Bold,
+            DT_LEFT,
+        );
+        type_line(
+            dc,
+            rc(left, row.top + p(42), right, row.bottom - p(10)),
+            detail,
+            INK,
+            p(15),
+            Face::Body,
+            DT_LEFT,
+        );
+    }
+    let divider = layout.settings_rows[2];
+    fill(
         dc,
-        rect,
-        message,
-        INK,
-        scale(15, dpi),
-        Face::Bold,
-        DT_CENTER,
+        rc(
+            divider.left + p(20),
+            divider.top,
+            divider.right - p(20),
+            divider.top + 1,
+        ),
+        RULE,
     );
+    for button in &layout.buttons {
+        draw_button(
+            dc,
+            button,
+            button.action == Action::Back,
+            hover,
+            motion,
+            layout.dpi,
+        );
+    }
 }
 
 pub fn disconnect_toast_bounds(layout: &Layout) -> RECT {

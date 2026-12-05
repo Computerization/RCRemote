@@ -38,6 +38,7 @@ mod hostsvc;
 mod ime;
 mod motion;
 mod paths;
+mod preferences;
 mod push;
 mod server;
 mod telemetry;
