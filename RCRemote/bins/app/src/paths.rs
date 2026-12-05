@@ -58,6 +58,7 @@ fn portable_root() -> PathBuf {
     exe_dir().join("RCRemote-Data")
 }
 
+#[cfg(windows)]
 fn roaming_root() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -65,9 +66,29 @@ fn roaming_root() -> PathBuf {
     base.join("RCRemote")
 }
 
+#[cfg(not(windows))]
+fn roaming_root() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/RCRemote")
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/share"))
+            .join("RCRemote")
+    }
+}
+
 /// 数据根目录（首次调用时决定，之后固定）
 pub fn data_root() -> &'static PathBuf {
     DATA_ROOT.get_or_init(|| {
+        if !cfg!(windows) {
+            let root = roaming_root();
+            let _ = std::fs::create_dir_all(&root);
+            return root;
+        }
         let p = portable_root();
         if is_writable(&p) {
             return p;

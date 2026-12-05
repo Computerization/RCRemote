@@ -48,6 +48,9 @@ fn slash(p: &std::path::Path) -> String {
 }
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let icon = manifest.join("app.ico");
     let manifest_file = manifest.join("app.manifest");
@@ -98,7 +101,7 @@ fn main() {
     match status {
         Ok(s) if s.success() && res.exists() => {
             // .res 交给链接器，图标和清单一起进 exe
-            println!("cargo:rustc-link-arg={}", res.display());
+            println!("cargo:rustc-link-arg-bin=rcr={}", res.display());
         }
         other => println!(
             "cargo:warning=rc.exe 未能生成资源（{:?}），跳过图标",

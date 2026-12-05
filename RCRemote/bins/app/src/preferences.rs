@@ -17,6 +17,41 @@ pub enum Startup {
     OtherCopy,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum CloseBehavior {
+    #[default]
+    Ask,
+    Tray,
+    Quit,
+}
+
+impl CloseBehavior {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "每次询问",
+            Self::Tray => "最小化到托盘",
+            Self::Quit => "退出 RCRemote",
+        }
+    }
+
+    pub fn load() -> Self {
+        match std::fs::read(crate::paths::data_root().join("close-behavior")).as_deref() {
+            Ok(b"tray") => Self::Tray,
+            Ok(b"quit") => Self::Quit,
+            _ => Self::Ask,
+        }
+    }
+
+    pub fn save(self) -> io::Result<()> {
+        let value = match self {
+            Self::Ask => b"ask".as_slice(),
+            Self::Tray => b"tray",
+            Self::Quit => b"quit",
+        };
+        std::fs::write(crate::paths::data_root().join("close-behavior"), value)
+    }
+}
+
 fn startup_command() -> Result<Vec<u16>, String> {
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     Ok(std::iter::once(b'"' as u16)

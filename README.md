@@ -1,21 +1,23 @@
 # RCRemote
 
-RCRemote 是 Windows 便携远程桌面。一个可执行文件可作主控、被控或自建中继节点。打开后用连接码连到另一台 Windows 电脑。
+RCRemote 用连接码远程控制 Windows 电脑。Windows 便携版可作主控、被控或中继，Linux 和 macOS 提供图形主控端。
 
-RCRemote is a portable Windows remote desktop app. One executable can act as a controller, controlled host, or self-hosted relay. Open it on both PCs and connect with a code.
+RCRemote lets you control a Windows computer using a connection code. The portable Windows app can act as a controller, host, or relay. Graphical controllers are also available for Linux and macOS.
 
 ## 亮点 / Highlights
 
-- **开箱即用 / Ready to run** — 双击即可使用，两端共用同一个程序。 Run the same portable app on both PCs, with no installer required.
+- **开箱即用 / Ready to run** — Windows 被控端打开即可复制连接码。 Open the portable Windows host to copy a connection code.
 - **连接灵活 / Flexible connections** — 同一局域网可加密直连，不同网络可走自建中继。 Connect securely over a LAN or use your own relay across networks.
 - **画面随手调 / Adjustable viewing** — 在会话中切换全屏、单屏或全部屏幕，按需开启真彩，查看实时帧率和延迟。 Switch between fullscreen, individual displays, and all displays, enable true color, and check live frame rate and latency.
 - **一端复制，另一端粘贴 / Shared clipboard** — 双向自动同步文本，复制后可直接在另一端粘贴。 Copy text on either PC and paste it on the other.
-- **文件和声音 / Files and audio** — 拖入文件即可发送，从远端共享文件夹下载文件，并在本机播放远端声音。 Drop files into the session to upload, download from the host’s shared folder, and listen to its system audio.
+- **文件和声音 / Files and audio** — 拖入文件即可发送，从远端共享文件夹下载文件。Windows 主控端可播放远端声音。 Drop files into the session to upload and download from the host’s shared folder. The Windows controller can play remote audio.
 - **收藏设备 / Device favorites** — 保存常用连接，支持为已配置的局域网设备发送唤醒请求。 Save frequently used connections and wake configured devices on your LAN.
 
 ## 下载 / Download
 
 [下载 Windows x64 便携版 / Download for Windows x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64.exe)
+
+图形主控端 / Graphical controller: [Linux x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-client-linux-x64.tar.gz) · [macOS Apple Silicon](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-client-macos-arm64.zip) · [macOS Intel](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-client-macos-x64.zip)
 
 独立中继 / Standalone relay: [Windows x64（兼容旧版系统 / legacy Windows build）](https://github.com/Computerization/RCRemote/releases/latest/download/rcrrelay-windows-x64.exe)
 
@@ -26,13 +28,19 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 - **中文**　两端打开程序，把被控端的连接码粘贴到主控端。[使用说明与中继配置](RCRemote/README.md)
 - **English**　Open the app on both PCs and paste the host’s connection code into the controller.
 
-首页「设置」可配置登录 Windows 后自动启动 RCRemote，也可手动检查更新并查看版本。Windows x64 图形版默认在打开时检查更新，下载校验完成后在正常退出时安装，并自动重新打开。[GitHub Releases](https://github.com/Computerization/RCRemote/releases)
+首页「设置」可配置登录 Windows 后自动启动 RCRemote，也可手动检查更新并查看版本。Windows x64 图形版默认在打开时检查更新，下载校验完成后在退出程序时安装，并自动重新打开。[GitHub Releases](https://github.com/Computerization/RCRemote/releases)
 
-Open Settings from the home screen to start RCRemote at Windows sign-in, check for updates manually, or see the current version. The Windows x64 app checks at launch by default and installs verified updates when you close it, then reopens automatically. [GitHub Releases](https://github.com/Computerization/RCRemote/releases)
+Open Settings from the home screen to start RCRemote at Windows sign-in, change what closing the window does, or check for updates. The Windows x64 app checks at launch by default and installs verified updates when you quit, then reopens automatically. [GitHub Releases](https://github.com/Computerization/RCRemote/releases)
 
-跨网络连接时，Windows 主控端和被控端使用 v1.4.0 或更新版本，并在「设置」开启「中继功能」。节点可以运行在 Windows、Linux 或树莓派上。被控端粘贴节点接入信息并上线，再把生成的连接码交给主控端。[Windows 独立中继](RCRemote/README.md#windows-独立中继) · [Linux 与树莓派中继](RCRemote/README.md#linux-与树莓派中继)
+Windows 首次点 × 时可选择缩到托盘或退出，之后可在「设置 → 关闭窗口时」更改。缩到托盘后仍可接收连接。
 
-For internet connections, enable **Relay** in Settings on both Windows PCs running v1.4.0 or newer. Run the node on Windows, Linux, or a Raspberry Pi. Paste its invitation on the controlled host, then share the host’s connection code with the controller. [Windows relay setup](RCRemote/README.md#windows-独立中继) · [Linux and Raspberry Pi setup](RCRemote/README.md#linux-与树莓派中继)
+跨网络连接时，在 Windows 被控端的「设置」开启「中继功能」。节点可以运行在 Windows、Linux 或树莓派上。被控端粘贴节点接入信息并上线，再把生成的连接码交给主控端。[Windows 独立中继](RCRemote/README.md#windows-独立中继) · [Linux 与树莓派中继](RCRemote/README.md#linux-与树莓派中继)
+
+For internet connections, enable **Relay** in Settings on the Windows host. Run the node on Windows, Linux, or a Raspberry Pi. Paste its invitation on the host, then share the host’s connection code with the controller. [Windows relay setup](RCRemote/README.md#windows-独立中继) · [Linux and Raspberry Pi setup](RCRemote/README.md#linux-与树莓派中继)
+
+Linux 和 macOS 主控端在首页使用被控端生成的直连或中继连接码。Linux x64 解压后运行 `./rcr-client`，需要桌面环境和 OpenGL。macOS 12 或更新版本解压后打开 `RCRemote.app`。macOS 包使用临时签名，尚未经过 Apple 公证。[跨平台使用说明](RCRemote/README.md#linux-和-macos-主控端)
+
+On Linux or macOS, paste the Windows host’s direct or relay connection code on the home screen. Extract the Linux x64 archive and run `./rcr-client` on a desktop with OpenGL. On macOS 12 or later, extract and open `RCRemote.app`. The macOS app is ad hoc signed and has no Apple notarization.
 
 ## 构建 / Build
 
@@ -45,3 +53,9 @@ cargo build --release --locked -p rcr
 ```
 
 生成文件 / Output `target/release/rcr.exe`
+
+在 Linux 或 macOS 构建主控端 / Build the controller on Linux or macOS:
+
+```sh
+cargo build --release --locked -p rcr-client
+```

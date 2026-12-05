@@ -4,9 +4,10 @@ use crate::client::{ClientHandle, FrameInfo, NetEvent};
 use crate::controls::{self, Command};
 use crate::devices::{self, Device};
 use crate::motion::Motion;
-use crate::preferences::{self, Startup};
+use crate::preferences::{self, CloseBehavior, Startup};
 use crate::telemetry::Timing;
 use crate::theme::{self, Face};
+use crate::tray;
 use crate::updater::{self, Update, UpdateEvent, UpdateStatus};
 use crate::view::{self, Action, Layout};
 use std::collections::BTreeSet;
@@ -45,6 +46,7 @@ pub struct AppState {
     pub startup_error: Option<&'static str>,
     pub auto_update: bool,
     pub auto_update_error: bool,
+    pub close_behavior: CloseBehavior,
     pub update_status: UpdateStatus,
     pub shared_files: Option<Vec<(String, u64)>>,
     devices: Vec<Device>,
@@ -87,6 +89,7 @@ impl Default for AppState {
             startup_error: None,
             auto_update: true,
             auto_update_error: false,
+            close_behavior: CloseBehavior::default(),
             update_status: UpdateStatus::default(),
             shared_files: None,
             devices: Vec::new(),
@@ -212,6 +215,9 @@ struct App {
     motion_timer: bool,
     previous_status: String,
     disconnected_until: Option<Instant>,
+    tray_hidden: bool,
+    close_prompt_open: bool,
+    taskbar_created: u32,
 }
 
 const EM_LIMITTEXT: u32 = 0x00C5;
@@ -224,6 +230,7 @@ const DISCONNECT_TOAST_MS: u32 = 3000;
 const WAKE: u32 = WM_APP + 1;
 const CONNECT: u32 = WM_APP + 2;
 const TAB_FROM_EDIT: u32 = WM_APP + 3;
+const QUIT_FOR_UPDATE: u32 = WM_APP + 5;
 static HWND_TARGET: AtomicUsize = AtomicUsize::new(0);
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static mut APP: *mut App = std::ptr::null_mut();
@@ -240,6 +247,7 @@ pub fn post_redraw() {
 }
 
 pub fn run(initial_code: String, token: String) -> Result<(), String> {
+    crate::client::set_event_wake(post_redraw);
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None).map_err(|error| error.to_string())?;
@@ -279,6 +287,7 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
             create_edit(hwnd, true, w!("粘贴被控端连接码"), 768)?,
         ];
         let mut initial = AppState::default();
+        initial.close_behavior = CloseBehavior::load();
         initial.relay.enabled = preferences::relay_enabled();
         match crate::relayui::Profile::load() {
             Ok(profile) => initial.relay.profile = profile,
@@ -339,6 +348,9 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
             motion_timer: false,
             previous_status: String::new(),
             disconnected_until: None,
+            tray_hidden: false,
+            close_prompt_open: false,
+            taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
         });
         APP = &mut *app;
         HWND_TARGET.store(hwnd.0 as usize, Ordering::Release);
@@ -521,7 +533,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     if msg == WM_GETMINMAXINFO {
         let dpi = GetDpiForWindow(hwnd).max(96);
         let info = &mut *(lp.0 as *mut MINMAXINFO);
-        let mut bounds = theme::rc(0, 0, view::scale(700, dpi), view::scale(520, dpi));
+        let mut bounds = theme::rc(0, 0, view::scale(700, dpi), view::scale(554, dpi));
         let _ = AdjustWindowRectExForDpi(
             &mut bounds,
             WS_OVERLAPPEDWINDOW,
@@ -536,7 +548,50 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     if APP.is_null() {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
+    if msg != 0 && msg == (*APP).taskbar_created && (*APP).tray_hidden {
+        if !tray::add(hwnd) {
+            restore_from_tray(hwnd);
+        }
+        return LRESULT(0);
+    }
     match msg {
+        WM_CLOSE => {
+            if !(*APP).close_prompt_open {
+                let behavior = (*APP).shared.lock().unwrap().close_behavior;
+                let selected = if behavior == CloseBehavior::Ask {
+                    choose_close_behavior(hwnd, false)
+                } else {
+                    Some(behavior)
+                };
+                match selected {
+                    Some(CloseBehavior::Tray) if !(*APP).tray_hidden => hide_in_tray(hwnd),
+                    Some(CloseBehavior::Quit) => {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        QUIT_FOR_UPDATE => {
+            if (*APP).ready_update.is_some() {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+        tray::EVENT => {
+            if (*APP).tray_hidden {
+                match lp.0 as u32 & 0xffff {
+                    0x400 | 0x401 | WM_LBUTTONUP | WM_LBUTTONDBLCLK => restore_from_tray(hwnd),
+                    WM_CONTEXTMENU | WM_RBUTTONUP => match tray::menu(hwnd) {
+                        Some(tray::MenuAction::Open) => restore_from_tray(hwnd),
+                        Some(tray::MenuAction::Quit) => {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                        None => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
         WAKE => {
             WAKE_PENDING.store(false, Ordering::Release);
             let had_remote_capture = !(*APP).buttons.is_empty();
@@ -853,6 +908,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_DESTROY => {
+            if (*APP).tray_hidden {
+                tray::remove(hwnd);
+            }
             HWND_TARGET.store(0, Ordering::Release);
             drain_updates(&mut *APP);
             release_keys(&mut *APP);
@@ -878,6 +936,59 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 const WM_MOUSELEAVE_MESSAGE: u32 = 0x02A3;
+
+unsafe fn choose_close_behavior(hwnd: HWND, settings: bool) -> Option<CloseBehavior> {
+    if (*APP).close_prompt_open {
+        return None;
+    }
+    let current = (*APP).shared.lock().unwrap().close_behavior;
+    (*APP).close_prompt_open = true;
+    let selected = tray::choose(hwnd, current, settings);
+    (*APP).close_prompt_open = false;
+    if let Some(behavior) = selected {
+        match behavior.save() {
+            Ok(()) => (*APP).shared.lock().unwrap().close_behavior = behavior,
+            Err(error) => {
+                rcremote::warn2!("[tray] save_close_behavior_failed error={error}");
+                MessageBoxW(
+                    hwnd,
+                    w!("这次仍会执行所选动作。下次需要重新选择。"),
+                    w!("未能保存关窗设置"),
+                    MB_OK | MB_ICONWARNING,
+                );
+                return if settings { None } else { selected };
+            }
+        }
+    }
+    selected
+}
+
+unsafe fn hide_in_tray(hwnd: HWND) {
+    if !tray::add(hwnd) {
+        MessageBoxW(
+            hwnd,
+            w!("无法添加通知区域图标，窗口仍会保持打开。"),
+            w!("RCRemote"),
+            MB_OK | MB_ICONWARNING,
+        );
+        return;
+    }
+    release_keys(&mut *APP);
+    release_buttons(&mut *APP);
+    if GetCapture() == hwnd {
+        let _ = ReleaseCapture();
+    }
+    (*APP).tray_hidden = true;
+    let _ = ShowWindow(hwnd, SW_HIDE);
+}
+
+unsafe fn restore_from_tray(hwnd: HWND) {
+    (*APP).tray_hidden = false;
+    tray::remove(hwnd);
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    let _ = SetForegroundWindow(hwnd);
+    post_redraw();
+}
 
 unsafe fn layout_for(hwnd: HWND, dpi: u32, state: &Mutex<AppState>) -> Layout {
     let mut rect = RECT::default();
@@ -1625,6 +1736,11 @@ unsafe fn open_devices(hwnd: HWND) {
 }
 
 unsafe fn run_action(hwnd: HWND, action: Action) {
+    if action == Action::CloseBehavior {
+        choose_close_behavior(hwnd, true);
+        let _ = InvalidateRect(hwnd, None, false);
+        return;
+    }
     if action == Action::Devices {
         open_devices(hwnd);
         return;
@@ -1959,7 +2075,7 @@ fn settings_action(app: &mut App, action: Action) -> bool {
             app.updates = Some(updater::check_in_background());
         }
         Action::InstallUpdate if state.settings_open && app.ready_update.is_some() => {
-            let _ = unsafe { PostMessageW(app.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            let _ = unsafe { PostMessageW(app.hwnd, QUIT_FOR_UPDATE, WPARAM(0), LPARAM(0)) };
         }
         _ => {}
     }

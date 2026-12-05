@@ -115,9 +115,100 @@ jobs:
           path: rcrrelay-windows-x64.exe
           if-no-files-found: error
 
+  desktop-client:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            asset: rcr-client-linux-x64
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            asset: rcr-client-macos-arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            asset: rcr-client-macos-x64
+    runs-on: ${{ matrix.runner }}
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      TARGET: ${{ matrix.target }}
+      ASSET: ${{ matrix.asset }}
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+      - name: Install Linux display dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl1-mesa-dri libegl1 libxkbcommon0 libwayland-client0 libxrandr2 libxcursor1 libxi6 xvfb xauth xdotool fonts-noto-cjk
+      - name: Build and verify controller
+        run: |
+          rustup target add "$TARGET"
+          cargo test --locked -p rcr --lib
+          cargo build --locked --release -p rcr-client --target "$TARGET"
+          binary="target/$TARGET/release/rcr-client"
+          test "$("$binary" --version)" = "RCRemote ${RELEASE_TAG#v}"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export BINARY="$PWD/$binary"
+            xvfb-run -a bash -euc '
+              "$BINARY" &
+              pid=$!
+              trap "kill $pid 2>/dev/null || true" EXIT
+              timeout 30s xdotool search --sync --onlyvisible --pid "$pid" --name "^RCRemote$"
+              kill -0 "$pid"
+            '
+          fi
+      - name: Package Linux controller
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p client-assets "$ASSET"
+          install -m 755 "target/$TARGET/release/rcr-client" "$ASSET/rcr-client"
+          tar -czf "client-assets/$ASSET.tar.gz" "$ASSET"
+      - name: Package macOS controller
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p client-assets RCRemote.app/Contents/{MacOS,Resources} RCRemote.iconset
+          install -m 755 "target/$TARGET/release/rcr-client" RCRemote.app/Contents/MacOS/RCRemote
+          for size in 16 32 128 256 512; do
+            sips -z "$size" "$size" RCRemote/bins/portable/app.png --out "RCRemote.iconset/icon_${size}x${size}.png"
+            double=$((size * 2))
+            sips -z "$double" "$double" RCRemote/bins/portable/app.png --out "RCRemote.iconset/icon_${size}x${size}@2x.png"
+          done
+          iconutil -c icns RCRemote.iconset -o RCRemote.app/Contents/Resources/RCRemote.icns
+          version="${RELEASE_TAG#v}"
+          cat > RCRemote.app/Contents/Info.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>RCRemote</string>
+            <key>CFBundleIdentifier</key><string>com.computerization.rcremote</string>
+            <key>CFBundleExecutable</key><string>RCRemote</string>
+            <key>CFBundleIconFile</key><string>RCRemote</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$version</string>
+            <key>CFBundleVersion</key><string>$version</string>
+            <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint RCRemote.app/Contents/Info.plist
+          codesign --force --sign - RCRemote.app
+          codesign --verify --strict RCRemote.app
+          ditto -c -k --keepParent RCRemote.app "client-assets/$ASSET.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: client-assets/
+          if-no-files-found: error
+
   publish:
     runs-on: ubuntu-latest
-    needs: [windows-x64, linux-relay, windows-relay]
+    needs: [windows-x64, linux-relay, windows-relay, desktop-client]
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       GH_TOKEN: ${{ github.token }}
@@ -134,4 +225,5 @@ jobs:
         run: |
           gh release create "$RELEASE_TAG" rcr-windows-x64.exe rcr-windows-x64.manifest \
             rcrrelay-windows-x64.exe rcrrelay-linux-armv7 rcrrelay-linux-arm64 rcrrelay-linux-x64 \
+            rcr-client-linux-x64.tar.gz rcr-client-macos-arm64.zip rcr-client-macos-x64.zip \
             --verify-tag --latest --title "RCRemote $RELEASE_TAG" --notes-from-tag
