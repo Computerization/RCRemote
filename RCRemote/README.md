@@ -4,7 +4,7 @@ RCRemote 用于控制 Windows 电脑。Windows 便携版打开后会监听入站
 
 ## Linux 和 macOS 主控端
 
-- **Linux x64** 下载并解压 `rcr-client-linux-x64.tar.gz`，在桌面环境下运行 `./rcr-client`。需要 OpenGL 和 glibc 2.35 或更新版本。中文字体可使用系统的 `fonts-noto-cjk`。剪贴板需要 X11，或支持 data-control 协议的 Wayland 合成器。
+- **Linux x64** 下载并解压 `rcr-client-linux-x64.tar.gz`，在桌面环境下运行 `./rcr-client`。需要 OpenGL 和 glibc 2.35 或更新版本。在 X11 上需要 `libxkbcommon-x11`（Ubuntu 和 Debian 的包名为 `libxkbcommon-x11-0`）。中文字体可使用系统的 `fonts-noto-cjk`。剪贴板需要 X11，或支持 data-control 协议的 Wayland 合成器。
 - **macOS 12 或更新版本** 按芯片下载 Apple Silicon 或 Intel 的 ZIP，解压后打开 `RCRemote.app`。当前版本使用临时签名，尚未经过 Apple 公证。
 - 主控端首页支持粘贴 Windows 被控端生成的直连或中继连接码。连接后点击画面即可发送键鼠输入，也可同步文本剪贴板和拖入文件。被控端使用 Windows 图形版，音频播放适用于 Windows 主控端。
 
