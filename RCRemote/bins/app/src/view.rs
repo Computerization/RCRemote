@@ -11,10 +11,13 @@ use windows::Win32::Graphics::Gdi::*;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Copy,
+    PasteCode,
     Renew,
+    RenewRelayCode,
     Connect,
     CancelConnect,
     Devices,
+    LocalOptions,
     Settings,
     Back,
     ToggleStartup,
@@ -23,15 +26,16 @@ pub enum Action {
     InstallUpdate,
     ToggleRelay,
     CloseBehavior,
-    RelayPage,
+    RelayHostPage,
+    RelayNodePage,
     RelayHelp,
     NodeToggle,
     CopyInvitation,
     RegistrationToggle,
     CopyRelayCode,
-    RelayConnect,
     Fullscreen,
     Monitor,
+    Resolution,
     Refresh,
     Picture,
     Operations,
@@ -63,7 +67,8 @@ pub struct Button {
 pub enum Page {
     Home,
     Settings,
-    Relay,
+    RelayHost,
+    RelayNode,
     Remote,
 }
 
@@ -78,8 +83,8 @@ pub struct Layout {
     host: RECT,
     guest: RECT,
     settings_rows: [RECT; 5],
-    relay_rows: [RECT; 3],
-    pub relay_inputs: [RECT; 4],
+    relay_panel: RECT,
+    pub relay_inputs: [Option<RECT>; 3],
     pub footer: RECT,
 }
 
@@ -94,12 +99,8 @@ impl Layout {
         let (w, h) = (window.right, window.bottom);
         let page = if state.connected {
             Page::Remote
-        } else if state.settings_open {
-            Page::Settings
-        } else if state.relay.enabled && state.relay.page_open {
-            Page::Relay
         } else {
-            Page::Home
+            state.page
         };
         let mut buttons = Vec::new();
         let mut add = |action, rect, label, primary, enabled| {
@@ -119,8 +120,8 @@ impl Layout {
         let mut host = RECT::default();
         let mut guest = RECT::default();
         let mut settings_rows = [RECT::default(); 5];
-        let mut relay_rows = [RECT::default(); 3];
-        let mut relay_inputs = [RECT::default(); 4];
+        let mut relay_panel = RECT::default();
+        let mut relay_inputs = [None; 3];
 
         if page == Page::Remote {
             let mut x = p(20);
@@ -132,14 +133,15 @@ impl Layout {
                     } else {
                         "全屏"
                     },
-                    92,
+                    84,
                     false,
                     true,
                 ),
-                (Monitor, "屏幕 ▾", 88, false, state.monitors > 0),
-                (Picture, "画面 ▾", 88, false, true),
-                (Operations, "操作 ▾", 88, false, true),
-                (Files, "文件 ▾", 88, false, true),
+                (Monitor, "屏幕 ▾", 78, false, state.monitors > 0),
+                (Resolution, "分辨率 ▾", 100, false, state.monitors > 0),
+                (Picture, "画质 ▾", 78, false, true),
+                (Operations, "操作 ▾", 78, false, true),
+                (Files, "文件 ▾", 78, false, true),
             ];
             for (action, label, width, primary, enabled) in options {
                 let rect = rc(x, p(12), x + p(width), p(46));
@@ -149,8 +151,8 @@ impl Layout {
             add(
                 Disconnect,
                 rc(w - p(110), p(12), w - p(20), p(46)),
-                "断开",
-                true,
+                "断开连接",
+                false,
                 true,
             );
             header.bottom = p(58);
@@ -219,6 +221,17 @@ impl Layout {
                 false,
                 true,
             );
+            if state.relay.enabled {
+                let row = settings_rows[3];
+                let y = control(row).top;
+                add(
+                    RelayNodePage,
+                    rc(right - p(316), y, right - p(180), y + p(38)),
+                    "管理中继节点",
+                    false,
+                    true,
+                );
+            }
             if matches!(state.update_status, UpdateStatus::Ready(_)) {
                 add(
                     InstallUpdate,
@@ -236,149 +249,135 @@ impl Layout {
                     state.update_status.can_check(),
                 );
             }
-        } else if page == Page::Relay {
+        } else if matches!(page, Page::RelayHost | Page::RelayNode) {
             header.bottom = p(92);
-            let width = (w - pad * 2).min(p(960));
+            let width = (w - pad * 2).min(p(760));
             let left = (w - width) / 2;
             let right = left + width;
-            relay_rows = [108, 232, 356].map(|y| rc(left, p(y), right, p(y + 112)));
+            let node_page = page == Page::RelayNode;
+            relay_panel = rc(left, p(120), right, p(350));
             add(
                 Back,
                 rc(w - p(152), p(27), w - pad, p(65)),
-                "返回首页",
-                false,
-                true,
-            );
-            add(
-                RelayHelp,
-                rc(w - p(282), p(27), w - p(162), p(65)),
-                "公网接入帮助",
-                false,
-                true,
-            );
-            let l = left + p(18);
-            let r = right - p(18);
-            let field = |row: RECT, x, end| rc(x, row.top + p(52), end, row.top + p(92));
-            relay_inputs = [
-                field(relay_rows[0], l, l + p(112)),
-                field(relay_rows[0], l + p(122), r - p(252)),
-                field(relay_rows[1], l, r - p(252)),
-                field(relay_rows[2], l, r - p(128)),
-            ];
-            let node_running = state.relay.node.is_some();
-            add(
-                NodeToggle,
-                field(relay_rows[0], r - p(242), r - p(124)),
-                if node_running {
-                    "停止节点"
+                if node_page {
+                    "返回设置"
                 } else {
-                    "启动节点"
+                    "返回首页"
                 },
                 false,
                 true,
             );
-            add(
-                CopyInvitation,
-                field(relay_rows[0], r - p(118), r),
-                "复制接入信息",
-                false,
-                node_running,
-            );
-            let registration = state.relay.registration.as_ref();
-            add(
-                RegistrationToggle,
-                field(relay_rows[1], r - p(242), r - p(124)),
-                if registration.is_some() {
-                    "停止上线"
+            let l = left + p(24);
+            let r = right - p(24);
+            let field = |x, end| rc(x, p(187), end, p(229));
+            let main = rc(l, p(253), l + p(172), p(295));
+            let secondary = rc(l + p(184), p(253), l + p(318), p(295));
+            if node_page {
+                add(
+                    RelayHelp,
+                    rc(w - p(282), p(27), w - p(162), p(65)),
+                    "公网接入帮助",
+                    false,
+                    true,
+                );
+                relay_inputs[0] = Some(field(l, l + p(126)));
+                relay_inputs[1] = Some(field(l + p(142), r));
+                if state.relay.node.is_some() {
+                    add(CopyInvitation, main, "复制节点接入信息", true, true);
+                    add(NodeToggle, secondary, "停止节点", false, true);
                 } else {
-                    "被控端上线"
-                },
-                false,
-                true,
-            );
-            add(
-                CopyRelayCode,
-                field(relay_rows[1], r - p(118), r),
-                match registration.and_then(|host| host.copy_result) {
-                    Some(true) => "已复制",
-                    Some(false) => "复制失败 · 重试",
-                    None => "复制连接码",
-                },
-                false,
-                registration.and_then(|host| host.code()).is_some(),
-            );
-            let connecting = state.handle.is_some();
-            add(
-                if connecting {
-                    CancelConnect
+                    add(NodeToggle, main, "启动节点", true, true);
+                }
+            } else {
+                relay_inputs[2] = Some(field(l, r));
+                if let Some(host) = &state.relay.registration {
+                    add(
+                        CopyRelayCode,
+                        main,
+                        match host.copy_result {
+                            Some(true) => "已复制 · 再复制",
+                            Some(false) => "复制失败 · 重试",
+                            None => "复制中继连接码",
+                        },
+                        true,
+                        host.code().is_some(),
+                    );
+                    add(RegistrationToggle, secondary, "停止跨网接入", false, true);
+                    add(
+                        RenewRelayCode,
+                        rc(l + p(330), p(253), l + p(490), p(295)),
+                        "更换中继连接码",
+                        false,
+                        host.code().is_some(),
+                    );
                 } else {
-                    RelayConnect
-                },
-                field(relay_rows[2], r - p(118), r),
-                if connecting {
-                    "取消连接"
-                } else {
-                    "连接远端"
-                },
-                true,
-                true,
-            );
+                    add(RegistrationToggle, main, "接入中继", true, true);
+                }
+            }
         } else {
             let width = (w - pad * 2).min(p(1180));
             let left = (w - width) / 2;
             let gap = p(20);
-            let split = left + (width - gap) * 44 / 100;
-            let top = p(144) + ((h - p(540)) / 5).max(0);
-            let bottom = (footer.top - p(50)).min(top + p(318));
-            host = rc(left, top, split, bottom);
-            guest = rc(split + gap, top, left + width, bottom);
-            let baseline = bottom - p(68);
-            let l = host.left + p(22);
+            let split = left + (width - gap) * 55 / 100;
+            let top = p(126) + ((h - p(554)) / 6).max(0);
+            let bottom = top + p(300);
+            guest = rc(left, top, split, bottom);
+            host = rc(split + gap, top, left + width, bottom);
             let r = guest.left + p(22);
-            let host_ready = !state.host_code.is_empty();
-            add(
-                Copy,
-                rc(l, baseline, l + p(124), baseline + p(42)),
-                "复制连接码",
-                false,
-                host_ready,
-            );
-            add(
-                Renew,
-                rc(l + p(132), baseline, l + p(218), baseline + p(42)),
-                "换新码",
-                false,
-                host_ready,
-            );
-            input = rc(r, top + p(158), guest.right - p(22), top + p(199));
+            let end = guest.right - p(22);
+            input = rc(r, top + p(111), end - p(72), top + p(153));
             let connecting = state.handle.is_some();
             add(
+                PasteCode,
+                rc(end - p(64), input.top, end, input.bottom),
+                "粘贴",
+                false,
+                !connecting,
+            );
+            add(
                 if connecting { CancelConnect } else { Connect },
-                rc(r, baseline, r + p(144), baseline + p(42)),
-                if connecting {
-                    "取消连接"
-                } else {
-                    "连接远端"
-                },
+                rc(r, top + p(175), r + p(124), top + p(217)),
+                if connecting { "取消连接" } else { "连接" },
                 true,
                 true,
             );
             add(
                 Devices,
-                rc(r + p(152), baseline, r + p(264), baseline + p(42)),
-                "设备 ▾",
+                rc(r + p(134), top + p(175), r + p(268), top + p(217)),
+                "收藏设备 ▾",
                 false,
-                state.handle.is_none(),
+                !connecting,
+            );
+            let local_right = host.right - p(22);
+            let host_button = |y| {
+                rc(
+                    local_right - p(120),
+                    top + p(y),
+                    local_right,
+                    top + p(y + 42),
+                )
+            };
+            add(
+                Copy,
+                host_button(91),
+                "复制连接码",
+                false,
+                !state.host_code.is_empty(),
             );
             if state.relay.enabled {
                 add(
-                    RelayPage,
-                    rc(w - p(312), p(37), w - p(180), p(73)),
-                    "中继",
+                    RelayHostPage,
+                    host_button(151),
+                    if state.relay.registration.is_some() {
+                        "管理中继接入"
+                    } else {
+                        "接入中继"
+                    },
                     false,
                     true,
                 );
             }
+            add(LocalOptions, host_button(242), "本机选项 ▾", false, true);
             add(
                 Settings,
                 rc(w - p(168), p(37), w - pad, p(73)),
@@ -398,7 +397,7 @@ impl Layout {
             host,
             guest,
             settings_rows,
-            relay_rows,
+            relay_panel,
             relay_inputs,
             canvas,
             input,
@@ -418,7 +417,7 @@ impl Layout {
     }
 
     pub fn relay(&self) -> bool {
-        self.page == Page::Relay
+        matches!(self.page, Page::RelayHost | Page::RelayNode)
     }
 
     pub fn remote(&self) -> bool {
@@ -548,206 +547,113 @@ pub fn chrome(
         return;
     }
 
-    let title = rc(p(32), p(12), (w - p(316)).min(p(405)), p(106));
-    let title_motion = progress(t, 0, 245);
-    reveal(dc, title, title_motion, p(32), || {
-        line(
-            rc(title.left, p(20), title.right, p(80)),
-            "RCREMOTE",
-            WHITE,
-            50,
-            Face::Display,
-        );
-        line(
-            rc(title.left + p(2), p(77), title.right, p(104)),
-            "// 远程桌面",
-            WHITE,
-            17,
-            Face::Bold,
-        );
+    let title = rc(p(32), p(20), w - p(178), p(92));
+    reveal(dc, title, progress(t, 0, 245), p(24), || {
+        line(title, "RCRemote", WHITE, 46, Face::Display);
     });
-    sweep(
-        dc,
-        rc(title.left, p(15), title.right, p(21)),
-        title_motion,
-        p(75),
-        ACCENT,
-    );
-
-    let (status_label, background) = if state.host_code.is_empty() {
-        ("被控服务", WHITE)
-    } else {
-        ("本机可连接", ACCENT)
-    };
-    let badge = rc(w - p(312), p(37), w - p(180), p(73));
-    if !state.relay.enabled {
-        reveal(dc, badge, progress(t, 76, 245), p(22), || {
-            fill(dc, badge, background);
-            type_line(dc, badge, status_label, INK, p(16), Face::Bold, DT_CENTER);
-        });
-    }
-    for button in layout
-        .buttons
-        .iter()
-        .filter(|b| matches!(b.action, Action::Settings | Action::RelayPage))
-    {
-        reveal(dc, button.rect, progress(t, 76, 245), p(22), || {
-            draw_button(dc, button, true, hover, motion, layout.dpi);
-        });
+    if let Some(settings) = layout.buttons.iter().find(|b| b.action == Action::Settings) {
+        draw_button(dc, settings, true, hover, motion, layout.dpi);
     }
 
     let local = layout.host;
     let remote = layout.guest;
-    let local_open = progress(t, 38, 280);
-    let remote_open = progress(t, 76, 270);
-    let body_top = local.top;
     let l = local.left + p(22);
     let r = remote.left + p(22);
-    reveal(dc, local, local_open, p(30), || {
-        fill(dc, local, DECK);
-        hatch(
-            dc,
-            rc(local.right - p(86), body_top, local.right, body_top + p(18)),
-            RULE,
-            DECK,
-        );
-        line(
-            rc(l, body_top + p(22), local.right - p(16), body_top + p(49)),
-            "//  THIS DEVICE",
-            WHITE,
-            16,
-            Face::Label,
-        );
-        line(
-            rc(l, body_top + p(47), local.right - p(16), body_top + p(98)),
-            "允许控制本机",
-            WHITE,
-            32,
-            Face::Bold,
-        );
-        fill(
-            dc,
-            rc(l, body_top + p(115), local.right - p(22), body_top + p(116)),
-            WHITE,
-        );
-        line(
-            rc(l, body_top + p(128), local.right - p(16), body_top + p(154)),
-            "本机连接码",
-            WHITE,
-            16,
-            Face::Bold,
-        );
-        let code = if state.host_code.is_empty() {
-            "—".into()
-        } else {
-            let tail: String = state
-                .host_code
-                .chars()
-                .rev()
-                .take(4)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            format!("••••  ••••  {tail}")
+    fill(dc, remote, WHITE);
+    fill(
+        dc,
+        rc(remote.left, remote.top, remote.right, remote.top + p(4)),
+        ACCENT,
+    );
+    line(
+        rc(
+            r,
+            remote.top + p(18),
+            remote.right - p(22),
+            remote.top + p(66),
+        ),
+        "连接远端设备",
+        INK,
+        30,
+        Face::Bold,
+    );
+    line(
+        rc(
+            r,
+            remote.top + p(78),
+            remote.right - p(22),
+            remote.top + p(106),
+        ),
+        "对方的连接码",
+        INK,
+        16,
+        Face::Bold,
+    );
+    draw_input(dc, layout.input);
+
+    fill(dc, local, DECK);
+    line(
+        rc(l, local.top + p(18), local.right - p(22), local.top + p(66)),
+        "本机远程访问",
+        WHITE,
+        30,
+        Face::Bold,
+    );
+    line(
+        rc(
+            l,
+            local.top + p(91),
+            local.right - p(146),
+            local.top + p(133),
+        ),
+        "局域网直连",
+        WHITE,
+        16,
+        Face::Bold,
+    );
+    if state.relay.enabled {
+        let label = match &state.relay.registration {
+            Some(host) if host.code().is_some() => "跨网已上线",
+            Some(_) => "正在接入",
+            None => "跨网连接",
         };
         line(
-            rc(l, body_top + p(153), local.right - p(16), body_top + p(204)),
-            &code,
+            rc(
+                l,
+                local.top + p(151),
+                local.right - p(146),
+                local.top + p(193),
+            ),
+            label,
             WHITE,
-            27,
-            Face::Mono,
-        );
-        for b in layout
-            .buttons
-            .iter()
-            .filter(|b| matches!(b.action, Action::Copy | Action::Renew))
-        {
-            draw_button(dc, b, true, hover, motion, layout.dpi);
-        }
-    });
-    reveal(dc, remote, remote_open, p(30), || {
-        fill(dc, remote, WHITE);
-        fill(
-            dc,
-            rc(remote.left, body_top, remote.right, body_top + 1),
-            INK,
-        );
-        line(
-            rc(r, body_top + p(22), remote.right - p(16), body_top + p(49)),
-            "//  REMOTE ACCESS",
-            INK,
-            16,
-            Face::Label,
-        );
-        line(
-            rc(r, body_top + p(47), remote.right - p(16), body_top + p(98)),
-            "连接远端设备",
-            INK,
-            32,
-            Face::Bold,
-        );
-        fill(
-            dc,
-            rc(
-                r,
-                body_top + p(115),
-                remote.right - p(22),
-                body_top + p(116),
-            ),
-            INK,
-        );
-        line(
-            rc(
-                r,
-                body_top + p(128),
-                remote.right - p(16),
-                body_top + p(154),
-            ),
-            "连接码或地址与令牌",
-            INK,
             16,
             Face::Bold,
         );
-        let input = layout.input;
-        fill(
-            dc,
-            rc(
-                input.left - 1,
-                input.top - 1,
-                input.right + 1,
-                input.bottom + 1,
-            ),
-            INK,
-        );
-        fill(dc, input, WHITE);
-        for b in layout.buttons.iter().filter(|b| {
-            matches!(
-                b.action,
-                Action::Connect | Action::CancelConnect | Action::Devices
-            )
-        }) {
-            draw_button(dc, b, false, hover, motion, layout.dpi);
-        }
-    });
-    let edge_h = p(5);
-    sweep(
-        dc,
-        rc(local.left, local.top, local.right, local.top + edge_h),
-        local_open,
-        p(130),
-        ACCENT,
+    }
+    line(
+        rc(
+            l,
+            local.top + p(204),
+            local.right - p(22),
+            local.top + p(236),
+        ),
+        state.host_notice.unwrap_or(&state.host_status),
+        WHITE,
+        16,
+        Face::Body,
     );
-    sweep(
-        dc,
-        rc(remote.left, remote.top, remote.right, remote.top + edge_h),
-        remote_open,
-        p(130),
-        ACCENT,
-    );
+
+    for b in layout
+        .buttons
+        .iter()
+        .filter(|b| b.action != Action::Settings)
+    {
+        let dark = b.rect.left >= local.left;
+        draw_button(dc, b, dark, hover, motion, layout.dpi);
+    }
     if !state.status.is_empty() {
         let y = local.bottom + p(9);
-        let strip = rc(local.left, y, remote.right, y + p(32));
+        let strip = rc(remote.left, y, local.right, y + p(32));
         let open = progress(motion.status_ms, 0, 270);
         reveal(dc, strip, open, p(20), || {
             fill(dc, strip, INK);
@@ -791,18 +697,6 @@ pub fn chrome(
     fill(dc, rc(0, layout.footer.top, w, layout.footer.top + 1), INK);
     let footer = rc(p(32), layout.footer.top, w - p(32), h);
     reveal(dc, footer, progress(t, 152, 310), p(16), || {
-        line(
-            rc(
-                footer.left,
-                footer.top,
-                footer.right - p(112),
-                footer.bottom,
-            ),
-            &state.host_status,
-            INK,
-            16,
-            Face::Bold,
-        );
         type_line(
             dc,
             footer,
@@ -823,55 +717,65 @@ fn draw_relay(
     motion: MotionFrame,
 ) {
     let p = |n| scale(n, layout.dpi);
-    let title = rc(p(32), p(20), layout.window.right - p(292), p(72));
-    type_line(dc, title, "中继", WHITE, p(36), Face::Bold, DT_LEFT);
-    let host_status = if !state.relay.registration_notice.is_empty() {
+    let node_page = layout.page == Page::RelayNode;
+    let title = rc(
+        p(32),
+        p(20),
+        layout.window.right - p(if node_page { 292 } else { 168 }),
+        p(72),
+    );
+    type_line(
+        dc,
+        title,
+        if node_page {
+            "中继节点"
+        } else {
+            "中继接入"
+        },
+        WHITE,
+        p(32),
+        Face::Bold,
+        DT_LEFT,
+    );
+    fill(dc, layout.relay_panel, WHITE);
+    for (input, label) in
+        layout
+            .relay_inputs
+            .iter()
+            .zip(["监听端口", "公网地址和端口", "节点接入信息（RCR-NODE）"])
+    {
+        if let Some(input) = *input {
+            type_line(
+                dc,
+                rc(input.left, input.top - p(36), input.right, input.top - p(6)),
+                label,
+                INK,
+                p(17),
+                Face::Bold,
+                DT_LEFT,
+            );
+            draw_input(dc, input);
+        }
+    }
+    let status = if node_page {
+        state.relay.node_status.clone()
+    } else if !state.relay.registration_notice.is_empty() {
         state.relay.registration_notice.clone()
     } else if let Some(host) = &state.relay.registration {
         host.status()
     } else {
         String::new()
     };
-    for (row, (title, status)) in layout.relay_rows.iter().zip([
-        ("中继节点", state.relay.node_status.as_str()),
-        ("本机作为被控端", host_status.as_str()),
-        ("连接远端设备", state.status.as_str()),
-    ]) {
-        fill(dc, *row, DECK);
-        let left = row.left + p(18);
-        let top = row.top + p(10);
-        type_line(
-            dc,
-            rc(left, top, left + p(154), top + p(32)),
-            title,
-            WHITE,
-            p(18),
-            Face::Bold,
-            DT_LEFT,
-        );
-        type_line(
-            dc,
-            rc(left + p(154), top, row.right - p(18), top + p(32)),
-            status,
-            WHITE,
-            p(15),
-            Face::Body,
-            DT_LEFT,
-        );
-    }
-    for input in layout.relay_inputs {
-        fill(
-            dc,
-            rc(
-                input.left - 1,
-                input.top - 1,
-                input.right + 1,
-                input.bottom + 1,
-            ),
-            INK,
-        );
-        fill(dc, input, WHITE);
-    }
+    let panel = layout.relay_panel;
+    type_line(
+        dc,
+        rc(panel.left + p(24), p(306), panel.right - p(24), p(338)),
+        &status,
+        INK,
+        p(16),
+        Face::Body,
+        DT_LEFT,
+    );
     for button in &layout.buttons {
         draw_button(
             dc,
@@ -882,6 +786,20 @@ fn draw_relay(
             layout.dpi,
         );
     }
+}
+
+fn draw_input(dc: HDC, input: RECT) {
+    fill(
+        dc,
+        rc(
+            input.left - 1,
+            input.top - 1,
+            input.right + 1,
+            input.bottom + 1,
+        ),
+        INK,
+    );
+    fill(dc, input, WHITE);
 }
 
 fn draw_settings(
@@ -921,11 +839,11 @@ fn draw_settings(
         ("启动时检查更新", automatic),
         (&version, &update),
         (
-            "中继功能",
+            "中继接入与节点",
             if state.relay.settings_error {
                 "无法保存中继设置"
             } else if state.relay.enabled {
-                "已开启 · 可从首页进入中继"
+                "已开启"
             } else {
                 "已关闭"
             },
@@ -934,7 +852,12 @@ fn draw_settings(
     ]) {
         fill(dc, *row, WHITE);
         let left = row.left + p(20);
-        let right = row.right - p(188);
+        let right = row.right
+            - p(if label == "中继接入与节点" && state.relay.enabled {
+                328
+            } else {
+                188
+            });
         type_line(
             dc,
             rc(left, row.top + p(14), right, row.top + p(42)),
@@ -1019,8 +942,11 @@ fn draw_button(
         )
     };
     let base = if !dark {
-        WHITE
-    } else if b.action == Action::Copy || b.action == Action::Renew {
+        PAPER
+    } else if matches!(
+        b.action,
+        Action::Copy | Action::RelayHostPage | Action::LocalOptions
+    ) {
         INK
     } else {
         DECK

@@ -12,7 +12,6 @@ use std::time::Duration;
 #[derive(Default)]
 pub struct RelayUi {
     pub enabled: bool,
-    pub page_open: bool,
     pub settings_error: bool,
     pub profile: Profile,
     pub node: Option<Service>,
@@ -54,7 +53,14 @@ impl RelayUi {
     pub fn start_registration(&mut self, input: &str) -> Result<(), String> {
         let (address, key) = parse_invitation(input)?;
         let mut profile = self.profile.clone();
-        profile.invitation = input.trim().into();
+        if parse_invitation(&profile.invitation).ok() != Some((address, key)) {
+            profile.connection = None;
+        }
+        profile.invitation = format!("RCR-NODE {address} {key}");
+        let connection = profile
+            .connection
+            .get_or_insert_with(ConnectionCode::new)
+            .clone();
         profile.save()?;
         // A node on this machine is reachable without hairpinning through its public endpoint.
         let endpoint = self
@@ -65,7 +71,31 @@ impl RelayUi {
                 || address.to_owned(),
                 |node| format!("127.0.0.1:{}", node.port()),
             );
-        self.registration = Some(Registration::start(address, endpoint, key.to_owned())?);
+        self.profile = profile;
+        self.registration = Some(Registration::start(
+            address,
+            endpoint,
+            key.to_owned(),
+            connection,
+        )?);
+        Ok(())
+    }
+
+    pub fn renew_registration_code(&mut self) -> Result<(), String> {
+        let registration = self.registration.as_mut().ok_or("请先接入中继")?;
+        let mut profile = self.profile.clone();
+        let (address, _) = parse_invitation(&profile.invitation)?;
+        let connection = profile
+            .connection
+            .as_mut()
+            .ok_or("没有已保存的中继连接码")?;
+        connection.token = random_secret();
+        let code = connection.at(address);
+        let token = connection.token.clone();
+        profile.save()?;
+        *registration.token.lock().unwrap() = token;
+        registration.code = code;
+        registration.copy_result = None;
         self.profile = profile;
         Ok(())
     }
@@ -98,6 +128,26 @@ pub struct Profile {
     pub address: String,
     key: String,
     pub invitation: String,
+    connection: Option<ConnectionCode>,
+}
+
+#[derive(Clone)]
+struct ConnectionCode {
+    room: String,
+    token: String,
+}
+
+impl ConnectionCode {
+    fn new() -> Self {
+        Self {
+            room: random_secret(),
+            token: random_secret(),
+        }
+    }
+
+    fn at(&self, address: &str) -> String {
+        format!("rcr-relay://{address}/{} {}", self.room, self.token)
+    }
 }
 
 impl Default for Profile {
@@ -107,6 +157,7 @@ impl Default for Profile {
             address: String::new(),
             key: String::new(),
             invitation: String::new(),
+            connection: None,
         }
     }
 }
@@ -121,16 +172,32 @@ impl Profile {
             Err(error) => return Err(error.to_string()),
         };
         let clear = devices::protected(&encrypted, false)?;
-        let mut reader = Reader::new(&clear);
+        Self::decode(&clear)
+    }
+
+    fn decode(clear: &[u8]) -> Result<Self, String> {
+        let mut reader = Reader::new(clear);
         let port = reader.u16()?;
         let address = reader.str()?;
         let key = reader.str()?;
         let invitation = reader.str()?;
+        // Older profiles end after the node invitation.
+        let connection = if reader.remaining() == 0 {
+            None
+        } else {
+            let room = reader.str()?;
+            let token = reader.str()?;
+            if !valid_secret(&room) || !valid_secret(&token) || reader.remaining() != 0 {
+                return Err("中继连接码记录格式有误".into());
+            }
+            Some(ConnectionCode { room, token })
+        };
         Ok(Self {
             port,
             address,
             key,
             invitation,
+            connection,
         })
     }
 
@@ -141,15 +208,11 @@ impl Profile {
             .str(&self.address)
             .str(&self.key)
             .str(&self.invitation);
-        let encrypted = devices::protected(&writer.finish(), true)?;
-        let path = paths::data_root().join("relay.dpapi");
-        let scratch = path.with_file_name(format!("relay-{}.tmp", random_secret()));
-        std::fs::write(&scratch, encrypted).map_err(|error| error.to_string())?;
-        if let Err(error) = std::fs::rename(&scratch, path) {
-            let _ = std::fs::remove_file(scratch);
-            return Err(error.to_string());
+        if let Some(connection) = &self.connection {
+            writer.str(&connection.room).str(&connection.token);
         }
-        Ok(())
+        let path = paths::data_root().join("relay.dpapi");
+        devices::save_protected(&path, &writer.finish())
     }
 }
 
@@ -163,6 +226,7 @@ enum RegistrationStatus {
 
 pub struct Registration {
     code: String,
+    token: Arc<Mutex<String>>,
     pub copy_result: Option<bool>,
     attempt: Arc<ConnectAttempt>,
     status: Arc<Mutex<RegistrationStatus>>,
@@ -170,12 +234,17 @@ pub struct Registration {
 }
 
 impl Registration {
-    fn start(address: &str, endpoint: String, key: String) -> Result<Self, String> {
-        let room = random_secret();
-        let token = random_secret();
-        let code = format!("rcr-relay://{address}/{room} {token}");
+    fn start(
+        address: &str,
+        endpoint: String,
+        key: String,
+        connection: ConnectionCode,
+    ) -> Result<Self, String> {
+        let code = connection.at(address);
+        let room = connection.room;
+        let token = Arc::new(Mutex::new(connection.token));
         let cfg = Arc::new(server::ServerConfig {
-            token: Arc::new(Mutex::new(token)),
+            token: token.clone(),
             ..Default::default()
         });
         let attempt = Arc::new(ConnectAttempt::default());
@@ -223,6 +292,7 @@ impl Registration {
             .map_err(|error| error.to_string())?;
         Ok(Self {
             code,
+            token,
             copy_result: None,
             attempt,
             status,
@@ -248,6 +318,26 @@ impl Registration {
                 | RegistrationStatus::Connected
         )
         .then_some(self.code.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_profiles_without_a_connection_code_still_load() {
+        let key = random_secret();
+        let invitation = format!("RCR-NODE 127.0.0.1:9100 {key}");
+        let mut record = Writer::new();
+        record
+            .u16(9100)
+            .str("127.0.0.1:9100")
+            .str(&key)
+            .str(&invitation);
+        let profile = Profile::decode(&record.finish()).unwrap();
+        assert_eq!(profile.invitation, invitation);
+        assert!(profile.connection.is_none());
     }
 }
 

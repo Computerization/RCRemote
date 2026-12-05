@@ -141,6 +141,28 @@ pub fn session_menu(action: Action, state: &AppState) -> Option<Menu> {
                 );
             }
         }
+        Resolution => {
+            if let Some(display) = state.display_modes.as_ref().filter(|m| !m.modes.is_empty()) {
+                for &mode in &display.modes {
+                    let current = state.remote_size == (u32::from(mode.0), u32::from(mode.1));
+                    menu.item(
+                        &format!("{} × {}", mode.0, mode.1),
+                        current,
+                        !current && !state.view_only && !state.switching_display,
+                        Command::Resolution(display.monitor, mode),
+                    );
+                }
+            } else {
+                let label = if state.monitor == rcremote::proto::ALL_MONITORS {
+                    "请先选择单个屏幕"
+                } else if state.display_modes.is_some() {
+                    "没有可切换的分辨率"
+                } else {
+                    "等待被控端提供分辨率"
+                };
+                menu.item(label, false, false, Command::Action(Resolution));
+            }
+        }
         Picture => {
             menu.item(
                 "真彩画面（完整 RGB 色彩）",
@@ -149,37 +171,6 @@ pub fn session_menu(action: Action, state: &AppState) -> Option<Menu> {
                 Command::Action(TrueColor),
             );
             menu.item("刷新画面", false, true, Command::Action(Refresh));
-            if let Some(display) = state.display_modes.as_ref().filter(|m| !m.modes.is_empty()) {
-                let labels: Vec<_> = display
-                    .modes
-                    .iter()
-                    .map(|mode| format!("{} × {}", mode.0, mode.1))
-                    .collect();
-                let items: Vec<_> = labels
-                    .iter()
-                    .zip(&display.modes)
-                    .map(|(label, &mode)| {
-                        let current = state.remote_size == (u32::from(mode.0), u32::from(mode.1));
-                        let enabled = !current && !state.view_only && !state.switching_display;
-                        (
-                            label.as_str(),
-                            current,
-                            enabled,
-                            Command::Resolution(display.monitor, mode),
-                        )
-                    })
-                    .collect();
-                menu.group("远端分辨率", &items);
-            } else {
-                let label = if state.monitor == rcremote::proto::ALL_MONITORS {
-                    "远端分辨率（请选择单个屏幕）"
-                } else if state.display_modes.is_some() {
-                    "远端分辨率（无可用选项）"
-                } else {
-                    "远端分辨率（需要新版被控端）"
-                };
-                menu.item(label, false, false, Command::Action(Picture));
-            }
             menu.separator();
             for fps in [24, 30, 45, 60, 90, 120, 144] {
                 menu.item(

@@ -11,20 +11,20 @@ RCRemote 用于控制 Windows 电脑。Windows 便携版打开后会监听入站
 
 ## 局域网直连
 
-1. 被控端运行 `rcr-windows-x64.exe`，看到“等待连接”后复制连接码。
-2. 主控端粘贴连接码并连接。手工输入使用 `地址:端口 令牌`，只有地址无法鉴权。
-3. “换新码”保持原监听端口，只更新令牌。旧码不能建立新会话，已经通过鉴权的连接不会因为换码断开。
+1. 被控端运行 `rcr-windows-x64.exe`，在首页「本机远程访问 → 局域网直连」复制连接码。
+2. 主控端在首页「连接远端设备」粘贴并连接。手工输入使用 `地址:端口 令牌`，只有地址无法鉴权。
+3. 本机 IP 和监听端口相同时，重启会沿用原来的局域网连接码。需要撤销旧码时，从「本机选项」手动更换。已连接的会话可以继续使用。
 4. 若 Windows 弹出防火墙提示，只允许你信任的专用网络。新版不自动提升权限、不替你新增或删除防火墙规则；旧版规则也不会被新版改动。
 
 ## 图形界面中继
 
-Windows 被控端使用 v1.4.0 或更新版本，在「设置」开启「中继功能」，再从首页进入「中继」。Windows 主控端也可开启同一入口。Linux 和 macOS 主控端直接在首页粘贴中继连接码。支持运行图形界面的 Windows 节点可以用图形版，旧版 Windows 或 Linux 节点可以运行独立中继。
+Windows 被控端先在「设置」开启「中继接入与节点」。已经拿到对方中继连接码的主控端，可直接在首页粘贴并连接。
 
-1. **中继节点**填写监听端口和两端能访问的公网地址，然后「启动节点」和「复制接入信息」。例如本机监听 `9100`，公网入口可以是 `relay.example.net:31000`。
-2. **被控端**粘贴节点接入信息，点「被控端上线」。出现「已上线 · 等待主控连接」后，复制连接码并交给主控端。网络恢复后程序会重新登记，会话结束后也会重新上线，原连接码随当前登记保留。停止上线或退出后，下一次上线会换新码。
-3. **主控端**在「连接远端设备」粘贴连接码并连接。连接时可以取消。连接后在底部查看「中继」和 RTT。
+1. **中继节点**在「设置 → 管理中继节点」填写监听端口和公网地址，启动后复制节点接入信息。旧版 Windows 或 Linux 可运行独立中继。
+2. **被控端**从首页「本机远程访问」进入「接入中继」，粘贴节点接入信息，再点「接入中继」。上线后复制中继连接码发给主控端。重启后重新接入同一个节点会沿用保存的连接码，需要撤销旧码时可以点「更换中继连接码」。
+3. **主控端**在首页「连接远端设备」粘贴中继连接码。连接时可以取消。连接后在底部查看「中继」和 RTT。
 
-如果本机同时是节点和被控端，在同一个窗口完成前两步即可。v1.4.1 起，本机作为被控端登记到自己启动的节点时走本地监听端口，发给主控的连接码仍使用填写的公网地址。把完整的节点接入信息误填到连接框时，界面会移到被控端栏，供你确认上线。
+本机接入自己运行的节点时会走本地监听端口，发给主控的连接码仍使用填写的公网地址。在首页连接框填入完整的节点接入信息并点击「连接」，程序会把信息带入接入表单，供你确认。
 
 接入信息允许登记设备，只发给你信任的被控端。远程会话的连接令牌由被控端另行生成，画面和控制数据在两端之间加密。关闭中继功能会停止本机运行的节点和被控端登记。应用会记住配置，重新打开后可手动启动。
 
@@ -48,9 +48,9 @@ Windows 被控端使用 v1.4.0 或更新版本，在「设置」开启「中继�
 .\rcrrelay-windows-x64.exe --port 9100 --public-address relay.example.net:9100
 ```
 
-在云安全组和 Windows 防火墙放行入站 TCP 9100。把终端输出的整行 `RCR-NODE …` 粘贴到被控端的「中继」页，点「被控端上线」，再把生成的连接码交给主控端。保留当前目录的 `rcrrelay.key`，重启后可以沿用节点接入信息。
+在云安全组和 Windows 防火墙放行入站 TCP 9100。把终端输出的整行 `RCR-NODE …` 粘贴到被控端的「本机远程访问 → 接入中继」，再点「接入中继」，再把生成的连接码交给主控端。保留当前目录的 `rcrrelay.key`，重启后可以沿用节点接入信息。
 
-If the desktop app reports a missing DPI entry point on an older Windows Server, use the standalone Windows relay. Run the command above with the server's public host and port, allow inbound TCP on the listening port, and paste the printed `RCR-NODE` invitation into the controlled host's Relay page.
+If the desktop app reports a missing DPI entry point on an older Windows Server, use the standalone Windows relay. Run the command above with the server's public host and port, allow inbound TCP on the listening port, and paste the printed `RCR-NODE` invitation into the relay access screen on the controlled host.
 
 ## Linux 与树莓派中继
 
@@ -72,11 +72,11 @@ If the desktop app reports a missing DPI entry point on an older Windows Server,
    ./rcrrelay-linux-armv7 --port 9100 --public-address relay.example.net:31000
    ```
 
-3. 把终端输出的整行 `RCR-NODE …` 粘贴到 Windows 被控端的「中继」页，点「被控端上线」，再把生成的连接码交给主控端。
+3. 把终端输出的整行 `RCR-NODE …` 粘贴到 Windows 被控端的「本机远程访问 → 接入中继」，再点「接入中继」，再把生成的连接码交给主控端。
 
 程序默认在当前目录生成 `rcrrelay.key`，也可用 `--key-file` 指定路径。保留该文件并使用同一公网入口，重启后可以继续使用原来的节点接入信息。请仅把接入信息发给你授权的被控端。
 
-On Raspberry Pi OS, run `getconf LONG_BIT` and select ARMv7 for 32-bit or ARM64 for 64-bit. For a TCP tunnel on the same Pi, point it at `127.0.0.1:9100` and pass the tunnel’s public host and port to `--public-address`. Use the printed `RCR-NODE` invitation in the Windows host’s Relay page. Keep `rcrrelay.key` to reuse the invitation after restart.
+On Raspberry Pi OS, run `getconf LONG_BIT` and select ARMv7 for 32-bit or ARM64 for 64-bit. For a TCP tunnel on the same Pi, point it at `127.0.0.1:9100` and pass the tunnel’s public host and port to `--public-address`. Use the printed `RCR-NODE` invitation in the relay access screen on the Windows host. Keep `rcrrelay.key` to reuse the invitation after restart.
 
 ## 旧版命令行中继
 
@@ -97,10 +97,10 @@ On Raspberry Pi OS, run `getconf LONG_BIT` and select ARMv7 for 32-bit or ARM64 
 ## 连接后怎么用
 
 - **操作**默认开启文本剪贴板同步。在任一端复制文字，到另一端直接粘贴。菜单内可关闭同步、切换仅观看、播放远端系统声音，或设置断开时锁定被控端。播放远端声音默认关闭。
-- **文件**可以选择多个文件，也可以把文件拖进远控窗口。下载前，被控端可从首页「设备」打开本机共享文件夹并放入文件，主控从「文件 → 下载远端共享文件」选择。共享文件夹展示给已连接的主控，放入你希望它们下载的文件即可。收到的文件进入接收文件夹，同名文件保留原件。
-- **画面**提供真彩色、刷新画面、帧率和码率目标。**屏幕**可以选单块显示器，或在多屏设备上按系统布局同时查看全部屏幕。两端均使用 v1.3.2 或更新版本时，从「画面 → 远端分辨率」直接选择被控端显示器支持的分辨率。使用全部屏幕时，先选中要调整的显示器。状态栏显示目标帧率、实际接收帧率与往返延迟。4K 和高帧率的效果随两端硬件和网络而变化。
+- **文件**可以选择多个文件，也可以把文件拖进远控窗口。下载前，被控端可从首页「本机选项」打开本机共享文件夹并放入文件，主控从「文件 → 下载远端共享文件」选择。共享文件夹展示给已连接的主控，放入你希望它们下载的文件即可。收到的文件进入接收文件夹，同名文件保留原件。
+- **画质**提供真彩色、刷新画面、帧率和码率目标。**屏幕**可以选单块显示器，或在多屏设备上按系统布局同时查看全部屏幕。被控端使用 v1.3.2 或更新版本时，从工具栏「分辨率」直接选择被控端显示器支持的分辨率。使用全部屏幕时，先选中要调整的显示器。状态栏显示目标帧率、实际接收帧率与往返延迟。4K 和高帧率的效果随两端硬件和网络而变化。
 - **全屏**可通过工具栏或 F3 切换，按 Esc 返回。远端支持鼠标长按、拖拽、横向滚轮与键盘输入。
-- 首页「设备」可收藏当前连接信息并再次连接。局域网唤醒需要在设备开机时先识别网卡，并在被控端开启 Wake-on-LAN。被控更换连接码或令牌后，重新收藏即可更新连接信息。
+- 首页「收藏设备」可收藏当前连接信息并再次连接。局域网唤醒需要在设备开机时先识别网卡，并在被控端开启 Wake-on-LAN。被控更换连接码或令牌后，重新收藏即可更新连接信息。
 - 自动双向剪贴板、远端声音、多屏同看和共享文件下载建议两端使用同一新版。剪贴板当前同步 Unicode 文本，文件通过「文件」菜单传输。
 - 数据默认在 exe 同级 `RCRemote-Data/`，目录不可写时使用 `%LOCALAPPDATA%\RCRemote`。Windows 安全桌面上的锁屏和 UAC 需要在被控设备现场操作。
 

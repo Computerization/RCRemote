@@ -38,9 +38,9 @@ Open Settings from the home screen to start RCRemote at Windows sign-in, change 
 
 Windows 首次点 × 时可选择缩到托盘或退出，之后可在「设置 → 关闭窗口时」更改。缩到托盘后仍可接收连接。
 
-跨网络连接时，在 Windows 被控端的「设置」开启「中继功能」。节点可以运行在 Windows、Linux 或树莓派上。被控端粘贴节点接入信息并上线，再把生成的连接码交给主控端。[Windows 独立中继](RCRemote/README.md#windows-独立中继) · [Linux 与树莓派中继](RCRemote/README.md#linux-与树莓派中继)
+跨网络连接时，在 Windows 被控端的「设置」开启「中继接入与节点」，再从首页「本机远程访问」进入「接入中继」。被控端接入后，把中继连接码发给主控端，主控端在首页使用同一个连接框。[Windows 独立中继](RCRemote/README.md#windows-独立中继) · [Linux 与树莓派中继](RCRemote/README.md#linux-与树莓派中继)
 
-For internet connections, enable **Relay** in Settings on the Windows host. Run the node on Windows, Linux, or a Raspberry Pi. Paste its invitation on the host, then share the host’s connection code with the controller. [Windows relay setup](RCRemote/README.md#windows-独立中继) · [Linux and Raspberry Pi setup](RCRemote/README.md#linux-与树莓派中继)
+For internet connections, enable relay access in Settings on the Windows host, then open it from the section for receiving connections. Paste the node invitation and share the resulting code with the controller. The controller accepts direct and relay codes in the same field. [Windows relay setup](RCRemote/README.md#windows-独立中继) · [Linux and Raspberry Pi setup](RCRemote/README.md#linux-与树莓派中继)
 
 Linux 和 macOS 主控端在首页使用被控端生成的直连或中继连接码。Linux x64 解压后运行 `./rcr-client`，需要桌面环境和 OpenGL。macOS 12 或更新版本解压后打开 `RCRemote.app`。macOS 包使用临时签名，尚未经过 Apple 公证。[跨平台使用说明](RCRemote/README.md#linux-和-macos-主控端)
 
