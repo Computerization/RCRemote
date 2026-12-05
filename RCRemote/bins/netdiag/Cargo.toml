@@ -1,0 +1,12 @@
+[package]
+name = "rcrnet"
+version = "1.0.0"
+edition = "2021"
+description = "RCRemote 网络连通性诊断"
+
+[[bin]]
+name = "rcrnet"
+path = "src/main.rs"
+
+[dependencies]
+rcremote = { path = "../.." }

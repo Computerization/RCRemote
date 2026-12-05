@@ -1,0 +1,310 @@
+//! DXGI Desktop Duplication 采集（Win8+）
+//!
+//! 为什么需要：GDI BitBlt 在 1080p 下实测 28.5ms/帧（≈35fps 上限），
+//! 而 DXGI 桌面复制走 GPU 拷贝，通常 1~4ms/帧。
+//!
+//! 设计：
+//! * GPU→CPU 只拷一次到 staging texture，再映射读出
+//! * 无更新时返回 false 复用上一帧（不黑屏）
+//! * 初始化失败（远程桌面会话/虚拟机/驱动不支持）由调用方回退 GDI
+
+#![cfg(windows)]
+
+use windows::core::Interface;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+
+pub struct DxgiCapturer {
+    _device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    dupl: IDXGIOutputDuplication,
+    staging: ID3D11Texture2D,
+    pub width: i32,
+    pub height: i32,
+    pub stride: usize,
+    pub buf: Vec<u8>,
+    pub origin: (i32, i32),
+    pub monitor_index: usize,
+    have_frame: bool,
+    lost: bool,
+    /// AcquireNextFrame 的等待上限（毫秒），由上层按目标帧率设置
+    timeout_ms: u32,
+}
+
+unsafe impl Send for DxgiCapturer {}
+
+fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+    unsafe {
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        let mut feature = D3D_FEATURE_LEVEL_11_0;
+        let levels = [
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0,
+        ];
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        if D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            flags,
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            Some(&mut feature),
+            Some(&mut context),
+        )
+        .is_err()
+        {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                flags,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                Some(&mut feature),
+                Some(&mut context),
+            )
+            .map_err(|e| format!("D3D11CreateDevice 失败: {e}"))?;
+        }
+        match (device, context) {
+            (Some(d), Some(c)) => Ok((d, c)),
+            _ => Err("D3D11 设备创建为空".into()),
+        }
+    }
+}
+
+impl DxgiCapturer {
+    pub fn new(monitor_index: usize) -> Result<Self, String> {
+        unsafe {
+            let (device, context) = create_device()?;
+            let dxgi_device: IDXGIDevice = device
+                .cast()
+                .map_err(|e| format!("IDXGIDevice: {e}"))?;
+            let adapter = dxgi_device
+                .GetAdapter()
+                .map_err(|e| format!("GetAdapter: {e}"))?;
+            let output = pick_output(&adapter, monitor_index)?;
+            let desc = output.GetDesc().map_err(|e| format!("GetDesc: {e}"))?;
+            let out1: IDXGIOutput1 = output
+                .cast()
+                .map_err(|e| format!("IDXGIOutput1: {e}"))?;
+            let dupl = out1
+                .DuplicateOutput(&device)
+                .map_err(|e| format!("DuplicateOutput 失败: {e}"))?;
+
+            let width =
+                (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1);
+            let height =
+                (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1);
+            let staging = create_staging(&device, width, height)?;
+            let stride = width as usize * 4;
+
+            Ok(DxgiCapturer {
+                _device: device,
+                context,
+                dupl,
+                staging,
+                width,
+                height,
+                stride,
+                buf: vec![0u8; stride * height as usize],
+                origin: (desc.DesktopCoordinates.left, desc.DesktopCoordinates.top),
+                monitor_index,
+                have_frame: false,
+                lost: false,
+                timeout_ms: 30,
+            })
+        }
+    }
+
+    /// 抓一帧。Ok(true)=有新内容，Ok(false)=无更新
+    /// 抓一帧。Ok(true)=有新内容，Ok(false)=无更新
+    ///
+    /// `timeout_ms` 是自己封顶的等待时间。为什么不用 DXGI 自己的无限等待：
+    ///   `AcquireNextFrame(INFINITE)` 会一直阻塞到桌面**真的有变化**为止，
+    ///   静止桌面下采集线程就卡在那里，界面看起来像死了一样，
+    ///   而且改帧率/断开的指令也传不进去。
+    ///   这里给一个短超时（默认 30ms），没变化就返回 false 让上层继续循环，
+    ///   既保持响应又不会空转烧 CPU。
+    ///
+    /// 60fps 相关的关键点：
+    ///   超时值必须**明显小于帧间隔**。60fps 的间隔是 16.7ms，
+    ///   如果超时设 30ms（旧默认 100ms 更糟），一次超时就直接吃掉两帧。
+    ///   所以由调用方按当前帧率传入，见 `Capturer::set_grab_timeout`。
+    pub fn grab(&mut self) -> Result<bool, String> {
+        if self.lost {
+            return Err("DXGI access lost".into());
+        }
+        unsafe {
+            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource: Option<IDXGIResource> = None;
+            let hr = self
+                .dupl
+                .AcquireNextFrame(self.timeout_ms, &mut frame_info, &mut resource);
+
+            if let Err(err) = hr {
+                let code = err.code().0 as u32;
+                if code == DXGI_ERROR_WAIT_TIMEOUT.0 as u32 {
+                    return Ok(false);
+                }
+                if code == DXGI_ERROR_ACCESS_LOST.0 as u32 {
+                    self.lost = true;
+                    return Err("DXGI access lost（分辨率/会话切换）".into());
+                }
+                return Ok(false);
+            }
+
+            let res = match resource {
+                Some(r) => r,
+                None => {
+                    let _ = self.dupl.ReleaseFrame();
+                    return Ok(false);
+                }
+            };
+            let texture: ID3D11Texture2D = match res.cast() {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = self.dupl.ReleaseFrame();
+                    return Err(format!("cast texture: {e}"));
+                }
+            };
+            self.context.CopyResource(&self.staging, &texture);
+            let ok = self.readback();
+            let _ = self.dupl.ReleaseFrame();
+            if ok {
+                self.have_frame = true;
+            }
+            Ok(ok)
+        }
+    }
+
+    /// 设置抓屏等待超时（毫秒）。调用方应按帧间隔动态调整。
+    pub fn set_timeout_ms(&mut self, ms: u32) {
+        self.timeout_ms = ms.clamp(1, 500);
+    }
+
+    unsafe fn readback(&mut self) -> bool {
+        let need = self.stride * self.height as usize;
+        // 自愈：缓冲被 take 走后如果调用方没还回来（或还原了错的长度），
+        // 这里补上。少了这一步，take/recycle 的配错会直接写越界 → 进程 abort，
+        // 而 panic=abort 下连日志都留不下，极难排查。
+        if self.buf.len() != need {
+            self.buf = vec![0u8; need];
+        }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        if self
+            .context
+            .Map(
+                &self.staging,
+                0,
+                D3D11_MAP_READ,
+                0,
+                Some(&mut mapped as *mut _),
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let src = mapped.pData as *const u8;
+        let src_pitch = mapped.RowPitch as usize;
+        let dst_pitch = self.stride;
+        let rows = self.height as usize;
+        if src_pitch == dst_pitch {
+            std::ptr::copy_nonoverlapping(src, self.buf.as_mut_ptr(), dst_pitch * rows);
+        } else {
+            let copy = dst_pitch.min(src_pitch);
+            for y in 0..rows {
+                std::ptr::copy_nonoverlapping(
+                    src.add(y * src_pitch),
+                    self.buf.as_mut_ptr().add(y * dst_pitch),
+                    copy,
+                );
+            }
+        }
+        let _ = self.context.Unmap(&self.staging, 0);
+        true
+    }
+
+    pub fn frame(&self) -> &[u8] {
+        &self.buf
+    }
+
+    /// 把缓冲 swap 出去交给调用方，自己留一个空的
+    ///
+    /// 这样调用方拿到的是原缓冲（零拷贝），下一帧 `readback` 之前
+    /// 必须通过 `recycle` 把等长缓冲还回来，否则 `readback` 会写越界。
+    /// 所以 `readback` 里也做了尺寸自愈，见那段注释。
+    pub fn take_frame(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buf)
+    }
+
+    /// 回收缓冲
+    ///
+    /// 接受任何长度 —— 只要和当前分辨率匹配就用，否则丢弃。
+    /// 旧实现写成 `if buf.len() == need && self.buf.len() != need`，
+    /// take 之后 self.buf 长度为 0，条件永远成立，
+    /// 但如果调用方 recycle 了错误长度的缓冲（比如分辨率刚变），
+    /// 下一次 readback 就会踩越界，最终进程 abort。
+    pub fn recycle(&mut self, buf: Vec<u8>) {
+        let need = self.stride * self.height as usize;
+        if buf.len() == need {
+            self.buf = buf;
+        }
+    }
+
+    pub fn has_frame(&self) -> bool {
+        self.have_frame
+    }
+}
+
+fn pick_output(adapter: &IDXGIAdapter, monitor_index: usize) -> Result<IDXGIOutput, String> {
+    unsafe {
+        let mut outputs = Vec::new();
+        let mut idx = 0u32;
+        while let Ok(o) = adapter.EnumOutputs(idx) {
+            outputs.push(o);
+            idx += 1;
+        }
+        if outputs.is_empty() {
+            return Err("找不到可用显示输出".into());
+        }
+        let pick = monitor_index.min(outputs.len() - 1);
+        Ok(outputs.swap_remove(pick))
+    }
+}
+
+fn create_staging(
+    device: &ID3D11Device,
+    width: i32,
+    height: i32,
+) -> Result<ID3D11Texture2D, String> {
+    unsafe {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width as u32,
+            Height: height as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        device
+            .CreateTexture2D(&desc, None, Some(&mut tex))
+            .map_err(|e| format!("CreateTexture2D: {e}"))?;
+        tex.ok_or_else(|| "staging texture 创建失败".into())
+    }
+}

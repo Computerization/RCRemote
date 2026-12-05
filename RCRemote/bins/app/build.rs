@@ -1,0 +1,108 @@
+//! 在 ASCII 临时目录中编译图标和清单，兼容 Windows 资源编译器使用系统代码页读取路径的行为。
+
+use std::path::PathBuf;
+use std::process::Command;
+
+fn find_rc() -> Option<PathBuf> {
+    let roots = [
+        r"C:\Program Files (x86)\Windows Kits\10\bin",
+        r"C:\Program Files\Windows Kits\10\bin",
+    ];
+    for root in roots {
+        let Ok(ver_dirs) = std::fs::read_dir(root) else {
+            continue;
+        };
+        let mut candidates: Vec<PathBuf> = ver_dirs
+            .filter_map(|e| e.ok())
+            .map(|e| e.path().join("x64").join("rc.exe"))
+            .filter(|p| p.exists())
+            .collect();
+        // 版本号大的排后面，pop 取最新 SDK
+        candidates.sort();
+        if let Some(p) = candidates.pop() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// 一个纯 ASCII 的工作目录（优先 %TEMP%，带中文用户名时退回系统盘）
+fn ascii_temp_dir() -> PathBuf {
+    let base = std::env::var("TEMP")
+        .or_else(|_| std::env::var("TMP"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("C:\\Windows\\Temp"));
+    let base = if base.to_string_lossy().is_ascii() {
+        base
+    } else {
+        PathBuf::from("C:\\Windows\\Temp")
+    };
+    let dir = base.join("rcr_build_res");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// 路径转正斜杠：rc.exe 的字符串支持 C 转义，反斜杠会被当转义符吃掉
+fn slash(p: &std::path::Path) -> String {
+    p.display().to_string().replace('\\', "/")
+}
+
+fn main() {
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let icon = manifest.join("app.ico");
+    let manifest_file = manifest.join("app.manifest");
+    if !icon.exists() || !manifest_file.exists() {
+        return;
+    }
+
+    println!("cargo:rerun-if-changed=app.ico");
+    println!("cargo:rerun-if-changed=app.manifest");
+    println!("cargo:rerun-if-changed=build.rs");
+
+    let Some(rc) = find_rc() else {
+        println!("cargo:warning=未找到 rc.exe，跳过图标资源（功能不受影响）");
+        return;
+    };
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let res = out_dir.join("app.res");
+
+    let work = ascii_temp_dir();
+    let icon_a = work.join("app.ico");
+    let manifest_a = work.join("app.manifest");
+    if std::fs::copy(&icon, &icon_a).is_err() || std::fs::copy(&manifest_file, &manifest_a).is_err()
+    {
+        println!("cargo:warning=复制资源到 ASCII 临时目录失败，跳过图标");
+        return;
+    }
+
+    // rc.exe 会解析字符串里的 C 风格转义。资源路径使用正斜杠。
+    let rc_src = format!(
+        "1 ICON \"{}\"\n1 24 \"{}\"\n",
+        slash(&icon_a),
+        slash(&manifest_a)
+    );
+    let rc_file = work.join("app.rc");
+    if std::fs::write(&rc_file, rc_src).is_err() {
+        println!("cargo:warning=写 .rc 失败，跳过图标");
+        return;
+    }
+
+    let status = Command::new(&rc)
+        .arg("/nologo")
+        .arg("/fo")
+        .arg(&res)
+        .arg(&rc_file)
+        .status();
+
+    match status {
+        Ok(s) if s.success() && res.exists() => {
+            // .res 交给链接器，图标和清单一起进 exe
+            println!("cargo:rustc-link-arg={}", res.display());
+        }
+        other => println!(
+            "cargo:warning=rc.exe 未能生成资源（{:?}），跳过图标",
+            other.map(|s| s.code())
+        ),
+    }
+}

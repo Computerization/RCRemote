@@ -1,0 +1,12 @@
+[package]
+name = "rcrrelay"
+version = "1.0.0"
+edition = "2021"
+description = "RCRemote 中继服务器"
+
+[[bin]]
+name = "rcrrelay"
+path = "src/main.rs"
+
+[dependencies]
+rcremote = { path = "../.." }

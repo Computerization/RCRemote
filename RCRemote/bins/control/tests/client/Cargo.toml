@@ -1,0 +1,13 @@
+[package]
+name = "rctest"
+version = "1.0.0"
+edition = "2021"
+description = "RCRemote 协议联调测试客户端（无头）"
+
+[[bin]]
+name = "rctest"
+path = "src/main.rs"
+
+[dependencies]
+rcremote = { path = "../../../.." }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

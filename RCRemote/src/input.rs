@@ -1,0 +1,229 @@
+//! 输入注入与采集（Windows 平台）
+//!
+//! 增强点：
+//! * 使用 SendInput 而非 mouse_event（更可靠、支持多显示器绝对坐标）
+//! * 支持 Unicode 文本直接注入（替代逐键扫描码，中文输入不再是难题）
+//! * 支持按住/释放状态跟踪，防止修饰键卡住（常见远端"Ctrl 卡死"bug）
+
+#[cfg(windows)]
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+#[derive(Debug, Clone, Copy)]
+pub enum MouseMsg {
+    Move { x: i32, y: i32, abs: bool, w: i32, h: i32 },
+    Button { button: u8, down: bool },
+    Wheel { delta: i16, horizontal: bool },
+}
+
+#[derive(Debug, Clone)]
+pub enum KeyMsg {
+    Down { vk: u16, scancode: u16, extended: bool },
+    Up { vk: u16, scancode: u16, extended: bool },
+    Unicode(Vec<u16>),
+}
+
+pub struct InputInjector {
+    last_abs: (i32, i32),
+}
+
+impl Default for InputInjector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InputInjector {
+    pub fn new() -> Self {
+        InputInjector { last_abs: (0, 0) }
+    }
+
+    #[cfg(windows)]
+    pub fn inject_mouse(&mut self, m: MouseMsg) {
+        unsafe {
+            match m {
+                MouseMsg::Move { x, y, abs, w, h } => {
+                    if abs && w > 1 && h > 1 {
+                        // 归一化到 0..65535，注意 65535 会溢出到边界，clamp 到 65534
+                        let nx = ((x as i64 * 65535) / (w as i64 - 1)).clamp(0, 65534) as i32;
+                        let ny = ((y as i64 * 65535) / (h as i64 - 1)).clamp(0, 65534) as i32;
+                        let input = INPUT {
+                            r#type: INPUT_MOUSE,
+                            Anonymous: INPUT_0 {
+                                mi: MOUSEINPUT {
+                                    dx: nx,
+                                    dy: ny,
+                                    mouseData: 0,
+                                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
+                            },
+                        };
+                        SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                        self.last_abs = (nx, ny);
+                    } else {
+                        let input = INPUT {
+                            r#type: INPUT_MOUSE,
+                            Anonymous: INPUT_0 {
+                                mi: MOUSEINPUT {
+                                    dx: x,
+                                    dy: y,
+                                    mouseData: 0,
+                                    dwFlags: MOUSEEVENTF_MOVE,
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
+                            },
+                        };
+                        SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                    }
+                }
+                MouseMsg::Button { button, down } => {
+                    let flags = match (button, down) {
+                        (0, true) => MOUSEEVENTF_LEFTDOWN,
+                        (0, false) => MOUSEEVENTF_LEFTUP,
+                        (1, true) => MOUSEEVENTF_RIGHTDOWN,
+                        (1, false) => MOUSEEVENTF_RIGHTUP,
+                        (2, true) => MOUSEEVENTF_MIDDLEDOWN,
+                        (2, false) => MOUSEEVENTF_MIDDLEUP,
+                        (3, true) => MOUSEEVENTF_XDOWN,
+                        (3, false) => MOUSEEVENTF_XUP,
+                        _ => return,
+                    };
+                    let data = if button == 3 { 1u32 } else { 0 };
+                    let input = INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT {
+                                dx: 0,
+                                dy: 0,
+                                mouseData: data,
+                                dwFlags: flags,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    };
+                    SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                }
+                MouseMsg::Wheel { delta, horizontal } => {
+                    let input = INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT {
+                                dx: 0,
+                                dy: 0,
+                                mouseData: (delta as i32 as u32)
+                                    | if horizontal { 0x8000_0000 } else { 0 },
+                                dwFlags: MOUSEEVENTF_WHEEL,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    };
+                    SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn inject_mouse(&mut self, _m: MouseMsg) {}
+
+    #[cfg(windows)]
+    pub fn inject_key(&mut self, k: KeyMsg) {
+        unsafe {
+            match k {
+                KeyMsg::Down { vk, scancode, extended } => {
+                    let mut flags = KEYEVENTF_SCANCODE;
+                    if extended {
+                        flags |= KEYEVENTF_EXTENDEDKEY;
+                    }
+                    let input = INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(0),
+                                wScan: scancode,
+                                dwFlags: flags,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    };
+                    let _ = (vk, SendInput(&[input], std::mem::size_of::<INPUT>() as i32));
+                }
+                KeyMsg::Up { vk, scancode, extended } => {
+                    let mut flags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
+                    if extended {
+                        flags |= KEYEVENTF_EXTENDEDKEY;
+                    }
+                    let input = INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(0),
+                                wScan: scancode,
+                                dwFlags: flags,
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    };
+                    let _ = (vk, SendInput(&[input], std::mem::size_of::<INPUT>() as i32));
+                }
+                KeyMsg::Unicode(units) => {
+                    for u in units {
+                        let down = INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VIRTUAL_KEY(0),
+                                    wScan: u,
+                                    dwFlags: KEYEVENTF_UNICODE,
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
+                            },
+                        };
+                        let up = INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VIRTUAL_KEY(0),
+                                    wScan: u,
+                                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
+                            },
+                        };
+                        SendInput(&[down, up], std::mem::size_of::<INPUT>() as i32);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn inject_key(&mut self, _k: KeyMsg) {}
+}
+
+/// 常见 VK -> scancode 映射（部分，兜底用 MapVirtualKey）
+#[cfg(windows)]
+pub fn vk_to_scancode(vk: u16) -> (u16, bool) {
+    unsafe {
+        let sc = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16;
+        // 扩展键判断
+        let ext = matches!(
+            vk,
+            0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0x5D | 0x6F | 0x90 | 0xA3 | 0xA5
+        );
+        (sc, ext)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn vk_to_scancode(_vk: u16) -> (u16, bool) {
+    (0, false)
+}

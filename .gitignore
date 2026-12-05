@@ -1,0 +1,25 @@
+# Rust / local builds (including nested standalone examples)
+**/target/
+*.pdb
+*.exe
+*.dll
+*.obj
+*.res
+
+# Local runtime data and generated releases
+/logs/
+/received/
+**/RCRemote-Data/
+/dist/
+/build/*
+!/build/make_icon.py
+rcr*.log
+
+/*.zip
+
+# Local editor and credentials
+/.vs/
+/.idea/
+.env
+.env.*
+*.local.toml
