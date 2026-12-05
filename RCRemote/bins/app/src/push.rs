@@ -45,8 +45,9 @@ impl StreamWindow {
         ctx.stats
             .dropped
             .fetch_add(self.deferred, Ordering::Relaxed);
+        let target_fps = ctx.state.lock().unwrap().fps;
         rcremote::info!(
-            "[host:{:016x}] stream window_ms={} backend={backend} capture_ticks={} idle={} unchanged={} failures={} sent={} fps={fps} kbps={kbps} full={} deferred_tiles={} capture_ms={} encode_ms={} send_ms={}",
+            "[host:{:016x}] stream window_ms={} backend={backend} target_fps={target_fps} capture_ticks={} idle={} unchanged={} failures={} sent={} fps={fps} kbps={kbps} full={} deferred_tiles={} capture_ms={} encode_ms={} send_ms={}",
             ctx.session, elapsed.as_millis(), self.capture.count(), self.idle, self.unchanged,
             self.faults, frames, self.full, self.deferred, self.capture, self.encode, self.send
         );

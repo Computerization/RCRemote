@@ -7,6 +7,8 @@
 
 #![cfg(windows)]
 
+use std::time::{Duration, Instant};
+
 pub fn virtual_bounds() -> (i32, i32, i32, i32) {
     use windows::Win32::UI::WindowsAndMessaging::*;
     unsafe {
@@ -127,6 +129,7 @@ pub struct GdiCapturer {
     pub buf: Vec<u8>,
     pub origin: (i32, i32),
     pub monitor_index: usize,
+    last_geometry_check: Instant,
 }
 
 unsafe impl Send for GdiCapturer {}
@@ -170,6 +173,7 @@ impl GdiCapturer {
                 buf: Vec::new(),
                 origin: (x, y),
                 monitor_index,
+                last_geometry_check: Instant::now(),
             };
             cap.alloc()?;
             Ok(cap)
@@ -228,10 +232,13 @@ impl GdiCapturer {
 
     /// 截一帧到内部缓冲（BGRA，上下正序）
     pub fn grab(&mut self) -> Result<&[u8], String> {
-        if self.monitor_index == usize::from(rcremote::proto::ALL_MONITORS)
-            && virtual_bounds() != (self.origin.0, self.origin.1, self.width, self.height)
-        {
-            return Err("屏幕布局发生变化".into());
+        if self.last_geometry_check.elapsed() >= Duration::from_millis(500) {
+            self.last_geometry_check = Instant::now();
+            if geometry(self.monitor_index)?
+                != (self.origin.0, self.origin.1, self.width, self.height)
+            {
+                return Err("屏幕布局发生变化".into());
+            }
         }
         unsafe {
             let ok = BitBlt(

@@ -192,6 +192,12 @@ fn handle_client(
     let started = Instant::now();
     rcremote::session::authenticate_host(&mut conn, &cfg.token, cfg.encrypt)?;
     let session = conn.session_id;
+    conn.send(&Frame::new(
+        MsgType::DisplaySettingsAvailable,
+        0,
+        Vec::new(),
+    ))
+    .map_err(|error| error.to_string())?;
     info!("[host:{session:016x}] connected transport={:?} encrypted={} auth_ms={} fps={} bitrate_kbps={}",
         conn.kind, cfg.encrypt, started.elapsed().as_millis(), cfg.fps, cfg.bitrate_kbps);
 
@@ -420,6 +426,35 @@ fn handle_control(
                 .send(&Frame::new(MsgType::Pong, f.seq, w.finish()));
         }
         MsgType::Pong => {}
+        MsgType::OpenDisplaySettings if f.payload.is_empty() => {
+            use windows::core::{w, PCWSTR};
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+            let result = unsafe {
+                ShellExecuteW(
+                    None,
+                    w!("open"),
+                    w!("ms-settings:display"),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if result.0 as isize <= 32 {
+                warn2!(
+                    "[host:{session:016x}] display_settings_failed code={}",
+                    result.0 as isize
+                );
+                let mut message = Writer::new();
+                message.str("无法打开远端 Windows 显示设置");
+                writer
+                    .lock()
+                    .unwrap()
+                    .send(&Frame::new(MsgType::Error, f.seq, message.finish()))
+                    .map_err(|error| error.to_string())?;
+            }
+        }
         MsgType::MouseMove => {
             let mut r = Reader::new(&f.payload);
             let x = r.i32()?;

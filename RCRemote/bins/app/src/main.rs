@@ -39,10 +39,11 @@ mod paths;
 mod push;
 mod server;
 mod telemetry;
-mod transfer;
 mod theme;
+mod transfer;
 mod ui;
 mod uiact;
+mod updater;
 mod view;
 
 fn main() {
@@ -166,9 +167,15 @@ fn main() {
             if std::env::args().count() <= 1 {
                 hide_console();
             }
+            let update = updater::check_in_background();
             if let Err(e) = ui::run(code, token) {
                 cprintln!("界面启动失败: {e}");
                 std::process::exit(1);
+            }
+            if let Ok(update) = update.try_recv() {
+                if let Err(error) = update.install_after_exit() {
+                    rcremote::warn2!("[update] install_failed error={error}");
+                }
             }
         }
     }

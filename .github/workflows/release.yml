@@ -1,0 +1,37 @@
+name: RCRemote release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and prepare update assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -LiteralPath RCRemote/Cargo.toml -Pattern '^version = "(\d+\.\d+\.\d+)"$').Matches.Groups[1].Value
+          $appVersion = (Select-String -LiteralPath RCRemote/bins/app/Cargo.toml -Pattern '^version = "(\d+\.\d+\.\d+)"$').Matches.Groups[1].Value
+          if (!$version -or $appVersion -ne $version -or $env:GITHUB_REF_NAME -ne "v$version") {
+            throw 'The tag and both Cargo package versions must match.'
+          }
+          cargo build --release --locked -p rcr --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'RCRemote build failed.' }
+          $asset = 'rcr-windows-x64.exe'
+          Copy-Item -LiteralPath target/x86_64-pc-windows-msvc/release/rcr.exe -Destination $asset
+          $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          @($version, $hash) | Set-Content -LiteralPath rcr-windows-x64.manifest -Encoding ascii
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME rcr-windows-x64.exe rcr-windows-x64.manifest --verify-tag --latest --title "RCRemote $env:GITHUB_REF_NAME" --notes-from-tag
+          if ($LASTEXITCODE) { throw 'GitHub Release publication failed.' }

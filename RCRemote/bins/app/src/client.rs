@@ -33,6 +33,7 @@ pub type LatestFrame = Arc<Mutex<Option<Arc<FrameInfo>>>>;
 pub enum NetEvent {
     Connected,
     Connecting(String),
+    DisplaySettingsAvailable,
     ConnectionFailed(String),
     ScreenInfo {
         w: u32,
@@ -281,11 +282,19 @@ impl ClientHandle {
             .u32(kbps)
             .u8(u8::from(true_color))
             .u8(u8::from(lock_after_disconnect));
+        rcremote::info!(
+            "[client:{:016x}] settings target_fps={fps} bitrate_kbps={kbps} true_color={true_color}",
+            self.session
+        );
         self.send(MsgType::SetQuality, w.finish());
     }
 
     pub fn select_monitor(&self, idx: u8) {
         self.send(MsgType::SelectMonitor, vec![idx]);
+    }
+
+    pub fn open_display_settings(&self) {
+        self.send(MsgType::OpenDisplaySettings, Vec::new());
     }
 
     pub fn request_keyframe(&self) {
@@ -746,6 +755,9 @@ fn receive(
                         }
                     }
                 }
+            }
+            Some(MsgType::DisplaySettingsAvailable) if f.payload.is_empty() => {
+                emit(events, NetEvent::DisplaySettingsAvailable);
             }
             Some(MsgType::ScreenInfo) => {
                 let mut r = Reader::new(&f.payload);
