@@ -1,6 +1,7 @@
 //! Win32 window lifecycle, local controls and remote input.
 
 use crate::client::{ClientHandle, FrameInfo, NetEvent};
+use crate::motion::Motion;
 use crate::telemetry::Timing;
 use crate::theme::{self, Face};
 use crate::view::{self, Action, Layout};
@@ -159,11 +160,14 @@ struct App {
     metrics: RenderMetrics,
     last_clip: String,
     input_visible: bool,
+    motion: Motion,
+    motion_timer: bool,
+    previous_status: String,
 }
 
 const EM_LIMITTEXT: u32 = 0x00C5;
 const EM_SETMARGINS: u32 = 0x00D3;
-const EM_SETCUEBANNER: u32 = 0x1501;
+const MOTION_TIMER: usize = 2;
 const WAKE: u32 = WM_APP + 1;
 const CONNECT: u32 = WM_APP + 2;
 const TAB_FROM_EDIT: u32 = WM_APP + 3;
@@ -235,12 +239,6 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
             return Err("无法初始化连接输入框".into());
         }
         let _ = EDIT_PROC.set(previous);
-        SendMessageW(
-            input,
-            EM_SETCUEBANNER,
-            WPARAM(1),
-            LPARAM(w!("粘贴连接码").as_ptr() as isize),
-        );
         SendMessageW(input, EM_LIMITTEXT, WPARAM(768), LPARAM(0));
         let (tx, rx) = std::sync::mpsc::channel();
         let state = Arc::new(Mutex::new(AppState::default()));
@@ -263,13 +261,16 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
             metrics: RenderMetrics::new(),
             last_clip: String::new(),
             input_visible: false,
+            motion: Motion::new(animations_enabled()),
+            motion_timer: false,
+            previous_status: String::new(),
         });
         APP = &mut *app;
         HWND_TARGET.store(hwnd.0 as usize, Ordering::Release);
         crate::hostsvc::start(state.clone(), token);
+        schedule_motion(&mut app);
         layout_window(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
-        SetFocus(input).ok();
         SetTimer(hwnd, 1, 1000, None);
         if !initial_code.trim().is_empty() {
             crate::uiact::connect_with(&initial_code, tx, state);
@@ -346,6 +347,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             if chrome {
                 layout_window(hwnd);
+                sync_status(&mut *APP);
                 let _ = InvalidateRect(hwnd, None, false);
             } else if canvas {
                 let rect = (*APP).layout.canvas;
@@ -355,8 +357,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         CONNECT => run_action(hwnd, Action::Connect),
         TAB_FROM_EDIT => {
             SetFocus(hwnd).ok();
-            (*APP).hover = Some(Action::Connect);
-            let _ = InvalidateRect(hwnd, None, false);
+            set_hover(&mut *APP, Some(Action::Connect));
         }
         WM_PAINT => paint(&mut *APP),
         WM_ERASEBKGND => return LRESULT(1),
@@ -377,7 +378,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+        WM_TIMER if wp.0 == MOTION_TIMER => {
+            if !(*APP).layout.remote && !(*APP).input_visible && (*APP).motion.input_ready() {
+                layout_window(hwnd);
+            }
+            invalidate_chrome(&*APP);
+            if !motion_active(&*APP) {
+                let _ = KillTimer(hwnd, MOTION_TIMER);
+                (*APP).motion_timer = false;
+            }
+        }
         WM_TIMER => (*APP).metrics.report(),
+        WM_SETTINGCHANGE => {
+            (*APP).motion.set_enabled(animations_enabled());
+            layout_window(hwnd);
+            schedule_motion(&mut *APP);
+            invalidate_chrome(&*APP);
+        }
         WM_MOUSEMOVE => {
             let point = mouse_point(lp);
             let app = &mut *APP;
@@ -386,10 +403,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             } else {
                 None
             };
-            if app.hover != hover {
-                app.hover = hover;
-                let _ = InvalidateRect(hwnd, None, false);
-            }
+            set_hover(app, hover);
             if hover.is_some() {
                 let mut leave = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -404,9 +418,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_MOUSELEAVE_MESSAGE => {
-            if (*APP).hover.take().is_some() {
-                let _ = InvalidateRect(hwnd, None, false);
-            }
+            set_hover(&mut *APP, None);
         }
         WM_SETCURSOR if (lp.0 as u16) == HTCLIENT as u16 => {
             let mut point = POINT::default();
@@ -518,6 +530,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             rcremote::util::request_shutdown();
             let _ = KillTimer(hwnd, 1);
+            let _ = KillTimer(hwnd, MOTION_TIMER);
             PostQuitMessage(0);
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -533,41 +546,99 @@ unsafe fn layout_for(hwnd: HWND, dpi: u32, state: &Mutex<AppState>) -> Layout {
     Layout::new(rect, dpi, &state.lock().unwrap())
 }
 
+unsafe fn animations_enabled() -> bool {
+    let mut value = BOOL(1);
+    let _ = SystemParametersInfoW(
+        SPI_GETCLIENTAREAANIMATION,
+        0,
+        Some((&mut value as *mut BOOL).cast()),
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+    );
+    value.as_bool()
+}
+
+fn motion_active(app: &App) -> bool {
+    let connecting = !app.layout.remote && app.shared.lock().unwrap().handle.is_some();
+    app.motion.active(connecting)
+}
+
+unsafe fn schedule_motion(app: &mut App) {
+    if !app.motion_timer && motion_active(app) {
+        app.motion_timer = SetTimer(app.hwnd, MOTION_TIMER, 15, None) != 0;
+    }
+}
+
+unsafe fn invalidate_chrome(app: &App) {
+    if app.layout.remote {
+        let _ = InvalidateRect(app.hwnd, Some(&app.layout.header), false);
+        let _ = InvalidateRect(app.hwnd, Some(&app.layout.footer), false);
+    } else {
+        let _ = InvalidateRect(app.hwnd, None, false);
+    }
+}
+
+unsafe fn set_hover(app: &mut App, hover: Option<Action>) {
+    if app.hover == hover {
+        return;
+    }
+    app.hover = hover;
+    app.motion.hover(hover);
+    schedule_motion(app);
+    invalidate_chrome(app);
+}
+
+unsafe fn sync_status(app: &mut App) {
+    let state = app.shared.lock().unwrap();
+    if state.status == app.previous_status {
+        return;
+    }
+    app.previous_status.clone_from(&state.status);
+    drop(state);
+    app.motion.status();
+    schedule_motion(app);
+}
+
 unsafe fn layout_window(hwnd: HWND) {
-    let (edit, rect, dpi, remote, changed) = {
+    let (edit, rect, dpi, visible, changed) = {
         let a = &mut *APP;
+        let previous = a.layout.remote;
         a.layout = layout_for(hwnd, a.dpi, &a.shared);
-        let remote = a.layout.remote;
-        let changed = a.input_visible == remote;
-        a.input_visible = !remote;
-        (a.input, a.layout.input, a.dpi, remote, changed)
+        if previous != a.layout.remote {
+            a.hover = None;
+            a.motion.enter();
+            schedule_motion(a);
+        }
+        let visible = !a.layout.remote && (a.motion.input_ready() || !a.motion_timer);
+        let changed = a.input_visible != visible;
+        a.input_visible = visible;
+        (a.input, a.layout.input, a.dpi, visible, changed)
     };
-    if remote {
+    if !visible {
         if changed {
             let _ = ShowWindow(edit, SW_HIDE);
             SetFocus(hwnd).ok();
         }
-    } else {
-        let font = theme::font(view::scale(17, dpi), Face::Mono);
-        SendMessageW(edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(0));
-        SendMessageW(
-            edit,
-            EM_SETMARGINS,
-            WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize),
-            LPARAM((view::scale(8, dpi) * 65537) as isize),
-        );
-        let _ = SetWindowPos(
-            edit,
-            None,
-            rect.left,
-            rect.top,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-        if changed {
-            SetFocus(edit).ok();
-        }
+        return;
+    }
+    let font = theme::font(view::scale(18, dpi), Face::Mono);
+    SendMessageW(edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(0));
+    SendMessageW(
+        edit,
+        EM_SETMARGINS,
+        WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize),
+        LPARAM((view::scale(8, dpi) * 65537) as isize),
+    );
+    let _ = SetWindowPos(
+        edit,
+        None,
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+    if changed {
+        SetFocus(edit).ok();
     }
 }
 
@@ -772,6 +843,8 @@ unsafe fn run_action(hwnd: HWND, action: Action) {
         return;
     }
     let a = &mut *APP;
+    a.motion.press(action);
+    schedule_motion(a);
     if action == Action::Connect {
         let mut text = [0u16; 769];
         let n = GetWindowTextW(a.input, &mut text).max(0) as usize;
@@ -846,7 +919,8 @@ unsafe fn run_action(hwnd: HWND, action: Action) {
         }
     }
     layout_window(hwnd);
-    let _ = InvalidateRect(hwnd, None, false);
+    sync_status(&mut *APP);
+    invalidate_chrome(&*APP);
 }
 
 unsafe fn toggle_fullscreen(hwnd: HWND) {
@@ -864,6 +938,8 @@ unsafe fn toggle_fullscreen(hwnd: HWND) {
         state.fullscreen = !fullscreen;
         (fullscreen, a.saved)
     };
+    (*APP).motion.enter();
+    schedule_motion(&mut *APP);
     if was_fullscreen {
         SetWindowLongW(
             hwnd,
@@ -908,10 +984,6 @@ unsafe fn toggle_fullscreen(hwnd: HWND) {
     let _ = InvalidateRect(hwnd, None, false);
 }
 
-fn overlaps(a: RECT, b: RECT) -> bool {
-    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
-}
-
 unsafe fn paint(a: &mut App) {
     let mut ps = PAINTSTRUCT::default();
     let target = BeginPaint(a.hwnd, &mut ps);
@@ -925,7 +997,7 @@ unsafe fn paint(a: &mut App) {
         let area = layout.canvas;
         let clip = ps.rcPaint;
         let mut sample = None;
-        if layout.remote && overlaps(area, clip) {
+        if layout.remote && RectVisible(target, &area).as_bool() {
             let start = Instant::now();
             theme::fill(dc, area, theme::CANVAS);
             if let Some(f) = &a.frame {
@@ -939,15 +1011,21 @@ unsafe fn paint(a: &mut App) {
                     dc,
                     area,
                     "正在等待远端画面",
-                    theme::SILVER,
-                    view::scale(16, a.dpi),
+                    theme::WHITE,
+                    view::scale(18, a.dpi),
                     Face::Body,
                     DT_CENTER,
                 );
             }
         }
         if !layout.remote || clip.top < area.top || clip.bottom > area.bottom {
-            view::chrome(dc, layout, &a.shared.lock().unwrap(), a.hover);
+            view::chrome(
+                dc,
+                layout,
+                &a.shared.lock().unwrap(),
+                a.hover,
+                a.motion.sample(),
+            );
         }
         let painted = a.back.is_none()
             || BitBlt(

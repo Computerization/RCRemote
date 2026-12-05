@@ -1,5 +1,6 @@
 //! Layout and drawing for the Windows home screen and remote console.
 
+use crate::motion::{progress, MotionFrame};
 use crate::theme::*;
 use crate::ui::AppState;
 use windows::Win32::Foundation::RECT;
@@ -40,10 +41,10 @@ pub struct Layout {
     pub buttons: Vec<Button>,
     pub dpi: u32,
     pub remote: bool,
-    header: RECT,
+    pub header: RECT,
     host: RECT,
     guest: RECT,
-    footer: RECT,
+    pub footer: RECT,
 }
 
 pub fn scale(n: i32, dpi: u32) -> i32 {
@@ -159,7 +160,7 @@ impl Layout {
                 false,
                 host_ready,
             );
-            input = rc(r, top + p(166), guest.right - p(22), top + p(202));
+            input = rc(r, top + p(158), guest.right - p(22), top + p(199));
             add(
                 Connect,
                 rc(r, baseline, r + p(144), baseline + p(42)),
@@ -198,17 +199,24 @@ impl Layout {
     }
 }
 
-pub fn chrome(dc: HDC, layout: &Layout, state: &AppState, hover: Option<Action>) {
+pub fn chrome(
+    dc: HDC,
+    layout: &Layout,
+    state: &AppState,
+    hover: Option<Action>,
+    motion: MotionFrame,
+) {
     let p = |n| scale(n, layout.dpi);
     let line =
         |r, label: &str, color, size, face| type_line(dc, r, label, color, p(size), face, DT_LEFT);
     let w = layout.window.right;
     let h = layout.window.bottom;
+    let t = motion.scene_ms;
     fill(dc, layout.header, INK);
     if layout.remote {
         let footer = layout.footer;
         fill(dc, footer, PAPER);
-        fill(dc, rc(0, footer.top, w, footer.top + 1), RULE);
+        fill(dc, rc(0, footer.top, w, footer.top + 1), INK);
         let br = rcremote::rate::preset_label(state.bitrate_kbps);
         let resolution = if state.remote_size.0 > 0 {
             format!("{} × {}", state.remote_size.0, state.remote_size.1)
@@ -226,7 +234,7 @@ pub fn chrome(dc: HDC, layout: &Layout, state: &AppState, hover: Option<Action>)
         } else {
             String::new()
         };
-        let view = format!(
+        let data = format!(
             "{resolution}  /  接收 {} FPS  /  {bitrate}  /  RTT {rtt}{limit}",
             state.fps
         );
@@ -237,100 +245,122 @@ pub fn chrome(dc: HDC, layout: &Layout, state: &AppState, hover: Option<Action>)
             state.quality,
             state.target_fps
         );
-        line(
-            rc(p(20), footer.top + p(4), w - p(20), footer.top + p(28)),
-            &view,
-            INK,
-            14,
-            Face::Bold,
-        );
         let details = if state.status.is_empty() {
             &tuning
         } else {
             &state.status
         };
-        line(
-            rc(p(20), footer.top + p(26), w - p(20), h - p(6)),
-            details,
-            MUTED,
-            12,
-            Face::Body,
+        let fields = rc(p(20), footer.top + p(3), w - p(20), h - p(2));
+        reveal(dc, fields, progress(t, 76, 250), p(18), || {
+            line(
+                rc(fields.left, fields.top, fields.right, fields.top + p(25)),
+                &data,
+                INK,
+                16,
+                Face::Bold,
+            );
+            line(
+                rc(fields.left, fields.top + p(26), fields.right, fields.bottom),
+                details,
+                INK,
+                15,
+                Face::Body,
+            );
+        });
+        for (i, b) in layout.buttons.iter().enumerate() {
+            let delay = (i as u64 % 7) * 38;
+            reveal(dc, b.rect, progress(t, delay, 220), p(13), || {
+                draw_button(dc, b, true, hover, motion, layout.dpi);
+            });
+        }
+        sweep(
+            dc,
+            rc(0, layout.header.bottom - p(3), w, layout.header.bottom),
+            progress(t, 0, 310),
+            p(140),
+            ACCENT,
         );
-    } else {
-        fill(dc, rc(0, layout.header.bottom, w, h), PAPER);
+        return;
+    }
+
+    fill(dc, rc(0, layout.header.bottom, w, h), PAPER);
+    let title = rc(p(32), p(12), (w - p(180)).min(p(405)), p(106));
+    let title_motion = progress(t, 0, 245);
+    reveal(dc, title, title_motion, p(32), || {
         line(
-            rc(p(32), p(20), w - p(32), p(80)),
+            rc(title.left, p(20), title.right, p(80)),
             "RCREMOTE",
             WHITE,
             50,
             Face::Display,
         );
         line(
-            rc(p(34), p(78), w - p(32), p(103)),
+            rc(title.left + p(2), p(77), title.right, p(104)),
             "// 远程桌面",
-            SILVER,
-            15,
+            WHITE,
+            17,
             Face::Bold,
         );
-        let status_label = if state.host_code.is_empty() {
-            "被控服务"
-        } else {
-            "本机可连接"
-        };
-        let badge = rc(w - p(158), p(37), w - p(32), p(70));
-        fill(
-            dc,
-            badge,
-            if state.host_code.is_empty() {
-                SILVER
-            } else {
-                ACCENT
-            },
-        );
-        type_line(dc, badge, status_label, INK, p(14), Face::Bold, DT_CENTER);
+    });
+    sweep(
+        dc,
+        rc(title.left, p(15), title.right, p(21)),
+        title_motion,
+        p(75),
+        ACCENT,
+    );
 
-        let home = layout.host;
-        let guest = layout.guest;
-        let t = home.top;
-        let l = home.left + p(22);
-        let r = guest.left + p(22);
-        fill(dc, home, DECK);
+    let (status_label, background) = if state.host_code.is_empty() {
+        ("被控服务", WHITE)
+    } else {
+        ("本机可连接", ACCENT)
+    };
+    let badge = rc(w - p(164), p(37), w - p(32), p(73));
+    reveal(dc, badge, progress(t, 76, 245), p(22), || {
+        fill(dc, badge, background);
+        type_line(dc, badge, status_label, INK, p(16), Face::Bold, DT_CENTER);
+    });
+
+    let local = layout.host;
+    let remote = layout.guest;
+    let local_open = progress(t, 38, 280);
+    let remote_open = progress(t, 76, 270);
+    let body_top = local.top;
+    let l = local.left + p(22);
+    let r = remote.left + p(22);
+    reveal(dc, local, local_open, p(30), || {
+        fill(dc, local, DECK);
         hatch(
             dc,
-            rc(home.right - p(85), t, home.right, t + p(18)),
-            MUTED,
+            rc(local.right - p(86), body_top, local.right, body_top + p(18)),
+            RULE,
             DECK,
         );
-        fill(dc, guest, WHITE);
-        fill(dc, rc(guest.left, t, guest.right, t + 1), RULE);
         line(
-            rc(l, t + p(21), home.right - p(16), t + p(45)),
+            rc(l, body_top + p(22), local.right - p(16), body_top + p(49)),
             "//  THIS DEVICE",
-            SILVER,
-            14,
+            WHITE,
+            16,
             Face::Label,
         );
         line(
-            rc(l, t + p(45), home.right - p(16), t + p(91)),
+            rc(l, body_top + p(47), local.right - p(16), body_top + p(98)),
             "允许控制本机",
             WHITE,
             32,
             Face::Bold,
         );
-        line(
-            rc(l, t + p(91), home.right - p(16), t + p(119)),
-            "复制连接码并发给你信任的人。",
-            SILVER,
-            14,
-            Face::Body,
+        fill(
+            dc,
+            rc(l, body_top + p(115), local.right - p(22), body_top + p(116)),
+            WHITE,
         );
-        fill(dc, rc(l, t + p(133), home.right - p(22), t + p(134)), MUTED);
         line(
-            rc(l, t + p(145), home.right - p(16), t + p(164)),
+            rc(l, body_top + p(128), local.right - p(16), body_top + p(154)),
             "本机连接码",
-            SILVER,
-            12,
-            Face::Body,
+            WHITE,
+            16,
+            Face::Bold,
         );
         let code = if state.host_code.is_empty() {
             "—".into()
@@ -347,85 +377,265 @@ pub fn chrome(dc: HDC, layout: &Layout, state: &AppState, hover: Option<Action>)
             format!("••••  ••••  {tail}")
         };
         line(
-            rc(l, t + p(165), home.right - p(16), t + p(208)),
+            rc(l, body_top + p(153), local.right - p(16), body_top + p(204)),
             &code,
             WHITE,
-            22,
+            27,
             Face::Mono,
         );
-
+        for b in layout
+            .buttons
+            .iter()
+            .filter(|b| b.action != Action::Connect)
+        {
+            draw_button(dc, b, true, hover, motion, layout.dpi);
+        }
+    });
+    reveal(dc, remote, remote_open, p(30), || {
+        fill(dc, remote, WHITE);
+        fill(
+            dc,
+            rc(remote.left, body_top, remote.right, body_top + 1),
+            INK,
+        );
         line(
-            rc(r, t + p(21), guest.right - p(16), t + p(45)),
+            rc(r, body_top + p(22), remote.right - p(16), body_top + p(49)),
             "//  REMOTE ACCESS",
-            MUTED,
-            14,
+            INK,
+            16,
             Face::Label,
         );
         line(
-            rc(r, t + p(45), guest.right - p(16), t + p(91)),
+            rc(r, body_top + p(47), remote.right - p(16), body_top + p(98)),
             "连接远端设备",
             INK,
             32,
             Face::Bold,
         );
-        line(
-            rc(r, t + p(91), guest.right - p(16), t + p(119)),
-            "输入对方的连接码，或地址与令牌。",
-            MUTED,
-            14,
-            Face::Body,
-        );
-        fill(dc, rc(r, t + p(133), guest.right - p(22), t + p(134)), RULE);
-        line(
-            rc(r, t + p(145), guest.right - p(16), t + p(164)),
-            "连接信息",
+        fill(
+            dc,
+            rc(
+                r,
+                body_top + p(115),
+                remote.right - p(22),
+                body_top + p(116),
+            ),
             INK,
-            12,
+        );
+        line(
+            rc(
+                r,
+                body_top + p(128),
+                remote.right - p(16),
+                body_top + p(154),
+            ),
+            "连接码或地址与令牌",
+            INK,
+            16,
             Face::Bold,
         );
         let input = layout.input;
         fill(
             dc,
-            rc(input.left, input.top - 1, input.right, input.bottom + 1),
-            RULE,
+            rc(
+                input.left - 1,
+                input.top - 1,
+                input.right + 1,
+                input.bottom + 1,
+            ),
+            INK,
         );
-        if !state.status.is_empty() {
-            let y = home.bottom + p(9);
+        fill(dc, input, WHITE);
+        for b in layout
+            .buttons
+            .iter()
+            .filter(|b| b.action == Action::Connect)
+        {
+            draw_button(dc, b, false, hover, motion, layout.dpi);
+        }
+    });
+    let edge_h = p(5);
+    sweep(
+        dc,
+        rc(local.left, local.top, local.right, local.top + edge_h),
+        local_open,
+        p(130),
+        ACCENT,
+    );
+    sweep(
+        dc,
+        rc(remote.left, remote.top, remote.right, remote.top + edge_h),
+        remote_open,
+        p(130),
+        ACCENT,
+    );
+    if !state.status.is_empty() {
+        let y = local.bottom + p(9);
+        let strip = rc(local.left, y, remote.right, y + p(32));
+        let open = progress(motion.status_ms, 0, 270);
+        reveal(dc, strip, open, p(20), || {
+            fill(dc, strip, INK);
+            fill(
+                dc,
+                rc(strip.left, strip.top, strip.left + p(7), strip.bottom),
+                ACCENT,
+            );
             line(
-                rc(home.left, y, guest.right, y + p(28)),
+                rc(
+                    strip.left + p(16),
+                    strip.top,
+                    strip.right - p(12),
+                    strip.bottom,
+                ),
                 &state.status,
-                INK,
-                14,
+                WHITE,
+                16,
                 Face::Bold,
             );
+        });
+        if state.handle.is_some() && motion.animated {
+            let phase = (motion.status_ms % 920) as f32 / 920.0;
+            sweep(
+                dc,
+                rc(strip.left, strip.bottom - p(4), strip.right, strip.bottom),
+                phase,
+                p(125),
+                ACCENT,
+            );
+        } else {
+            sweep(
+                dc,
+                rc(strip.left, strip.top, strip.right, strip.top + p(3)),
+                open,
+                p(60),
+                ACCENT,
+            );
         }
-        fill(dc, rc(0, layout.footer.top, w, layout.footer.top + 1), RULE);
-        let footer = rc(p(32), layout.footer.top, w - p(32), h);
-        line(footer, &state.host_status, MUTED, 13, Face::Body);
+    }
+    fill(dc, rc(0, layout.footer.top, w, layout.footer.top + 1), INK);
+    let footer = rc(p(32), layout.footer.top, w - p(32), h);
+    reveal(dc, footer, progress(t, 152, 310), p(16), || {
+        line(
+            rc(
+                footer.left,
+                footer.top,
+                footer.right - p(112),
+                footer.bottom,
+            ),
+            &state.host_status,
+            INK,
+            16,
+            Face::Bold,
+        );
         type_line(
             dc,
             footer,
             &format!("V{}", rcremote::VERSION_STR),
-            MUTED,
-            p(13),
+            INK,
+            p(16),
             Face::Mono,
             DT_RIGHT,
         );
-    }
+    });
+}
 
-    for b in &layout.buttons {
-        let dark = layout.remote || matches!(b.action, Action::Copy | Action::Renew);
-        let highlight = b.enabled && (b.primary || hover == Some(b.action));
-        let (bg, fg) = if highlight {
-            (ACCENT, INK)
-        } else if dark && b.enabled {
-            (if layout.remote { DECK } else { INK }, WHITE)
-        } else if dark {
-            (DECK, SILVER)
+fn draw_button(
+    dc: HDC,
+    b: &Button,
+    dark: bool,
+    hover: Option<Action>,
+    motion: MotionFrame,
+    dpi: u32,
+) {
+    let cut = scale(8, dpi);
+    let center = |color| {
+        type_line(
+            dc,
+            b.rect,
+            b.label,
+            color,
+            scale(16, dpi),
+            Face::Bold,
+            DT_CENTER,
+        )
+    };
+    let base = if dark { DECK } else { WHITE };
+    let color = if dark { WHITE } else { INK };
+    let active = b.enabled && (b.primary || hover == Some(b.action));
+    clipped_corner(dc, b.rect, cut, base);
+    center(color);
+    if !b.enabled {
+        fill(
+            dc,
+            rc(
+                b.rect.left + scale(8, dpi),
+                b.rect.bottom - scale(3, dpi),
+                b.rect.right - scale(8, dpi),
+                b.rect.bottom - scale(2, dpi),
+            ),
+            RULE,
+        );
+    }
+    if active {
+        let amount = if b.primary {
+            1.0
         } else {
-            (PAPER, MUTED)
+            motion.hover_fill(b.action)
         };
-        clipped_corner(dc, b.rect, p(8), bg);
-        type_line(dc, b.rect, b.label, fg, p(14), Face::Bold, DT_CENTER);
+        reveal(dc, b.rect, amount, 0, || {
+            clipped_corner(dc, b.rect, cut, ACCENT);
+            center(INK);
+        });
+    }
+    if let Some(amount) = motion.press_band(b.action) {
+        let inset = scale(3, dpi);
+        sweep(
+            dc,
+            rc(
+                b.rect.left + inset,
+                b.rect.bottom - inset,
+                b.rect.right - inset,
+                b.rect.bottom,
+            ),
+            amount,
+            scale(37, dpi),
+            if active { INK } else { ACCENT },
+        );
+    }
+}
+
+fn reveal(dc: HDC, rect: RECT, amount: f32, travel: i32, draw: impl FnOnce()) {
+    if amount <= 0.0 {
+        return;
+    }
+    if amount >= 1.0 {
+        draw();
+        return;
+    }
+    let x = rect.left + ((rect.right - rect.left) as f32 * amount) as i32;
+    unsafe {
+        let saved = SaveDC(dc);
+        if saved == 0 {
+            return;
+        }
+        IntersectClipRect(dc, rect.left, rect.top, x, rect.bottom);
+        let shift = ((1.0 - amount) * travel as f32) as i32;
+        if shift != 0 {
+            let _ = OffsetViewportOrgEx(dc, -shift, 0, None);
+        }
+        draw();
+        let _ = RestoreDC(dc, saved);
+    }
+}
+
+fn sweep(dc: HDC, rect: RECT, amount: f32, width: i32, color: u32) {
+    if amount <= 0.0 || amount >= 1.0 {
+        return;
+    }
+    let x = rect.left + (((rect.right - rect.left + width) as f32) * amount) as i32;
+    let right = x.min(rect.right);
+    let left = (x - width).max(rect.left);
+    if left < right {
+        fill(dc, rc(left, rect.top, right, rect.bottom), color);
     }
 }
