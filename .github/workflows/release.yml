@@ -143,7 +143,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgl1-mesa-dri libegl1 libxkbcommon0 libwayland-client0 libxrandr2 libxcursor1 libxi6 xvfb xauth xdotool fonts-noto-cjk
+          sudo apt-get install -y --no-install-recommends libgl1-mesa-dri libegl1 libxkbcommon-x11-0 libwayland-client0 libxrandr2 libxcursor1 libxi6 xvfb xauth xdotool fonts-noto-cjk
       - name: Build and verify controller
         run: |
           rustup target add "$TARGET"
@@ -157,8 +157,18 @@ jobs:
               "$BINARY" &
               pid=$!
               trap "kill $pid 2>/dev/null || true" EXIT
-              timeout 30s xdotool search --sync --onlyvisible --pid "$pid" --name "^RCRemote$"
-              kill -0 "$pid"
+              for attempt in {1..30}; do
+                if ! kill -0 "$pid" 2>/dev/null; then
+                  wait "$pid" || exit $?
+                  exit 1
+                fi
+                if xdotool search --all --onlyvisible --pid "$pid" --name "^RCRemote$"; then
+                  exit 0
+                fi
+                sleep 1
+              done
+              echo "RCRemote did not show its window within 30 seconds" >&2
+              exit 1
             '
           fi
       - name: Package Linux controller
