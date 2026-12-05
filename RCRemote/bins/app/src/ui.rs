@@ -753,27 +753,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
-        WM_SETCURSOR => {
-            if let Some(a) = app() {
-                let over_ui = hit_btn(a, a.mouse).is_some() || hit_help(a, a.mouse).is_some();
-                let viewing = {
-                    let st = a.state.lock().unwrap();
-                    st.connected && st.frame.is_some()
-                };
-                unsafe {
-                    // 看远端画面时隐藏本地指针：远端截图里本来就已经画了指针，
-                    // 不隐藏会出现"双指针"错位。
-                    let cur = if over_ui {
-                        LoadCursorW(None, IDC_HAND).unwrap_or_default()
-                    } else if viewing {
-                        LoadCursorW(None, IDC_ARROW).map(|_| HCURSOR::default()).unwrap_or_default()
-                    } else {
-                        LoadCursorW(None, IDC_ARROW).unwrap_or_default()
-                    };
-                    SetCursor(cur);
+        WM_SETCURSOR if lo16(lp.0 as u32) == HTCLIENT as i32 => {
+            let over_ui = app().is_some_and(|a| {
+                hit_btn(a, a.mouse).is_some() || hit_help(a, a.mouse).is_some()
+            });
+            // 捕获画面可能没有鼠标指针，主控保留本机光标。
+            let cursor_id = if over_ui { IDC_HAND } else { IDC_ARROW };
+            match LoadCursorW(None, cursor_id) {
+                Ok(cursor) => {
+                    SetCursor(cursor);
+                    LRESULT(1)
                 }
+                Err(_) => DefWindowProcW(hwnd, msg, wp, lp),
             }
-            LRESULT(1)
         }
         WM_LBUTTONDOWN => {
             if let Some(a) = app() {
