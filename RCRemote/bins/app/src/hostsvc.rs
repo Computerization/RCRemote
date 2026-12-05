@@ -139,3 +139,105 @@ pub fn regenerate(state: &SharedState) {
     drop(st);
     crate::ui::post_redraw();
 }
+
+/// Where the public route stands.
+#[derive(Clone, Default)]
+pub enum PublicStatus {
+    /// Nothing has been tried yet.
+    #[default]
+    Closed,
+    /// Asking the router to open the port.
+    Working,
+    /// The router opened the port.
+    Open,
+    /// The router would not, or could not be reached.
+    Unavailable(String),
+}
+
+impl PublicStatus {
+    pub fn live(&self) -> bool {
+        matches!(self, Self::Open)
+    }
+}
+
+/// What the router told us after mapping the listening port.
+pub struct PublicRoute {
+    /// The public address a controller should connect to.
+    pub address: std::net::Ipv4Addr,
+    /// The external port the router opened, which may differ from ours.
+    pub external_port: u16,
+    /// The connection code for the public address.
+    pub code: String,
+    /// Where the mapping came from, so it can be withdrawn later.
+    device: Option<rcremote::nat::IgdDevice>,
+}
+
+/// Opens the listening port on the router with UPnP and builds a connection
+/// code for the public address. Runs off the UI thread: discovery can take a
+/// few seconds.
+pub fn open_public_route(state: SharedState) {
+    let session = {
+        let mut st = state.lock().unwrap();
+        if st.host_kind != HOST_KIND_LISTEN {
+            st.host_notice = Some("本机尚未开始监听");
+            None
+        } else {
+            st.host_session
+                .as_ref()
+                .map(|(_, port, token)| (*port, token.lock().unwrap().clone()))
+        }
+    };
+    let Some((port, token)) = session else {
+        crate::ui::post_redraw();
+        return;
+    };
+    {
+        let mut st = state.lock().unwrap();
+        st.public_route = None;
+        st.public_status = PublicStatus::Working;
+    }
+    crate::ui::post_redraw();
+
+    std::thread::spawn(move || {
+        let outcome = rcremote::nat::try_upnp_map(port, "TCP");
+        let mut st = state.lock().unwrap();
+        match outcome {
+            Ok((address, device)) => {
+                let external_port = port;
+                st.public_route = Some(PublicRoute {
+                    address,
+                    external_port,
+                    code: code(address, external_port, &token),
+                    device: Some(device),
+                });
+                st.public_status = PublicStatus::Open;
+            }
+            Err(error) => {
+                // A gateway without UPnP is the normal case, not a failure of
+                // the app: say what to do instead.
+                rcremote::warn2!("[host] upnp_map_failed error={error}");
+                st.public_status = PublicStatus::Unavailable(error);
+            }
+        }
+        drop(st);
+        crate::ui::post_redraw();
+    });
+}
+
+/// Withdraws the mapping the router opened, if there is one.
+pub fn close_public_route(state: &SharedState) {
+    let route = state.lock().unwrap().public_route.take();
+    if let Some(route) = route {
+        if let Some(device) = route.device {
+            std::thread::spawn(move || {
+                if let Err(error) =
+                    rcremote::nat::delete_port_mapping(&device, route.external_port, "TCP")
+                {
+                    rcremote::warn2!("[host] upnp_unmap_failed error={error}");
+                }
+            });
+        }
+    }
+    state.lock().unwrap().public_status = PublicStatus::Closed;
+    crate::ui::post_redraw();
+}
