@@ -17,6 +17,8 @@ RCRemote is a portable Windows remote desktop app. One executable can act as a c
 
 [下载 Windows x64 便携版 / Download for Windows x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64.exe)
 
+独立中继 / Standalone relay: [Windows x64（兼容旧版系统 / legacy Windows build）](https://github.com/Computerization/RCRemote/releases/latest/download/rcrrelay-windows-x64.exe)
+
 Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/RCRemote/releases/latest/download/rcrrelay-linux-armv7) · [ARM64](https://github.com/Computerization/RCRemote/releases/latest/download/rcrrelay-linux-arm64) · [x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcrrelay-linux-x64)
 
 ## 使用 / Usage
@@ -28,9 +30,9 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 Open Settings from the home screen to start RCRemote at Windows sign-in, check for updates manually, or see the current version. The Windows x64 app checks at launch by default and installs verified updates when you close it, then reopens automatically. [GitHub Releases](https://github.com/Computerization/RCRemote/releases)
 
-跨网络连接时，Windows 主控端和被控端使用 v1.4.0 或更新版本，并在「设置」开启「中继功能」。节点可以运行在 Windows、Linux 或树莓派上。被控端粘贴节点接入信息并上线，再把生成的连接码交给主控端。[Windows 中继](RCRemote/README.md#图形界面中继) · [Linux 与树莓派中继](RCRemote/README.md#linux-与树莓派中继)
+跨网络连接时，Windows 主控端和被控端使用 v1.4.0 或更新版本，并在「设置」开启「中继功能」。节点可以运行在 Windows、Linux 或树莓派上。被控端粘贴节点接入信息并上线，再把生成的连接码交给主控端。[Windows 独立中继](RCRemote/README.md#windows-独立中继) · [Linux 与树莓派中继](RCRemote/README.md#linux-与树莓派中继)
 
-For internet connections, enable **Relay** in Settings on both Windows PCs running v1.4.0 or newer. Run the node on Windows, Linux, or a Raspberry Pi. Paste its invitation on the controlled host, then share the host’s connection code with the controller. [Linux and Raspberry Pi setup](RCRemote/README.md#linux-与树莓派中继)
+For internet connections, enable **Relay** in Settings on both Windows PCs running v1.4.0 or newer. Run the node on Windows, Linux, or a Raspberry Pi. Paste its invitation on the controlled host, then share the host’s connection code with the controller. [Windows relay setup](RCRemote/README.md#windows-独立中继) · [Linux and Raspberry Pi setup](RCRemote/README.md#linux-与树莓派中继)
 
 ## 构建 / Build
 

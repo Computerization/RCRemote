@@ -11,7 +11,7 @@ RCRemote 是 Windows x64 的便携远程桌面。双方都运行同一个程序�
 
 ## 图形界面中继
 
-Windows 主控端和被控端使用 v1.4.0 或更新版本，在「设置」开启「中继功能」，再从首页进入「中继」。Windows 节点也可以用同一个程序。Linux 节点见下节。
+Windows 主控端和被控端使用 v1.4.0 或更新版本，在「设置」开启「中继功能」，再从首页进入「中继」。支持运行图形界面的 Windows 节点也可以用同一个程序。旧版 Windows 或 Linux 节点可以运行独立中继。
 
 1. **中继节点**填写监听端口和两端能访问的公网地址，然后「启动节点」和「复制接入信息」。例如本机监听 `9100`，公网入口可以是 `relay.example.net:31000`。
 2. **被控端**粘贴节点接入信息，点「被控端上线」。出现「已上线 · 等待主控连接」后，复制连接码并交给主控端。网络恢复后程序会重新登记，会话结束后也会重新上线，原连接码随当前登记保留。停止上线或退出后，下一次上线会换新码。
@@ -30,6 +30,20 @@ Windows 主控端和被控端使用 v1.4.0 或更新版本，在「设置」开�
 | 没有公网 IPv4，例如运营商 CGNAT | 可以把节点直接放在有公网 IP 的云主机，也可以用 frp 等工具把公网的原始 TCP 端口转发到节点的本地监听端口。公网地址填写穿透服务分配的域名和端口。 |
 
 在另一条网络验证节点地址和端口是否可达。主控和被控均主动连接节点，两端一般无需做入站端口映射。中继延迟主要取决于两端到节点的路径，跨网部署时可用会话状态栏的 RTT 比较不同节点的位置。
+
+## Windows 独立中继
+
+旧版 Windows 或 Windows Server 运行图形版时，如果提示找不到 `SetProcessDpiAwarenessContext`，可以下载 [Windows x64 独立中继](https://github.com/Computerization/RCRemote/releases/latest/download/rcrrelay-windows-x64.exe)。独立版在命令行中运行，可与主控、被控端的图形界面配合使用。
+
+在下载目录打开 PowerShell，将 `relay.example.net:9100` 换成云服务器的公网 IP 或域名及端口。
+
+```powershell
+.\rcrrelay-windows-x64.exe --port 9100 --public-address relay.example.net:9100
+```
+
+在云安全组和 Windows 防火墙放行入站 TCP 9100。把终端输出的整行 `RCR-NODE …` 粘贴到被控端的「中继」页，点「被控端上线」，再把生成的连接码交给主控端。保留当前目录的 `rcrrelay.key`，重启后可以沿用节点接入信息。
+
+If the desktop app reports a missing DPI entry point on an older Windows Server, use the standalone Windows relay. Run the command above with the server's public host and port, allow inbound TCP on the listening port, and paste the printed `RCR-NODE` invitation into the controlled host's Relay page.
 
 ## Linux 与树莓派中继
 
