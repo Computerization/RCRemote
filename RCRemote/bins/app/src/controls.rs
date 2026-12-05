@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub enum Command {
     Action(Action),
     Monitor(u8),
-    DisplaySettings,
+    Resolution(u8, crate::display::Resolution),
     Fps(u32),
     Bandwidth(u32),
     Bookmark,
@@ -62,7 +62,7 @@ impl Menu {
         }
     }
 
-    pub fn group(&mut self, label: &str, items: &[(&str, bool, Command)]) {
+    pub fn group(&mut self, label: &str, items: &[(&str, bool, bool, Command)]) {
         unsafe {
             let Ok(child) = CreatePopupMenu() else {
                 return;
@@ -79,8 +79,8 @@ impl Menu {
                 let _ = DestroyMenu(child);
                 return;
             }
-            for &(label, enabled, command) in items {
-                self.append(child, label, false, enabled, command);
+            for &(label, selected, enabled, command) in items {
+                self.append(child, label, selected, enabled, command);
             }
         }
     }
@@ -149,16 +149,37 @@ pub fn session_menu(action: Action, state: &AppState) -> Option<Menu> {
                 Command::Action(TrueColor),
             );
             menu.item("刷新画面", false, true, Command::Action(Refresh));
-            menu.item(
-                if state.display_settings_available {
-                    "远端分辨率…"
+            if let Some(display) = state.display_modes.as_ref().filter(|m| !m.modes.is_empty()) {
+                let labels: Vec<_> = display
+                    .modes
+                    .iter()
+                    .map(|mode| format!("{} × {}", mode.0, mode.1))
+                    .collect();
+                let items: Vec<_> = labels
+                    .iter()
+                    .zip(&display.modes)
+                    .map(|(label, &mode)| {
+                        let current = state.remote_size == (u32::from(mode.0), u32::from(mode.1));
+                        let enabled = !current && !state.view_only && !state.switching_display;
+                        (
+                            label.as_str(),
+                            current,
+                            enabled,
+                            Command::Resolution(display.monitor, mode),
+                        )
+                    })
+                    .collect();
+                menu.group("远端分辨率", &items);
+            } else {
+                let label = if state.monitor == rcremote::proto::ALL_MONITORS {
+                    "远端分辨率（请选择单个屏幕）"
+                } else if state.display_modes.is_some() {
+                    "远端分辨率（无可用选项）"
                 } else {
-                    "远端分辨率（需更新被控端）"
-                },
-                false,
-                state.display_settings_available && !state.view_only,
-                Command::DisplaySettings,
-            );
+                    "远端分辨率（需要新版被控端）"
+                };
+                menu.item(label, false, false, Command::Action(Picture));
+            }
             menu.separator();
             for fps in [24, 30, 45, 60, 90, 120, 144] {
                 menu.item(
@@ -227,6 +248,7 @@ pub fn session_menu(action: Action, state: &AppState) -> Option<Menu> {
                         .map(|(i, label)| {
                             (
                                 label.as_str(),
+                                false,
                                 !busy && !state.view_only,
                                 Command::Download(i),
                             )

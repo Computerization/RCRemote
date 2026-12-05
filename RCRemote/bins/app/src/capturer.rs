@@ -266,6 +266,13 @@ impl Capturer {
         Ok(())
     }
 
+    pub fn display_changed(&mut self) {
+        if let Backend::Dxgi(slot) = &mut self.inner {
+            *slot = None;
+            self.dxgi_failures = 0;
+        }
+    }
+
     pub fn backend_name(&self) -> &'static str {
         match self.inner {
             Backend::Dxgi(_) => "DXGI",

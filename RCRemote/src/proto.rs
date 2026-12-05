@@ -68,6 +68,8 @@ pub enum MsgType {
     AudioData = 47,
     OpenDisplaySettings = 48,
     DisplaySettingsAvailable = 49,
+    DisplayModes = 50,
+    SetDisplayMode = 51,
 }
 
 impl MsgType {
@@ -114,6 +116,8 @@ impl MsgType {
             47 => AudioData,
             48 => OpenDisplaySettings,
             49 => DisplaySettingsAvailable,
+            50 => DisplayModes,
+            51 => SetDisplayMode,
             _ => return None,
         })
     }
