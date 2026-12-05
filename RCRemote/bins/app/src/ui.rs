@@ -290,8 +290,7 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
             initial.relay.profile.invitation.clone(),
             String::new(),
         ]) {
-            let wide: Vec<_> = text.encode_utf16().chain([0]).collect();
-            let _ = SetWindowTextW(*edit, PCWSTR(wide.as_ptr()));
+            set_edit_text(*edit, &text);
         }
         match preferences::auto_update() {
             Ok(enabled) => initial.auto_update = enabled,
@@ -409,6 +408,11 @@ unsafe fn create_edit(
         SendMessageW(edit, EM_SETCUEBANNER, WPARAM(1), LPARAM(cue.0 as isize));
     }
     Ok(edit)
+}
+
+unsafe fn set_edit_text(hwnd: HWND, text: &str) {
+    let wide: Vec<_> = text.encode_utf16().chain([0]).collect();
+    let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
 }
 
 unsafe fn edit_text(hwnd: HWND) -> String {
@@ -1668,13 +1672,10 @@ unsafe fn run_action(hwnd: HWND, action: Action) {
         invalidate_chrome(&*APP);
         return;
     }
-    if action == Action::Connect && a.layout.home() {
-        let text = edit_text(a.input);
-        if text.trim().is_empty() {
-            a.shared.lock().unwrap().status = "请输入连接信息".into();
-        } else {
-            crate::uiact::connect_with(&text, a.shared.clone());
-        }
+    if (action == Action::Connect && a.layout.home())
+        || (action == Action::RelayConnect && a.layout.relay())
+    {
+        submit_connection(a);
     } else if action == Action::CancelConnect {
         let mut state = a.shared.lock().unwrap();
         if !state.connected {
@@ -1761,23 +1762,64 @@ unsafe fn run_action(hwnd: HWND, action: Action) {
     invalidate_chrome(&*APP);
 }
 
+unsafe fn submit_connection(app: &mut App) {
+    use crate::relayui::{is_node_invitation, parse_invitation};
+    let relay = app.layout.relay();
+    let source = if relay { app.relay_edits[3] } else { app.input };
+    let text = edit_text(source);
+    let raw = text.trim();
+    if is_node_invitation(raw) {
+        {
+            let mut state = app.shared.lock().unwrap();
+            if state.handle.is_some() {
+                return;
+            }
+            if let Err(error) = parse_invitation(raw) {
+                state.status = error;
+                return;
+            }
+            if !state.relay.enabled {
+                state.status = "检测到节点接入信息，请先在设置开启中继功能".into();
+                return;
+            }
+            if state.relay.registration.is_some() {
+                state.status = "这是节点接入信息。切换节点前，请先停止本机上线".into();
+                return;
+            }
+            state.relay.page_open = true;
+            state.relay.registration_notice = "接入信息已填入，点「被控端上线」".into();
+            state.status.clear();
+        }
+        let target = app.relay_edits[2];
+        let hwnd = app.hwnd;
+        set_edit_text(target, raw);
+        set_edit_text(source, "");
+        layout_window(hwnd);
+        SetFocus(target).ok();
+    } else if relay
+        && !["rcr-relay://", "relay://", "auto://"]
+            .iter()
+            .any(|prefix| raw.starts_with(prefix))
+    {
+        app.shared.lock().unwrap().status = if rcremote::relay::valid_secret(raw) {
+            "只收到一段密钥，请复制完整的节点接入信息或被控端连接码"
+        } else {
+            "请粘贴被控端复制的中继连接码"
+        }
+        .into();
+    } else if raw.is_empty() {
+        app.shared.lock().unwrap().status = "请输入连接信息".into();
+    } else {
+        crate::uiact::connect_with(raw, app.shared.clone());
+    }
+}
+
 unsafe fn relay_action(app: &mut App, action: Action) -> bool {
     use Action::*;
     if action == RelayHelp {
         MessageBoxW(app.hwnd,
             w!("有公网 IP 的 Windows 云服务器：启动中继节点，填写公网地址和端口，在防火墙及云安全组放行该 TCP 端口。\n\n家用宽带有公网 IPv4：在路由器把公网 TCP 端口转发到本机监听端口。\n\n没有公网 IP：可以把节点放到 Windows 云服务器，或用 TCP 内网穿透转发到本机监听端口。公网地址填写穿透服务分配的域名和端口。\n\n接入信息只发给需要上线的被控端。主控端只需要被控端生成的连接码。"),
             w!("中继公网接入"), MB_OK | MB_ICONINFORMATION);
-        return true;
-    }
-    if action == RelayConnect && app.layout.relay() {
-        let text = edit_text(app.relay_edits[3]);
-        if text.trim_start().starts_with("rcr-relay://")
-            || text.trim_start().starts_with("relay://")
-        {
-            crate::uiact::connect_with(&text, app.shared.clone());
-        } else {
-            app.shared.lock().unwrap().status = "请粘贴被控端复制的中继连接码".into();
-        }
         return true;
     }
     if !matches!(
