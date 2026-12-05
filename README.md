@@ -17,7 +17,11 @@ RCRemote lets you control a Windows computer using a connection code. The portab
 
 [下载 Windows x64 便携版 / Download for Windows x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64.exe)
 
-图形主控端 / Graphical controller: [Linux x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-client-linux-x64.tar.gz) · [macOS Apple Silicon](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-client-macos-arm64.zip) · [macOS Intel v1.5.0](https://github.com/Computerization/RCRemote/releases/download/v1.5.0/rcr-client-macos-x64.zip)
+图形主控端 / Graphical controller: [Linux x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-client-linux-x64.tar.gz) · [macOS Apple Silicon](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-client-macos-arm64.zip)
+
+**Intel Mac 版已停止更新。** v1.5.0 是最后一版，仍可下载。[下载 Intel Mac v1.5.0](https://github.com/Computerization/RCRemote/releases/download/v1.5.0/rcr-client-macos-x64.zip)
+
+**Intel Mac updates have ended.** v1.5.0 is the final Intel Mac release and remains available. [Download Intel Mac v1.5.0](https://github.com/Computerization/RCRemote/releases/download/v1.5.0/rcr-client-macos-x64.zip)
 
 独立中继 / Standalone relay: [Windows x64（兼容旧版系统 / legacy Windows build）](https://github.com/Computerization/RCRemote/releases/latest/download/rcrrelay-windows-x64.exe)
 
