@@ -5,7 +5,7 @@
 ## 部署组织服务
 
 1. 在 GitHub 创建自己的 OAuth App，开启 **Device Flow**，记录 Client ID。服务端请求设备授权码，并读取 GitHub 数字用户 ID 和用户名。每个组织共用一个 OAuth App。[GitHub OAuth 应用设置](https://github.com/settings/developers)
-2. 在 Linux x64 或 Windows x64 构建 `cargo build --release --locked -p rcrhub -p rcrrelay`。复制示例为 `hub.json`，替换域名、OAuth Client ID 和 GitHub 数字用户 ID。创建配置中的数据库父目录和密钥目录。限制这些目录的读写权限。[示例配置](hub.example.json)
+2. 下载服务器平台对应的 `rcrhub` 和 `rcrrelay`，也可从源码运行 `cargo build --release --locked -p rcrhub -p rcrrelay`。复制示例为 `hub.json`，替换域名、OAuth Client ID 和 GitHub 数字用户 ID。创建配置中的数据库父目录和密钥目录。限制这些目录的读写权限。[发行包](https://github.com/Computerization/RCRemote/releases/latest) · [示例配置](hub.example.json)
 3. 在各机房启动托管中继。首次启动会生成该节点的密钥文件。通过管理通道把同一份密钥复制到组织服务对应的 `key_file`。开放中继 UDP 端口，保持节点与组织服务的时钟同步。
 
    ```sh
