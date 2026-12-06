@@ -27,6 +27,32 @@ RCRemote lets you control a Windows computer using a connection code. The portab
 
 Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/RCRemote/releases/latest/download/rcrrelay-linux-armv7) · [ARM64](https://github.com/Computerization/RCRemote/releases/latest/download/rcrrelay-linux-arm64) · [x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcrrelay-linux-x64)
 
+## 版本与平台支持 / Versions and platform support
+
+当前版本 **v1.6.1**。下表是各平台实际支持的功能。
+
+| 功能 / Feature | Windows x64 | Linux x64 | macOS Apple Silicon |
+| --- | --- | --- | --- |
+| 被控端（被远程控制）/ Host | 有 / Yes | 无 / No | 无 / No |
+| 主控端（控制别人）/ Controller | 有 / Yes | 有 / Yes | 有 / Yes |
+| 中继节点 / Relay node | 有 / Yes | 有 / Yes | 无 / No |
+| 码率上限 100 Mbps 预设 / 100 Mbps cap | 有 / Yes | 有 / Yes | 有 / Yes |
+| 自定义码率滑块 / Custom rate slider | 有 / Yes | 无 / No | 无 / No |
+| 参数浮层 / Stats overlay | 有 / Yes | 无 / No | 无 / No |
+| 公网直连（UPnP）/ Public direct access | 有 / Yes | 无 / No | 无 / No |
+| 开机自启 / Start at sign-in | 有 / Yes | 无 / No | 无 / No |
+| 自动更新 / Automatic updates | 有 / Yes | 无 / No | 无 / No |
+
+- **Intel Mac** 自 v1.5.0 起停止更新，仍可下载。
+  Intel Mac stopped updating at v1.5.0 and remains downloadable.
+- Linux 和 macOS 主控端使用同一套协议和核心库，界面为独立实现，
+  暂不含 Windows 版的新界面、码率滑块和参数浮层。
+  Linux and macOS controllers share the protocol and core library but have
+  their own interface, which does not yet include the new Windows layout,
+  the rate slider or the stats overlay.
+- 被控端目前只有 Windows 版。
+  Only the Windows app can act as the host.
+
 ## 使用 / Usage
 
 - **中文**　两端打开程序，把被控端的连接码粘贴到主控端。[使用说明与中继配置](RCRemote/README.md)

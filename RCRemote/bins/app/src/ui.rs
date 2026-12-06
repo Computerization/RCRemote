@@ -53,6 +53,13 @@ pub struct AppState {
     pub close_behavior: CloseBehavior,
     /// Which settings row shows its explanation, if any. 9 is the relay page.
     pub note_row: Option<u8>,
+    /// Session: whether the custom rate panel is open.
+    pub rate_panel: bool,
+    /// Session: whether the bar's entries are expanded. The picture leads, so
+    /// the bar starts collapsed.
+    pub session_bar: bool,
+    /// Session: whether the advanced figures are shown over the picture.
+    pub overlay: bool,
     /// The appearance the user chose: follow the system, light or dark.
     pub appearance: theme::Appearance,
     pub update_status: UpdateStatus,
@@ -109,6 +116,9 @@ impl Default for AppState {
             auto_update_error: false,
             close_behavior: CloseBehavior::default(),
             note_row: None,
+            rate_panel: false,
+            session_bar: false,
+            overlay: true,
             appearance: theme::Appearance::System,
             update_status: UpdateStatus::default(),
             shared_files: None,
@@ -222,6 +232,8 @@ struct App {
     layout: Layout,
     /// The block the pointer is on, drawn with the accent wipe.
     hover: Option<(Action, u8)>,
+    /// Whether the rate slider is being dragged.
+    dragging_rate: bool,
     /// The block the keyboard is on, drawn with a focus outline.
     focus: Option<Action>,
     /// Which segment or row of that block the keyboard is on.
@@ -358,6 +370,7 @@ pub fn run(initial_code: String, token: String) -> Result<(), String> {
             dpi,
             layout,
             hover: None,
+            dragging_rate: false,
             focus: None,
             focus_group: 0,
             keys: BTreeSet::new(),
@@ -738,6 +751,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEMOVE => {
             let point = mouse_point(lp);
             let app = &mut *APP;
+            // While the slider is held, the pointer sets the limit directly.
+            if app.dragging_rate {
+                let track = app.layout.rate_track;
+                let span = (track.right - track.left).max(1);
+                let position =
+                    ((point.0 - track.left) as f32 / span as f32).clamp(0.0, 1.0);
+                let mut state = app.shared.lock().unwrap();
+                state.bitrate_kbps = rcremote::rate::slider_to_kbps(position);
+                apply_stream_settings(&state);
+                drop(state);
+                invalidate_chrome(app);
+                return LRESULT(0);
+            }
             let hover = if app.buttons.is_empty() {
                 app.layout.block_at(point)
             } else {
@@ -780,6 +806,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let point = mouse_point(lp);
             if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
                 if let Some(action) = (*APP).layout.hit(point) {
+                    (*APP).dragging_rate = action == Action::BandwidthSlider;
                     run_action(hwnd, action, Some(point));
                     return LRESULT(0);
                 }
@@ -804,6 +831,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+            (*APP).dragging_rate = false;
             let app = &mut *APP;
             let button = mouse_button(msg);
             if app.buttons.remove(&button) {
@@ -1434,6 +1462,8 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                         state.status = reason;
                     }
                     state.connected = false;
+                    state.rate_panel = false;
+                    state.session_bar = false;
                     state.display_modes = None;
                     state.switching_display = false;
                     state.handle = None;
@@ -1813,6 +1843,78 @@ fn close_choice(segment: u8) -> Option<CloseBehavior> {
 }
 
 unsafe fn run_action(hwnd: HWND, action: Action, at: Option<(i32, i32)>) {
+    if action == Action::Overlay {
+        let mut state = (*APP).shared.lock().unwrap();
+        state.overlay = !state.overlay;
+        drop(state);
+        layout_window(hwnd);
+        invalidate_chrome(&*APP);
+        return;
+    }
+    if action == Action::SessionBar {
+        let mut state = (*APP).shared.lock().unwrap();
+        state.session_bar = !state.session_bar;
+        if !state.session_bar {
+            state.rate_panel = false;
+        }
+        drop(state);
+        layout_window(hwnd);
+        invalidate_chrome(&*APP);
+        return;
+    }
+    if matches!(
+        action,
+        Action::BandwidthPanel
+            | Action::BandwidthUp
+            | Action::BandwidthDown
+            | Action::BandwidthSlider
+            | Action::BandwidthPreset
+    ) {
+        {
+            let mut state = (*APP).shared.lock().unwrap();
+            match action {
+                Action::BandwidthPanel => state.rate_panel = !state.rate_panel,
+                Action::BandwidthUp => {
+                    let next = if state.bitrate_kbps == 0 {
+                        rcremote::rate::BITRATE_MAX_KBPS
+                    } else {
+                        rcremote::rate::snap_kbps(state.bitrate_kbps + 1_000)
+                    };
+                    state.bitrate_kbps = next;
+                    apply_stream_settings(&state);
+                }
+                Action::BandwidthDown => {
+                    let next = if state.bitrate_kbps == 0 {
+                        rcremote::rate::BITRATE_MAX_KBPS
+                    } else {
+                        rcremote::rate::snap_kbps(state.bitrate_kbps.saturating_sub(1_000))
+                    };
+                    state.bitrate_kbps = next.max(rcremote::rate::BITRATE_MIN_KBPS);
+                    apply_stream_settings(&state);
+                }
+                Action::BandwidthSlider => {
+                    if let Some(point) = at {
+                        let track = (*APP).layout.rate_track;
+                        let span = (track.right - track.left).max(1);
+                        let position = ((point.0 - track.left) as f32 / span as f32).clamp(0.0, 1.0);
+                        state.bitrate_kbps = rcremote::rate::slider_to_kbps(position);
+                        apply_stream_settings(&state);
+                    }
+                }
+                Action::BandwidthPreset => {
+                    if let Some(point) = at {
+                        let index = (*APP).layout.preset_at(point);
+                        state.bitrate_kbps = view::preset_kbps(index);
+                        apply_stream_settings(&state);
+                    }
+                }
+                _ => {}
+            }
+        }
+        layout_window(hwnd);
+        invalidate_chrome(&*APP);
+        return;
+    }
     if action == Action::PublicRoute {
         let open = (*APP).shared.lock().unwrap().public_route.is_none();
         if open {
@@ -1992,7 +2094,7 @@ unsafe fn run_action(hwnd: HWND, action: Action, at: Option<(i32, i32)>) {
     }
     if matches!(
         action,
-        Action::Monitor | Action::Resolution | Action::Picture | Action::Operations | Action::Files
+        Action::Monitor | Action::Resolution | Action::Operations | Action::Files
     ) {
         open_session_menu(hwnd, action);
         return;
@@ -2423,6 +2525,14 @@ unsafe fn paint(a: &mut App) {
                 a.focus.map(|action| (action, a.focus_group)),
                 a.motion.sample(),
             );
+        }
+        // The figures overlay lies over the picture, so it is painted with
+        // every frame rather than only when the chrome is repainted.
+        if layout.remote() {
+            let state = a.shared.lock().unwrap();
+            if state.overlay {
+                view::draw_overlay(dc, layout, &state);
+            }
         }
         if (layout.home() || layout.relay())
             && a.disconnected_until

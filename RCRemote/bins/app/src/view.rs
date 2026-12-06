@@ -46,6 +46,13 @@ pub enum Action {
     RegistrationToggle,
     CopyRelayCode,
     Fullscreen,
+    SessionBar,
+    Overlay,
+    BandwidthPanel,
+    BandwidthUp,
+    BandwidthDown,
+    BandwidthSlider,
+    BandwidthPreset,
     Monitor,
     Resolution,
     Refresh,
@@ -98,6 +105,8 @@ pub enum Kind {
     /// Shows or hides the explanation for one row: a circle with a question
     /// mark.
     Help,
+    /// The track of the custom rate slider. Pressable along its length.
+    Slider,
 }
 
 pub struct Button {
@@ -136,6 +145,10 @@ pub struct Layout {
     pub relay_note: RECT,
     /// Home: where a message for the whole screen appears.
     pub notice: RECT,
+    /// Session: the rate panel, open while `state.rate_panel` is set.
+    pub rate_panel: RECT,
+    /// Session: the slider track inside the rate panel.
+    pub rate_track: RECT,
     pub footer: RECT,
 }
 
@@ -182,7 +195,7 @@ impl Layout {
         };
         let pad = p(32);
         let bar_h = p(BAR_H);
-        let header = rc(0, 0, w, bar_h);
+        let mut header = rc(0, 0, w, bar_h);
         let footer = rc(0, h, w, h);
         let mut canvas = RECT::default();
         let mut input = RECT::default();
@@ -193,6 +206,8 @@ impl Layout {
         let mut relay_inputs = [None; 3];
         let mut relay_note = RECT::default();
         let mut notice = RECT::default();
+        let mut rate_panel = RECT::default();
+        let mut rate_track = RECT::default();
         let mut crumb = "首页";
         let mut crumb_width = p(56);
 
@@ -203,9 +218,52 @@ impl Layout {
         if page == Page::Remote {
             // Actions for the current view live in the bar; the picture is the
             // content. Figures sit in the bar's right side, not a bottom bar.
-            // The disconnect button is pinned to the right; the menu actions
-            // fill what is left, so they never run into it on a narrow window.
-            let disconnect = rc(w - p(120), p(13), w - p(20), p(13 + BUTTON_H));
+            // The picture is the content, so the bar stays a thin strip with
+            // the figures. The entries appear only while the bar is open.
+            let open = state.session_bar;
+            // The collapsed strip is 32 tall and its button 24, so the picture
+            // keeps almost the whole window.
+            let bar_h_now = if open { p(BAR_H) } else { p(32) };
+            let bar_button_h = if open { p(BUTTON_H) } else { p(24) };
+            header.bottom = bar_h_now;
+            let top = (bar_h_now - bar_button_h) / 2;
+            if !open {
+                // Collapsed: one button to open the entries, the figures, and
+                // nothing else over the picture.
+                add(
+                    SessionBar,
+                    rc(p(12), top, p(12 + 64), top + bar_button_h),
+                    "菜单",
+                    Kind::Bar,
+                    true,
+                    false,
+                );
+                canvas = rc(0, bar_h_now, w, h);
+                crumb = "远程会话";
+                crumb_width = p(76);
+                return Self {
+                    window,
+                    header,
+                    panels,
+                    settings_rows,
+                    note,
+                    relay_panel,
+                    relay_inputs,
+                    relay_note,
+                    canvas,
+                    input,
+                    notice,
+                    rate_panel,
+                    rate_track,
+                    buttons,
+                    footer,
+                    dpi,
+                    page,
+                    crumb,
+                    crumb_width,
+                };
+            }
+            let disconnect = rc(w - p(120), top, w - p(20), top + p(BUTTON_H));
             let available = disconnect.left - p(20) - p(6);
             let options = [
                 (
@@ -220,9 +278,10 @@ impl Layout {
                 ),
                 (Monitor, "屏幕", 84, state.monitors > 0),
                 (Resolution, "分辨率", 100, state.monitors > 0),
-                (Picture, "画质", 84, true),
+                (BandwidthPanel, "码率", 84, true),
                 (Operations, "操作", 84, true),
                 (Files, "文件", 84, true),
+                (Overlay, "参数", 84, true),
             ];
             let wanted: i32 = options.iter().map(|(_, _, width, _)| p(*width)).sum::<i32>()
                 + p(6) * (options.len() as i32 - 1);
@@ -233,15 +292,118 @@ impl Layout {
             } else {
                 0
             };
+            // The close button is placed first so it always has room.
+            let close_w = p(60);
+            let entries_room = available - close_w - p(6);
             let mut x = p(20);
+            let mut rate_button_left = p(20);
             for (action, label, width, enabled) in options {
                 let width = if each > 0 { each } else { p(width) };
-                let rect = rc(x, p(13), x + width, p(13 + BUTTON_H));
+                if x + width > p(20) + entries_room {
+                    // No room for this entry beside the figures. It stays
+                    // reachable from the fullscreen and session menus.
+                    continue;
+                }
+                let rect = rc(x, top, x + width, top + p(BUTTON_H));
+                if action == BandwidthPanel {
+                    rate_button_left = rect.left;
+                }
                 add(action, rect, label, Kind::Bar, enabled, false);
                 x = rect.right + p(6);
             }
+            add(
+                SessionBar,
+                rc(x, top, x + close_w, top + p(BUTTON_H)),
+                "收起",
+                Kind::Bar,
+                true,
+                false,
+            );
             add(Disconnect, disconnect, "断开连接", Kind::Bar, true, false);
-            canvas = rc(0, bar_h, w, h);
+
+            // The rate panel hangs under its button, kept inside the window.
+            // Its geometry is settled before its controls are placed.
+            let panel_w = p(380).min(w - p(40));
+            let panel_h = p(246);
+            // The panel opens under the rate button. Its left edge is found
+            // from the same layout the buttons used, so no read of the button
+            // list is needed while it is being built.
+            let panel_left = (rate_button_left).clamp(p(20), (w - panel_w - p(20)).max(p(20)));
+            rate_panel = rc(
+                panel_left,
+                bar_h_now + p(10),
+                panel_left + panel_w,
+                bar_h_now + p(10) + panel_h,
+            );
+            let step = p(34);
+            rate_track = rc(
+                rate_panel.left + p(24) + step + p(12),
+                rate_panel.top + p(96),
+                rate_panel.right - p(24) - step - p(12),
+                rate_panel.top + p(96 + 22),
+            );
+
+            // Inside the panel: the slider, a step button on each side, and
+            // the presets under them.
+            if state.rate_panel {
+                let step_top = (rate_track.top + rate_track.bottom) / 2 - step / 2;
+                add(
+                    BandwidthDown,
+                    rc(
+                        rate_panel.left + p(24),
+                        step_top,
+                        rate_panel.left + p(24) + step,
+                        step_top + step,
+                    ),
+                    "-",
+                    Kind::Quiet,
+                    true,
+                    false,
+                );
+                add(
+                    BandwidthUp,
+                    rc(
+                        rate_panel.right - p(24) - step,
+                        step_top,
+                        rate_panel.right - p(24),
+                        step_top + step,
+                    ),
+                    "+",
+                    Kind::Quiet,
+                    true,
+                    false,
+                );
+                buttons.push(Button {
+                    action: BandwidthSlider,
+                    rect: rate_track,
+                    label: "",
+                    kind: Kind::Slider,
+                    enabled: true,
+                    on: false,
+                    group: 0,
+                });
+                let chip_w = (rate_panel.right - rate_panel.left - p(48) - p(6) * 3) / 4;
+                let chip_top = rate_track.bottom + p(40);
+                for (index, &kbps) in [2_000u32, 5_000, 10_000, 20_000, 50_000, 100_000, 0]
+                    .iter()
+                    .enumerate()
+                {
+                    let row = index / 4;
+                    let column = index % 4;
+                    let x = rate_panel.left + p(24) + (chip_w + p(6)) * column as i32;
+                    let y = chip_top + (p(32) + p(6)) * row as i32;
+                    buttons.push(Button {
+                        action: BandwidthPreset,
+                        rect: rc(x, y, x + chip_w, y + p(32)),
+                        label: "",
+                        kind: Kind::Quiet,
+                        enabled: true,
+                        on: state.bitrate_kbps == kbps,
+                        group: index as u8,
+                    });
+                }
+            }
+            canvas = rc(0, bar_h_now, w, h);
             crumb = "远程会话";
             crumb_width = p(76);
         } else if page == Page::Settings {
@@ -637,6 +799,8 @@ impl Layout {
             canvas,
             input,
             notice,
+            rate_panel,
+            rate_track,
             buttons,
             footer,
             dpi,
@@ -676,6 +840,9 @@ impl Layout {
                 if !b.enabled {
                     return false;
                 }
+                if b.kind == Kind::Slider {
+                    return inside(b.rect, point);
+                }
                 if b.kind == Kind::Help {
                     let dx = point.0 - (b.rect.left + b.rect.right) / 2;
                     let dy = point.1 - (b.rect.top + b.rect.bottom) / 2;
@@ -711,6 +878,16 @@ impl Layout {
                 b.action == action
                     && matches!(b.kind, Kind::Segment | Kind::SegmentOn)
                     && inside(b.rect, point)
+            })
+            .map_or(0, |b| b.group)
+    }
+
+    /// The preset index under the point, for a click on a preset chip.
+    pub fn preset_at(&self, point: (i32, i32)) -> u8 {
+        self.buttons
+            .iter()
+            .find(|b| {
+                b.action == Action::BandwidthPreset && inside_cut(b.rect, scale(6, self.dpi), point)
             })
             .map_or(0, |b| b.group)
     }
@@ -1453,6 +1630,246 @@ fn draw_relay(
     }
 }
 
+/// The advanced figures over the picture: a translucent black plate with light
+/// text, in the bottom right corner. It never takes a click, so the picture
+/// stays fully controllable underneath.
+pub fn draw_overlay(dc: HDC, layout: &Layout, state: &AppState) {
+    let pal = palette();
+    let p = |n| scale(n, layout.dpi);
+    let w = layout.window.right;
+    let h = layout.window.bottom;
+    let resolution = if state.remote_size.0 > 0 {
+        format!("{} × {}", state.remote_size.0, state.remote_size.1)
+    } else {
+        "等待画面".into()
+    };
+    let rtt = state.rtt.map_or("—".into(), |rtt| format!("{rtt} ms"));
+    let bitrate = if state.kbps >= 1000 {
+        format!("{:.1} Mbps", state.kbps as f64 / 1000.0)
+    } else {
+        format!("{} kbps", state.kbps)
+    };
+    let screen = if state.monitor == rcremote::proto::ALL_MONITORS {
+        "全部屏幕".into()
+    } else {
+        format!("屏幕 {}/{}", state.monitor as usize + 1, state.monitors.max(1))
+    };
+    let colour = if state.actual_true_color { "真彩" } else { "标准色彩" };
+    let operation = if state.view_only {
+        "仅观看"
+    } else if state.clipboard_sync {
+        "剪贴板同步"
+    } else {
+        "剪贴板关闭"
+    };
+    let rows: [(&str, String); 8] = [
+        ("线路", state.route.label().to_string()),
+        ("分辨率", resolution),
+        ("接收帧率", format!("{} FPS", state.fps)),
+        ("当前码率", bitrate),
+        ("往返延迟", format!("RTT {rtt}")),
+        ("目标", format!("{} FPS / {}", state.target_fps, rcremote::rate::preset_label(state.bitrate_kbps))),
+        ("画面", format!("{screen} / {colour}")),
+        ("操作", operation.to_string()),
+    ];
+    let line_h = p(20);
+    let pad = p(12);
+    let label_w = p(76);
+    let value_w = p(200);
+    let plate_w = label_w + value_w + pad * 2;
+    let plate_h = line_h * rows.len() as i32 + pad * 2 + if state.limited { line_h } else { 0 };
+    let plate = rc(w - plate_w - p(16), h - plate_h - p(16), w - p(16), h - p(16));
+
+    // A translucent black plate: the picture shows through, the text stays
+    // readable on any picture.
+    unsafe {
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 200,
+            AlphaFormat: 0,
+        };
+        let dc_mem = CreateCompatibleDC(dc);
+        let bitmap = CreateCompatibleBitmap(dc, plate.right - plate.left, plate.bottom - plate.top);
+        if !dc_mem.is_invalid() && !bitmap.is_invalid() {
+            let old = SelectObject(dc_mem, bitmap);
+            fill(dc_mem, rc(0, 0, plate.right - plate.left, plate.bottom - plate.top), 0);
+            let _ = AlphaBlend(
+                dc,
+                plate.left,
+                plate.top,
+                plate.right - plate.left,
+                plate.bottom - plate.top,
+                dc_mem,
+                0,
+                0,
+                plate.right - plate.left,
+                plate.bottom - plate.top,
+                blend,
+            );
+            SelectObject(dc_mem, old);
+            let _ = DeleteObject(bitmap);
+        }
+        if !dc_mem.is_invalid() {
+            let _ = DeleteDC(dc_mem);
+        }
+    }
+
+    frame(dc, plate, pal.bar_rule);
+
+    let mut y = plate.top + pad;
+    for (label, value) in &rows {
+        type_line(
+            dc,
+            rc(plate.left + pad, y, plate.left + pad + label_w, y + line_h),
+            label,
+            pal.bar_ink2,
+            p(13),
+            Face::Bold,
+            DT_LEFT,
+        );
+        type_line(
+            dc,
+            rc(plate.left + pad + label_w, y, plate.right - pad, y + line_h),
+            value,
+            pal.bar_ink,
+            p(14),
+            Face::FieldBold,
+            DT_LEFT,
+        );
+        y += line_h;
+    }
+    if state.limited {
+        // The one figure that needs attention gets the accent.
+        let cell = rc(plate.left + pad, y, plate.right - pad, y + line_h);
+        fill(dc, cell, pal.accent);
+        type_line(dc, cell, "码率受限", pal.on_accent, p(13), Face::Bold, DT_CENTER);
+    }
+}
+
+/// The limit of the preset at an index, in the order the panel lays them out.
+pub fn preset_kbps(index: u8) -> u32 {
+    [2_000u32, 5_000, 10_000, 20_000, 50_000, 100_000, 0]
+        .get(index as usize)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// The custom rate panel: the current limit as a figure, a slider, two step
+/// buttons and the presets. Everything in it changes the limit at once.
+fn draw_rate_panel(
+    dc: HDC,
+    layout: &Layout,
+    state: &AppState,
+    hover: Option<(Action, u8)>,
+    focus: Option<(Action, u8)>,
+    motion: MotionFrame,
+    pal: Palette,
+) {
+    let p = |n| scale(n, layout.dpi);
+    let panel = layout.rate_panel;
+    let track = layout.rate_track;
+    reveal(dc, panel, progress(motion.scene_ms, 0, 200), 0, || {
+        fill(dc, panel, pal.panel);
+        frame(dc, panel, pal.ink);
+        fill(dc, rc(panel.left, panel.top, panel.left + p(6), panel.bottom), pal.accent);
+    });
+    type_tracked(
+        dc,
+        rc(panel.left + p(24), panel.top + p(16), panel.right - p(24), panel.top + p(34)),
+        "// BANDWIDTH",
+        pal.ink2,
+        p(11),
+        Face::Eyebrow,
+        p(2),
+        DT_LEFT,
+    );
+    // The limit as a figure, so the value is readable at a glance.
+    type_line(
+        dc,
+        rc(panel.left + p(24), panel.top + p(36), panel.right - p(24), panel.top + p(76)),
+        &rcremote::rate::preset_label(state.bitrate_kbps),
+        pal.ink,
+        p(30),
+        Face::FieldBold,
+        DT_LEFT,
+    );
+    type_line(
+        dc,
+        rc(panel.left + p(24), panel.top + p(70), panel.right - p(24), panel.top + p(90)),
+        "码率上限",
+        pal.ink2,
+        p(13),
+        Face::Note,
+        DT_LEFT,
+    );
+
+    // The slider: a track with a filled part and a square knob. The knob's
+    // position carries the value, so it does not rely on colour.
+    let position = rcremote::rate::kbps_to_slider(state.bitrate_kbps);
+    let knob = p(10);
+    let span = track.right - track.left;
+    let knob_x = track.left + ((span as f32) * position) as i32;
+    fill(dc, rc(track.left, track.top + p(8), track.right, track.bottom - p(8)), pal.chip);
+    frame(dc, rc(track.left, track.top + p(8), track.right, track.bottom - p(8)), pal.ink2);
+    fill(
+        dc,
+        rc(track.left, track.top + p(8), knob_x.max(track.left + 1), track.bottom - p(8)),
+        pal.ink,
+    );
+    fill(
+        dc,
+        rc(knob_x - knob / 2, track.top + p(2), knob_x + knob / 2, track.bottom - p(2)),
+        pal.accent,
+    );
+    frame(dc, rc(knob_x - knob / 2, track.top + p(2), knob_x + knob / 2, track.bottom - p(2)), pal.ink);
+
+    // The ends of the scale, so the range is known.
+    type_line(
+        dc,
+        rc(track.left, track.bottom + p(2), track.left + p(90), track.bottom + p(20)),
+        &rcremote::rate::preset_label(rcremote::rate::BITRATE_MIN_KBPS),
+        pal.ink2,
+        p(12),
+        Face::Field,
+        DT_LEFT,
+    );
+    type_line(
+        dc,
+        rc(track.right - p(90), track.bottom + p(2), track.right, track.bottom + p(20)),
+        &rcremote::rate::preset_label(rcremote::rate::BITRATE_MAX_KBPS),
+        pal.ink2,
+        p(12),
+        Face::Field,
+        DT_RIGHT,
+    );
+
+    for b in &layout.buttons {
+        if b.rect.left >= panel.left
+            && b.rect.right <= panel.right
+            && b.rect.top >= panel.top
+            && b.rect.bottom <= panel.bottom
+        {
+            // The preset chips show their own limit.
+            if b.action == Action::BandwidthPreset {
+                let label = rcremote::rate::preset_label(preset_kbps(b.group));
+                let base = if b.on { pal.accent } else { pal.chip };
+                clipped_corner(dc, b.rect, p(6), base);
+                type_line(dc, b.rect, &label, pal.ink, p(13), Face::Field, DT_CENTER);
+                if hover == Some((b.action, b.group)) {
+                    clipped_corner(dc, b.rect, p(6), pal.accent);
+                    type_line(dc, b.rect, &label, pal.ink, p(13), Face::Field, DT_CENTER);
+                }
+                if focus == Some((b.action, b.group)) {
+                    outline(dc, grow(b.rect, p(3)), p(6), pal.trace, p(2));
+                }
+            } else {
+                draw_button(dc, b, hover, focus, motion, layout.dpi, pal);
+            }
+        }
+    }
+}
+
 /// The session bar: actions on the left, live figures on the right. Nothing
 /// important sits at the bottom edge of the window.
 fn draw_session_bar(
@@ -1469,54 +1886,9 @@ fn draw_session_bar(
     let bottom = layout.header.bottom;
     let t = motion.scene_ms;
     fill(dc, rc(0, 0, w, bottom), pal.bar);
-
-    let resolution = if state.remote_size.0 > 0 {
-        format!("{} × {}", state.remote_size.0, state.remote_size.1)
-    } else {
-        "等待画面".into()
-    };
-    let rtt = state.rtt.map_or("—".into(), |rtt| format!("{rtt} ms"));
-    let bitrate = if state.kbps >= 1000 {
-        format!("{:.1} Mbps", state.kbps as f64 / 1000.0)
-    } else {
-        format!("{} kbps", state.kbps)
-    };
-    // One line of real figures, right aligned. The accent marks the one that
-    // needs attention: the rate is being held below the target.
-    let mut figures = vec![
-        state.route.label().to_string(),
-        resolution,
-        format!("{} FPS", state.fps),
-        bitrate,
-        format!("RTT {rtt}"),
-    ];
-    if state.limited {
-        figures.push("码率受限".into());
-    }
-    let mut x = w - p(20);
-    for (index, figure) in figures.iter().enumerate().rev() {
-        let alert = state.limited && index + 1 == figures.len();
-        let size = p(14);
-        let width = text_width(dc, figure, size, Face::FieldBold) + p(20);
-        let cell = rc(x - width, p(13), x, p(13 + BUTTON_H));
-        if alert {
-            fill(dc, cell, pal.accent);
-        }
-        type_line(
-            dc,
-            cell,
-            figure,
-            if alert { pal.on_accent } else { pal.bar_ink },
-            size,
-            Face::FieldBold,
-            DT_CENTER,
-        );
-        x = cell.left - p(4);
-        if index > 0 {
-            vline(dc, x + p(1), p(24), p(40), pal.bar_rule);
-            x -= p(6);
-        }
-    }
+    let open = state.session_bar;
+    let figure_top = if open { p(13) } else { p(3) };
+    let figure_h = if open { p(BUTTON_H) } else { p(22) };
 
     for (i, b) in layout.buttons.iter().enumerate() {
         let delay = (i as u64 % 7) * 38;
@@ -1524,6 +1896,12 @@ fn draw_session_bar(
             draw_button(dc, b, hover, focus, motion, layout.dpi, pal);
         });
     }
+
+    if state.rate_panel {
+        draw_rate_panel(dc, layout, state, hover, focus, motion, pal);
+    }
+
+
 
     // A status message appears as its own strip under the bar, so the figures
     // stay readable.
@@ -2040,6 +2418,109 @@ mod tests {
                     hit
                 );
             }
+        }
+    }
+
+    /// With the figures moved to the overlay, the bar holds entries only. They
+    /// must fit side by side without overlapping or leaving the window.
+    #[test]
+    fn session_entries_fit_in_the_bar() {
+        for (w, h) in [(990, 650), (1600, 1000), (2400, 1400), (700, 554)] {
+            let window = rc(0, 0, w, h);
+            let mut s = state(Page::Remote);
+            s.connected = true;
+            s.session_bar = true;
+            let layout = Layout::new(window, 96, &s);
+            let mut previous: Option<RECT> = None;
+            for b in &layout.buttons {
+                assert!(
+                    b.rect.right <= w && b.rect.left >= 0,
+                    "{w}x{h}: {:?} at {:?} leaves the bar",
+                    b.action,
+                    b.rect
+                );
+                if let Some(last) = previous {
+                    assert!(
+                        b.rect.left >= last.right,
+                        "{w}x{h}: {:?} at {:?} overlaps the entry before it ending at {}",
+                        b.action,
+                        b.rect,
+                        last.right
+                    );
+                }
+                previous = Some(b.rect);
+            }
+        }
+    }
+
+    /// The preset chips must carry their real limits. A limit does not fit in a
+    /// byte, so the label is looked up by position; this holds that lookup.
+    #[test]
+    fn preset_chips_show_their_real_limits() {
+        let labels: Vec<String> = (0..7).map(|i| rcremote::rate::preset_label(preset_kbps(i))).collect();
+        assert_eq!(
+            labels,
+            vec!["2 Mbps", "5 Mbps", "10 Mbps", "20 Mbps", "50 Mbps", "100 Mbps", "不限"]
+        );
+        // The hundred megabit preset the request asked for is present.
+        assert!(labels.iter().any(|l| l == "100 Mbps"));
+    }
+
+    /// Every control of the rate panel must sit inside the panel's frame, so
+    /// none of them is clipped by it.
+    #[test]
+    fn rate_panel_controls_stay_inside_the_panel() {
+        for (w, h) in [(990, 650), (1600, 1000), (2400, 1400)] {
+            let window = rc(0, 0, w, h);
+            let mut s = state(Page::Remote);
+            s.connected = true;
+            s.session_bar = true;
+            s.rate_panel = true;
+            let layout = Layout::new(window, 96, &s);
+            let panel = layout.rate_panel;
+            assert!(panel.right <= w && panel.bottom <= h, "{w}x{h}: panel leaves the window");
+            let mut seen = 0;
+            for b in &layout.buttons {
+                let inside = b.rect.left >= panel.left
+                    && b.rect.right <= panel.right
+                    && b.rect.top >= panel.top
+                    && b.rect.bottom <= panel.bottom;
+                let belongs = matches!(
+                    b.action,
+                    Action::BandwidthSlider
+                        | Action::BandwidthPreset
+                        | Action::BandwidthUp
+                        | Action::BandwidthDown
+                );
+                if belongs {
+                    seen += 1;
+                    assert!(
+                        inside,
+                        "{w}x{h}: {:?} at {:?} is outside the panel {:?}",
+                        b.action, b.rect, panel
+                    );
+                }
+            }
+            // The slider, two step buttons and seven presets.
+            assert_eq!(seen, 10, "{w}x{h}: expected 10 controls, found {seen}");
+        }
+    }
+
+    /// The overlay sits in the bottom right corner, inside the window, and does
+    /// not cover the bar.
+    #[test]
+    fn the_overlay_stays_in_the_corner_and_clear_of_the_bar() {
+        for (w, h) in [(990, 650), (1600, 1000), (700, 554)] {
+            let window = rc(0, 0, w, h);
+            let mut s = state(Page::Remote);
+            s.connected = true;
+            let layout = Layout::new(window, 96, &s);
+            let p = |n| scale(n, 96);
+            let plate_w = p(76 + 200 + 24);
+            let plate_h = p(20 * 8 + 24);
+            let plate = rc(w - plate_w - p(16), h - plate_h - p(16), w - p(16), h - p(16));
+            assert!(plate.left >= 0 && plate.top >= layout.header.bottom, "{w}x{h}: over the bar");
+            assert!(plate.right <= w && plate.bottom <= h, "{w}x{h}: leaves the window");
         }
     }
 

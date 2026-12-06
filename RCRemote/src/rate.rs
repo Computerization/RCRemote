@@ -38,13 +38,51 @@ use std::time::{Duration, Instant};
 
 /// 码率上限的几种预设，0 表示不限速
 pub const BITRATE_PRESETS_KBPS: &[u32] = &[
-    0,      // 不限
-    2_000,  // 2 Mbps   —— 弱网/移动热点
-    5_000,  // 5 Mbps   —— 家用上行常见档
-    10_000, // 10 Mbps  —— 千兆内网 / 优质宽带
-    20_000, // 20 Mbps  —— 4K 30fps 推荐
-    50_000, // 50 Mbps  —— 4K 60fps 推荐
+    0,       // 不限
+    2_000,   // 2 Mbps   —— 弱网/移动热点
+    5_000,   // 5 Mbps   —— 家用上行常见档
+    10_000,  // 10 Mbps  —— 千兆内网 / 优质宽带
+    20_000,  // 20 Mbps  —— 4K 30fps 推荐
+    50_000,  // 50 Mbps  —— 4K 60fps 推荐
+    100_000, // 100 Mbps —— 万兆内网 / 4K 高帧率
 ];
+
+/// The range a custom limit can take, in kbps.
+pub const BITRATE_MIN_KBPS: u32 = 500;
+pub const BITRATE_MAX_KBPS: u32 = 150_000;
+
+/// Rounds a limit to a value a person would have typed: 0.5 Mbps steps below
+/// 20 Mbps, 1 Mbps steps up to 100, and 5 Mbps steps above.
+pub fn snap_kbps(kbps: u32) -> u32 {
+    let step = if kbps < 20_000 {
+        500
+    } else if kbps < 100_000 {
+        1_000
+    } else {
+        5_000
+    };
+    (kbps / step * step).clamp(BITRATE_MIN_KBPS, BITRATE_MAX_KBPS)
+}
+
+/// Maps a slider position in 0..=1 to a limit. The scale is logarithmic, so
+/// the low end where most people live is not crammed into a few pixels.
+pub fn slider_to_kbps(position: f32) -> u32 {
+    let t = position.clamp(0.0, 1.0) as f64;
+    let min = f64::from(BITRATE_MIN_KBPS);
+    let max = f64::from(BITRATE_MAX_KBPS);
+    snap_kbps((min * (max / min).powf(t)).round() as u32)
+}
+
+/// Maps a limit back to its slider position in 0..=1.
+pub fn kbps_to_slider(kbps: u32) -> f32 {
+    if kbps == 0 {
+        return 1.0;
+    }
+    let value = f64::from(kbps.clamp(BITRATE_MIN_KBPS, BITRATE_MAX_KBPS));
+    let min = f64::from(BITRATE_MIN_KBPS);
+    let max = f64::from(BITRATE_MAX_KBPS);
+    ((value / min).ln() / (max / min).ln()) as f32
+}
 
 pub fn preset_label(kbps: u32) -> String {
     if kbps == 0 {
@@ -266,6 +304,36 @@ mod tests {
         r.set_kbps(0);
         assert!(r.unlimited());
         assert_eq!(r.allowance(), usize::MAX);
+    }
+
+    #[test]
+    fn a_hundred_megabit_preset_exists() {
+        assert!(BITRATE_PRESETS_KBPS.contains(&100_000));
+        assert_eq!(preset_label(100_000), "100 Mbps");
+    }
+
+    #[test]
+    fn the_slider_round_trips_and_stays_in_range() {
+        assert_eq!(slider_to_kbps(0.0), BITRATE_MIN_KBPS);
+        assert_eq!(slider_to_kbps(1.0), BITRATE_MAX_KBPS);
+        for kbps in [500, 2_000, 5_000, 20_000, 50_000, 100_000, 150_000] {
+            let back = slider_to_kbps(kbps_to_slider(kbps));
+            assert_eq!(back, kbps, "{kbps} did not survive the round trip");
+        }
+        // The middle of the slider is a sensible mid value, not the arithmetic
+        // middle of the range.
+        let middle = slider_to_kbps(0.5);
+        assert!(middle > 5_000 && middle < 20_000, "middle was {middle}");
+    }
+
+    #[test]
+    fn snapping_uses_steps_a_person_would_type() {
+        assert_eq!(snap_kbps(2_340), 2_000);
+        assert_eq!(snap_kbps(19_900), 19_500);
+        assert_eq!(snap_kbps(37_600), 37_000);
+        assert_eq!(snap_kbps(123_456), 120_000);
+        assert_eq!(snap_kbps(10), BITRATE_MIN_KBPS);
+        assert_eq!(snap_kbps(9_999_999), BITRATE_MAX_KBPS);
     }
 
     #[test]

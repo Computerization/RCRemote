@@ -180,19 +180,6 @@ pub fn session_menu(action: Action, state: &AppState) -> Option<Menu> {
                     Command::Fps(fps),
                 );
             }
-            menu.separator();
-            for &kbps in rcremote::rate::BITRATE_PRESETS_KBPS
-                .iter()
-                .skip(1)
-                .chain(Some(&0))
-            {
-                menu.item(
-                    &format!("码率上限 / {}", rcremote::rate::preset_label(kbps)),
-                    state.bitrate_kbps == kbps,
-                    true,
-                    Command::Bandwidth(kbps),
-                );
-            }
         }
         Operations => {
             menu.item(
