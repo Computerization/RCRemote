@@ -78,10 +78,7 @@ impl WindowsBackend {
         let mut backend = Self {
             host,
             node_preview: Preview::default(),
-            relay: RelayUi {
-                profile,
-                ..RelayUi::default()
-            },
+            relay: RelayUi::restore(profile),
             devices,
             device_result: None,
             startup,
@@ -332,12 +329,12 @@ impl Backend for WindowsBackend {
                 return true;
             }
             NodeToggle => {
-                if self.relay.node.take().is_some() {
-                    self.relay.node_status = "节点已停止".into();
-                } else if let Err(error) = self
-                    .relay
-                    .start_node(&fields[FIELD_NODE_PORT], &fields[FIELD_NODE_ADDRESS])
-                {
+                let result = if self.relay.node.is_some() {
+                    self.relay.stop_node()
+                } else {
+                    self.relay.start_node(&fields[FIELD_NODE_PORT], &fields[FIELD_NODE_ADDRESS])
+                };
+                if let Err(error) = result {
                     self.relay.node_status = error;
                 }
                 return true;
@@ -354,12 +351,12 @@ impl Backend for WindowsBackend {
             }
             RegistrationToggle => {
                 self.relay.registration_notice.clear();
-                if self.relay.registration.take().is_some() {
-                    self.relay.registration_notice = "已停止上线".into();
-                } else if let Err(error) = self
-                    .relay
-                    .start_registration(&fields[FIELD_INVITATION])
-                {
+                let result = if self.relay.registration.is_some() {
+                    self.relay.stop_registration()
+                } else {
+                    self.relay.start_registration(&fields[FIELD_INVITATION])
+                };
+                if let Err(error) = result {
                     self.relay.registration_notice = error;
                 }
                 return true;

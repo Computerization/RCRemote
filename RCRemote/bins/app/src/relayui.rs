@@ -2,13 +2,20 @@
 
 use crate::{devices, gui, paths, server};
 use rcremote::proto::{Reader, Writer};
-pub use rcremote::relay::validate_address;
 pub(crate) use rcremote::relay::parse_invitation;
+pub use rcremote::relay::validate_address;
 use rcremote::relay::{random_secret, valid_secret, Service};
 use rcremote::transport::{ConnectAttempt, RelayTransport};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+const PROFILE_FILE: &str = "relay-v2.dpapi";
+const LEGACY_PROFILE_FILE: &str = "relay.dpapi";
+const RESUME_NODE: u8 = 1;
+const RESUME_REGISTRATION: u8 = 2;
 
 #[derive(Default)]
 pub struct RelayUi {
@@ -20,6 +27,26 @@ pub struct RelayUi {
 }
 
 impl RelayUi {
+    pub fn restore(profile: Profile) -> Self {
+        let mut relay = Self {
+            profile,
+            ..Self::default()
+        };
+        if relay.profile.resume_node {
+            match Service::start(relay.profile.port, relay.profile.key.clone()) {
+                Ok(node) => relay.set_node(node),
+                Err(error) => relay.node_status = format!("无法恢复中继节点 / {error}"),
+            }
+        }
+        if relay.profile.resume_registration {
+            match relay.register(&relay.profile) {
+                Ok(registration) => relay.registration = Some(registration),
+                Err(error) => relay.registration_notice = format!("无法恢复中继接入 / {error}"),
+            }
+        }
+        relay
+    }
+
     pub fn start_node(&mut self, port: &str, address: &str) -> Result<(), String> {
         let port = parse_port(port.trim()).ok_or("监听端口须为 1–65535")?;
         let address = address.trim();
@@ -27,15 +54,29 @@ impl RelayUi {
         let mut profile = self.profile.clone();
         profile.port = port;
         profile.address = address.to_string();
+        profile.resume_node = true;
         if profile.key.is_empty() {
             profile.key = random_secret();
         }
         let node = Service::start(port, profile.key.clone())?;
         profile.save()?;
         self.profile = profile;
-        self.node = Some(node);
-        self.node_status = format!("正在监听 TCP {port}");
+        self.set_node(node);
         Ok(())
+    }
+
+    fn set_node(&mut self, node: Service) {
+        self.node_status = format!("正在监听 TCP {}", node.port());
+        self.node = Some(node);
+    }
+
+    pub fn stop_node(&mut self) -> Result<(), String> {
+        self.node = None;
+        self.profile.resume_node = false;
+        self.node_status = "节点已停止".into();
+        self.profile
+            .save()
+            .map_err(|error| format!("节点已停止，无法保存停止状态 / {error}"))
     }
 
     pub fn invitation(&self) -> String {
@@ -49,25 +90,37 @@ impl RelayUi {
             profile.connection = None;
         }
         profile.invitation = format!("RCR-NODE {address} {key}");
-        let connection = profile
-            .connection
-            .get_or_insert_with(ConnectionCode::new)
-            .clone();
+        profile.connection.get_or_insert_with(ConnectionCode::new);
+        profile.resume_registration = true;
+        let registration = self.register(&profile)?;
         profile.save()?;
-        // A node on this machine is reachable without hairpinning through its public endpoint.
-        let endpoint = self.local_node(address, key).unwrap_or_else(|| address.to_owned());
         self.profile = profile;
-        self.registration = Some(Registration::start(
-            address,
-            endpoint,
-            key.to_owned(),
-            connection,
-        )?);
+        self.registration = Some(registration);
         Ok(())
     }
 
+    fn register(&self, profile: &Profile) -> Result<Registration, String> {
+        let (address, key) = parse_invitation(&profile.invitation)?;
+        let connection = profile.connection.clone().ok_or("没有已保存的中继连接码")?;
+        // A local registration can bypass the node's public endpoint.
+        let endpoint = self
+            .local_node(address, key)
+            .unwrap_or_else(|| address.to_owned());
+        Registration::start(address, endpoint, key.to_owned(), connection)
+    }
+
+    pub fn stop_registration(&mut self) -> Result<(), String> {
+        self.registration = None;
+        self.profile.resume_registration = false;
+        self.registration_notice = "已停止接入".into();
+        self.profile
+            .save()
+            .map_err(|error| format!("已停止接入，无法保存停止状态 / {error}"))
+    }
+
     pub fn local_node(&self, address: &str, key: &str) -> Option<String> {
-        self.node.as_ref()
+        self.node
+            .as_ref()
             .filter(|_| address == self.profile.address && key == self.profile.key)
             .map(|node| format!("127.0.0.1:{}", node.port()))
     }
@@ -103,6 +156,8 @@ pub struct Profile {
     key: String,
     pub invitation: String,
     connection: Option<ConnectionCode>,
+    resume_node: bool,
+    resume_registration: bool,
 }
 
 #[derive(Clone)]
@@ -132,21 +187,47 @@ impl Default for Profile {
             key: String::new(),
             invitation: String::new(),
             connection: None,
+            resume_node: false,
+            resume_registration: false,
         }
     }
 }
 
 impl Profile {
     pub fn load() -> Result<Self, String> {
-        let encrypted = match std::fs::read(paths::data_root().join("relay.dpapi")) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default())
-            }
-            Err(error) => return Err(error.to_string()),
-        };
-        let clear = devices::protected(&encrypted, false)?;
-        Self::decode(&clear)
+        let root = paths::data_root();
+        if let Some(clear) = Self::read(root, PROFILE_FILE)? {
+            return Self::decode_current(&clear);
+        }
+        Self::read(root, LEGACY_PROFILE_FILE)?
+            .map_or_else(|| Ok(Self::default()), |clear| Self::decode_legacy(&clear))
+    }
+
+    fn read(root: &Path, filename: &str) -> Result<Option<Vec<u8>>, String> {
+        match std::fs::read(root.join(filename)) {
+            Ok(bytes) => devices::protected(&bytes, false).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn decode_current(clear: &[u8]) -> Result<Self, String> {
+        let (&flags, payload) = clear.split_first().ok_or("中继配置记录格式有误")?;
+        if flags & !(RESUME_NODE | RESUME_REGISTRATION) != 0 {
+            return Err("中继恢复状态记录格式有误".into());
+        }
+        let mut profile = Self::decode(payload)?;
+        profile.resume_node = flags & RESUME_NODE != 0;
+        profile.resume_registration = flags & RESUME_REGISTRATION != 0;
+        Ok(profile)
+    }
+
+    fn decode_legacy(clear: &[u8]) -> Result<Self, String> {
+        let mut profile = Self::decode(clear)?;
+        // The old profile recorded the code but had no setting for stopped registrations.
+        profile.resume_registration =
+            profile.connection.is_some() && parse_invitation(&profile.invitation).is_ok();
+        Ok(profile)
     }
 
     fn decode(clear: &[u8]) -> Result<Self, String> {
@@ -172,12 +253,17 @@ impl Profile {
             key,
             invitation,
             connection,
+            resume_node: false,
+            resume_registration: false,
         })
     }
 
-    fn save(&self) -> Result<(), String> {
+    fn encode(&self) -> Vec<u8> {
+        let flags = (u8::from(self.resume_node) * RESUME_NODE)
+            | (u8::from(self.resume_registration) * RESUME_REGISTRATION);
         let mut writer = Writer::new();
         writer
+            .u8(flags)
             .u16(self.port)
             .str(&self.address)
             .str(&self.key)
@@ -185,8 +271,11 @@ impl Profile {
         if let Some(connection) = &self.connection {
             writer.str(&connection.room).str(&connection.token);
         }
-        let path = paths::data_root().join("relay.dpapi");
-        devices::save_protected(&path, &writer.finish())
+        writer.finish()
+    }
+
+    fn save(&self) -> Result<(), String> {
+        devices::save_protected(&paths::data_root().join(PROFILE_FILE), &self.encode())
     }
 }
 
@@ -206,6 +295,7 @@ pub struct Registration {
     status: Arc<Mutex<RegistrationStatus>>,
     node_status: Arc<Mutex<Option<String>>>,
     wake: thread::Thread,
+    _profile_lock: File,
 }
 
 impl Registration {
@@ -215,6 +305,19 @@ impl Registration {
         key: String,
         connection: ConnectionCode,
     ) -> Result<Self, String> {
+        // Two copies using the same profile would otherwise keep taking over the same room.
+        let profile_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(paths::data_root().join("relay-registration.lock"))
+            .map_err(|error| error.to_string())?;
+        match profile_lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err("另一个 RCRemote 窗口正在接入中继".into()),
+            Err(error) => return Err(error.to_string()),
+        }
         let code = connection.at(address);
         let room = connection.room;
         let token = Arc::new(Mutex::new(connection.token));
@@ -243,7 +346,8 @@ impl Registration {
                         Some(&key),
                         &inner_attempt,
                         |inspection| {
-                            *inner_node.lock().unwrap() = Some(crate::connection::registered_node_line(inspection));
+                            *inner_node.lock().unwrap() =
+                                Some(crate::connection::registered_node_line(inspection));
                             update(RegistrationStatus::Waiting);
                         },
                     );
@@ -279,6 +383,7 @@ impl Registration {
             status,
             node_status,
             wake: worker.thread().clone(),
+            _profile_lock: profile_lock,
         })
     }
 
@@ -287,7 +392,9 @@ impl Registration {
             RegistrationStatus::Connecting => "正在连接节点".into(),
             RegistrationStatus::Waiting => "已上线 · 等待主控连接".into(),
             RegistrationStatus::Authenticating => "正在验证主控".into(),
-            RegistrationStatus::Connected(peer) => crate::connection::peer_line("主控端", peer, true),
+            RegistrationStatus::Connected(peer) => {
+                crate::connection::peer_line("主控端", peer, true)
+            }
             RegistrationStatus::Retry(error) => format!("{error}，正在重试"),
         }
     }
@@ -297,7 +404,9 @@ impl Registration {
     }
 
     pub fn target(&self) -> &str {
-        self.code.split_once(' ').map_or(&self.code, |(target, _)| target)
+        self.code
+            .split_once(' ')
+            .map_or(&self.code, |(target, _)| target)
     }
 
     pub fn code(&self) -> Option<&str> {
@@ -314,6 +423,8 @@ impl Registration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+    use std::time::Instant;
 
     #[test]
     fn relay_profiles_without_a_connection_code_still_load() {
@@ -325,9 +436,77 @@ mod tests {
             .str("127.0.0.1:9100")
             .str(&key)
             .str(&invitation);
-        let profile = Profile::decode(&record.finish()).unwrap();
+        let profile = Profile::decode_legacy(&record.finish()).unwrap();
         assert_eq!(profile.invitation, invitation);
         assert!(profile.connection.is_none());
+        assert!(!profile.resume_registration && !profile.resume_node);
+    }
+
+    #[test]
+    fn legacy_saved_registration_resumes_with_its_original_code() {
+        let key = random_secret();
+        let connection = ConnectionCode::new();
+        let invite = format!("RCR-NODE 127.0.0.1:9100 {key}");
+        let mut record = Writer::new();
+        record
+            .u16(9100)
+            .str("")
+            .str("")
+            .str(&invite)
+            .str(&connection.room)
+            .str(&connection.token);
+        let profile = Profile::decode_legacy(&record.finish()).unwrap();
+        assert!(!profile.resume_node && profile.resume_registration);
+        assert_eq!(
+            profile.connection.unwrap().at("127.0.0.1:9100"),
+            connection.at("127.0.0.1:9100")
+        );
+    }
+
+    #[test]
+    fn stopped_profile_keeps_the_credentials_without_resuming() {
+        let key = random_secret();
+        let connection = ConnectionCode::new();
+        let profile = Profile {
+            invitation: format!("RCR-NODE 127.0.0.1:9100 {key}"),
+            connection: Some(connection.clone()),
+            ..Profile::default()
+        };
+        let relay = RelayUi::restore(Profile::decode_current(&profile.encode()).unwrap());
+        assert!(relay.node.is_none() && relay.registration.is_none());
+        assert_eq!(relay.profile.connection.unwrap().room, connection.room);
+    }
+
+    #[test]
+    fn reopens_node_and_registers_the_original_room_over_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let address = "127.0.0.1:1".to_string();
+        let connection = ConnectionCode::new();
+        let expected = connection.at(&address);
+        let key = random_secret();
+        let profile = Profile {
+            port,
+            invitation: format!("RCR-NODE {address} {key}"),
+            address,
+            key,
+            connection: Some(connection),
+            resume_node: true,
+            resume_registration: true,
+        };
+        drop(listener);
+        let relay = RelayUi::restore(Profile::decode_current(&profile.encode()).unwrap());
+        assert_eq!(relay.node.as_ref().unwrap().port(), port);
+        let registration = relay.registration.as_ref().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while registration.code().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(registration.code(), Some(expected.as_str()));
+        assert!(
+            relay.register(&profile).is_err(),
+            "a second worker must not take over the room"
+        );
     }
 }
 
