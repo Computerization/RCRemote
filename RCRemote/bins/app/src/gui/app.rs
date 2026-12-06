@@ -55,8 +55,11 @@ pub trait Backend {
     fn field_read_only(&self, index: usize) -> bool;
     /// Picks files to send to the remote machine.
     fn pick_files(&mut self) -> Vec<std::path::PathBuf>;
-    /// Called once per frame, after the page is drawn.
-    fn finish(&mut self, ctx: &Context);
+    /// Handle the root window before page input. A close dialog owns the
+    /// entire pass, including the pass in which it is dismissed.
+    fn handle_window(&mut self, _ctx: &Context) -> bool {
+        false
+    }
 }
 
 /// A platform with nothing behind it: the controller-only desktop client.
@@ -84,7 +87,6 @@ impl Backend for NoBackend {
         Vec::new()
     }
 
-    fn finish(&mut self, _: &Context) {}
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -110,6 +112,7 @@ pub struct Controller {
     organization: hub::Agent,
     organization_page: organization::Page,
     organization_from: Page,
+    native_styles: theme::NativeStyles,
     logout_account_after_organization: bool,
     sessions: BTreeMap<Target, Session>,
     next_session: u64,
@@ -139,6 +142,7 @@ impl Controller {
             organization,
             organization_page,
             organization_from: Page::Home,
+            native_styles: theme::NativeStyles::default(),
             logout_account_after_organization: false,
             sessions: BTreeMap::new(),
             next_session: 0,
@@ -655,7 +659,7 @@ impl Controller {
         let font = egui::FontId::new(p(17) as f32, egui::FontFamily::Name("cjk".into()));
         let area = rect.rect();
         let read_only = self.backend.field_read_only(index);
-        ui.scope(|ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(area));
             let pal = theme::palette();
             ui.visuals_mut().override_text_color = Some(theme::color(pal.ink));
@@ -671,14 +675,14 @@ impl Controller {
                 .margin(egui::Margin::symmetric(p(8) as i8, 0))
                 .min_size(area.size())
                 .vertical_align(egui::Align::Center)
-                .interactive(!read_only);
+                .interactive(ui.is_enabled() && !read_only);
             let response = ui.put(area, edit);
             if response.changed() {
                 self.status.clear();
                 let text = self.fields[index].clone();
                 self.backend.field_changed(index, &text, ui.ctx());
             }
-            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if ui.is_enabled() && response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 self.submit(ui.ctx(), index);
             }
         });
@@ -703,18 +707,25 @@ impl Controller {
 
 impl Controller {
     /// One frame: rebuild the snapshot, paint the page, then take input.
-    fn frame(&mut self, ctx: &Context) {
-        theme::refresh_system_theme(ctx.system_theme());
+    fn frame(&mut self, ctx: &Context, style: theme::ThemeStyle) {
         self.refresh();
+        let close_modal = self.backend.handle_window(ctx);
+        if close_modal {
+            // The dialog has handled its buttons and Escape. A losing-focus
+            // editor must not see the same Enter, paste, or IME event below.
+            ctx.input_mut(|i| i.events.clear());
+        }
         self.update_code_preview();
         let (width, height) = Self::surface(ctx);
-        let layout = Layout::new(theme::rc(0, 0, width, height), 96, &self.snapshot);
+        let mut layout = Layout::for_style(theme::rc(0, 0, width, height), 96, &self.snapshot, style);
         let snapshot = self.snapshot.clone();
         let motion = self.motion.sample();
         // Hover is sampled before painting, so the block under the pointer
         // lights up in the same frame the pointer reaches it.
+        let mut account_input = organization::Page::menu_open(ctx);
         let hover = ctx
             .input(|input| input.pointer.latest_pos())
+            .filter(|_| !close_modal && !account_input)
             .map(|pos| Self::point(ctx, pos))
             .and_then(|point| layout.block_at(point));
         if hover != self.hover {
@@ -730,17 +741,40 @@ impl Controller {
                 self.account.identity.as_ref(),
                 width_to_right.clamp(106, 280) as f32,
             );
+            let account_height = if layout.style == theme::ThemeStyle::Apple {
+                44.0
+            } else {
+                37.0
+            };
             egui::Rect::from_min_size(
-                egui::pos2(width as f32 - button_width - 27.0, (layout.header.bottom as f32 - 36.0) / 2.0),
-                egui::vec2(button_width, 37.0),
+                egui::pos2(
+                    width as f32 - button_width - 27.0,
+                    (layout.header.bottom as f32 - account_height) / 2.0,
+                ),
+                egui::vec2(button_width, account_height),
             )
         };
 
+        // Apple controls register real egui widgets, so a press only gives
+        // feedback and release or Enter confirms it. A modal or an open menu
+        // owns the frame and leaves the page controls inert.
+        let modal_active = close_modal || self.organization_page.confirming_logout() || snapshot.update_prompt.is_some();
+        account_input |= ctx.input(|i| {
+            i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|pos| account_area.contains(pos))
+        });
+        let apple_active = !modal_active && !account_input && self.menu.is_none();
+        let mut apple_click = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
+                if modal_active {
+                    ui.disable();
+                }
+                if apple_active {
+                    apple_click = layout.interact_apple(ui);
+                }
                 let painter = ui.painter().clone();
-                let canvas = Canvas::new(painter, ctx, width);
+                let canvas = Canvas::for_page(painter, ctx, &layout, snapshot.organization_home);
                 view::chrome(&canvas, &layout, &snapshot, hover, focus, motion, account_area.left() as i32);
                 let action = ui.scope_builder(egui::UiBuilder::new().max_rect(account_area), |ui| {
                     self.organization_page.account(
@@ -750,8 +784,21 @@ impl Controller {
                         account_area.width(),
                     )
                 }).inner;
+                // Keep ownership through the release or Escape that dismissed the popup.
+                account_input |= organization::Page::menu_open(ctx) || action.is_some();
                 if let Some(action) = action {
                     self.organization_action(ctx, action);
+                }
+                if account_input {
+                    ui.disable();
+                }
+                if layout.page == Page::Settings {
+                    if ui.is_enabled() {
+                        view::unsupported_setting_hints(ui, &layout, &snapshot);
+                    }
+                    if let Err(error) = theme::style_picker(ui, &layout, !snapshot.status.is_empty()) {
+                        self.status = format!("无法保存界面风格 / {error}");
+                    }
                 }
                 if matches!(layout.page, Page::Organization | Page::Account) {
                     let side = ((width - 760) / 2).max(28);
@@ -792,12 +839,7 @@ impl Controller {
                         }
                     });
                 }
-            });
-
-        // The fields are drawn after the chrome so they sit on top of it.
-        egui::Area::new(egui::Id::new("fields"))
-            .fixed_pos(egui::pos2(0.0, 0.0))
-            .show(ctx, |ui| {
+                // Editors share the page layer. Only their individual rectangles take input.
                 if layout.home() && !snapshot.organization_home && self.motion.input_ready() {
                     self.field(ui, &layout, FIELD_CODE, true, "粘贴到这里");
                 }
@@ -814,23 +856,31 @@ impl Controller {
             });
 
         let confirming_logout = self.organization_page.confirming_logout();
-        if confirming_logout {
+        if !close_modal && confirming_logout {
             if let Some(action) = self.organization_page.confirm_logout(ctx, self.organization.state.signed_in) {
                 self.organization_action(ctx, action);
             }
         }
-        let update_prompt = snapshot.update_prompt.as_deref().filter(|_| !confirming_logout);
+        let update_prompt = snapshot.update_prompt.as_deref().filter(|_| !close_modal && !confirming_logout);
         if let Some(version) = update_prompt {
             if let Some(action) = update_prompt_action(ctx, version) {
                 self.backend.action(ctx, action, 0, &mut self.fields);
                 ctx.request_repaint();
             }
         }
+        let apple = layout.style == theme::ThemeStyle::Apple;
         self.layout = layout;
-        if !confirming_logout && update_prompt.is_none() && !self.local_menu(ctx) {
-            self.input(ctx);
+        if !account_input && !modal_active && !confirming_logout {
+            if let Some((action, point)) = apple_click {
+                self.run(ctx, action, Some(point));
+            } else if !self.local_menu(ctx) {
+                if apple {
+                    self.escape(ctx);
+                } else {
+                    self.input(ctx);
+                }
+            }
         }
-        self.backend.finish(ctx);
 
         if self.preview.pending() {
             ctx.request_repaint_after(POLL_INTERVAL);
@@ -934,6 +984,13 @@ impl Controller {
             self.run(ctx, action, Some(point));
             return;
         }
+        self.escape(ctx);
+    }
+
+    /// Escape backs out of the current connection or page. Apple controls do
+    /// not use the immediate pointer path, but they keep the same keyboard
+    /// behaviour.
+    fn escape(&mut self, ctx: &Context) {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             if self.code_pending() {
                 self.cancel_code();
@@ -946,10 +1003,11 @@ impl Controller {
 
 impl eframe::App for Controller {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.native_styles.sync(ctx);
         self.update_account(ctx);
         self.update_organization(ctx);
         self.update_sessions(ctx);
-        self.frame(ctx);
+        self.frame(ctx, theme::theme_style());
     }
 }
 
@@ -961,6 +1019,266 @@ mod tests {
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(980.0, 610.0))),
             ..Default::default()
+        }
+    }
+
+    mod input_layers {
+        use super::*;
+        use egui::{Event, Key, Modifiers, Pos2, Rect};
+        use std::{cell::RefCell, rc::Rc};
+        use theme::ThemeStyle;
+
+        #[derive(Clone, Default)]
+        struct RecordingBackend(Rc<RefCell<Vec<Action>>>);
+
+        impl Backend for RecordingBackend {
+            fn snapshot(&mut self, out: &mut Snapshot) {
+                // These input-layer regressions need an actionable startup switch.
+                out.settings_platform = crate::gui::state::SettingsPlatform::Windows;
+            }
+            fn action(&mut self, _: &Context, action: Action, _: u8, _: &mut [String; 4]) -> bool {
+                self.0.borrow_mut().push(action);
+                true
+            }
+            fn seed_fields(&mut self, _: &mut [String; 4]) {}
+            fn field_changed(&mut self, _: usize, _: &str, _: &Context) {}
+            fn field_read_only(&self, _: usize) -> bool { false }
+            fn pick_files(&mut self) -> Vec<std::path::PathBuf> { vec![] }
+        }
+
+        struct Window {
+            ctx: Context,
+            app: Controller,
+            style: ThemeStyle,
+            backend: RecordingBackend,
+        }
+
+        impl Window {
+            fn new(page: Page, style: ThemeStyle) -> Self {
+                let ctx = Context::default();
+                theme::load_fonts(&ctx);
+                let backend = RecordingBackend::default();
+                let mut app = Controller::new(String::new(), Box::new(backend.clone()));
+                app.account.identity = None;
+                app.organization.state.signed_in = false;
+                app.set_page(page);
+                let mut window = Self { ctx, app, style, backend };
+                window.frame(vec![]);
+                window
+            }
+
+            fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
+                self.ctx.run(egui::RawInput { events, ..input() }, |ctx| self.app.frame(ctx, self.style))
+            }
+
+            fn pointer(&mut self, pos: Pos2, pressed: bool) {
+                self.frame(vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+
+            fn button(&self, action: Action) -> Rect {
+                self.app.layout.buttons.iter().find(|b| b.action == action).unwrap().rect.rect()
+            }
+
+            fn open_account_menu(&mut self) -> egui::FullOutput {
+                let chip = label_rect(&self.frame(vec![]), "⋯").center();
+                self.pointer(chip, true);
+                self.pointer(chip, false);
+                let output = self.frame(vec![]);
+                assert!(organization::Page::menu_open(&self.ctx));
+                output
+            }
+        }
+
+        fn label_rect(output: &egui::FullOutput, label: &str) -> Rect {
+            output.shapes.iter().rev().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(shape.clip_rect),
+                _ => None,
+            }).expect("visible control label")
+        }
+
+        fn key(key: Key, pressed: bool) -> Event {
+            Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }
+        }
+
+        #[test]
+        fn apple_relay_editors_and_back_button_both_receive_clicks() {
+            for (page, field, destination) in [
+                (Page::RelayNode, FIELD_NODE_PORT, Page::Settings),
+                (Page::RelayHost, FIELD_INVITATION, Page::Home),
+            ] {
+                let mut w = Window::new(page, ThemeStyle::Apple);
+                let editor = w.app.field_rect(&w.app.layout, field).unwrap().rect().center();
+                w.pointer(editor, true);
+                w.pointer(editor, false);
+                w.frame(vec![Event::Text("123".into())]);
+                assert_eq!(w.app.fields[field], "123");
+                let back = w.button(Action::Back).center();
+                w.pointer(back, true);
+                assert_eq!(w.app.page, page);
+                w.pointer(back, false);
+                assert_eq!(w.app.page, destination);
+            }
+        }
+
+        #[test]
+        fn endfield_account_menu_item_owns_click_over_startup_switch() {
+            let mut w = Window::new(Page::Settings, ThemeStyle::Endfield);
+            let menu = w.open_account_menu();
+            let overlap = label_rect(&menu, "设置").intersect(w.button(Action::ToggleStartup));
+            assert!(overlap.is_positive(), "test must click inside both controls");
+            let pos = overlap.center();
+            assert_eq!(w.app.layout.hit((pos.x as i32, pos.y as i32)), Some(Action::ToggleStartup));
+            w.pointer(pos, true);
+            assert!(w.backend.0.borrow().is_empty());
+            w.pointer(pos, false);
+            assert_eq!(*w.backend.0.borrow(), [Action::Settings]);
+            assert!(!organization::Page::menu_open(&w.ctx));
+            w.pointer(pos, true);
+            assert_eq!(*w.backend.0.borrow(), [Action::Settings, Action::ToggleStartup]);
+        }
+
+        #[test]
+        fn account_menu_dismissal_owns_outside_click_and_escape_before_page_recovers() {
+            for style in [ThemeStyle::Apple, ThemeStyle::Endfield] {
+                let mut w = Window::new(Page::Settings, style);
+                w.open_account_menu();
+                let outside = w.button(Action::ToggleAutoUpdate).center();
+                w.pointer(outside, true);
+                w.pointer(outside, false);
+                assert!(!organization::Page::menu_open(&w.ctx));
+                assert!(w.backend.0.borrow().is_empty());
+
+                w.open_account_menu();
+                w.frame(vec![key(Key::Escape, true)]);
+                assert!(!organization::Page::menu_open(&w.ctx));
+                assert_eq!(w.app.page, Page::Settings);
+                w.frame(vec![key(Key::Escape, false)]);
+                w.frame(vec![key(Key::Escape, true)]);
+                assert_eq!(w.app.page, Page::Home);
+            }
+        }
+
+        #[test]
+        fn dismissing_menu_prevents_focused_relay_editor_from_pasting_or_submitting() {
+            let mut w = Window::new(Page::RelayNode, ThemeStyle::Endfield);
+            w.app.fields[FIELD_NODE_PORT] = "9100".into();
+            w.open_account_menu();
+            let field = egui::Id::new(("connection-field", FIELD_NODE_PORT));
+            w.ctx.memory_mut(|mem| mem.request_focus(field));
+            w.frame(vec![Event::Paste("42".into()), key(Key::Enter, true), key(Key::Escape, true)]);
+            assert!(!organization::Page::menu_open(&w.ctx));
+            assert_eq!(w.app.page, Page::RelayNode);
+            assert_eq!(w.app.fields[FIELD_NODE_PORT], "9100");
+            assert!(w.backend.0.borrow().is_empty());
+        }
+    }
+
+    #[cfg(windows)]
+    mod close_dialog {
+        use super::*;
+        use crate::gui::windows::WindowsBackend;
+        use egui::{Event, Key, Modifiers, Pos2};
+
+        fn setup() -> (Context, Controller) {
+            let ctx = Context::default();
+            theme::load_fonts(&ctx);
+            let mut app = Controller::new(String::new(), Box::new(WindowsBackend::without_services()));
+            app.set_page(Page::RelayNode);
+            // A leaked start/submit records a validation error without opening a socket.
+            app.fields[FIELD_NODE_PORT] = "invalid".into();
+            frame(&ctx, &mut app, false, vec![]);
+            (ctx, app)
+        }
+
+        fn frame(ctx: &Context, app: &mut Controller, close: bool, events: Vec<Event>) -> egui::FullOutput {
+            let mut raw = egui::RawInput { events, ..input() };
+            if close {
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            }
+            ctx.run(raw, |ctx| app.frame(ctx, theme::theme_style()))
+        }
+
+        fn label(output: &egui::FullOutput, name: &str) -> Option<Pos2> {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == name => Some(text.visual_bounding_rect().center()),
+                _ => None,
+            })
+        }
+
+        fn pointer(pos: Pos2, pressed: bool) -> Event {
+            Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+        }
+
+        fn key(key: Key, pressed: bool) -> Event {
+            Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }
+        }
+
+        #[test]
+        fn opening_dialog_blocks_release_of_already_pressed_page_widget() {
+            let (ctx, mut app) = setup();
+            app.set_page(Page::Organization);
+            let page = frame(&ctx, &mut app, false, vec![]);
+            let back = label(&page, "返回").expect("organization page back button");
+            frame(&ctx, &mut app, false, vec![Event::PointerMoved(back), pointer(back, true)]);
+            frame(&ctx, &mut app, true, vec![pointer(back, false)]);
+            let dialog = frame(&ctx, &mut app, false, vec![]);
+            assert!(label(&dialog, "关闭窗口时").is_some());
+            assert_eq!(app.page, Page::Organization);
+
+            frame(&ctx, &mut app, false, vec![key(Key::Escape, true)]);
+            frame(&ctx, &mut app, false, vec![key(Key::Escape, false)]);
+            frame(&ctx, &mut app, false, vec![pointer(back, true)]);
+            frame(&ctx, &mut app, false, vec![pointer(back, false)]);
+            assert_eq!(app.page, Page::Home);
+        }
+
+        #[test]
+        fn backdrop_click_cannot_activate_relay_button_until_next_click() {
+            let (ctx, mut app) = setup();
+            let button = app.layout.buttons.iter().find(|b| b.action == Action::NodeToggle).unwrap().rect.rect().center();
+            let editor = egui::Id::new(("connection-field", FIELD_NODE_PORT));
+            ctx.memory_mut(|mem| mem.request_focus(editor));
+            frame(&ctx, &mut app, false, vec![]);
+            assert!(ctx.memory(|mem| mem.has_focus(editor)));
+
+            // A close request and an editor submission can arrive in the very same pass.
+            frame(&ctx, &mut app, true, vec![Event::Paste("new".into()), key(Key::Enter, true)]);
+            let opened = frame(&ctx, &mut app, false, vec![key(Key::Enter, false)]);
+            assert!(label(&opened, "关闭窗口时").is_some());
+            assert_eq!(app.fields[FIELD_NODE_PORT], "invalid");
+            assert!(app.snapshot.relay_node_status.is_empty());
+
+            frame(&ctx, &mut app, false, vec![Event::PointerMoved(button), pointer(button, true)]);
+            frame(&ctx, &mut app, false, vec![pointer(button, false)]);
+            let dismissed = frame(&ctx, &mut app, false, vec![]);
+            assert!(label(&dismissed, "关闭窗口时").is_none());
+            assert!(app.snapshot.relay_node_status.is_empty());
+
+            frame(&ctx, &mut app, false, vec![pointer(button, true)]);
+            frame(&ctx, &mut app, false, vec![pointer(button, false)]);
+            assert!(app.snapshot.relay_node_status.contains("监听端口"));
+        }
+
+        #[test]
+        fn cancel_and_escape_dismiss_only_the_close_dialog() {
+            let (ctx, mut app) = setup();
+            frame(&ctx, &mut app, true, vec![]);
+            let opened = frame(&ctx, &mut app, false, vec![]);
+            let cancel = label(&opened, "取消").expect("close dialog cancel button");
+            frame(&ctx, &mut app, false, vec![Event::PointerMoved(cancel), pointer(cancel, true)]);
+            frame(&ctx, &mut app, false, vec![pointer(cancel, false)]);
+            assert!(label(&frame(&ctx, &mut app, false, vec![]), "关闭窗口时").is_none());
+            assert_eq!(app.page, Page::RelayNode);
+
+            frame(&ctx, &mut app, true, vec![]);
+            frame(&ctx, &mut app, false, vec![key(Key::Escape, true)]);
+            let dismissed = frame(&ctx, &mut app, false, vec![key(Key::Escape, false)]);
+            assert!(label(&dismissed, "关闭窗口时").is_none());
+            assert_eq!(app.page, Page::RelayNode);
+            frame(&ctx, &mut app, false, vec![key(Key::Escape, true)]);
+            assert_eq!(app.page, Page::Settings);
         }
     }
 

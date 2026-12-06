@@ -12,6 +12,11 @@ const AVATAR_SIZE: f32 = 23.0;
 const ACCOUNT_PADDING: f32 = 11.0;
 const ACCOUNT_AVATAR_GAP: f32 = 8.0;
 const ACCOUNT_NAME_OFFSET: f32 = ACCOUNT_PADDING + AVATAR_SIZE + ACCOUNT_AVATAR_GAP;
+const TOUCH: f32 = super::layout::TOUCH as f32;
+
+fn apple() -> bool {
+    theme::theme_style() == theme::ThemeStyle::Apple
+}
 
 pub enum Action {
     Back,
@@ -44,6 +49,14 @@ pub struct Page {
 }
 
 impl Page {
+    fn popup_id() -> egui::Id {
+        egui::Id::new("title-bar-account-menu")
+    }
+
+    pub(super) fn menu_open(ctx: &egui::Context) -> bool {
+        ctx.memory(|memory| memory.is_popup_open(Self::popup_id()))
+    }
+
     pub fn prefill(&mut self, code: &str) {
         self.code = code.chars().filter(|c| !c.is_whitespace()).collect();
     }
@@ -54,7 +67,8 @@ impl Page {
         identity: Option<&Identity>,
         limit: f32,
     ) -> f32 {
-        account_label(state, identity).map_or(106.0, |(name, _, _)| {
+        let anonymous_width = 64.0 + 6.0 + if apple() { TOUCH } else { 36.0 };
+        account_label(state, identity).map_or(anonymous_width, |(name, _, _)| {
             let text = ctx.fonts(|fonts| {
                 fonts.layout_no_wrap(name.into(), Face::Bold.id(15), Color32::WHITE)
             });
@@ -69,6 +83,19 @@ impl Page {
         identity: Option<&Identity>,
         width: f32,
     ) -> Option<Action> {
+        // The shared title bar may supply the original 37-point-high slot.
+        // Centre a real 44-point target in that slot, including its clip area.
+        let slot = ui.max_rect();
+        if apple() && slot.height() < TOUCH {
+            let rect = egui::Rect::from_center_size(slot.center(), egui::vec2(slot.width(), TOUCH));
+            return ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                self.account_menu(ui, state, identity, width)
+            }).inner;
+        }
+        self.account_menu(ui, state, identity, width)
+    }
+
+    fn account_menu(&mut self, ui: &mut Ui, state: &State, identity: Option<&Identity>, width: f32) -> Option<Action> {
         let pal = theme::palette();
         let identity_label = account_label(state, identity);
         self.update_avatar(ui.ctx(), identity_label.map_or(0, |(_, _, id)| id));
@@ -77,8 +104,8 @@ impl Page {
         } else {
             let (login, menu) = ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let login = control(ui, "登录", 64.0, false, true, true, None);
-                let menu = control(ui, "⋯", 36.0, false, true, true, None)
+                let login = control(ui, "登录", 64.0, false, !Self::menu_open(ui.ctx()), true, None);
+                let menu = control(ui, "⋯", if apple() { TOUCH } else { 36.0 }, false, true, true, None)
                     .on_hover_text("组织服务和设置");
                 (login, menu)
             }).inner;
@@ -88,15 +115,23 @@ impl Page {
             }
             menu
         };
-        let popup = response.id.with("account-menu");
+        let popup = Self::popup_id();
+        if !ui.is_enabled() {
+            if Self::menu_open(ui.ctx()) {
+                ui.memory_mut(|memory| memory.close_popup());
+            }
+            return None;
+        }
         if response.clicked() {
             ui.memory_mut(|memory| memory.toggle_popup(popup));
         }
         let visuals = ui.visuals_mut();
         visuals.window_fill = theme::color(pal.panel);
         visuals.window_stroke = egui::Stroke::new(1.0_f32, theme::color(pal.rule));
-        visuals.menu_corner_radius = egui::CornerRadius::ZERO;
-        visuals.popup_shadow = egui::epaint::Shadow::NONE;
+        if !apple() {
+            visuals.menu_corner_radius = egui::CornerRadius::ZERO;
+            visuals.popup_shadow = egui::epaint::Shadow::NONE;
+        }
         let menu_width = width.max(192.0);
         let frame_width = egui::Frame::popup(ui.style()).total_margin().sum().x;
         let mut anchor = response.clone();
@@ -177,6 +212,9 @@ impl Page {
             .inner_margin(14)
             .fill(theme::color(pal.panel))
             .stroke(egui::Stroke::new(1.0_f32, theme::color(pal.rule)));
+        let frame = if apple() {
+            frame.corner_radius(16).shadow(ctx.style().visuals.window_shadow)
+        } else { frame };
         let modal = egui::Modal::new(egui::Id::new("confirm-sign-out"))
             .frame(frame)
             .show(ctx, |ui| {
@@ -463,6 +501,7 @@ fn column(ui: &mut Ui, rect: egui::Rect, id: &'static str, draw: impl FnOnce(&mu
 fn device_row(ui: &mut Ui, name: &str, detail: &str, session: DeviceSession, can_connect: bool) -> bool {
     let pal = theme::palette();
     egui::Frame::NONE
+        .corner_radius(if apple() { 12 } else { 0 })
         .fill(theme::color(pal.panel))
         .stroke(egui::Stroke::new(1.0_f32, theme::color(pal.rule)))
         .inner_margin(10)
@@ -524,6 +563,75 @@ pub fn open_github(ctx: &egui::Context, code: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anonymous_title_bar_opens_the_menu_from_its_edge_at_minimum_size() {
+        let ctx = egui::Context::default();
+        theme::load_fonts(&ctx);
+        let agent = Agent::new(Default::default());
+        let state = &agent.state;
+        let mut page = Page::default();
+        let mut styles = theme::NativeStyles::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 400.0));
+        let mut frame = |events| {
+            let mut action = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    styles.sync(ctx);
+                    let w = Page::account_width(ctx, state, None, 160.0);
+                    let header =
+                        super::super::layout::Layout::new(theme::rc(0, 0, 560, 400), 96, &Snapshot::default())
+                            .header;
+                    let slot = egui::Rect::from_min_size(
+                        egui::pos2(533.0 - w, (header.bottom as f32 - 36.0) / 2.0),
+                        egui::vec2(w, 37.0),
+                    );
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| {
+                                action = page.account(ui, state, None, w);
+                            });
+                        });
+                },
+            );
+            (output, action)
+        };
+        let (output, _) = frame(vec![]);
+        let label_clip = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(shape.clip_rect),
+                _ => None,
+            })
+        };
+        let menu = label_clip(&output, "⋯").unwrap();
+        let login = label_clip(&output, "登录").unwrap();
+        assert!(login.right() < menu.left());
+        assert_eq!(menu.height(), if apple() { TOUCH } else { 36.0 });
+        let at = egui::pos2(menu.right() - 1.0, menu.top() + 1.0);
+        let click = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(frame(vec![egui::Event::PointerMoved(at), click(true)])
+            .1
+            .is_none());
+        assert!(frame(vec![click(false)]).1.is_none());
+        let (menu, _) = frame(vec![]);
+        let join = label_clip(&menu, "接入组织服务").expect("menu opened");
+        let settings = label_clip(&menu, "设置").unwrap();
+        assert!(join.bottom() <= settings.top() && screen.contains_rect(settings));
+        if apple() {
+            assert!(join.height() >= TOUCH && settings.height() >= TOUCH);
+        }
+    }
 
     #[test]
     fn account_chip_fits_short_names_and_truncates_long_names() {
@@ -602,8 +710,7 @@ mod tests {
                 ctx.run(input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         if signed_in {
-                            let popup = ui.next_auto_id().with("account-menu");
-                            ui.memory_mut(|memory| memory.open_popup(popup));
+                            ui.memory_mut(|memory| memory.open_popup(Page::popup_id()));
                         }
                         assert!(page.account(ui, &state, identity, 220.0).is_none());
                     });
@@ -689,22 +796,68 @@ fn text(value: impl Into<String>, size: i32, bold: bool) -> RichText {
 }
 
 fn title(ui: &mut Ui, label: &str, title: &str) {
-    ui.label(RichText::new(format!("// {label}")).font(Face::Field.id(13)));
+    if !apple() {
+        ui.label(RichText::new(format!("// {label}")).font(Face::Field.id(13)));
+    }
     ui.label(text(title, 26, true));
     ui.add_space(4.0);
 }
 
 fn help(ui: &mut Ui, message: &str) {
+    if apple() {
+        let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(TOUCH), egui::Sense::click());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "组织接入码说明"));
+        let pal = theme::palette();
+        let active = response.hovered() || response.has_focus() || response.is_pointer_button_down_on();
+        let circle = egui::Rect::from_center_size(
+            rect.center(),
+            egui::Vec2::splat(if response.is_pointer_button_down_on() {
+                20.0
+            } else {
+                24.0
+            }),
+        );
+        ui.painter().circle(
+            circle.center(),
+            circle.width() / 2.0,
+            theme::color(if active { pal.accent } else { pal.panel }),
+            egui::Stroke::new(1.0_f32, theme::color(pal.trace)),
+        );
+        ui.painter().text(
+            circle.center(),
+            egui::Align2::CENTER_CENTER,
+            "?",
+            Face::Bold.id(16),
+            theme::color(if active { pal.on_accent } else { pal.trace }),
+        );
+        if response.clicked() {
+            response.request_focus();
+        }
+        if response.has_focus() {
+            ui.painter().circle_stroke(
+                circle.center(),
+                circle.width() / 2.0 + 2.0,
+                egui::Stroke::new(2.0_f32, theme::color(pal.trace)),
+            );
+            response.show_tooltip_ui(|ui| {
+                ui.label(message);
+            });
+        } else {
+            response.on_hover_text(message);
+        }
+        return;
+    }
     let response = ui.add(egui::Label::new(text("ⓘ", 17, true)).sense(egui::Sense::hover()));
     response.on_hover_text(message);
 }
 
 fn status(ui: &mut Ui, message: &str, highlighted: bool) {
     let pal = theme::palette();
-    let progress = ui
+    let progress = if apple() { 1.0 } else { ui
         .ctx()
-        .animate_bool_with_time(ui.id().with(("status", message)), true, 0.18);
+        .animate_bool_with_time(ui.id().with(("status", message)), true, 0.18) };
     egui::Frame::NONE
+        .corner_radius(if apple() { 8 } else { 0 })
         .fill(
             theme::color(if highlighted { pal.accent } else { pal.chip })
                 .gamma_multiply(0.55 + progress * 0.45),
@@ -729,7 +882,8 @@ fn code_field(
 ) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 44.0), egui::Sense::hover());
     let pal = theme::palette();
-    ui.painter().rect_filled(rect, 0.0, theme::color(pal.panel));
+    let radius = if apple() { 10.0 } else { 0.0 };
+    ui.painter().rect_filled(rect, radius, theme::color(pal.panel));
     let edit = egui::TextEdit::singleline(code)
         .id(ui.id().with(id))
         .font(Face::Body.id(16))
@@ -740,14 +894,16 @@ fn code_field(
         .frame(false)
         .margin(egui::Margin::symmetric(10, 0))
         .vertical_align(egui::Align::Center)
-        .interactive(enabled);
+        .interactive(enabled && ui.is_enabled());
     let response = ui.put(rect, edit);
     ui.painter().rect_stroke(
         rect,
-        0.0,
+        radius,
         egui::Stroke::new(
             if response.has_focus() { 2.0_f32 } else { 1.0 },
-            theme::color(if response.has_focus() {
+            theme::color(if apple() && (response.has_focus() || response.hovered() || response.is_pointer_button_down_on()) && enabled {
+                pal.trace
+            } else if response.has_focus() {
                 pal.ink
             } else {
                 pal.rule
@@ -779,7 +935,7 @@ fn paste_field(
 }
 
 fn submitted(ui: &Ui, field: &egui::Response) -> bool {
-    field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
+    ui.is_enabled() && field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
 }
 
 fn button(ui: &mut Ui, label: &str, width: f32, primary: bool, enabled: bool) -> bool {
@@ -796,9 +952,16 @@ fn control(
     avatar: Option<(Option<&egui::TextureHandle>, &str)>,
 ) -> egui::Response {
     let pal = theme::palette();
+    let enabled = enabled && ui.is_enabled();
     let primary = primary && enabled;
+    let apple = apple();
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(width.min(ui.available_width()).max(16.0), 36.0),
+        egui::vec2(
+            width
+                .min(ui.available_width())
+                .max(if apple { TOUCH } else { 16.0 }),
+            if apple { TOUCH } else { 36.0 },
+        ),
         if enabled {
             egui::Sense::click()
         } else {
@@ -814,26 +977,30 @@ fn control(
     } else {
         pal.chip
     });
-    let points = vec![
-        rect.left_top(),
-        rect.right_top(),
-        rect.right_bottom() - egui::vec2(0.0, 7.0),
-        rect.right_bottom() - egui::vec2(7.0, 0.0),
-        rect.left_bottom(),
-    ];
-    let shape = |color| egui::Shape::convex_polygon(points.clone(), color, egui::Stroke::NONE);
-    ui.painter().add(shape(fill));
-    let progress = ui.ctx().animate_bool_with_time(response.id, hover, 0.13);
-    if progress > 0.0 && !primary {
-        let wipe = egui::Rect::from_min_max(
-            rect.min,
-            egui::pos2(rect.left() + progress * rect.width(), rect.bottom()),
-        );
-        ui.painter()
-            .with_clip_rect(wipe)
-            .add(shape(theme::color(pal.accent)));
+    if apple {
+        paint_apple_face(ui, &response, rect, fill, enabled, primary, pal);
+    } else {
+        let points = vec![
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom() - egui::vec2(0.0, 7.0),
+            rect.right_bottom() - egui::vec2(7.0, 0.0),
+            rect.left_bottom(),
+        ];
+        let shape = |color| egui::Shape::convex_polygon(points.clone(), color, egui::Stroke::NONE);
+        ui.painter().add(shape(fill));
+        let progress = ui.ctx().animate_bool_with_time(response.id, hover, 0.13);
+        if progress > 0.0 && !primary {
+            let wipe = egui::Rect::from_min_max(
+                rect.min,
+                egui::pos2(rect.left() + progress * rect.width(), rect.bottom()),
+            );
+            ui.painter()
+                .with_clip_rect(wipe)
+                .add(shape(theme::color(pal.accent)));
+        }
     }
-    let ink = theme::color(if primary || hover {
+    let ink = theme::color(if primary || !apple && hover {
         pal.on_accent
     } else if bar {
         pal.bar_ink
@@ -848,14 +1015,21 @@ fn control(
             egui::Vec2::splat(AVATAR_SIZE),
         );
         if let Some(texture) = texture {
-            ui.painter().image(
-                texture.id(),
-                at,
-                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
+            if apple {
+                egui::Image::new((texture.id(), at.size()))
+                    .corner_radius(12)
+                    .paint_at(ui, at);
+            } else {
+                ui.painter().image(
+                    texture.id(),
+                    at,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
         } else {
-            ui.painter().rect_filled(at, 0.0, theme::color(pal.accent));
+            ui.painter()
+                .rect_filled(at, if apple { 12.0 } else { 0.0 }, theme::color(pal.accent));
             ui.painter().text(
                 at.center(),
                 egui::Align2::CENTER_CENTER,
@@ -874,7 +1048,11 @@ fn control(
             rect.center().y - name.size().y / 2.0,
         );
         ui.painter().with_clip_rect(rect).galley(pos, name, ink);
-        return if elided { response.on_hover_text(label) } else { response };
+        return if elided {
+            response.on_hover_text(label)
+        } else {
+            response
+        };
     }
     let inset = if rect.width() < 100.0 { 4.0 } else { 10.0 };
     let label_area = rect.shrink2(egui::vec2(inset, 0.0));
@@ -886,6 +1064,55 @@ fn control(
         ink,
     );
     response
+}
+
+fn paint_apple_face(
+    ui: &Ui,
+    response: &egui::Response,
+    rect: egui::Rect,
+    fill: Color32,
+    enabled: bool,
+    primary: bool,
+    pal: theme::Palette,
+) {
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let hover = enabled && response.hovered();
+    let focus = enabled && response.has_focus();
+    let face = rect.shrink(if pressed { 2.0 } else { 0.0 });
+    let fill = if pressed {
+        fill.lerp_to_gamma(theme::color(pal.ink), 0.15)
+    } else if hover {
+        fill.lerp_to_gamma(
+            theme::color(if primary { pal.on_accent } else { pal.accent }),
+            0.1,
+        )
+    } else {
+        fill
+    };
+    ui.painter().rect(
+        face,
+        12,
+        fill,
+        egui::Stroke::new(
+            1.0_f32,
+            theme::color(if hover || focus {
+                pal.trace
+            } else if primary {
+                pal.accent
+            } else {
+                pal.rule
+            }),
+        ),
+        egui::StrokeKind::Inside,
+    );
+    if focus {
+        ui.painter().rect_stroke(
+            rect.shrink(1.0),
+            12,
+            egui::Stroke::new(2.0_f32, theme::color(pal.trace)),
+            egui::StrokeKind::Inside,
+        );
+    }
 }
 
 fn fetch_avatar(id: u64) -> Option<egui::ColorImage> {

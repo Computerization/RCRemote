@@ -1,12 +1,12 @@
 //! Palette, type and drawing primitives for the shared desktop interface.
 //!
-//! One accent, used only as a fill under ink text. Pressable shapes lose one
-//! corner; everything else is square. Sections are split with hairlines, not
-//! cards or shadows. Light and dark are two complete themes.
-//!
-//! This is the portable form of the original Windows theme: the same palette,
-//! the same bundled Latin faces and the same primitives, drawn through
-//! `egui`'s painter so every desktop platform renders the same picture.
+//! Endfield and Apple share layout, actions and an egui painter. Style
+//! chooses the visual language; appearance chooses light or dark for either.
+
+mod apple;
+mod selection;
+pub(super) use selection::{style_picker, NativeStyles};
+pub use selection::{theme_style, ThemeStyle};
 
 use eframe::egui::{self, Color32, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -176,11 +176,7 @@ fn system_is_dark() -> bool {
 }
 
 pub fn palette() -> Palette {
-    if DARK_MODE.load(Ordering::Relaxed) {
-        DARK
-    } else {
-        LIGHT
-    }
+    theme_style().palette(DARK_MODE.load(Ordering::Relaxed))
 }
 
 /// The appearance the user saved, or follow the host when none was saved.
@@ -271,6 +267,9 @@ impl Face {
     }
 
     pub(super) fn id(self, size: i32) -> FontId {
+        if theme_style() == ThemeStyle::Apple {
+            return apple::font(self, size);
+        }
         FontId::new(size as f32, FontFamily::Name(self.family().into()))
     }
 }
@@ -334,6 +333,7 @@ pub fn load_fonts(ctx: &egui::Context) {
     if fonts.font_data.contains_key("cjk") {
         fonts.families.entry(FontFamily::Proportional).or_default().push("cjk".into());
     }
+    apple::register_fonts(&db, &mut fonts);
     ctx.set_fonts(fonts);
 }
 
@@ -423,6 +423,7 @@ pub struct Canvas {
     fonts: egui::text::Fonts,
     surface_width: i32,
     offset: Vec2,
+    grouped_paper: Option<apple::GroupedPaper>,
 }
 
 impl Canvas {
@@ -432,7 +433,18 @@ impl Canvas {
             fonts: ctx.fonts(|fonts| fonts.clone()),
             surface_width,
             offset: Vec2::ZERO,
+            grouped_paper: None,
         }
+    }
+
+    /// Page canvases can decorate the full-window paper under the shared
+    /// chrome. Standalone text, overlays and remote pictures keep plain fills.
+    pub(super) fn for_page(painter: Painter, ctx: &egui::Context, layout: &super::layout::Layout, organization_home: bool) -> Self {
+        let mut canvas = Self::new(painter, ctx, layout.window.width());
+        if theme_style() == ThemeStyle::Apple {
+            canvas.grouped_paper = apple::GroupedPaper::for_page(layout, organization_home);
+        }
+        canvas
     }
 
     /// The width of the drawing surface, used to keep a tooltip on screen.
@@ -443,6 +455,17 @@ impl Canvas {
     /// A rectangle revealed from the left as `amount` goes from 0 to 1. The
     /// content slides the last `travel` pixels into place.
     pub fn reveal(&self, rect: RECT, amount: f32, travel: i32, draw: impl FnOnce(&Canvas)) {
+        if theme_style() == ThemeStyle::Apple {
+            if apple::reduced_motion() || amount >= 1.0 || travel == 0 {
+                draw(self);
+            } else if amount > 0.0 {
+                // Fade into position without moving the text or the target.
+                let mut faded = self.clone();
+                faded.painter.multiply_opacity(amount);
+                draw(&faded);
+            }
+            return;
+        }
         if amount <= 0.0 {
             return;
         }
@@ -467,8 +490,13 @@ impl Canvas {
         if rect.right <= rect.left || rect.bottom <= rect.top {
             return;
         }
-        let rect = Rect::from_min_max(self.point(rect.left, rect.top), self.point(rect.right, rect.bottom));
-        self.painter.rect_filled(rect, 0.0, color_of(color));
+        let bounds = rect.rect().translate(self.offset);
+        self.painter.rect_filled(bounds, 0.0, color_of(color));
+        if let Some(paper) = &self.grouped_paper {
+            if paper.bounds == rect && color == paper.base {
+                paper.paint(&self.painter, self.offset);
+            }
+        }
     }
 
     /// A fill that lets the picture show through, as the parameter plate did
@@ -497,6 +525,14 @@ impl Canvas {
     /// Filled block with its bottom-right corner removed. Pressable things use
     /// this shape; plain content stays square.
     pub fn clipped_corner(&self, rect: RECT, cut: i32, color: u32) {
+        if theme_style() == ThemeStyle::Apple {
+            self.painter.rect_filled(
+                rect.rect().translate(self.offset),
+                apple::control_radius(rect, cut),
+                color_of(color),
+            );
+            return;
+        }
         let points: Vec<Pos2> = cut_corner(rect, cut)
             .iter()
             .map(|p| *p + self.offset)
@@ -506,6 +542,15 @@ impl Canvas {
 
     /// Square outline drawn just inside `rect`, or around the cut shape.
     pub fn outline(&self, rect: RECT, cut: i32, color: u32, width: i32) {
+        if theme_style() == ThemeStyle::Apple {
+            self.painter.rect_stroke(
+                rect.rect().translate(self.offset),
+                apple::control_radius(rect, cut),
+                Stroke::new(width as f32, color_of(color)),
+                egui::StrokeKind::Inside,
+            );
+            return;
+        }
         let points: Vec<Pos2> = if cut > 0 {
             cut_corner(rect, cut).to_vec()
         } else {
@@ -549,6 +594,17 @@ impl Canvas {
     /// 45-degree hatch rising to the right. Quiet fill for disabled and empty
     /// states; never a shadow.
     pub fn hatch(&self, rect: RECT, color: u32, period: i32) {
+        if theme_style() == ThemeStyle::Apple {
+            let p = palette();
+            let outline = if color == p.accent { p.on_accent } else { p.ink2 };
+            self.painter.rect_stroke(
+                rect.rect().translate(self.offset),
+                apple::control_radius(rect, 8),
+                Stroke::new(1.0_f32, color_of(outline)),
+                egui::StrokeKind::Inside,
+            );
+            return;
+        }
         if rect.right <= rect.left || rect.bottom <= rect.top || period <= 1 {
             return;
         }
@@ -568,6 +624,10 @@ impl Canvas {
 
     /// Tri-colour strip drawn across `width` pixels starting at `left`.
     pub fn strip(&self, left: i32, width: i32, y: i32, height: i32) {
+        if theme_style() == ThemeStyle::Apple {
+            self.hline(left, left + width, y, palette().bar_rule);
+            return;
+        }
         if width <= 0 {
             return;
         }
@@ -583,6 +643,19 @@ impl Canvas {
     /// Segmented progress bar for work whose end is not known. A short run of
     /// lit segments travels left to right and stops when the work is done.
     pub fn segment_bar(&self, rect: RECT, phase: f32, lit: u32, unlit: u32) {
+        if theme_style() == ThemeStyle::Apple {
+            let track = rect.rect().translate(self.offset);
+            let radius = track.height() * 0.5;
+            self.painter.rect_filled(track, radius, color_of(unlit));
+            let phase = if apple::reduced_motion() { 0.5 } else {
+                (1.0 - (phase * std::f32::consts::TAU).cos()) * 0.5
+            };
+            let width = track.width() / 3.0;
+            let start = track.min + Vec2::new((track.width() - width) * phase, 0.0);
+            let bar = Rect::from_min_size(start, egui::vec2(width, track.height()));
+            self.painter.rect_filled(bar, radius, color_of(lit));
+            return;
+        }
         const SEGMENTS: i32 = 24;
         let width = rect.width();
         if width < SEGMENTS * 2 || rect.bottom <= rect.top {
@@ -682,6 +755,7 @@ impl Canvas {
             fonts: self.fonts.clone(),
             surface_width: self.surface_width,
             offset: self.offset,
+            grouped_paper: None,
         };
         let width = canvas.text_width(label, size, face);
         let x = match align {
@@ -738,6 +812,10 @@ impl Canvas {
         tracking: i32,
         align: Align,
     ) {
+        if theme_style() == ThemeStyle::Apple {
+            self.type_line(rect, label.trim_start_matches("// "), color, size, face, align);
+            return;
+        }
         if label.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
             return;
         }
@@ -797,6 +875,10 @@ impl Canvas {
         tracking: i32,
         align: Align,
     ) {
+        if theme_style() == ThemeStyle::Apple {
+            self.type_line(rect, label, color, size, cjk, align);
+            return;
+        }
         if label.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
             return;
         }
@@ -817,6 +899,7 @@ impl Canvas {
             fonts: self.fonts.clone(),
             surface_width: self.surface_width,
             offset: self.offset,
+            grouped_paper: None,
         };
         for (text, width, face) in &runs {
             if *face == latin && tracking != 0 {

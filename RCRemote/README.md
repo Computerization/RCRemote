@@ -9,6 +9,8 @@ RCRemote 用于控制 Windows 电脑。Windows 便携版打开后会监听入站
 - **Intel Mac** 已停止更新，v1.5.0 是最后一版。[下载 Intel Mac v1.5.0](https://github.com/Computerization/RCRemote/releases/download/v1.5.0/rcr-client-macos-x64.zip)
 - 主控端首页支持粘贴 Windows 被控端生成的直连或中继连接码。连接后点击画面即可发送键鼠输入，也可同步文本剪贴板和拖入文件。被控端使用 Windows 图形版，音频播放适用于 Windows 主控端。
 
+Windows x64 supports controller, host and relay roles. Linux x64 and macOS on Apple Silicon provide graphical controllers. Linux also has standalone relay builds. The final Intel Mac release is v1.5.0.
+
 ## 局域网直连
 
 1. 被控端运行 `rcr-windows-x64.exe`，在首页「本机远程访问 → 局域网直连」复制连接码。
@@ -109,16 +111,40 @@ On Raspberry Pi OS, run `getconf LONG_BIT` and select ARMv7 for 32-bit or ARM64 
 
 ## 连接后怎么用
 
-- **操作**默认开启文本剪贴板同步。在任一端复制文字，到另一端直接粘贴。菜单内可关闭同步、切换仅观看、播放远端系统声音，或设置断开时锁定被控端。播放远端声音默认关闭。
+- **操作**默认开启剪贴板同步。在任一端复制文字，到另一端直接粘贴。菜单内可关闭同步、切换仅观看、播放远端系统声音，或设置断开时锁定被控端。播放远端声音默认关闭。
 - **文件**支持将文件拖进会话窗口，Windows 还支持打开文件选择器。被控端可从首页「本机选项」打开共享目录，主控从「菜单 → 文件」选择要下载的文件。收到的文件进入接收目录，同名文件保留原件。
-- 进入会话后，从「菜单」调整画面和码率。「屏幕」可切换单块显示器或全部屏幕。「分辨率」列出被控端为当前显示器提供的模式。参数浮层显示接收分辨率，画质策略缩放画面时会额外显示远端屏幕尺寸。
+- 进入会话后，从「控制中心」调整画面和码率。「屏幕与分辨率」可切换单块显示器或全部屏幕，并列出被控端为当前显示器提供的模式。在「操作」里打开「参数浮层」可查看接收分辨率、实际帧率和码率。
 - **全屏**可从「菜单」或按 F3 切换，按 Esc 返回。点击远端画面后可发送鼠标和键盘输入。
-- 自动双向剪贴板、远端声音、多屏同看和共享文件下载建议两端使用同一新版。剪贴板当前同步 Unicode 文本，文件通过「文件」菜单传输。
+- 剪贴板支持 Unicode 文本，两端均支持图像同步时也可传截图。发送文件请使用「文件」菜单。
 - 数据默认在 exe 同级 `RCRemote-Data/`，目录不可写时使用 `%LOCALAPPDATA%\RCRemote`。Windows 安全桌面上的锁屏和 UAC 需要在被控设备现场操作。
 
-## 外观与说明
+## v1.8.0 新功能 / What is new in v1.8.0
 
-外观默认跟随系统，也可以在「设置 → 外观」固定为浅色或深色。把鼠标移到问号上可查看对应说明。
+**选择界面 / Choose an interface.** 在「设置 → 界面风格」选择「终末地」或「Apple」。默认是终末地。Apple 支持浅色、深色和跟随系统。重启后保留所选风格和外观。
+
+Open Settings → Interface Style and choose Endfield (default) or Apple. For Apple, use light, dark or system appearance. Both choices are saved across restarts.
+
+**查看菜单说明 / Read menu help.** 打开远程窗口的「控制中心」，把鼠标停在任一分类或选项上即可查看用途。禁用项也会说明原因。「画质」里的前三项同时只能选一种。
+
+Open Control Center in the session window and hover over any category or option. Disabled controls explain why they are unavailable. In Quality, choose one of the first three profiles at a time.
+
+| 画质选项 / Option | 用途 / When to use it |
+| --- | --- |
+| 均衡 / Balanced | 兼顾流畅度与色彩。Balances frame rate and color. |
+| 省流 / Data Saver | 优先节省带宽，默认使用标准色彩。Uses standard color by default to save bandwidth. |
+| 清晰优先 / Prefer Clarity | 优先保留色彩细节，带宽紧张时可降低帧率。Preserves color detail and can lower frame rate when bandwidth is tight. |
+| 真彩 / True Color | 独立开关，请求更丰富的色彩。实际色彩可在参数浮层查看。A separate switch requests richer color. Check the stats overlay for the active color mode. |
+| 刷新画面 / Refresh Screen | 点击一次，请求被控端重发完整画面，用于清除残影或补全缺块。Requests one full frame to clear stale or missing areas. |
+
+**粘贴截图 / Paste a screenshot.** 在「操作」里开启「自动同步剪贴板」。在主控端截图，点回目标会话的远程画面，在接受图片的应用里按粘贴快捷键。连接前截的图也可粘贴。Windows 可从剪贴板读取 PNG、DIB、DIBV5 或 BMP。两端都支持分片时，大图会无损分片传输。被控端收齐并写入后才执行粘贴；剪贴板持续被占用时会跳过此次粘贴。多开时，后台会话的复制内容留在各自会话，不会覆盖主控当前的剪贴板。
+
+Enable clipboard sync under Operations, take a screenshot on the controller, focus the target session and paste into an app that accepts images. This also works with a screenshot copied before connecting. Windows reads PNG, DIB, DIBV5 and BMP clipboard data. Peers that both support chunking transfer large images losslessly. The host waits until the complete image is on its clipboard before pasting. If the clipboard stays busy, it skips that paste. Each background session keeps its pending copy separate from the controller’s current clipboard.
+
+**输入与更新 / Input and updates.** Windows 主窗口询问关闭方式时，点击遮罩或按 Esc 只会收起弹窗，底层按钮和输入框不会收到这次操作。远程输入法提交后可以紧接着打字，例如选定「中」后输入 `a`，远端会依次收到「中a」。使用新版 Windows 更新器时，程序替换失败或新版启动失败会自动恢复并重新打开旧版。
+
+The Windows close confirmation takes exclusive input. Clicking its backdrop or pressing Esc dismisses the dialog without activating the page behind it. Typing directly after an IME commit preserves both inputs in order, for example `中` followed by `a`. With the new Windows updater, a failed replacement or failed startup automatically restores and reopens the previous version.
+
+双机截图粘贴、微软拼音、macOS 真机及完整跨版本升级待实测。 Two-device screenshot paste, Microsoft Pinyin, macOS hardware and a full cross-version upgrade still await testing.
 
 ## 排查
 

@@ -13,7 +13,7 @@ use super::layout::{scale, Action, Button, Kind, Layout, Page, BUTTON_H, FIELD_H
 use super::motion::{progress, MotionFrame};
 use super::state::{Snapshot, HOST_KIND_LISTEN};
 use super::theme::*;
-use super::state::{PublicStatus, Startup, UpdateStatus};
+use super::state::{PublicStatus, SettingsPlatform, Startup, UpdateStatus};
 
 /// Draws the chrome for the current page. The remote picture itself is painted
 /// by the caller before this runs.
@@ -31,6 +31,8 @@ pub fn chrome(
     let w = layout.window.right;
 
     let h = layout.window.bottom;
+    let (hover, focus) = layout.interaction.as_ref()
+        .map_or((hover, focus), |feedback| (feedback.hover, feedback.focus));
     dc.fill(rc(0, 0, w, h), pal.paper);
     draw_bar(dc, layout, hover, focus, motion, pal, account_left);
 
@@ -70,6 +72,23 @@ fn draw_bar(
     let w = layout.window.right;
     let bottom = layout.header.bottom;
     dc.fill(rc(0, 0, w, bottom), pal.bar);
+
+    if layout.style == ThemeStyle::Apple {
+        let back = layout.buttons.iter().find(|b| b.action == Action::Back);
+        let x = back.map_or(20, |b| b.rect.right + 8);
+        let end = account_left - 12;
+        let title = if layout.home() { "RCRemote" } else { layout.crumb };
+        dc.type_line(rc(x, 0, end, bottom), title, pal.bar_ink, 20, Face::Bold, Align::Left);
+        let version = format!("v{}", rcremote::VERSION_STR);
+        let start = x + dc.text_width(title, 20, Face::Bold) + 12;
+        if end - start >= dc.text_width(&version, 14, Face::Body) {
+            dc.type_line(rc(start, 0, end, bottom), &version, pal.bar_ink2, 14, Face::Body, Align::Right);
+        }
+        if let Some(b) = back {
+            draw_button(dc, b, hover, focus, motion, layout, pal);
+        }
+        return;
+    }
 
     // Seal: an accent square with one corner cut, carrying the initial.
     let seal = rc(p(32), p(20), p(32 + 24), p(20 + 24));
@@ -114,7 +133,7 @@ fn draw_bar(
 
     for b in &layout.buttons {
         if b.rect.bottom <= bottom {
-            draw_button(dc, b, hover, focus, motion, layout.dpi, pal);
+            draw_button(dc, b, hover, focus, motion, layout, pal);
         }
     }
 }
@@ -177,7 +196,7 @@ fn draw_home(
     draw_input(dc, layout.input, pal, layout.dpi);
     for b in &layout.buttons {
         if b.rect.left < guest.right && b.rect.top > guest.top {
-            draw_button(dc, b, hover, focus, motion, layout.dpi, pal);
+            draw_button(dc, b, hover, focus, motion, layout, pal);
         }
     }
     if connecting {
@@ -191,8 +210,12 @@ fn draw_home(
         let phase = (motion.status_ms % 1400) as f32 / 1400.0;
         dc.segment_bar(bar, phase, pal.accent, pal.chip);
     }
+    let apple = layout.style == ThemeStyle::Apple;
+    let connect_bottom = layout.buttons.iter().find(|b| matches!(b.action, Action::Connect | Action::CancelConnect))
+        .map_or(guest.top, |b| b.rect.bottom);
     for (index, text) in state.preview.iter().enumerate() {
-        let top = guest.top + p(228 + 27 * index as i32);
+        let top = if apple { connect_bottom + 4 + p(27) * index as i32 } else { guest.top + p(228 + 27 * index as i32) };
+        if apple && top + p(24) > guest.bottom { break; }
         draw_status_line(
             dc,
             rc(guest.left + p(28), top, guest.right - p(28), top + p(24)),
@@ -235,8 +258,11 @@ fn draw_home(
 
         let port = state.host_address.map(|address| address.port());
         let row_top = host.top + p(116);
-        let text_right = end - p(136);
         let route = |y: i32, name: &str, status: &str, live: bool| {
+            let text_right = if apple {
+                layout.buttons.iter().filter(|b| b.rect.top == y && b.rect.left >= host.left)
+                    .map(|b| b.rect.left - 4).min().unwrap_or(end)
+            } else { end - p(136) };
             // State mark: filled when in effect, outlined when not. The fill
             // carries the state, so it does not rely on colour alone.
             let mark = rc(x, y + p(9), x + p(11), y + p(21));
@@ -277,7 +303,8 @@ fn draw_home(
             Some(_) => ("正在接入".to_string(), false),
             None => ("未接入".to_string(), false),
         };
-        route(row_top + p(52), "跨网连接", &label, live);
+        let row_step = if apple { p(52).max(super::layout::TOUCH + 2) } else { p(52) };
+        route(row_top + row_step, "跨网连接", &label, live);
         let (public_label, public_live) = match &state.public_status {
             PublicStatus::Open => {
                 let address = state.public_address.map_or(String::new(), |address| address.to_string());
@@ -289,15 +316,18 @@ fn draw_home(
             }
             PublicStatus::Closed => ("未开启".to_string(), false),
         };
-        route(row_top + p(104), "公网直连", &public_label, public_live);
+        route(row_top + if apple { 2 * row_step } else { p(104) }, "公网直连", &public_label, public_live);
 
         if let (Some(text), Some(fill_amount)) = (state.host_notice, motion.notice_fill()) {
-            let strip = rc(
+            let strip = if apple {
+                let menu = layout.buttons.iter().find(|b| b.action == Action::LocalOptions).unwrap().rect;
+                rc(x, menu.top, menu.left - 6, menu.bottom)
+            } else { rc(
                 x,
                 host.bottom - p(28) - p(BUTTON_H) - p(8) - p(40),
                 end,
                 host.bottom - p(28) - p(BUTTON_H) - p(8),
-            );
+            ) };
             dc.reveal(strip, fill_amount, p(18), |dc| {
                 dc.fill(strip, pal.ink);
                 dc.fill(
@@ -317,7 +347,7 @@ fn draw_home(
     });
     for b in &layout.buttons {
         if b.rect.left >= host.left && b.rect.top > host.top {
-            draw_button(dc, b, hover, focus, motion, layout.dpi, pal);
+            draw_button(dc, b, hover, focus, motion, layout, pal);
         }
     }
 
@@ -419,10 +449,11 @@ fn draw_settings(
         "关闭窗口时",
     ];
     let states: [String; 6] = [
-        match state.startup {
-            Startup::Off => "已关闭".into(),
-            Startup::ThisCopy => "已开启".into(),
-            Startup::OtherCopy => "由另一份 RCRemote 自启".into(),
+        match (state.settings_platform, state.startup) {
+            (SettingsPlatform::Windows, Startup::Off) => "已关闭".into(),
+            (SettingsPlatform::Windows, Startup::ThisCopy) => "已开启".into(),
+            (SettingsPlatform::Windows, Startup::OtherCopy) => "由另一份 RCRemote 自启".into(),
+            _ => "此版本不支持".into(),
         },
         if matches!(state.update_status, UpdateStatus::Unsupported) {
             "此版本不支持".into()
@@ -447,12 +478,30 @@ fn draw_settings(
             None => "未接入".into(),
         },
         state.appearance.label().into(),
-        state.close_behavior.label().into(),
+        if state.settings_platform == SettingsPlatform::Windows {
+            state.close_behavior.label().into()
+        } else {
+            "直接退出 · 不可更改".into()
+        },
     ];
 
     for (index, row) in rows.iter().enumerate() {
         let delay = 38 * index as u64;
         dc.reveal(*row, progress(t, delay, 320), p(14), |dc| {
+            if layout.style == ThemeStyle::Apple {
+                let end = layout.buttons.iter().find(|b| b.kind == Kind::Help && b.group as usize == index)
+                    .map_or(row.right, |b| b.rect.left - 4);
+                let x = row.left + 8;
+                if index < 4 || (index == 5 && state.settings_platform != SettingsPlatform::Windows) {
+                    let mid = row.top + row.height() / 2;
+                    dc.type_line(rc(x, mid - 21, end, mid + 1), labels[index], pal.ink, 16, Face::Bold, Align::Left);
+                    dc.type_line(rc(x, mid + 1, end, mid + 21), &states[index], pal.ink2, 14, Face::Body, Align::Left);
+                } else {
+                    dc.type_line(rc(x, row.top, end, row.bottom), labels[index], pal.ink, 16, Face::Bold, Align::Left);
+                }
+                if index + 1 < rows.len() { dc.hline(x, row.right - 8, row.bottom - 1, pal.rule); }
+                return;
+            }
             // The row number is a real index into the list.
             dc.type_tracked(
                 rc(row.left, row.top + p(22), row.left + p(44), row.top + p(44)),
@@ -491,7 +540,7 @@ fn draw_settings(
 
     for b in &layout.buttons {
         if b.rect.top > layout.header.bottom {
-            draw_button(dc, b, hover, focus, motion, layout.dpi, pal);
+            draw_button(dc, b, hover, focus, motion, layout, pal);
         }
     }
 
@@ -503,7 +552,7 @@ fn draw_settings(
 
     // The explanation appears as a floating panel while the pointer is on a
     // row's help button. No click is needed.
-    if let Some((Action::ToggleNote, index)) = hover {
+    if let Some((Action::ToggleNote, index)) = hover.or(focus) {
         let title = labels.get(index as usize).copied().unwrap_or("说明");
         if let Some(anchor) = layout
             .buttons
@@ -511,7 +560,7 @@ fn draw_settings(
             .find(|b| b.kind == Kind::Help && b.group == index)
             .map(|b| b.rect)
         {
-            draw_tooltip(dc, anchor, title, setting_note(index), pal, layout.dpi);
+            draw_tooltip(dc, anchor, title, setting_note(index, state), pal, layout);
         }
     }
 }
@@ -519,34 +568,55 @@ fn draw_settings(
 /// The explanation as a floating panel beside the block it belongs to. It
 /// opens to the left of the button so it covers the row's text, never the
 /// controls on the right. Drawn after everything else so it sits on top.
-fn draw_tooltip(dc: &Canvas, anchor: RECT, title: &str, text: &str, pal: Palette, dpi: u32) {
-    let p = |n| scale(n, dpi);
+fn draw_tooltip(dc: &Canvas, anchor: RECT, title: &str, text: &str, pal: Palette, layout: &Layout) {
     let surface = dc.width();
+    let apple = layout.style == ThemeStyle::Apple;
+    let p = |n| if apple { n } else { scale(n, layout.dpi) };
     let width = p(340).min(surface - p(24));
     let height = p(34) + dc.block_height(text, width - p(32), p(14), Face::Body) + p(12);
     // Left of the button, vertically centred on it, kept on screen.
     let left = (anchor.left - p(10) - width).max(p(12));
     let top = (anchor.top + (anchor.bottom - anchor.top) / 2 - height / 2).max(p(8));
+    let top = if apple && left + width > anchor.left && anchor.top >= height + p(12) {
+        anchor.top - height - p(4)
+    } else {
+        top
+    };
+    let top = if apple {
+        top.min((layout.window.bottom - p(8) - height).max(p(8)))
+    } else {
+        top
+    };
     let panel = rc(left, top, left + width, top + height);
-    dc.fill(panel, pal.panel);
-    dc.frame(panel, pal.ink);
-    // The accent edge on the side that faces the button.
-    dc.fill(
-        rc(panel.right - p(5), panel.top, panel.right, panel.bottom),
-        pal.accent,
-    );
-    // The stem that points at the button.
-    dc.fill(
-        rc(
-            panel.right,
-            anchor.top + (anchor.bottom - anchor.top) / 2 - p(1),
-            anchor.left,
-            anchor.top + (anchor.bottom - anchor.top) / 2 + p(1),
-        ),
-        pal.ink,
-    );
+    if layout.style == ThemeStyle::Apple {
+        dc.clipped_corner(panel, 8, pal.panel);
+        dc.outline(panel, 8, pal.rule, 1);
+    } else {
+        dc.fill(panel, pal.panel);
+        dc.frame(panel, pal.ink);
+        // The accent edge on the side that faces the button.
+        dc.fill(
+            rc(panel.right - p(5), panel.top, panel.right, panel.bottom),
+            pal.accent,
+        );
+        // The stem that points at the button.
+        dc.fill(
+            rc(
+                panel.right,
+                anchor.top + (anchor.bottom - anchor.top) / 2 - p(1),
+                anchor.left,
+                anchor.top + (anchor.bottom - anchor.top) / 2 + p(1),
+            ),
+            pal.ink,
+        );
+    }
     dc.type_line(
-        rc(panel.left + p(16), panel.top + p(8), panel.right - p(14), panel.top + p(32)),
+        rc(
+            panel.left + p(16),
+            panel.top + p(8),
+            panel.right - p(14),
+            panel.top + p(32),
+        ),
         title,
         pal.ink,
         p(15),
@@ -568,7 +638,21 @@ fn draw_tooltip(dc: &Canvas, anchor: RECT, title: &str, text: &str, pal: Palette
 }
 
 /// The explanation shown for one settings row.
-fn setting_note(index: u8) -> &'static str {
+fn setting_note(index: u8, state: &Snapshot) -> &'static str {
+    if state.settings_platform != SettingsPlatform::Windows {
+        match index {
+            0 => return "此平台的 RCRemote 不支持设置开机自启。请手动打开应用。",
+            1 | 2 if state.update_status == UpdateStatus::Unsupported => {
+                return "此版本不支持在应用内检查或安装更新。请到 RCRemote 的 GitHub Releases 页面下载新版。";
+            }
+            4 if state.settings_platform == SettingsPlatform::MacOS => {
+                return "跟随系统时，外观随 macOS 的深浅色设置变化。也可以固定为浅色或深色。";
+            }
+            4 => return "跟随系统时，使用 Linux 桌面环境提供的深浅色设置。也可以固定为浅色或深色。",
+            5 => return "此平台关闭主窗口时会直接退出。此版本不支持更改关闭行为或最小化到托盘。",
+            _ => {}
+        }
+    }
     match index {
         0 => "开启后，登录 Windows 时自动打开 RCRemote。关闭后需要手动打开。",
         1 => "开启后，启动时及运行期间每隔 4 小时从 GitHub 检查更新。关闭后仍可手动检查。下载和安装重启前都需要你确认。",
@@ -577,6 +661,24 @@ fn setting_note(index: u8) -> &'static str {
         4 => "跟随系统时，外观随 Windows 的深浅色设置变化。也可以固定为浅色或深色。",
         5 => "点 × 时：每次询问、缩到托盘继续接受连接，或者直接退出。",
         _ => "",
+    }
+}
+
+/// Disabled canvas controls still explain themselves, without accepting clicks or focus.
+pub(super) fn unsupported_setting_hints(ui: &eframe::egui::Ui, layout: &Layout, state: &Snapshot) {
+    if state.settings_platform == SettingsPlatform::Windows {
+        return;
+    }
+    for b in layout.buttons.iter().filter(|b| !b.enabled) {
+        let row = match b.action {
+            Action::ToggleStartup => 0,
+            Action::ToggleAutoUpdate => 1,
+            Action::CheckUpdate if state.update_status == UpdateStatus::Unsupported => 2,
+            Action::CloseBehavior => 5,
+            _ => continue,
+        };
+        ui.interact(b.rect.rect(), ui.id().with(("unsupported-setting", row, b.group)), eframe::egui::Sense::hover())
+            .on_hover_text(setting_note(row, state));
     }
 }
 
@@ -598,9 +700,10 @@ fn draw_relay(
     let right = layout.relay_panel.right;
     let top = layout.relay_panel.top;
 
-    dc.reveal(rc(left, top, right, top + p(72)), progress(t, 0, 320), p(16), |dc| {
+    let title_right = if layout.style == ThemeStyle::Apple { right - super::layout::TOUCH - 8 } else { right };
+    dc.reveal(rc(left, top, title_right, top + p(72)), progress(t, 0, 320), p(16), |dc| {
         dc.type_tracked(
-            rc(left, top, right, top + p(18)),
+            rc(left, top, title_right, top + p(18)),
             if node_page { "// RELAY NODE" } else { "// RELAY ACCESS" },
             pal.ink2,
             p(11),
@@ -609,7 +712,7 @@ fn draw_relay(
             Align::Left,
         );
         dc.type_line(
-            rc(left, top + p(20), right, top + p(58)),
+            rc(left, top + p(20), title_right, top + p(58)),
             if node_page {
                 "在这台电脑上运行中继节点"
             } else {
@@ -650,14 +753,16 @@ fn draw_relay(
         String::new()
     };
     if !status.is_empty() {
-        let y = layout
+        let y = if layout.style == ThemeStyle::Apple {
+            layout.relay_note.top
+        } else { layout
             .relay_inputs
             .iter()
             .flatten()
             .map(|r| r.bottom)
             .max()
             .unwrap_or(top + p(122))
-            + p(FIELD_H + 18 + BUTTON_H + 20);
+            + p(FIELD_H + 18 + BUTTON_H + 20) };
         let strip = rc(left, y, right, y + p(40));
         dc.reveal(strip, progress(motion.status_ms, 0, 280), p(16), |dc| {
             dc.fill(strip, pal.ink);
@@ -677,7 +782,7 @@ fn draw_relay(
     }
     if !node_page {
         if let Some(text) = &state.relay_node_line {
-            let y = layout.relay_note.top + if status.is_empty() { 0 } else { p(90) };
+            let y = layout.relay_note.top + if status.is_empty() { 0 } else if layout.style == ThemeStyle::Apple { p(48) } else { p(90) };
             draw_status_line(dc, rc(left, y, right, y + p(34)), text, pal, p(15));
         }
     } else if state.relay_node_running {
@@ -686,17 +791,17 @@ fn draw_relay(
             rcremote::VERSION_STR,
             rcremote::quic::relay::VERSION
         );
-        let y = layout.relay_note.top + p(90);
+        let y = layout.relay_note.top + if layout.style == ThemeStyle::Apple { p(48) } else { p(90) };
         draw_status_line(dc, rc(left, y, right, y + p(34)), &text, pal, p(15));
     }
 
     for b in &layout.buttons {
         if b.rect.top > layout.header.bottom {
-            draw_button(dc, b, hover, focus, motion, layout.dpi, pal);
+            draw_button(dc, b, hover, focus, motion, layout, pal);
         }
     }
 
-    if hover == Some((Action::ToggleNote, 9)) {
+    if hover.or(focus) == Some((Action::ToggleNote, 9)) {
         let text = if node_page {
             "在云服务器上放行中继的 UDP 端口。家用宽带可用路由器端口转发，也可选支持 UDP 的内网穿透服务。公网地址填实际可达的 IP 或域名和端口。"
         } else {
@@ -708,7 +813,7 @@ fn draw_relay(
             .find(|b| b.kind == Kind::Help && b.group == 9)
             .map(|b| b.rect)
         {
-            draw_tooltip(dc, anchor, "说明", text, pal, layout.dpi);
+            draw_tooltip(dc, anchor, "说明", text, pal, layout);
         }
     }
 }
@@ -727,13 +832,22 @@ fn draw_button(
     hover: Option<(Action, u8)>,
     focus: Option<(Action, u8)>,
     motion: MotionFrame,
-    dpi: u32,
+    layout: &Layout,
     pal: Palette,
 ) {
-    let p = |n| scale(n, dpi);
+    let p = |n| scale(n, layout.dpi);
     let cut = p(8);
     let focused = focus == Some((b.action, b.group)) && b.enabled;
     let hovered = hover == Some((b.action, b.group)) && b.enabled;
+    if layout.style == ThemeStyle::Apple {
+        let pressed = layout.interaction.as_ref().map_or_else(
+            || hovered && motion.press_band(b.action).is_some()
+                && (!matches!(b.kind, Kind::Segment | Kind::SegmentOn | Kind::Help) || b.on),
+            |feedback| feedback.pressed == Some((b.action, b.group)),
+        );
+        draw_apple_button(dc, b, hovered, focused, pressed, pal);
+        return;
+    }
     let cx = (b.rect.left + b.rect.right) / 2;
     let cy = (b.rect.top + b.rect.bottom) / 2;
     let chevron = |color: u32, dx: i32, dy: i32| {
@@ -782,21 +896,22 @@ fn draw_button(
             // Segmented choice: the selected segment is ink with reversed text.
             // No accent here; the accent belongs to navigation and main actions.
             let on = b.kind == Kind::SegmentOn;
-            dc.fill(b.rect, if on { pal.ink } else { pal.panel });
+            let border = if b.enabled { pal.ink } else { pal.rule };
+            dc.fill(b.rect, if on { pal.ink } else if b.enabled { pal.panel } else { pal.chip });
             // The group's frame is drawn by its last segment, so the cut corner
             // belongs to the group rather than to each cell.
             if b.group == 2 {
-                dc.outline(b.rect, cut, pal.ink, 1);
+                dc.outline(b.rect, cut, border, 1);
             } else {
-                dc.vline(b.rect.right - 1, b.rect.top, b.rect.bottom, pal.ink);
-                dc.hline(b.rect.left, b.rect.right, b.rect.top, pal.ink);
-                dc.hline(b.rect.left, b.rect.right, b.rect.bottom - 1, pal.ink);
-                dc.vline(b.rect.left, b.rect.top, b.rect.bottom, pal.ink);
+                dc.vline(b.rect.right - 1, b.rect.top, b.rect.bottom, border);
+                dc.hline(b.rect.left, b.rect.right, b.rect.top, border);
+                dc.hline(b.rect.left, b.rect.right, b.rect.bottom - 1, border);
+                dc.vline(b.rect.left, b.rect.top, b.rect.bottom, border);
             }
             dc.type_mixed(
                 b.rect,
                 b.label,
-                if on { on_ink(pal) } else { pal.ink },
+                if on { on_ink(pal) } else if b.enabled { pal.ink } else { pal.ink2 },
                 p(14),
                 Face::Ui,
                 Face::Bold,
@@ -896,6 +1011,133 @@ fn draw_button(
     }
 }
 
+/// Paint a compact visual face inside the full interaction rectangle.
+fn draw_apple_button(dc: &Canvas, b: &Button, hover: bool, focus: bool, pressed: bool, pal: Palette) {
+    let hit = b.rect;
+    let (cx, cy) = ((hit.left + hit.right) / 2, (hit.top + hit.bottom) / 2);
+    let ink = if b.enabled { pal.ink } else { pal.ink2 };
+    let outline = if hover || focus { pal.trace } else { pal.rule };
+    let weight = if focus { 2 } else { 1 };
+    let face = match b.kind {
+        Kind::Switch => {
+            let track = rc(cx - 24, cy - 14, cx + 24, cy + 14);
+            let fill = if b.on { pal.accent } else { pal.chip };
+            dc.clipped_corner(track, 16, fill);
+            dc.outline(
+                track,
+                16,
+                if hover || focus {
+                    pal.trace
+                } else if b.on {
+                    fill
+                } else {
+                    pal.ink2
+                },
+                weight,
+            );
+            let knob_x = if b.on { track.right - 14 } else { track.left + 14 };
+            let knob = if pressed { 10 } else { 11 };
+            dc.disc(
+                rc(knob_x - knob, cy - knob, knob_x + knob, cy + knob),
+                0xffffff,
+                pal.rule,
+                1,
+            );
+            track
+        }
+        Kind::Segment | Kind::SegmentOn => {
+            // The first cell paints one continuous track under all three options.
+            if b.group == 0 {
+                dc.clipped_corner(
+                    rc(hit.left, cy - 18, hit.left + hit.width() * 3, cy + 18),
+                    6,
+                    pal.chip,
+                );
+            }
+            let inset = if pressed { 4 } else { 2 };
+            let cell = rc(
+                hit.left + inset,
+                cy - 18 + inset,
+                hit.right - inset,
+                cy + 18 - inset,
+            );
+            if b.on || hover || pressed || focus {
+                dc.clipped_corner(cell, 5, if pressed { pal.chip } else { pal.panel });
+                dc.outline(cell, 5, outline, weight);
+            }
+            dc.type_line(
+                cell,
+                b.label,
+                if b.on { pal.trace } else { ink },
+                14,
+                if b.on { Face::Bold } else { Face::Body },
+                Align::Center,
+            );
+            cell
+        }
+        Kind::Help => {
+            let radius = if pressed { 10 } else { 12 };
+            let circle = rc(cx - radius, cy - radius, cx + radius, cy + radius);
+            let active = hover || focus || pressed;
+            dc.disc(
+                circle,
+                if active { pal.accent } else { pal.panel },
+                pal.trace,
+                weight,
+            );
+            dc.type_line(
+                circle,
+                "?",
+                if active { pal.on_accent } else { pal.trace },
+                16,
+                Face::Bold,
+                Align::Center,
+            );
+            circle
+        }
+        _ => {
+            let face = grow(hit, if pressed { -3 } else { -1 });
+            let primary = b.enabled && b.kind == Kind::Primary;
+            dc.clipped_corner(face, 8, if primary { pal.accent } else { pal.chip });
+            dc.outline(
+                face,
+                8,
+                if primary && !hover { pal.accent } else { outline },
+                weight,
+            );
+            let fg = if primary { pal.on_accent } else { ink };
+            if b.kind == Kind::Back {
+                dc.polyline(&[(cx + 3, cy - 7), (cx - 4, cy), (cx + 3, cy + 7)], fg, 2);
+            } else {
+                let end = if b.kind == Kind::Menu {
+                    face.right - 15
+                } else {
+                    face.right
+                };
+                dc.type_line(
+                    rc(face.left + 2, face.top, end - 2, face.bottom),
+                    b.label,
+                    fg,
+                    14,
+                    Face::Bold,
+                    Align::Center,
+                );
+                if b.kind == Kind::Menu {
+                    dc.caret(end, cy - 1, 3, fg);
+                }
+            }
+            face
+        }
+    };
+    if focus {
+        dc.outline(grow(face, 2), 8, pal.trace, 2);
+    } else if hover && (b.kind == Kind::Switch && b.on || b.kind == Kind::Primary) {
+        // The light palette uses the same blue for accent and focus. Place
+        // the hover ring outside the filled face so it remains discernible.
+        dc.outline(grow(face, 2), if b.kind == Kind::Switch { 16 } else { 8 }, pal.trace, 1);
+    }
+}
+
 /// Where the "disconnected" toast appears: centred under the command bar.
 pub fn disconnect_toast_bounds(layout: &Layout) -> RECT {
     let p = |n| scale(n, layout.dpi);
@@ -920,6 +1162,210 @@ pub fn disconnect_toast(dc: &Canvas, layout: &Layout) {
         Face::Bold,
         Align::Center,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui;
+
+    #[test]
+    fn settings_help_describes_the_platform() {
+        for (platform, appearance) in [
+            (SettingsPlatform::Windows, "随 Windows 的深浅色设置变化"),
+            (SettingsPlatform::Linux, "Linux 桌面环境"),
+            (SettingsPlatform::MacOS, "随 macOS 的深浅色设置变化"),
+        ] {
+            let windows = platform == SettingsPlatform::Windows;
+            let mut state = Snapshot { settings_platform: platform, ..Default::default() };
+            if !windows {
+                state.update_status = UpdateStatus::Unsupported;
+            }
+            assert!(setting_note(4, &state).contains(appearance));
+            if windows {
+                assert!(setting_note(0, &state).contains("登录 Windows 时自动打开"));
+                assert!(setting_note(1, &state).contains("每隔 4 小时"));
+                assert!(setting_note(1, &state).contains("仍可手动检查"));
+                assert!(setting_note(2, &state).contains("安装并重启"));
+                assert!(setting_note(5, &state).contains("每次询问"));
+            } else {
+                assert!(setting_note(0, &state).contains("不支持设置开机自启"));
+                assert!(setting_note(5, &state).contains("关闭主窗口时会直接退出"));
+                for row in [1, 2] {
+                    let note = setting_note(row, &state);
+                    assert!(note.contains("不支持在应用内检查或安装更新"));
+                    assert!(note.contains("GitHub Releases"));
+                    assert!(!note.contains("4 小时") && !note.contains("手动检查"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_settings_show_help_on_the_controls_without_accepting_input() {
+        for style in [ThemeStyle::Endfield, ThemeStyle::Apple] {
+            for platform in [SettingsPlatform::Windows, SettingsPlatform::Linux, SettingsPlatform::MacOS] {
+                let windows = platform == SettingsPlatform::Windows;
+                let state = Snapshot {
+                    page: Page::Settings,
+                    settings_platform: platform,
+                    startup: Startup::ThisCopy,
+                    update_status: if windows { UpdateStatus::Idle } else { UpdateStatus::Unsupported },
+                    ..Default::default()
+                };
+                let screen = rc(0, 0, 980, 610);
+                let layout = Layout::for_style(screen, 96, &state, style);
+                let ctx = egui::Context::default();
+                ctx.style_mut(|s| s.interaction.tooltip_delay = 0.0);
+                for (action, group, row) in [
+                    (Action::ToggleStartup, 0, 0), (Action::ToggleAutoUpdate, 0, 1),
+                    (Action::CheckUpdate, 0, 2), (Action::CloseBehavior, 0, 5),
+                    (Action::CloseBehavior, 1, 5), (Action::CloseBehavior, 2, 5),
+                ] {
+                    let b = layout.buttons.iter().find(|b| b.action == action && b.group == group).unwrap();
+                    let pos = b.rect.rect().center();
+                    assert_eq!(b.enabled, windows);
+                    assert_eq!(layout.hit((pos.x as i32, pos.y as i32)), windows.then_some(action));
+                    assert_eq!(layout.centre_of(action, group).is_some(), windows);
+                    if windows {
+                        continue;
+                    }
+                    assert!(!b.on);
+                    let mut saw_note = false;
+                    for frame in 0..4 {
+                        let raw = egui::RawInput {
+                            screen_rect: Some(screen.rect()),
+                            events: if frame == 0 { vec![egui::Event::PointerMoved(pos)] } else { vec![] },
+                            ..Default::default()
+                        };
+                        let output = ctx.run(raw, |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| unsupported_setting_hints(ui, &layout, &state));
+                        });
+                        saw_note |= output.shapes.iter().any(|s| matches!(&s.shape,
+                            egui::Shape::Text(t) if t.galley.text() == setting_note(row, &state)));
+                    }
+                    assert!(saw_note, "{style:?} {action:?} segment {group}: missing hover help");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_apple_action_labels_fit_even_while_pressed() {
+        let ctx = egui::Context::default();
+        load_fonts(&ctx);
+        let screen = rc(0, 0, 560, 400);
+        for page in [Page::Settings, Page::Home, Page::RelayHost, Page::RelayNode] {
+            let state = Snapshot {
+                page, public_status: PublicStatus::Open, relay_node_running: true,
+                relay_registration: Some(Default::default()), ..Default::default()
+            };
+            let layout = Layout::for_style(screen, 96, &state, ThemeStyle::Apple);
+            let output = ctx.run(egui::RawInput { screen_rect: Some(screen.rect()), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    let canvas = Canvas::new(ui.painter().clone(), ctx, 560);
+                    for b in &layout.buttons {
+                        draw_apple_button(&canvas, b, true, false, true, palette());
+                    }
+                });
+            });
+            for s in &output.shapes {
+                if let egui::Shape::Text(t) = &s.shape {
+                    assert!(s.clip_rect.width() >= t.galley.size().x, "{page:?} {} needs {} pt in {:?}",
+                        t.galley.text(), t.galley.size().x, s.clip_rect);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn settings_render_the_selected_style_and_keep_labels_inside_their_rows() {
+        let ctx = egui::Context::default();
+        load_fonts(&ctx);
+        let screen = rc(0, 0, 560, 400);
+        let state = Snapshot {
+            page: Page::Settings,
+            settings_platform: SettingsPlatform::Windows,
+            startup: Startup::ThisCopy,
+            ..Default::default()
+        };
+        let layout = Layout::new(screen, 96, &state);
+        let pal = palette();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen.rect()),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let canvas = Canvas::for_page(ui.painter().clone(), ctx, &layout, false);
+                        chrome(
+                            &canvas,
+                            &layout,
+                            &state,
+                            None,
+                            None,
+                            super::super::motion::Motion::new(false).sample(),
+                            420,
+                        );
+                    });
+            },
+        );
+        let start = layout
+            .buttons
+            .iter()
+            .find(|b| b.action == Action::ToggleStartup)
+            .unwrap()
+            .rect
+            .rect();
+        let group = layout
+            .buttons
+            .iter()
+            .find(|b| b.action == Action::CloseBehavior && b.group == 0)
+            .unwrap()
+            .rect
+            .rect();
+        let mut circular_thumb = false;
+        let mut capsule = false;
+        let mut segmented_track = false;
+        let mut selected_face = false;
+        let mut cut_switch = false;
+        for shape in &output.shapes {
+            match &shape.shape {
+                egui::Shape::Circle(c) if start.contains(c.center) && c.fill == egui::Color32::WHITE => {
+                    assert!(c.center.x > start.center().x && c.radius >= 10.0);
+                    circular_thumb = true;
+                }
+                egui::Shape::Path(p)
+                    if p.fill == color(pal.accent) && p.points.iter().all(|&pt| start.contains(pt)) =>
+                {
+                    cut_switch = true;
+                }
+                egui::Shape::Rect(r) if start.contains_rect(r.rect) && r.fill == color(pal.accent) => {
+                    capsule |= f32::from(r.corner_radius.nw) >= r.rect.height() / 2.0;
+                }
+                egui::Shape::Rect(r) if r.rect.top() >= group.top() && r.rect.bottom() <= group.bottom() => {
+                    segmented_track |= r.rect.width() == 3.0 * group.width() && r.corner_radius.nw > 0;
+                    selected_face |=
+                        group.contains_rect(r.rect) && r.fill == color(pal.panel) && r.corner_radius.nw > 0;
+                }
+                egui::Shape::Text(t)
+                    if layout.style == ThemeStyle::Apple && t.galley.text() == "最小化到托盘" =>
+                {
+                    assert!(shape.clip_rect.width() >= t.galley.size().x,
+                        "label needs {} points in {:?}", t.galley.size().x, shape.clip_rect);
+                }
+                _ => {}
+            }
+        }
+        if layout.style == ThemeStyle::Apple {
+            assert!(circular_thumb && capsule && segmented_track && selected_face);
+        } else {
+            assert!(cut_switch && !circular_thumb && !capsule && !segmented_track);
+        }
+    }
 }
 
 

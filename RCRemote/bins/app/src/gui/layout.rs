@@ -4,10 +4,11 @@
 //! portable build lays its pages out exactly like the original.
 
 use super::state::Snapshot;
-use super::theme::{inside, inside_cut, rc, RECT};
-use super::state::{PublicStatus, Startup, UpdateStatus};
+use super::theme::{inside, inside_cut, rc, theme_style, ThemeStyle, RECT};
+use eframe::egui;
+use super::state::{PublicStatus, SettingsPlatform, Startup, UpdateStatus};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Action {
     Copy,
     PasteCode,
@@ -38,7 +39,7 @@ pub enum Action {
     CopyRelayCode,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Page {
     Home,
     Settings,
@@ -83,6 +84,8 @@ pub struct Button {
 }
 
 pub struct Layout {
+    pub(super) style: ThemeStyle,
+    pub(super) interaction: Option<AppleInteraction>,
     pub window: RECT,
     pub input: RECT,
     pub buttons: Vec<Button>,
@@ -108,6 +111,18 @@ pub struct Layout {
     pub footer: RECT,
 }
 
+/// Feedback from egui's actual pointer capture and keyboard focus for this frame.
+#[derive(Default)]
+pub(super) struct AppleInteraction {
+    pub hover: Option<(Action, u8)>,
+    pub focus: Option<(Action, u8)>,
+    pub pressed: Option<(Action, u8)>,
+}
+
+// Geometry here is already in egui points. The density used to fit the old
+// desktop artwork must never shrink an Apple interaction target.
+pub(super) const TOUCH: i32 = 44;
+
 pub fn scale(n: i32, dpi: u32) -> i32 {
     (n * dpi as i32 + 48) / 96
 }
@@ -128,7 +143,12 @@ pub const FIELD_H: i32 = 46;
 const NOTE_H: i32 = 132;
 impl Layout {
     pub fn new(window: RECT, dpi: u32, state: &Snapshot) -> Self {
+        Self::for_style(window, dpi, state, theme_style())
+    }
+
+    pub(super) fn for_style(window: RECT, dpi: u32, state: &Snapshot, style: ThemeStyle) -> Self {
         use Action::*;
+        let apple = style == ThemeStyle::Apple;
         let (w, h) = (window.right, window.bottom);
         let page = state.page;
         let dpi = if matches!(page, Page::Organization | Page::Account) {
@@ -150,7 +170,12 @@ impl Layout {
             });
         };
         let pad = p(32);
-        let bar_h = p(BAR_H);
+        let bar_h = if apple { p(BAR_H).max(46) } else { p(BAR_H) };
+        let button_h = if apple { TOUCH } else { p(BUTTON_H) };
+        let back_rect = |x| {
+            let y = if apple { (bar_h - button_h) / 2 } else { bar_h + p(10) };
+            rc(x, y, x + button_h, y + button_h)
+        };
         let header = rc(0, 0, w, bar_h);
         let footer = rc(0, h, w, h);
         let mut input = RECT::default();
@@ -174,21 +199,23 @@ impl Layout {
         } else if page == Page::Settings {
             crumb = "设置";
             crumb_width = p(56);
-            let mut y = bar_h + p(32);
+            let mut y = bar_h + if apple {
+                // Fit six targets, the style picker, its gap, status and a bottom inset.
+                (h - bar_h - 7 * TOUCH - 8 - p(48) - 4).clamp(1, 6)
+            } else { p(32) };
+            let row_height = if apple {
+                // Reserve a status line and the independent 44 pt style picker.
+                ((h - y - TOUCH - 8 - p(48) - 4) / 6).clamp(TOUCH, ROW_H)
+            } else { p(ROW_H) };
             for slot in settings_rows.iter_mut() {
-                *slot = rc(left, y, right, y + p(ROW_H));
-                y += p(ROW_H);
+                *slot = rc(left, y, right, y + row_height);
+                y += row_height;
             }
             let note_top = y + p(20);
             note = rc(left, note_top, right, (note_top + p(NOTE_H)).min(h - p(12)));
             add(
                 Back,
-                rc(
-                    left,
-                    bar_h + p(10),
-                    left + p(BUTTON_H),
-                    bar_h + p(10 + BUTTON_H),
-                ),
+                back_rect(left),
                 "返回",
                 Kind::Back,
                 true,
@@ -196,10 +223,11 @@ impl Layout {
             );
             // Controls are placed from the right edge inward.
             let control_right = right - p(20);
-            let row_mid = |row: RECT| (row.top + row.bottom - p(BUTTON_H)) / 2;
-            let switch_w = p(56);
-            let help_d = p(36);
+            let row_mid = |row: RECT| row.top + (row.height() - button_h) / 2;
+            let switch_w = if apple { 56 } else { p(56) };
+            let help_d = if apple { TOUCH } else { p(36) };
             let gap = p(10);
+            let windows = state.settings_platform == SettingsPlatform::Windows;
             // Row 1: start with Windows.
             add(
                 ToggleStartup,
@@ -207,12 +235,12 @@ impl Layout {
                     control_right,
                     switch_w,
                     row_mid(settings_rows[0]),
-                    p(BUTTON_H),
+                    button_h,
                 ),
                 "",
                 Kind::Switch,
-                true,
-                state.startup != Startup::Off,
+                windows,
+                windows && state.startup != Startup::Off,
             );
             // Row 2: check for updates automatically.
             let update_supported = !matches!(state.update_status, UpdateStatus::Unsupported);
@@ -222,7 +250,7 @@ impl Layout {
                     control_right,
                     switch_w,
                     row_mid(settings_rows[1]),
-                    p(BUTTON_H),
+                    button_h,
                 ),
                 "",
                 Kind::Switch,
@@ -236,10 +264,10 @@ impl Layout {
                     UpdateStatus::Ready(_) => (InstallUpdate, "安装并重启", Kind::Primary, true),
                     status => (CheckUpdate, "检查更新", Kind::Quiet, status.can_check()),
                 };
-            let update_w = p(132);
+            let update_w = if apple { p(132).max(100) } else { p(132) };
             add(
                 update_action,
-                control_right_rect(control_right, update_w, row_mid(settings_rows[2]), p(BUTTON_H)),
+                control_right_rect(control_right, update_w, row_mid(settings_rows[2]), button_h),
                 update_label,
                 update_kind,
                 update_enabled,
@@ -251,9 +279,9 @@ impl Layout {
                 RelayNodePage,
                 control_right_rect(
                     control_right,
-                    p(132),
+                    update_w,
                     row_mid(settings_rows[3]),
-                    p(BUTTON_H),
+                    button_h,
                 ),
                 "管理中继节点",
                 Kind::Quiet,
@@ -261,7 +289,7 @@ impl Layout {
                 false,
             );
             // Row 5: appearance, as a segmented choice.
-            let appearance_w = p(112);
+            let appearance_w = if apple { p(112).max(72) } else { p(112) };
             let top = row_mid(settings_rows[4]);
             let appearance_x = control_right - appearance_w * 3;
             for (index, choice) in [
@@ -279,7 +307,7 @@ impl Layout {
                         appearance_x + appearance_w * index as i32,
                         top,
                         appearance_x + appearance_w * (index as i32 + 1),
-                        top + p(BUTTON_H),
+                        top + button_h,
                     ),
                     label: choice.label(),
                     kind: if on { Kind::SegmentOn } else { Kind::Segment },
@@ -289,7 +317,7 @@ impl Layout {
                 });
             }
             // Row 6: closing the window, as a segmented choice.
-            let seg_w = p(124);
+            let seg_w = if apple { p(124).max(104) } else { p(124) };
             let top = row_mid(settings_rows[5]);
             let seg_x = control_right - seg_w * 3;
             for (index, (behavior, label)) in [
@@ -300,18 +328,18 @@ impl Layout {
             .into_iter()
             .enumerate()
             {
-                let on = state.close_behavior == behavior;
+                let on = windows && state.close_behavior == behavior;
                 buttons.push(Button {
                     action: CloseBehavior,
                     rect: rc(
                         seg_x + seg_w * index as i32,
                         top,
                         seg_x + seg_w * (index as i32 + 1),
-                        top + p(BUTTON_H),
+                        top + button_h,
                     ),
                     label,
                     kind: if on { Kind::SegmentOn } else { Kind::Segment },
-                    enabled: true,
+                    enabled: windows,
                     on,
                     group: index as u8,
                 });
@@ -321,7 +349,7 @@ impl Layout {
                 switch_w,
                 switch_w,
                 update_w,
-                p(132),
+                update_w,
                 appearance_w * 3,
                 seg_w * 3,
             ];
@@ -347,16 +375,11 @@ impl Layout {
                 "中继接入"
             };
             crumb_width = p(76);
-            let top = bar_h + p(32 + BUTTON_H + 24);
+            let top = bar_h + if apple { p(20) } else { p(32 + BUTTON_H + 24) };
             relay_panel = rc(left, top, right, h - p(20));
             add(
                 Back,
-                rc(
-                    left,
-                    bar_h + p(10),
-                    left + p(BUTTON_H),
-                    bar_h + p(10 + BUTTON_H),
-                ),
+                back_rect(left),
                 "返回",
                 Kind::Back,
                 true,
@@ -364,15 +387,16 @@ impl Layout {
             );
             // Title block: eyebrow 18, title 40, then 28 of air.
             let field_top = top + p(18 + 40 + 28 + 28);
-            let field = |x, end| rc(x, field_top, end, field_top + p(FIELD_H));
-            let action_top = field_top + p(FIELD_H + 18);
-            let main = rc(left, action_top, left + p(180), action_top + p(BUTTON_H));
-            let secondary = rc(
-                left + p(190),
-                action_top,
-                left + p(190 + 150),
-                action_top + p(BUTTON_H),
-            );
+            let field_h = if apple { p(FIELD_H).max(TOUCH) } else { p(FIELD_H) };
+            let field = |x, end| rc(x, field_top, end, field_top + field_h);
+            let action_top = if apple { field_top + field_h + p(18) } else { field_top + p(FIELD_H + 18) };
+            let main_right = left + if apple { p(180).max(136) } else { p(180) };
+            let main = rc(left, action_top, main_right, action_top + button_h);
+            let secondary = if apple {
+                rc(main.right + 8, action_top, main.right + 8 + p(150).max(116), main.bottom)
+            } else {
+                rc(left + p(190), action_top, left + p(190 + 150), main.bottom)
+            };
             if node_page {
                 relay_inputs[0] = Some(field(left, left + p(150)));
                 relay_inputs[1] = Some(field(left + p(162), right));
@@ -414,12 +438,14 @@ impl Layout {
                     );
                     add(
                         RenewRelayCode,
-                        rc(
+                        if apple {
+                            rc(secondary.right + 8, action_top, secondary.right + 8 + secondary.width(), main.bottom)
+                        } else { rc(
                             left + p(350),
                             action_top,
                             left + p(350 + 150),
-                            action_top + p(BUTTON_H),
-                        ),
+                            action_top + button_h,
+                        ) },
                         "更换中继连接码",
                         Kind::Quiet,
                         host.code.is_some(),
@@ -436,16 +462,18 @@ impl Layout {
                     );
                 }
             }
-            let note_top = action_top + p(BUTTON_H + 24);
+            let note_top = if apple { action_top + button_h + 8 } else { action_top + p(BUTTON_H + 24) };
             relay_note = rc(left, note_top, right, note_top + p(NOTE_H));
             buttons.push(Button {
                 action: ToggleNote,
-                rect: rc(
+                rect: if apple {
+                    rc(right - TOUCH, top, right, top + TOUCH)
+                } else { rc(
                     right - p(36),
                     bar_h + p(10),
                     right,
                     bar_h + p(10 + BUTTON_H),
-                ),
+                ) },
                 label: "",
                 kind: Kind::Help,
                 enabled: true,
@@ -455,10 +483,17 @@ impl Layout {
         } else if !state.organization_home {
             // Home before joining an organization.
             let gap = p(24);
-            let split = left + (column - gap) * 54 / 100;
+            let split = left + (column - gap) * if apple { 46 } else { 54 } / 100;
             let spare = h - bar_h - p(36) - p(336) - p(84);
-            let top = bar_h + p(36) + (spare / 2).max(0);
-            let bottom = top + p(336);
+            let row_step = if apple { p(52).max(TOUCH + 2) } else { p(52) };
+            let (top, bottom) = if apple {
+                let card_h = p(116) + 4 * row_step + 6;
+                let top = bar_h + 6 + ((h - bar_h - 6 - card_h - p(126)) / 2).max(0);
+                (top, top + card_h)
+            } else {
+                let top = bar_h + p(36) + (spare / 2).max(0);
+                (top, top + p(336))
+            };
             panels[0] = rc(left, top, split, bottom);
             panels[1] = rc(split + gap, top, right, bottom);
             let notice_top = bottom
@@ -472,19 +507,20 @@ impl Layout {
             let x = panels[0].left + p(28);
             let end = panels[0].right - p(28);
             let field_top = top + p(124);
-            input = rc(x, field_top, end - p(88), field_top + p(FIELD_H));
+            let field_h = if apple { p(FIELD_H).max(TOUCH) } else { p(FIELD_H) };
+            input = rc(x, field_top, end - p(88), field_top + field_h);
             add(
                 PasteCode,
-                rc(end - p(80), field_top, end, field_top + p(FIELD_H)),
+                rc(end - p(80), field_top, end, field_top + field_h),
                 "粘贴",
                 Kind::Quiet,
                 !connecting,
                 false,
             );
-            let action_top = field_top + p(FIELD_H + 16);
+            let action_top = if apple { field_top + field_h + p(16) } else { field_top + p(FIELD_H + 16) };
             add(
                 if connecting { CancelConnect } else { Connect },
-                rc(x, action_top, x + p(132), action_top + p(BUTTON_H)),
+                rc(x, action_top, x + p(132), action_top + button_h),
                 if connecting { "取消连接" } else { "连接" },
                 Kind::Primary,
                 true,
@@ -493,9 +529,10 @@ impl Layout {
             // Right panel: one row per access route, each with its action.
             let hright = panels[1].right - p(28);
             let row_top = top + p(116);
+            let route_w = if apple { p(124).max(116) } else { p(124) };
             add(
                 Copy,
-                rc(hright - p(124), row_top, hright, row_top + p(BUTTON_H)),
+                rc(hright - route_w, row_top, hright, row_top + button_h),
                 "复制连接码",
                 Kind::Quiet,
                 !state.host_code.is_empty(),
@@ -504,10 +541,10 @@ impl Layout {
             add(
                 RelayHostPage,
                 rc(
-                    hright - p(124),
-                    row_top + p(52),
+                    hright - route_w,
+                    row_top + row_step,
                     hright,
-                    row_top + p(52 + BUTTON_H),
+                    row_top + if apple { row_step + button_h } else { p(52 + BUTTON_H) },
                 ),
                 if state.relay_registration.is_some() {
                     "管理中继接入"
@@ -520,16 +557,16 @@ impl Layout {
             );
             // Third route: public direct, opened on the router. Its buttons
             // sit on the row, above the bottom action row.
-            let public_top = row_top + p(104) + p(2);
+            let public_top = row_top + if apple { 2 * row_step } else { p(104) + p(2) };
             match &state.public_status {
                 PublicStatus::Open => {
                     add(
                         CopyPublicCode,
                         rc(
-                            hright - p(124),
+                            hright - route_w,
                             public_top,
                             hright,
-                            public_top + p(BUTTON_H),
+                            public_top + button_h,
                         ),
                         "复制公网连接码",
                         Kind::Quiet,
@@ -539,10 +576,10 @@ impl Layout {
                     add(
                         PublicRoute,
                         rc(
-                            hright - p(124) - p(8) - p(96),
+                            hright - route_w - p(8) - if apple { TOUCH } else { p(96) },
                             public_top,
-                            hright - p(124) - p(8),
-                            public_top + p(BUTTON_H),
+                            hright - route_w - p(8),
+                            public_top + button_h,
                         ),
                         "关闭",
                         Kind::Quiet,
@@ -554,10 +591,10 @@ impl Layout {
                     add(
                         PublicRoute,
                         rc(
-                            hright - p(124),
+                            hright - route_w,
                             public_top,
                             hright,
-                            public_top + p(BUTTON_H),
+                            public_top + button_h,
                         ),
                         "正在打开",
                         Kind::Quiet,
@@ -569,10 +606,10 @@ impl Layout {
                     add(
                         PublicRoute,
                         rc(
-                            hright - p(124),
+                            hright - route_w,
                             public_top,
                             hright,
-                            public_top + p(BUTTON_H),
+                            public_top + button_h,
                         ),
                         "开启公网直连",
                         Kind::Quiet,
@@ -584,10 +621,10 @@ impl Layout {
             add(
                 LocalOptions,
                 rc(
-                    hright - p(124),
-                    bottom - p(24) - p(BUTTON_H),
+                    hright - route_w,
+                    bottom - if apple { 6 + button_h } else { p(24) + p(BUTTON_H) },
                     hright,
-                    bottom - p(24),
+                    bottom - if apple { 6 } else { p(24) },
                 ),
                 "本机选项",
                 Kind::Menu,
@@ -597,6 +634,8 @@ impl Layout {
         }
 
         Self {
+            style,
+            interaction: None,
             window,
             header,
             panels,
@@ -628,6 +667,57 @@ impl Layout {
         matches!(self.page, Page::RelayHost | Page::RelayNode)
     }
 
+    /// Register the canvas controls on the page's egui layer before painting.
+    /// The returned point routes both pointer and keyboard clicks through the
+    /// controller's existing segment/help dispatch.
+    pub(super) fn interact_apple(&mut self, ui: &egui::Ui) -> Option<(Action, (i32, i32))> {
+        if self.style != ThemeStyle::Apple {
+            return None;
+        }
+        let mut feedback = AppleInteraction::default();
+        let mut click = None;
+        for b in self.buttons.iter().filter(|b| b.enabled && ui.is_enabled()) {
+            let rect = b.rect.rect();
+            let key = (b.action, b.group);
+            let response = ui.interact(rect, ui.id().with((self.page, key)), egui::Sense::click());
+            response.widget_info(|| {
+                use egui::{WidgetInfo, WidgetType};
+                match b.kind {
+                    Kind::Switch => WidgetInfo::selected(
+                        WidgetType::Checkbox,
+                        true,
+                        b.on,
+                        if b.action == Action::ToggleStartup {
+                            "开机自启"
+                        } else {
+                            "自动检查更新"
+                        },
+                    ),
+                    Kind::Segment | Kind::SegmentOn => {
+                        WidgetInfo::selected(WidgetType::RadioButton, true, b.on, b.label)
+                    }
+                    Kind::Help => WidgetInfo::labeled(WidgetType::Button, true, "显示说明"),
+                    _ => WidgetInfo::labeled(WidgetType::Button, true, b.label),
+                }
+            });
+            if response.hovered() {
+                feedback.hover = Some(key);
+            }
+            if response.has_focus() {
+                feedback.focus = Some(key);
+            }
+            if response.is_pointer_button_down_on() {
+                feedback.pressed = Some(key);
+            }
+            if response.clicked() {
+                let center = rect.center();
+                click = Some((b.action, (center.x as i32, center.y as i32)));
+            }
+        }
+        self.interaction = Some(feedback);
+        click
+    }
+
     /// Which pressable block, if any, is under the point.
     pub fn hit(&self, point: (i32, i32)) -> Option<Action> {
         self.block_at(point).map(|(action, _)| action)
@@ -641,6 +731,9 @@ impl Layout {
             .find(|b| {
                 if !b.enabled {
                     return false;
+                }
+                if self.style == ThemeStyle::Apple {
+                    return inside(b.rect, point);
                 }
                 if b.kind == Kind::Help {
                     let dx = point.0 - (b.rect.left + b.rect.right) / 2;
@@ -695,6 +788,9 @@ impl Layout {
                 if b.kind != Kind::Help {
                     return false;
                 }
+                if self.style == ThemeStyle::Apple {
+                    return inside(b.rect, point);
+                }
                 let dx = point.0 - (b.rect.left + b.rect.right) / 2;
                 let dy = point.1 - (b.rect.top + b.rect.bottom) / 2;
                 dx * dx + dy * dy <= r * r
@@ -706,6 +802,149 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apple_minimum_window_has_disjoint_full_size_targets() {
+        let window = rc(0, 0, 560, 400);
+        for page in [Page::Settings, Page::Home, Page::RelayNode, Page::RelayHost] {
+            for public_status in [PublicStatus::Open, PublicStatus::Unavailable("路由器".into())] {
+                let state = Snapshot {
+                    page,
+                    public_status,
+                    host_code: "test".into(),
+                    relay_node_running: true,
+                    host_notice: Some("已复制"),
+                    status: "状态提示".into(),
+                    relay_registration: Some(super::super::state::RelayRegistration {
+                        code: Some("test".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let l = Layout::for_style(window, 96, &state, ThemeStyle::Apple);
+                for (i, b) in l.buttons.iter().enumerate() {
+                    let rect = b.rect.rect();
+                    assert!(
+                        window.rect().contains_rect(rect) && rect.width() >= 44.0 && rect.height() >= 44.0,
+                        "{page:?} {:?} {rect:?}",
+                        b.action
+                    );
+                    for other in l.buttons.iter().skip(i + 1) {
+                        assert!(
+                            !rect.intersect(other.rect.rect()).is_positive(),
+                            "{:?} overlaps {:?}",
+                            b.action,
+                            other.action
+                        );
+                    }
+                    for field in l
+                        .relay_inputs
+                        .iter()
+                        .flatten()
+                        .chain(l.home().then_some(&l.input))
+                    {
+                        assert!(!rect.intersect(field.rect()).is_positive());
+                    }
+                    if b.enabled {
+                        for xy in [(b.rect.left, b.rect.top), (b.rect.right - 1, b.rect.bottom - 1)] {
+                            assert_eq!(l.block_at(xy), Some((b.action, b.group)));
+                            if b.kind == Kind::Help {
+                                assert_eq!(l.note_of(xy), Some(b.group));
+                            }
+                        }
+                    }
+                }
+                if l.settings() {
+                    let end = l.settings_rows[5].bottom + scale(48, l.dpi);
+                    assert!(end + TOUCH <= window.bottom);
+                    for (index, row) in l.settings_rows.iter().enumerate() {
+                        let help = l
+                            .buttons
+                            .iter()
+                            .find(|b| b.kind == Kind::Help && b.group as usize == index)
+                            .unwrap();
+                        assert!(help.rect.left - row.left >= 128, "settings label space");
+                    }
+                }
+                if l.home() {
+                    assert!(window.rect().contains_rect(l.notice.rect()));
+                }
+            }
+        }
+        let state = Snapshot {
+            page: Page::Settings,
+            ..Default::default()
+        };
+        let endfield = Layout::for_style(window, 96, &state, ThemeStyle::Endfield);
+        let help = endfield.buttons.iter().find(|b| b.kind == Kind::Help).unwrap();
+        assert_eq!(help.rect.width(), scale(36, endfield.dpi));
+        assert_eq!(endfield.block_at((help.rect.left, help.rect.top)), None);
+    }
+
+    #[test]
+    fn apple_press_stays_with_one_segment_and_keyboard_activates_the_focused_choice() {
+        let ctx = egui::Context::default();
+        let screen = rc(0, 0, 560, 400);
+        let state = Snapshot {
+            page: Page::Settings,
+            settings_platform: SettingsPlatform::Windows,
+            ..Default::default()
+        };
+        let mut layout = Layout::for_style(screen, 96, &state, ThemeStyle::Apple);
+        let point = |group| {
+            let (x, y) = layout.centre_of(Action::CloseBehavior, group).unwrap();
+            egui::pos2(x as f32, y as f32)
+        };
+        let (first, second) = (point(0), point(1));
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut frame = |events, request_focus| {
+            let mut click = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen.rect()),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            if request_focus {
+                                ui.memory_mut(|m| {
+                                    m.request_focus(ui.id().with((Page::Settings, (Action::CloseBehavior, 1_u8))))
+                                });
+                            }
+                            click = layout.interact_apple(ui);
+                        });
+                },
+            );
+            let f = layout.interaction.as_ref().unwrap();
+            (click, f.hover, f.focus, f.pressed)
+        };
+        frame(vec![], false);
+        let down = frame(vec![egui::Event::PointerMoved(first), button(first, true)], false);
+        assert_eq!(down.0, None);
+        assert_eq!(down.3, Some((Action::CloseBehavior, 0)));
+        frame(vec![egui::Event::PointerMoved(second)], false);
+        assert_eq!(frame(vec![button(second, false)], false).0, None);
+        assert_eq!(frame(vec![], true).2, Some((Action::CloseBehavior, 1)));
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(
+            frame(vec![enter], false).0,
+            Some((Action::CloseBehavior, (second.x as i32, second.y as i32)))
+        );
+    }
 
     #[test]
     fn settings_update_control_matches_the_update_status() {
@@ -755,6 +994,7 @@ mod tests {
     fn minimum_window_keeps_home_notices_and_settings_controls_inside() {
         let window = rc(0, 0, 560, 400);
         let mut state = Snapshot {
+            settings_platform: SettingsPlatform::Windows,
             public_status: PublicStatus::Unavailable("测试".into()),
             ..Snapshot::default()
         };

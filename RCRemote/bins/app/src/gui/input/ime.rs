@@ -44,20 +44,82 @@ impl Anchor {
     }
 }
 
-pub(super) fn has_composition(events: &[Event]) -> bool {
-    events.iter().any(|event| match event {
-        // Windows emits Enabled at WM_IME_STARTCOMPOSITION. Include it even
-        // when the first Preedit arrives in a later pass.
-        Event::Ime(ImeEvent::Enabled) => cfg!(windows),
-        Event::Ime(ImeEvent::Preedit(_) | ImeEvent::Commit(_)) => true,
-        _ => false,
-    })
+pub(super) struct InputPass<'a> {
+    pub(super) composing: bool,
+    commit_echo: Option<&'a str>,
+    text_sent_as_key: bool,
+}
+
+impl<'a> InputPass<'a> {
+    pub(super) fn new(composing: bool) -> Self {
+        Self {
+            composing,
+            commit_echo: None,
+            text_sent_as_key: false,
+        }
+    }
+
+    /// Decide whether to forward this keyboard action. The caller still releases
+    /// any key already held on the host, even when the IME consumes its key-up.
+    pub(super) fn accepts(&mut self, event: &'a Event, next: Option<&Event>) -> bool {
+        let text_sent_as_key = std::mem::take(&mut self.text_sent_as_key);
+        match event {
+            Event::Ime(ImeEvent::Enabled) => {
+                // On Windows Enabled marks the start of composition; elsewhere
+                // it can mean that the input method is merely available.
+                self.composing |= cfg!(windows);
+                self.commit_echo = None;
+            }
+            Event::Ime(ImeEvent::Preedit(text)) => {
+                self.composing = !text.is_empty();
+                if self.composing {
+                    self.commit_echo = None;
+                }
+            }
+            Event::Ime(ImeEvent::Commit(text)) => {
+                self.composing = false;
+                self.commit_echo = Some(text);
+                return true;
+            }
+            Event::Ime(ImeEvent::Disabled) => self.composing = false,
+            Event::Text(text) => {
+                let echo = self.commit_echo.take() == Some(text.as_str());
+                let precedes_commit =
+                    matches!(next, Some(Event::Ime(ImeEvent::Commit(commit))) if commit == text);
+                return !self.composing && !echo && !precedes_commit && !text_sent_as_key;
+            }
+            Event::Key {
+                key,
+                physical_key,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                self.commit_echo = None;
+                // egui-winit appends Text immediately after the Key that produced
+                // it. Use the physical key for ASCII and the text for Unicode.
+                if let Some(Event::Text(text)) = next {
+                    let printable = super::virtual_key(physical_key.unwrap_or(*key))
+                        .is_some_and(super::is_printable_key);
+                    if printable && !modifiers.ctrl && !modifiers.command && !modifiers.mac_cmd {
+                        self.text_sent_as_key = text.len() == 1 && text.is_ascii();
+                        return !self.composing && (self.text_sent_as_key || text.is_empty());
+                    }
+                }
+            }
+            Event::Copy | Event::Cut | Event::Paste(_) | Event::PointerButton { .. } => {
+                self.commit_echo = None;
+            }
+            _ => {}
+        }
+        !self.composing
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::pos2;
+    use eframe::egui::{pos2, Key, Modifiers};
 
     #[test]
     fn candidate_uses_the_click_for_both_ime_rectangles() {
@@ -103,16 +165,155 @@ mod tests {
         assert_eq!(output.rect.min, pos2(180.0, 100.0));
     }
 
+    fn key(key: Key, pressed: bool) -> Event {
+        Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn text(value: &str) -> Event {
+        Event::Text(value.into())
+    }
+
+    fn commit(value: &str) -> Event {
+        Event::Ime(ImeEvent::Commit(value.into()))
+    }
+
+    fn actions(events: &[Event], composing: &mut bool) -> Vec<Event> {
+        let mut pass = InputPass::new(*composing);
+        let mut forwarded = Vec::new();
+        for (i, event) in events.iter().enumerate() {
+            if pass.accepts(event, events.get(i + 1))
+                && matches!(
+                    event,
+                    Event::Key { .. }
+                        | Event::Text(_)
+                        | Event::Ime(ImeEvent::Commit(_))
+                        | Event::Copy
+                )
+            {
+                forwarded.push(event.clone());
+            }
+        }
+        *composing = pass.composing;
+        forwarded
+    }
+
     #[test]
-    fn ime_commit_suppresses_alternate_text_in_the_same_pass() {
-        assert!(!has_composition(&[Event::Text("1".into())]));
-        assert!(has_composition(&[
-            Event::Text("ni".into()),
-            Event::Ime(ImeEvent::Commit("你".into())),
-        ]));
+    fn commit_and_disable_preserve_the_following_key_pair_and_standalone_text() {
+        let mut composing = true;
+        let events = [
+            key(Key::Enter, true),
+            commit("中"),
+            Event::Ime(ImeEvent::Disabled),
+            text("中"),
+            key(Key::A, true),
+            text("a"),
+            key(Key::A, false),
+            text("b"),
+            key(Key::ArrowLeft, true),
+            key(Key::ArrowLeft, false),
+            Event::Copy,
+        ];
         assert_eq!(
-            has_composition(&[Event::Ime(ImeEvent::Enabled)]),
-            cfg!(windows),
+            actions(&events, &mut composing),
+            [
+                commit("中"),
+                key(Key::A, true),
+                key(Key::A, false),
+                text("b"),
+                key(Key::ArrowLeft, true),
+                key(Key::ArrowLeft, false),
+                Event::Copy,
+            ]
+        );
+        assert!(!composing);
+    }
+
+    #[test]
+    fn only_matching_commit_echo_is_removed_and_a_new_press_starts_new_input() {
+        let mut composing = false;
+        for events in [
+            vec![text("中"), commit("中"), text("a")],
+            vec![commit("中"), text("中"), text("a")],
+            vec![commit("中"), text("a")],
+        ] {
+            assert_eq!(actions(&events, &mut composing), [commit("中"), text("a")]);
+        }
+        assert_eq!(
+            actions(&[commit("中"), text("a"), text("中")], &mut composing),
+            [commit("中"), text("a"), text("中")]
+        );
+        assert_eq!(
+            actions(
+                &[commit("中"), key(Key::A, true), text("中")],
+                &mut composing
+            ),
+            [commit("中"), text("中")]
+        );
+        assert_eq!(
+            actions(&[commit("中"), commit("中")], &mut composing),
+            [commit("中"), commit("中")]
+        );
+    }
+
+    #[test]
+    fn preedit_spans_passes_and_cancel_restores_input_immediately() {
+        let mut composing = false;
+        let preedit = Event::Ime(ImeEvent::Preedit("zh".into()));
+        assert_eq!(
+            actions(
+                &[text("x"), preedit, key(Key::Z, true), text("z")],
+                &mut composing
+            ),
+            [text("x")]
+        );
+        assert!(composing);
+        assert_eq!(
+            actions(
+                &[
+                    text("zh"),
+                    Event::Ime(ImeEvent::Preedit(String::new())),
+                    text("a")
+                ],
+                &mut composing
+            ),
+            [text("a")]
+        );
+        assert!(!composing);
+        actions(&[Event::Ime(ImeEvent::Enabled)], &mut composing);
+        assert_eq!(composing, cfg!(windows));
+        assert_eq!(
+            actions(&[Event::Ime(ImeEvent::Disabled), text("b")], &mut composing),
+            [text("b")]
+        );
+    }
+
+    #[test]
+    fn unicode_key_text_does_not_change_how_neighboring_ascii_keys_are_forwarded() {
+        let events = [
+            key(Key::A, true),
+            text("a"),
+            key(Key::A, false),
+            key(Key::E, true),
+            text("é"),
+            key(Key::B, true),
+            text("b"),
+            text("c"),
+        ];
+        assert_eq!(
+            actions(&events, &mut false),
+            [
+                key(Key::A, true),
+                key(Key::A, false),
+                text("é"),
+                key(Key::B, true),
+                text("c"),
+            ]
         );
     }
 }

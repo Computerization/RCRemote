@@ -4,7 +4,7 @@
 //!   accept 线程 → 每会话 2 线程（采集推送 push / 控制接收）
 //!   会话鉴权后拆分读写端，控制接收与画面推送并行。
 
-use crate::clip_sync::ClipboardSync;
+use crate::clip_sync::{send_parts, ClipboardSync};
 use crate::device::{self, Direction};
 use crate::transfer::{self, Reply, DOWNLOAD_FLAG};
 use rcremote::codec;
@@ -298,7 +298,7 @@ pub(crate) fn handle_client(
     let mut last_stat = Instant::now();
     let mut controls = 0;
     let mut caret = caret::Tracker::default();
-    let mut clipboard = ClipboardSync::new(false);
+    let mut clipboard = ClipboardSync::new(false).for_host(session);
     let mut clipboard_mode = None;
     let download = Arc::new(Mutex::new(None::<Download>));
     let mut audio = None;
@@ -314,12 +314,9 @@ pub(crate) fn handle_client(
             break error.to_string();
         }
         if let Some((kind, payload)) = clipboard.poll(false) {
-            if let Err(error) =
-                writer
-                    .lock()
-                    .unwrap()
-                    .send(&Frame::new(kind, 0, payload))
-            {
+            if let Err(error) = send_parts(kind, payload, |part, bytes| {
+                writer.lock().unwrap().send(&Frame::new(kind, part, bytes))
+            }) {
                 break error.to_string();
             }
         }
@@ -360,14 +357,36 @@ pub(crate) fn handle_client(
                     Some(kind @ (MsgType::ClipboardSync | MsgType::ClipboardImage))
                         if clipboard_mode.is_some() =>
                     {
-                        clipboard.receive(kind, &frame.payload);
+                        clipboard.receive_part(kind, frame.seq, &frame.payload);
                         continue;
                     }
                     Some(MsgType::ClipboardRequest) if clipboard_mode.is_some() => continue,
                     Some(MsgType::KeyEvent)
                         if matches!(frame.payload.as_slice(), [0, 0x56 | 0x2D, 0, 1]) =>
                     {
-                        clipboard.apply();
+                        let modifier = if frame.payload[1] == 0x56 {
+                            0x11 // Ctrl+V
+                        } else {
+                            0x10 // Shift+Insert
+                        };
+                        let paste = state.lock().unwrap().keys_down.contains(&modifier);
+                        if paste || frame.seq != 0 {
+                            let result = if paste {
+                                clipboard.ready_to_paste(frame.seq)
+                            } else {
+                                Err("粘贴已取消：快捷键状态已更改。")
+                            };
+                            if let Err(reason) = result {
+                                let mut message = Writer::new();
+                                message.str(reason);
+                                if let Err(error) = writer.lock().unwrap().send(
+                                    &Frame::new(MsgType::Error, frame.seq, message.finish())
+                                ) {
+                                    break error.to_string();
+                                }
+                                continue;
+                            }
+                        }
                     }
                     Some(MsgType::AudioMode) => {
                         if let [mode @ 0..=1] = frame.payload.as_slice() {

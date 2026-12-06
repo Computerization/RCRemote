@@ -2,8 +2,11 @@
 
 use crate::proto::{clipboard_rgba_len, CLIPBOARD_IMAGE_MAX_SIDE};
 use image::{
-    codecs::{bmp::BmpDecoder, png::PngDecoder},
-    DynamicImage, ImageDecoder, Limits, RgbaImage,
+    codecs::{
+        bmp::BmpDecoder,
+        png::{PngDecoder, PngEncoder},
+    },
+    DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, Limits, RgbaImage,
 };
 use std::io::Cursor;
 use windows::core::w;
@@ -46,95 +49,206 @@ fn png_format() -> u32 {
     *FORMAT.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("PNG")) })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Png,
+    MimePng,
+    DibV5,
+    Dib,
+    Bmp,
+    MimeBmp,
+    Text,
+}
+
+impl Format {
+    fn id(self) -> u32 {
+        static MIME_PNG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        static BMP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        static MIME_BMP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        match self {
+            Self::Png => png_format(),
+            Self::MimePng => {
+                *MIME_PNG.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("image/png")) })
+            }
+            Self::DibV5 => CF_DIBV5,
+            Self::Dib => CF_DIB,
+            Self::Bmp => *BMP.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("BMP")) }),
+            Self::MimeBmp => {
+                *MIME_BMP.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("image/bmp")) })
+            }
+            Self::Text => CF_UNICODETEXT,
+        }
+    }
+
+    fn decode(self, bytes: &[u8]) -> Option<Snapshot> {
+        let image = match self {
+            Self::Png | Self::MimePng => decode_png(bytes),
+            Self::Dib | Self::DibV5 => decode_dib(bytes),
+            Self::Bmp | Self::MimeBmp if bytes.starts_with(b"BM") => {
+                let (width, height) = dib_dimensions(bytes.get(14..)?)?;
+                clipboard_rgba_len(width, height)?;
+                let decoder = BmpDecoder::new(Cursor::new(bytes)).ok()?;
+                if decoder.dimensions() != (width, height) {
+                    return None;
+                }
+                Some(DynamicImage::from_decoder(decoder).ok()?.into_rgba8())
+            }
+            Self::Bmp | Self::MimeBmp => decode_dib(bytes),
+            Self::Text => {
+                let mut wide = Vec::new();
+                for unit in bytes.chunks_exact(2).take(MAX_CHARS + 1) {
+                    let ch = u16::from_le_bytes([unit[0], unit[1]]);
+                    if ch == 0 {
+                        return Some(Snapshot::Text(String::from_utf16_lossy(&wide)));
+                    }
+                    wide.push(ch);
+                }
+                return None;
+            }
+        };
+        image.map(Snapshot::Image)
+    }
+}
+
+enum NativeData {
+    Absent,
+    Unrendered,
+    Bytes(Vec<u8>),
+}
+
+const IMAGE_FORMATS: [Format; 6] = [
+    Format::Png,
+    Format::MimePng,
+    Format::DibV5,
+    Format::Dib,
+    Format::Bmp,
+    Format::MimeBmp,
+];
+
+/// None means "retry", Some(None) means "this generation has nothing to forward".
+fn select_snapshot(
+    images: bool,
+    mut read: impl FnMut(Format) -> Option<NativeData>,
+) -> Option<Option<Snapshot>> {
+    let mut retry = false;
+    if images {
+        for format in IMAGE_FORMATS {
+            match read(format)? {
+                NativeData::Bytes(bytes) => {
+                    if let Some(image) = format.decode(&bytes) {
+                        return Some(Some(image));
+                    }
+                }
+                NativeData::Unrendered => retry = true,
+                NativeData::Absent => {}
+            }
+        }
+        if retry {
+            return None;
+        }
+    }
+    match read(Format::Text)? {
+        NativeData::Bytes(bytes) => Some(Format::Text.decode(&bytes)),
+        NativeData::Absent => Some(None),
+        NativeData::Unrendered => None,
+    }
+}
+
 pub fn get_text() -> Option<String> {
-    match snapshot(false, false)?.1? {
+    match snapshot(None, None, false, false)?.1? {
         Snapshot::Text(text) => Some(text),
         Snapshot::Image(_) => None,
     }
 }
 
-/// Take the sequence and a copy of clipboard data under the same clipboard lock.
 pub fn local_after(sequence: u32, images: bool) -> Option<(u32, Option<Snapshot>)> {
-    if sequence == sequence_number() || sync_format() == 0 {
+    local_snapshot(Some(sequence), images)
+}
+
+pub fn local_snapshot(since: Option<u32>, images: bool) -> Option<(u32, Option<Snapshot>)> {
+    if sync_format() == 0 || since == Some(sequence_number()) {
         return None;
     }
-    snapshot(true, images)
+    snapshot(since, None, true, images)
 }
 
-fn snapshot(only_local: bool, images: bool) -> Option<(u32, Option<Snapshot>)> {
-    let (sequence, text, image) = unsafe {
-        OpenClipboard(None).ok()?;
-        let synchronized = only_local && IsClipboardFormatAvailable(sync_format()).is_ok();
-        let text = if synchronized {
-            None
-        } else {
-            read_format(CF_UNICODETEXT, (MAX_CHARS + 1) * 2, |bytes| {
-                let mut wide = Vec::new();
-                for unit in bytes.chunks_exact(2).take(MAX_CHARS + 1) {
-                    let ch = u16::from_le_bytes([unit[0], unit[1]]);
-                    if ch == 0 {
-                        return Some(String::from_utf16_lossy(&wide));
-                    }
-                    wide.push(ch);
-                }
-                None
-            })
-        };
-        let image = if images && !synchronized && text.as_ref().is_none_or(String::is_empty) {
-            [png_format(), CF_DIBV5, CF_DIB]
-                .into_iter()
-                .find_map(|format| {
-                    read_format(format, MAX_NATIVE_IMAGE_BYTES, |bytes| {
-                        let size = if format == png_format() {
-                            png_dimensions(bytes)
-                        } else {
-                            dib_dimensions(bytes)
-                        }?;
-                        clipboard_rgba_len(size.0, size.1)?;
-                        Some((format, bytes.to_vec()))
-                    })
-                })
-        } else {
-            None
-        };
-        let sequence = sequence_number();
-        let _ = CloseClipboard();
-        (sequence, text, image)
-    };
-    let value = image
-        .and_then(|(format, bytes)| {
-            if format == png_format() {
-                decode_png(&bytes)
-            } else {
-                decode_dib(&bytes)
-            }
-        })
-        .map(Snapshot::Image)
-        .or_else(|| text.map(Snapshot::Text));
-    Some((sequence, value))
+/// Explicit pastes include synchronized content, including copies from another device.
+pub fn paste_snapshot(expected: u32, images: bool) -> Option<(u32, Option<Snapshot>)> {
+    snapshot(None, Some(expected), false, images)
 }
 
-/// The caller owns the open clipboard. The callback cannot retain the locked bytes.
-unsafe fn read_format<T>(
-    format: u32,
-    max: usize,
-    read: impl FnOnce(&[u8]) -> Option<T>,
-) -> Option<T> {
+struct OpenRead;
+
+impl OpenRead {
+    fn open() -> Option<Self> {
+        unsafe { OpenClipboard(None).ok()? };
+        Some(Self)
+    }
+}
+
+impl Drop for OpenRead {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+fn snapshot(
+    since: Option<u32>,
+    expected: Option<u32>,
+    only_local: bool,
+    images: bool,
+) -> Option<(u32, Option<Snapshot>)> {
+    let lock = OpenRead::open()?;
+    let mut generation = sequence_number();
+    if since == Some(generation) || expected.is_some_and(|wanted| wanted != generation) {
+        return None;
+    }
+    if only_local && unsafe { IsClipboardFormatAvailable(sync_format()).is_ok() } {
+        return Some((generation, None));
+    }
+    drop(lock);
+    let value = select_snapshot(images, |format| {
+        let _lock = OpenRead::open()?;
+        if generation != sequence_number() {
+            return None;
+        }
+        let max = if format == Format::Text {
+            (MAX_CHARS + 1) * 2
+        } else {
+            MAX_NATIVE_IMAGE_BYTES
+        };
+        let data = unsafe { read_format(format.id(), max) };
+        // GetClipboardData may have asked the owner to render a delayed format.
+        generation = sequence_number();
+        Some(data)
+    })?;
+    // Decoding happens outside the clipboard lock. Discard obsolete snapshots.
+    (sequence_number() == generation).then_some((generation, value))
+}
+
+/// CF_BITMAP itself is a GDI handle. Windows synthesizes CF_DIB for it.
+unsafe fn read_format(format: u32, max: usize) -> NativeData {
     if format == 0 || IsClipboardFormatAvailable(format).is_err() {
-        return None;
+        return NativeData::Absent;
     }
-    let handle = HGLOBAL(GetClipboardData(format).ok()?.0);
+    let Ok(handle) = GetClipboardData(format) else {
+        return NativeData::Unrendered;
+    };
+    let handle = HGLOBAL(handle.0);
     let len = GlobalSize(handle);
-    if len == 0 || len > max {
-        return None;
+    if len > max {
+        return NativeData::Absent;
+    }
+    if len == 0 {
+        return NativeData::Unrendered;
     }
     let bytes = GlobalLock(handle).cast::<u8>();
     if bytes.is_null() {
-        return None;
+        return NativeData::Unrendered;
     }
-    let value = read(std::slice::from_raw_parts(bytes, len));
+    let data = std::slice::from_raw_parts(bytes, len).to_vec();
     let _ = GlobalUnlock(handle);
-    value
+    NativeData::Bytes(data)
 }
 
 fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -202,32 +316,84 @@ fn decode_dib(bytes: &[u8]) -> Option<RgbaImage> {
     Some(DynamicImage::from_decoder(decoder).ok()?.into_rgba8())
 }
 
+/// Prepared once per incoming update. A busy clipboard can be retried without
+/// re-encoding the screenshot while another application holds the lock.
+pub struct PreparedClipboard(Vec<(Format, Vec<u8>)>);
+
+impl PreparedClipboard {
+    pub fn text(text: &str) -> Option<Self> {
+        if text.len() > MAX_CHARS * 4 || text.contains('\0') {
+            return None;
+        }
+        let mut wide: Vec<u16> = text.encode_utf16().take(MAX_CHARS + 1).collect();
+        if wide.len() > MAX_CHARS {
+            return None;
+        }
+        wide.push(0);
+        Some(Self(vec![(
+            Format::Text,
+            wide.into_iter().flat_map(u16::to_le_bytes).collect(),
+        )]))
+    }
+
+    pub fn image(image: &RgbaImage) -> Option<Self> {
+        let v5 = encode_dib(image)?;
+        let mut formats = vec![(Format::DibV5, v5), (Format::Dib, encode_rgb_dib(image))];
+        let mut png = Vec::new();
+        if PngEncoder::new(&mut png)
+            .write_image(
+                image.as_raw(),
+                image.width(),
+                image.height(),
+                ExtendedColorType::Rgba8,
+            )
+            .is_ok()
+        {
+            formats.push((Format::Png, png));
+        }
+        Some(Self(formats))
+    }
+
+    pub fn write_synchronized(&self, sequence: u32) -> bool {
+        self.write_revision(sequence, 0).is_some()
+    }
+}
+
 pub fn set_text(text: &str) -> bool {
-    write_text(text, None)
+    PreparedClipboard::text(text).is_some_and(|data| data.write(None).is_some())
 }
 
 pub fn set_synchronized_text(text: &str, sequence: u32) -> bool {
-    write_text(text, Some(sequence))
-}
-
-fn write_text(text: &str, sync_sequence: Option<u32>) -> bool {
-    if text.len() > MAX_CHARS * 4 || text.contains('\0') {
-        return false;
-    }
-    let mut wide: Vec<u16> = text.encode_utf16().take(MAX_CHARS + 1).collect();
-    if wide.len() > MAX_CHARS {
-        return false;
-    }
-    wide.push(0);
-    let bytes: Vec<_> = wide.into_iter().flat_map(u16::to_le_bytes).collect();
-    write_format(CF_UNICODETEXT, &bytes, sync_sequence)
+    PreparedClipboard::text(text).is_some_and(|data| data.write_synchronized(sequence))
 }
 
 pub fn set_synchronized_image(image: &RgbaImage, sequence: u32) -> bool {
-    if sequence != sequence_number() {
-        return false;
+    sequence == sequence_number()
+        && PreparedClipboard::image(image).is_some_and(|data| data.write_synchronized(sequence))
+}
+
+// Plain bottom-up 24-bit BGR for applications that only accept classic CF_DIB.
+// PNG and DIBV5 retain alpha. Composite onto white for the opaque fallback.
+fn encode_rgb_dib(image: &RgbaImage) -> Vec<u8> {
+    let (w, h) = image.dimensions();
+    let stride = (w as usize * 3 + 3) & !3;
+    let size = stride * h as usize;
+    let mut bytes = vec![0; 40 + size];
+    bytes[..4].copy_from_slice(&40u32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&w.to_le_bytes());
+    bytes[8..12].copy_from_slice(&h.to_le_bytes());
+    bytes[12..14].copy_from_slice(&1u16.to_le_bytes());
+    bytes[14..16].copy_from_slice(&24u16.to_le_bytes());
+    bytes[20..24].copy_from_slice(&(size as u32).to_le_bytes());
+    for (src, dst) in image.rows().rev().zip(bytes[40..].chunks_exact_mut(stride)) {
+        for (pixel, bgr) in src.zip(dst.chunks_exact_mut(3)) {
+            let [r, g, b, a] = pixel.0;
+            for (out, channel) in bgr.iter_mut().zip([b, g, r]) {
+                *out = (255 - ((255 - u32::from(channel)) * u32::from(a) + 127) / 255) as u8;
+            }
+        }
     }
-    encode_dib(image).is_some_and(|dib| write_format(CF_DIBV5, &dib, Some(sequence)))
+    bytes
 }
 
 fn encode_dib(image: &RgbaImage) -> Option<Vec<u8>> {
@@ -263,52 +429,88 @@ fn encode_dib(image: &RgbaImage) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn write_format(format: u32, bytes: &[u8], sync_sequence: Option<u32>) -> bool {
-    unsafe {
-        // EmptyClipboard requires an owner window even on worker threads.
-        let Ok(owner) = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("STATIC"),
-            w!(""),
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            HWND_MESSAGE,
-            None,
-            None,
-            None,
-        ) else {
-            return false;
-        };
-        let result = (|| {
-            OpenClipboard(owner).ok()?;
+impl PreparedClipboard {
+    /// Verify the marker after CloseClipboard, when the final sequence is visible.
+    /// Another writer winning the race must never produce a successful receipt.
+    pub fn write_revision(&self, expected: u32, source: u64) -> Option<u32> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SERIAL: AtomicU64 = AtomicU64::new(1);
+        let mut marker = [0u8; 24];
+        marker[..8].copy_from_slice(&u64::from(std::process::id()).to_le_bytes());
+        marker[8..16].copy_from_slice(&source.to_le_bytes());
+        marker[16..].copy_from_slice(&SERIAL.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        self.write(Some((expected, &marker)))?;
+        let _guard = OpenRead::open()?;
+        match unsafe { read_format(sync_format(), 64) } {
+            NativeData::Bytes(bytes) if bytes.starts_with(&marker) => Some(sequence_number()),
+            _ => None,
+        }
+    }
+
+    fn write(&self, sync: Option<(u32, &[u8])>) -> Option<()> {
+        unsafe {
+            // EmptyClipboard requires an owner window even on worker threads.
+            let Ok(owner) = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                None,
+                None,
+            ) else {
+                return None;
+            };
             let result = (|| {
-                if sync_sequence.is_some_and(|sequence| sequence != sequence_number()) {
-                    return None;
-                }
-                let value = ClipboardMemory::new(bytes)?;
-                let marker = if sync_sequence.is_some() {
-                    let format = sync_format();
-                    if format == 0 {
+                OpenClipboard(owner).ok()?;
+                let result = (|| {
+                    if sync.is_some_and(|(sequence, _)| sequence != sequence_number()) {
                         return None;
                     }
-                    Some((format, ClipboardMemory::new(&[1])?))
-                } else {
-                    None
-                };
-                EmptyClipboard().ok()?;
-                if let Some((format, marker)) = marker {
-                    marker.transfer(format)?;
-                }
-                value.transfer(format)
+                    let values = self
+                        .0
+                        .iter()
+                        .filter_map(|(format, bytes)| {
+                            let format = format.id();
+                            if format == 0 {
+                                return None;
+                            }
+                            Some((format, ClipboardMemory::new(bytes)?))
+                        })
+                        .collect::<Vec<_>>();
+                    if values.is_empty() {
+                        return None;
+                    }
+                    let marker = if let Some((_, stamp)) = sync {
+                        let format = sync_format();
+                        if format == 0 {
+                            return None;
+                        }
+                        Some((format, ClipboardMemory::new(stamp)?))
+                    } else {
+                        None
+                    };
+                    EmptyClipboard().ok()?;
+                    if let Some((format, marker)) = marker {
+                        marker.transfer(format)?;
+                    }
+                    let mut published = false;
+                    for (format, value) in values {
+                        published |= value.transfer(format).is_some();
+                    }
+                    published.then_some(())
+                })();
+                let _ = CloseClipboard();
+                result
             })();
-            let _ = CloseClipboard();
+            let _ = DestroyWindow(owner);
             result
-        })();
-        let _ = DestroyWindow(owner);
-        result.is_some()
+        }
     }
 }
 
@@ -371,6 +573,66 @@ mod tests {
         assert_eq!(pixels.as_raw(), &[255, 70, 10, 255]);
         dib[8..12].copy_from_slice(&i32::MIN.to_le_bytes());
         assert!(decode_dib(&dib).is_none());
+    }
+
+    fn mixed_image(formats: impl FnMut(Format) -> Option<NativeData>) -> Option<RgbaImage> {
+        match select_snapshot(true, formats)?? {
+            Snapshot::Image(image) => Some(image),
+            Snapshot::Text(_) => None,
+        }
+    }
+
+    #[test]
+    fn corrupted_preferred_png_falls_back_to_dib_before_caption_text() {
+        let image = RgbaImage::from_pixel(3, 2, image::Rgba([17, 81, 255, 255]));
+        let formats = PreparedClipboard::image(&image).unwrap();
+        let png = &formats.0.iter().find(|f| f.0 == Format::Png).unwrap().1;
+        assert_eq!(decode_png(png), Some(image.clone()));
+        let truncated = png[..24].to_vec(); // valid dimensions, invalid pixel stream
+        let result = mixed_image(|format| {
+            Some(match format {
+                Format::Png => NativeData::Bytes(truncated.clone()),
+                Format::DibV5 => NativeData::Unrendered,
+                Format::Dib => NativeData::Bytes(encode_rgb_dib(&image)),
+                Format::Text => panic!("must not prefer the screenshot caption"),
+                _ => NativeData::Absent,
+            })
+        });
+        assert_eq!(result, Some(image));
+    }
+
+    #[test]
+    fn delayed_image_does_not_consume_generation_or_send_incidental_text() {
+        assert!(select_snapshot(true, |format| Some(match format {
+            Format::Png => NativeData::Unrendered,
+            Format::Text => panic!("delayed screenshot still pending"),
+            _ => NativeData::Absent,
+        }))
+        .is_none());
+        assert!(matches!(
+            select_snapshot(true, |_| Some(NativeData::Absent)),
+            Some(None)
+        ));
+    }
+
+    #[test]
+    fn registered_bmp_and_legacy_destination_keep_padding_orientation_and_colors() {
+        let image = RgbaImage::from_fn(3, 2, |x, y| image::Rgba([x as u8, y as u8, 65, 255]));
+        let dib = encode_rgb_dib(&image);
+        assert_eq!(dib.len(), 40 + 12 * 2);
+        let mut bmp = b"BM".to_vec();
+        bmp.extend_from_slice(&((14 + dib.len()) as u32).to_le_bytes());
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&dib);
+        assert_eq!(
+            mixed_image(|format| Some(if format == Format::MimeBmp {
+                NativeData::Bytes(bmp.clone())
+            } else {
+                NativeData::Absent
+            })),
+            Some(image)
+        );
     }
 
     #[test]

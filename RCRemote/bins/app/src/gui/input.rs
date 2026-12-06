@@ -78,6 +78,7 @@ impl RemoteInput {
             self.release(handle);
             return;
         }
+        self.paste.watch();
         handle.set_clipboard_active(true);
         handle.set_ime_tracking(true);
         if canvas.gained_focus() {
@@ -95,16 +96,10 @@ impl RemoteInput {
                 },
             );
         });
-        let composing = self.composing || ime::has_composition(&events);
-        let unicode = events
-            .iter()
-            .any(|event| matches!(event, Event::Text(text) if !text.is_ascii()));
-        let normal_key = events.iter().any(|event| {
-            matches!(event, Event::Key { key, physical_key, pressed: true, .. }
-                if virtual_key(physical_key.unwrap_or(*key)).is_some_and(is_printable_key))
-        });
-        for event in events {
-            match event {
+        let mut input = ime::InputPass::new(self.composing);
+        for (index, event) in events.iter().enumerate() {
+            let forward = input.accepts(event, events.get(index + 1));
+            match *event {
                 Event::PointerMoved(pos) => {
                     self.cursor = Some(pos);
                     if on_canvas(pos) || !self.buttons.is_empty() {
@@ -151,8 +146,20 @@ impl RemoteInput {
                     repeat,
                     modifiers,
                 } => {
+                    #[cfg(windows)]
+                    if key == Key::F24 && physical_key == Some(Key::V) {
+                        if pressed {
+                            self.paste.native_press();
+                            if forward {
+                                self.shortcut(handle, b'V');
+                            }
+                        } else {
+                            self.paste.key_event(Key::V, false, modifiers);
+                        }
+                        continue;
+                    }
                     if self.paste.key_event(key, pressed, modifiers) {
-                        if !composing {
+                        if forward {
                             if key == Key::Insert {
                                 self.modifiers(handle, modifiers);
                                 handle.flush_clipboard_for_paste();
@@ -167,7 +174,7 @@ impl RemoteInput {
                     if let Some(vk) = virtual_key(physical_key.unwrap_or(key)) {
                         if !pressed && self.keys.remove(&vk) {
                             handle.send_key(vk, false);
-                        } else if pressed && !composing && !(unicode && is_printable_key(vk)) {
+                        } else if pressed && forward {
                             self.modifiers(handle, modifiers);
                             if self.keys.insert(vk) || repeat {
                                 if paste::is_shortcut(key, modifiers) {
@@ -178,27 +185,20 @@ impl RemoteInput {
                         }
                     }
                 }
-                Event::Copy if !composing => self.shortcut(handle, b'C'),
-                Event::Cut if !composing => self.shortcut(handle, b'X'),
+                Event::Copy if forward => self.shortcut(handle, b'C'),
+                Event::Cut if forward => self.shortcut(handle, b'X'),
                 Event::Paste(_) => {
-                    self.paste.text_event();
-                    if !composing {
+                    if self.paste.text_event() && forward {
                         self.shortcut(handle, b'V');
                     }
                 }
-                Event::Text(text) if !composing && (!text.is_ascii() || !normal_key) => {
-                    send_text(handle, &text);
+                Event::Text(ref text) | Event::Ime(ImeEvent::Commit(ref text)) if forward => {
+                    send_text(handle, text);
                 }
-                Event::Ime(ImeEvent::Enabled) if cfg!(windows) => self.composing = true,
-                Event::Ime(ImeEvent::Preedit(text)) => self.composing = !text.is_empty(),
-                Event::Ime(ImeEvent::Commit(text)) => {
-                    self.composing = false;
-                    send_text(handle, &text);
-                }
-                Event::Ime(ImeEvent::Disabled) => self.composing = false,
                 _ => {}
             }
         }
+        self.composing = input.composing;
         self.modifiers(handle, modifiers);
         let caret = handle.remote_caret(size);
         ctx.output_mut(|output| {

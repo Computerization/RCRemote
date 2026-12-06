@@ -48,6 +48,30 @@ pub struct WindowsBackend {
 }
 
 impl WindowsBackend {
+    #[cfg(test)]
+    pub(super) fn without_services() -> Self {
+        Self {
+            host: Default::default(),
+            node_preview: Preview::default(),
+            relay: RelayUi::default(),
+            startup: Startup::Off,
+            auto_update: false,
+            close_behavior: CloseChoice::Ask,
+            update_status: UpdateStatus::Idle,
+            notice: String::new(),
+            owner: None,
+            tray: None,
+            close_prompt: false,
+            closing: false,
+            update_checks: None,
+            downloads: None,
+            available_update: None,
+            ready_update: None,
+            update_prompt: false,
+            deferred_update: String::new(),
+        }
+    }
+
     pub fn new(token: String, cc: &eframe::CreationContext<'_>) -> Self {
         let owner = match cc.window_handle().map(|value| value.as_raw()) {
             Ok(RawWindowHandle::Win32(raw)) => Some(HWND(raw.hwnd.get() as *mut _)),
@@ -466,7 +490,7 @@ impl Backend for WindowsBackend {
             .unwrap_or_default()
     }
 
-    fn finish(&mut self, ctx: &Context) {
+    fn handle_window(&mut self, ctx: &Context) -> bool {
         if self.node_preview.poll() {
             ctx.request_repaint();
         }
@@ -474,25 +498,35 @@ impl Backend for WindowsBackend {
             ctx.request_repaint_after(crate::connection::POLL_INTERVAL);
         }
         if self.closing {
-            return;
+            return true;
         }
         self.install_update(ctx);
         if self.closing {
-            return;
+            return true;
         }
         if self.tray.as_ref().is_some_and(Tray::take_quit) {
             self.quit(ctx);
         } else if ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             match self.close_behavior {
-                CloseChoice::Ask => self.close_prompt = true,
+                CloseChoice::Ask => {
+                    if !self.close_prompt {
+                        ctx.memory_mut(|memory| {
+                            memory.stop_text_input();
+                            memory.close_popup();
+                        });
+                        self.close_prompt = true;
+                    }
+                }
                 CloseChoice::Tray => self.hide(),
                 CloseChoice::Quit => self.quit(ctx),
             }
         }
         if self.close_prompt {
             self.close_prompt = self.draw_close_prompt(ctx);
+            return true;
         }
+        self.closing
     }
 }
 

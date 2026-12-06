@@ -12,6 +12,26 @@ use std::net::SocketAddrV4;
 pub const HOST_KIND_IDLE: u8 = 0;
 pub const HOST_KIND_LISTEN: u8 = 1;
 
+/// The desktop whose preferences and help text the settings page presents.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SettingsPlatform {
+    Windows,
+    MacOS,
+    Linux,
+}
+
+impl SettingsPlatform {
+    pub const fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOS
+        } else {
+            Self::Linux
+        }
+    }
+}
+
 /// How the app starts with the desktop session.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Startup {
@@ -115,6 +135,7 @@ pub struct Snapshot {
     // ── Pages and settings ──
     pub page: Page,
     pub organization_home: bool,
+    pub settings_platform: SettingsPlatform,
     pub startup: Startup,
     pub auto_update: bool,
     pub update_status: UpdateStatus,
@@ -149,6 +170,7 @@ impl Default for Snapshot {
             preview: Vec::new(),
             page: Page::Home,
             organization_home: false,
+            settings_platform: SettingsPlatform::current(),
             startup: Startup::default(),
             auto_update: true,
             update_status: UpdateStatus::default(),

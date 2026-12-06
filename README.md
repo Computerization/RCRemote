@@ -33,7 +33,19 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-下表对应 **v1.7.1**。 The table describes **v1.7.1**.
+**v1.8.0**
+
+| 功能 / Feature | 中文 | English |
+| --- | --- | --- |
+| 外观 / Appearance | 在「设置 → 界面风格」切换终末地（默认）或 Apple。Apple 支持浅色、深色和跟随系统。 | Choose Endfield (default) or Apple under Settings → Interface Style. Apple supports light, dark and system appearance. |
+| 会话菜单 / Session menu | 将鼠标停在远程控制菜单的任一分类或选项上可看说明。不可用的操作也会解释原因。 | Hover over any category or option in the session menu for help. Disabled actions explain why they are unavailable. |
+| 截图粘贴 / Screenshot paste | Windows 可读取 PNG、DIB、DIBV5 和 BMP。两端都支持时，大图分片传输；被控端收齐并写入剪贴板后才执行粘贴。后台会话不会覆盖主控当前的剪贴板。 | Windows reads PNG, DIB, DIBV5 and BMP. When both ends support it, large images travel in chunks. The host pastes after the complete image reaches its clipboard. Background sessions leave the controller’s current clipboard intact. |
+| 输入 / Input | Windows 主窗口的关闭确认框独占输入。输入法提交后紧接着键入的字符会按顺序发往远端。 | The Windows close confirmation handles input exclusively. Characters typed immediately after an IME commit reach the host in order. |
+| Windows 更新 / Windows updates | 使用新版更新器时，替换失败或新版启动失败会触发自动回滚并重新打开旧版。 | The new Windows updater restores and reopens the previous version if replacement or startup fails. |
+
+双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
+
+下表对应 **v1.8.0**。 The table describes **v1.8.0**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 
@@ -55,7 +67,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 | 连接前查看被控端和中继的版本、兼容性 / Host and relay compatibility preview | 有 / Yes | 有 / Yes | 有 / Yes |
 | 公网直连（UPnP）/ Public direct access | 有 / Yes | 无 / No | 无 / No |
 | 开机自启 / Start at sign-in | 有 / Yes | 无 / No | 无 / No |
-| 自动更新 / Automatic updates | 有 / Yes | 无 / No | 无 / No |
+| 自动更新 / Automatic updates | 有 / Yes | 应用内不支持，设置页会说明 / Not available in-app; Settings explains | 应用内不支持，设置页会说明 / Not available in-app; Settings explains |
 
 - **Intel Mac** 自 v1.5.0 起停止更新，仍可下载。
   Intel Mac stopped updating at v1.5.0 and remains downloadable.
@@ -74,7 +86,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 首页「设置」可配置开机自启、自动检查更新，也可手动检查更新。Windows x64 图形版默认在启动和运行期间每四小时检查一次。发现新版后由用户确认下载和重启，选择「稍后」后可在设置里更新该版本。[GitHub Releases](https://github.com/Computerization/RCRemote/releases)
 
-Open Settings from the home screen to start RCRemote at Windows sign-in, change what closing the window does, or check for updates. The Windows x64 app checks at launch by default and installs verified updates when you quit, then reopens automatically. [GitHub Releases](https://github.com/Computerization/RCRemote/releases)
+Open Settings to configure startup, window closing or update checks. By default, the Windows x64 app checks at launch and every four hours. Confirm an update to download it and restart, or choose Later to install that version from Settings. [GitHub Releases](https://github.com/Computerization/RCRemote/releases)
 
 Windows 首次点 × 时可选择缩到托盘或退出，之后可在「设置 → 关闭窗口时」更改。缩到托盘后仍可接收连接。
 

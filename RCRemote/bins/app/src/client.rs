@@ -1,6 +1,8 @@
 //! 主控的输入发送与接收解码独立运行，绘制只取最新的完整画布。
 
-use crate::clip_sync::{ClipboardSync, ControllerClipboard};
+use crate::clip_sync::{
+    send_scheduled_parts, ClipboardSync, ControllerClipboard, SystemClipboard, BOUND_PASTE_CAPABILITY, MULTIPART_CAPABILITY,
+};
 use crate::connection::build_endpoints;
 pub use crate::connection::parse_target;
 use crate::device::{self, Direction, SessionLease};
@@ -86,27 +88,242 @@ struct Outgoing {
     flushed: Option<SyncSender<()>>,
 }
 
-fn queue_message(queue: &mut VecDeque<Outgoing>, message: Outgoing) -> bool {
-    if message.kind == MsgType::MouseMove
-        && queue
-            .back()
-            .is_some_and(|last| last.kind == MsgType::MouseMove)
-    {
-        *queue.back_mut().unwrap() = message;
-        true
-    } else {
-        queue.push_back(message);
-        false
+enum Command {
+    Send(Outgoing),
+    RefreshForPaste(ClipboardVersion),
+    Clipboard(ClipboardWork, u64, SyncSender<()>),
+}
+
+#[derive(Clone, Copy)]
+struct ClipboardVersion {
+    local: u32,
+    peer_epoch: u64,
+}
+
+enum ClipboardWork {
+    Part(Frame),
+    Paste(PasteStroke, u32),
+}
+
+#[derive(Clone, Copy)]
+struct PasteStroke {
+    vk: u8,
+    modifiers: u8,
+}
+
+struct PasteRequest {
+    version: ClipboardVersion,
+    stroke: PasteStroke,
+}
+
+fn queue_message(queue: &mut VecDeque<Command>, message: Outgoing) -> bool {
+    if let Some(Command::Send(last)) = queue.back_mut() {
+        if message.kind == MsgType::MouseMove && last.kind == MsgType::MouseMove {
+            *last = message;
+            return true;
+        }
     }
+    queue.push_back(Command::Send(message));
+    false
 }
 
 #[derive(Default)]
 struct Outbox {
-    queue: Mutex<VecDeque<Outgoing>>,
+    queue: Mutex<VecDeque<Command>>,
     ready: Condvar,
     closed: AtomicBool,
     merged: AtomicU64,
     sent: Mutex<Timing>,
+    clipboard_epoch: AtomicU64,
+    cached_image_transfer: AtomicU32,
+    clipboard_ping: Mutex<Option<(u32, SyncSender<()>)>>,
+}
+
+// Defer a complete paste tap. Real modifier releases and unrelated keys still
+// go over the wire immediately, even while an image is being encoded or sent.
+#[derive(Default)]
+struct PasteKeys {
+    armed: Option<ClipboardVersion>,
+    modifiers: u8,
+    intercepted: u8,
+    held: u8,
+}
+
+const MODIFIERS: [u8; 5] = [0x10, 0x11, 0x12, 0x5b, 0x5c];
+
+impl PasteKeys {
+    fn intercept(&mut self, message: &Outgoing, request: impl FnOnce(PasteRequest)) -> bool {
+        let (MsgType::KeyEvent, [0, vk, 0, down]) = (message.kind, message.payload.as_slice())
+        else {
+            return false;
+        };
+        let down = *down != 0;
+        if let Some(index) = MODIFIERS.iter().position(|key| key == vk) {
+            let bit = 1 << index;
+            self.modifiers = if down {
+                self.modifiers | bit
+            } else {
+                self.modifiers & !bit
+            };
+        }
+        let bit = match vk {
+            0x56 => 1,
+            0x2d => 2,
+            _ => return false,
+        };
+        if down {
+            if let Some(version) = self.armed.take() {
+                self.intercepted |= bit;
+                request(PasteRequest {
+                    version,
+                    stroke: PasteStroke {
+                        vk: *vk,
+                        modifiers: self.modifiers,
+                    },
+                });
+                return true;
+            }
+            self.intercepted &= !bit;
+            self.held |= bit;
+        } else if self.intercepted & bit != 0 && self.held & bit == 0 {
+            self.intercepted &= !bit;
+            return true;
+        } else {
+            self.intercepted &= !bit;
+            self.held &= !bit;
+        }
+        false
+    }
+
+    fn replay<E>(
+        &self,
+        stroke: PasteStroke,
+        mut key: impl FnMut(u8, bool) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let changed = self.modifiers ^ stroke.modifiers;
+        for (index, vk) in MODIFIERS.iter().enumerate() {
+            let bit = 1 << index;
+            if changed & bit != 0 {
+                key(*vk, stroke.modifiers & bit != 0)?;
+            }
+        }
+        key(stroke.vk, true)?;
+        let bit = if stroke.vk == 0x56 { 1 } else { 2 };
+        if self.held & bit == 0 {
+            key(stroke.vk, false)?;
+        }
+        for (index, vk) in MODIFIERS.iter().enumerate().rev() {
+            let bit = 1 << index;
+            if changed & bit != 0 {
+                key(*vk, self.modifiers & bit != 0)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn clipboard_worker(
+    out: &Outbox,
+    session: u64,
+    clipboard: &Mutex<ClipboardSync>,
+    requests: mpsc::Receiver<PasteRequest>,
+    events: &Sender<NetEvent>,
+) {
+    let mut sent_image: Option<ClipboardVersion> = None;
+    let mut transfer = 0;
+    let cancelled = |message: &str| emit(events, NetEvent::Error(format!("粘贴已取消：{message}")));
+    while !out.closed.load(Ordering::Acquire) {
+        let request = match requests.recv_timeout(crate::clip_sync::POLL) {
+            Ok(request) => Some(request),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let epoch = out.clipboard_epoch.load(Ordering::Acquire);
+        if request
+            .as_ref()
+            .is_some_and(|r| r.version.peer_epoch != epoch)
+        {
+            cancelled("对端剪贴板或同步状态已更改。");
+            continue;
+        }
+        let mut sync = clipboard.lock().unwrap();
+        while request.is_some() && sync.awaiting_image_reply() {
+            drop(sync);
+            std::thread::sleep(Duration::from_millis(12));
+            sync = clipboard.lock().unwrap();
+        }
+        let bound = sync.can_bind_paste();
+        if request.is_some() && !bound {
+            cancelled("请先更新被控端，以便确认剪贴板写入结果。");
+            continue;
+        }
+        let mut focus = *CLIPBOARD_FOCUS.lock().unwrap();
+        let packet = if let Some(request) = &request {
+            let reusable = sent_image
+                .filter(|sent| {
+                    sent.peer_epoch == epoch
+                        && transfer != 0
+                        && out.cached_image_transfer.load(Ordering::Acquire) == transfer
+                })
+                .map(|sent| sent.local);
+            focus.prepare_paste(session, &mut sync, request.version.local, reusable)
+        } else {
+            Some(focus.poll(session, &mut sync))
+        };
+        let multipart = sync.multipart();
+        drop(sync);
+        let Some(packet) = packet else {
+            if request.is_some() {
+                cancelled("无法读取快捷键按下时的剪贴板内容。");
+            }
+            continue;
+        };
+        if packet.is_none() && request.is_none() {
+            continue;
+        }
+        if !CLIPBOARD_FOCUS.lock().unwrap().confirm(session, focus) {
+            if request.is_some() {
+                cancelled("活动会话已切换。");
+            }
+            continue;
+        }
+        if let Some((kind, bytes)) = packet {
+            sent_image = None;
+            // The low two wire bits remain the single/first/more/last part code.
+            transfer = if bound {
+                transfer % (u32::MAX >> 2) + 1
+            } else {
+                0
+            };
+            let sent = send_scheduled_parts(kind, bytes, multipart, |seq, part| {
+                out.write_clipboard(
+                    ClipboardWork::Part(Frame::new(kind, (transfer << 2) | seq, part)),
+                    epoch,
+                )
+            });
+            if sent.is_err() {
+                if request.is_some() {
+                    cancelled("传输期间对端剪贴板或连接状态已更改。");
+                }
+                continue;
+            }
+            if kind == MsgType::ClipboardImage && bound {
+                out.cached_image_transfer.store(transfer, Ordering::Release);
+                sent_image = focus.forwarded_sequence().map(|local| ClipboardVersion {
+                    local,
+                    peer_epoch: epoch,
+                });
+            }
+        }
+        if let Some(request) = request {
+            if out
+                .write_clipboard(ClipboardWork::Paste(request.stroke, transfer), epoch)
+                .is_err()
+            {
+                cancelled("传输期间对端剪贴板或连接状态已更改。");
+            }
+        }
+    }
 }
 
 impl Outbox {
@@ -150,41 +367,139 @@ impl Outbox {
             .map_err(|_| "发送文件的连接已中断".into())
     }
 
+    // At most one clipboard item per session can be queued or in write_all.
+    // Disconnect/close drops its receipt and wakes the producer.
+    fn write_clipboard(&self, work: ClipboardWork, epoch: u64) -> Result<(), ()> {
+        let (done, receipt) = mpsc::sync_channel(1);
+        let mut queue = self.queue.lock().unwrap();
+        if self.closed.load(Ordering::Acquire)
+            || self.clipboard_epoch.load(Ordering::Acquire) != epoch
+        {
+            return Err(());
+        }
+        queue.push_back(Command::Clipboard(work, epoch, done));
+        self.ready.notify_one();
+        drop(queue);
+        receipt.recv().map_err(|_| ())
+    }
+
+    fn next_command(&self) -> Option<Command> {
+        let queue = self.queue.lock().unwrap();
+        let mut queue = self
+            .ready
+            .wait_while(queue, |q| {
+                q.is_empty() && !self.closed.load(Ordering::Acquire)
+            })
+            .unwrap();
+        // The producer waits for each receipt, so there is at most one such item.
+        if queue.len() > 1 && matches!(queue.front(), Some(Command::Clipboard(..))) {
+            queue.remove(1)
+        } else {
+            queue.pop_front()
+        }
+    }
+
+    fn clipboard_pong(&self, seq: u32) {
+        let mut ping = self.clipboard_ping.lock().unwrap();
+        if ping.as_ref().is_some_and(|(expected, _)| *expected == seq) {
+            if let Some((_, done)) = ping.take() {
+                let _ = done.send(());
+            }
+        }
+    }
+
     fn close(&self) {
         let mut queue = self.queue.lock().unwrap();
         self.closed.store(true, Ordering::Release);
         queue.clear();
+        self.clipboard_ping.lock().unwrap().take();
         self.ready.notify_one();
     }
 
-    fn write(&self, mut writer: ConnWriter) -> Result<(), String> {
-        let result = loop {
-            let queue = self.queue.lock().unwrap();
-            let mut queue = self
-                .ready
-                .wait_while(queue, |q| {
-                    q.is_empty() && !self.closed.load(Ordering::Acquire)
-                })
-                .unwrap();
-            if self.closed.load(Ordering::Acquire) {
-                break Ok(());
+    fn write(
+        &self,
+        mut writer: ConnWriter,
+        session: u64,
+        clipboard: &Mutex<ClipboardSync>,
+        events: &Sender<NetEvent>,
+    ) -> Result<(), String> {
+        std::thread::scope(|scope| {
+            let (requests, rx) = mpsc::channel();
+            scope.spawn(move || clipboard_worker(self, session, clipboard, rx, events));
+            let result = self.write_commands(requests, |f| writer.send(f));
+            if matches!(result, Ok(true)) {
+                writer.finish_write();
             }
-            let message = queue.pop_front().unwrap();
-            drop(queue);
+            self.close();
+            writer.shutdown();
+            result.map(|_| ()).map_err(|e| e.to_string())
+        })
+    }
+
+    /// Returns true when the disconnect frame was written and the stream can finish gracefully.
+    fn write_commands(
+        &self,
+        requests: Sender<PasteRequest>,
+        mut send: impl FnMut(&Frame) -> std::io::Result<()>,
+    ) -> std::io::Result<bool> {
+        let mut keys = PasteKeys::default();
+        let mut part_ping = 0u32;
+        while let Some(command) = self.next_command() {
+            let message = match command {
+                Command::RefreshForPaste(version) => {
+                    keys.armed = Some(version);
+                    continue;
+                }
+                Command::Clipboard(work, epoch, done) => {
+                    if epoch == self.clipboard_epoch.load(Ordering::Acquire) {
+                        match work {
+                            ClipboardWork::Part(frame) => {
+                                send(&frame)?;
+                                if frame.msg_type == MsgType::ClipboardImage as u16
+                                    && matches!(frame.seq & 3, 1 | 2)
+                                {
+                                    // QUIC write_all can accept megabytes before they reach the
+                                    // peer. An echoed ping bounds the queued image to one part.
+                                    // Only the clipboard producer waits for it.
+                                    part_ping = part_ping.wrapping_add(1) | (1 << 31);
+                                    *self.clipboard_ping.lock().unwrap() = Some((part_ping, done));
+                                    send(&Frame::new(MsgType::Ping, part_ping, Vec::new()))?;
+                                    continue;
+                                }
+                            }
+                            ClipboardWork::Paste(stroke, transfer) => {
+                                keys.replay(stroke, |vk, down| {
+                                    let seq = if vk == stroke.vk && down { transfer } else { 0 };
+                                    send(&Frame::new(
+                                        MsgType::KeyEvent,
+                                        seq,
+                                        vec![0, vk, 0, u8::from(down)],
+                                    ))
+                                })?
+                            }
+                        }
+                        let _ = done.send(());
+                    }
+                    continue;
+                }
+                Command::Send(message) => message,
+            };
+            if keys.intercept(&message, |r| {
+                let _ = requests.send(r);
+            }) {
+                continue;
+            }
             let mut seq = message.seq;
             if message.kind == MsgType::Ping {
                 seq = u32::from_le_bytes(message.payload[..4].try_into().unwrap());
             }
             let elapsed = message.queued.elapsed();
-            if let Err(error) = writer.send(&Frame::new(message.kind, seq, message.payload)) {
-                break Err(error.to_string());
-            }
+            send(&Frame::new(message.kind, seq, message.payload))?;
             if let Some(flushed) = message.flushed {
                 let _ = flushed.send(());
             }
             if message.kind == MsgType::Disconnect {
-                writer.finish_write();
-                break Ok(());
+                return Ok(true);
             }
             if matches!(
                 message.kind,
@@ -192,9 +507,8 @@ impl Outbox {
             ) {
                 self.sent.lock().unwrap().record(elapsed);
             }
-        };
-        writer.shutdown();
-        result
+        }
+        Ok(false)
     }
 }
 
@@ -240,6 +554,7 @@ pub struct ClientHandle {
     pending: Arc<ConnectAttempt>,
     disconnecting: Arc<AtomicBool>,
     clipboard: Arc<Mutex<ClipboardSync>>,
+    clipboard_enabled: AtomicBool,
     transfers: Arc<Transfers>,
     audio: Arc<Mutex<Option<Playback>>>,
     #[cfg(windows)]
@@ -248,8 +563,8 @@ pub struct ClientHandle {
     pub session: u64,
 }
 
-static CLIPBOARD_FOCUS: std::sync::LazyLock<Mutex<ControllerClipboard>> =
-    std::sync::LazyLock::new(Mutex::default);
+static CLIPBOARD_FOCUS: std::sync::LazyLock<Arc<Mutex<ControllerClipboard>>> =
+    std::sync::LazyLock::new(Default::default);
 
 impl ClientHandle {
     fn send(&self, kind: MsgType, payload: Vec<u8>) {
@@ -341,8 +656,16 @@ impl ClientHandle {
     pub fn set_clipboard_sync(&self, enabled: bool) {
         let mut clipboard = self.clipboard.lock().unwrap();
         clipboard.set_enabled(enabled);
+        if self.clipboard_enabled.swap(enabled, Ordering::AcqRel) != enabled {
+            self.out.clipboard_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         self.send(MsgType::ClipboardMode, vec![u8::from(enabled)]);
         if let Some(capability) = clipboard.image_capability() {
+            self.send(MsgType::ClipboardImageCapability, BOUND_PASTE_CAPABILITY.to_vec());
+            self.send(
+                MsgType::ClipboardImageCapability,
+                MULTIPART_CAPABILITY.to_vec(),
+            );
             self.send(MsgType::ClipboardImageCapability, capability.to_vec());
         }
     }
@@ -352,7 +675,18 @@ impl ClientHandle {
     }
 
     pub(crate) fn flush_clipboard_for_paste(&self) {
-        flush_clipboard(&self.out, &self.clipboard, self.session, true);
+        if !self.clipboard_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let version = ClipboardVersion {
+            peer_epoch: self.out.clipboard_epoch.load(Ordering::Acquire),
+            local: SystemClipboard.paste_sequence(),
+        };
+        let mut queue = self.out.queue.lock().unwrap();
+        if !self.out.closed.load(Ordering::Acquire) {
+            queue.push_back(Command::RefreshForPaste(version));
+            self.out.ready.notify_one();
+        }
     }
 
     #[cfg(windows)]
@@ -566,7 +900,9 @@ fn start_with(
     let worker_caret = caret.clone();
     let pending = Arc::new(ConnectAttempt::default());
     let disconnecting = Arc::new(AtomicBool::new(false));
-    let clipboard = Arc::new(Mutex::new(ClipboardSync::new(false)));
+    let clipboard = Arc::new(Mutex::new(
+        ClipboardSync::new(false).for_controller(session, CLIPBOARD_FOCUS.clone()),
+    ));
     let worker_clipboard = clipboard.clone();
     let audio = Arc::new(Mutex::new(None));
     let worker_audio = audio.clone();
@@ -608,6 +944,7 @@ fn start_with(
         pending,
         disconnecting,
         clipboard,
+        clipboard_enabled: AtomicBool::new(false),
         transfers,
         events: handle_events,
         session,
@@ -702,14 +1039,6 @@ fn take_video(
     None
 }
 
-fn flush_clipboard(out: &Outbox, clipboard: &Mutex<ClipboardSync>, session: u64, paste: bool) {
-    let mut clipboard = clipboard.lock().unwrap();
-    let mut focus = CLIPBOARD_FOCUS.lock().unwrap();
-    if let Some((kind, data)) = focus.poll(session, &mut clipboard, paste) {
-        out.send(kind, data);
-    }
-}
-
 fn receive(
     conn: Conn,
     event_session: u64,
@@ -717,7 +1046,7 @@ fn receive(
     disconnecting: &AtomicBool,
     events: &Sender<NetEvent>,
     caret: &Mutex<caret::State>,
-    clipboard: &Mutex<ClipboardSync>,
+    clipboard: &Arc<Mutex<ClipboardSync>>,
     transfers: &Transfers,
     audio: &Mutex<Option<Playback>>,
 ) -> String {
@@ -728,7 +1057,10 @@ fn receive(
     let mut waiting_video = None;
     let mut prefer_video = false;
     let tx = out.clone();
-    let write_thread = std::thread::spawn(move || tx.write(writer));
+    let outbound_clipboard = clipboard.clone();
+    let writer_events = events.clone();
+    let write_thread =
+        std::thread::spawn(move || tx.write(writer, event_session, &outbound_clipboard, &writer_events));
     let start = Instant::now();
     let mut assembler = FrameAssembler::new();
     let mut latest = LatestFrame::default();
@@ -748,11 +1080,10 @@ fn receive(
         }
         if last_ping.elapsed() >= Duration::from_secs(2) {
             last_ping = Instant::now();
-            ping_seq = ping_seq.wrapping_add(1);
+            ping_seq = ping_seq.wrapping_add(1) & 0x7fff_ffff;
             ping = Some((ping_seq, last_ping));
             out.send(MsgType::Ping, u64::from(ping_seq).to_le_bytes().to_vec());
         }
-        flush_clipboard(&out, clipboard, event_session, false);
         {
             let mut download = transfers.download.lock().unwrap();
             if download
@@ -890,6 +1221,9 @@ fn receive(
                 }
             }
             Some(MsgType::Pong) => {
+                if f.seq & (1 << 31) != 0 {
+                    out.clipboard_pong(f.seq);
+                }
                 if let Some((seq, sent)) = ping {
                     if seq == f.seq {
                         rtt = Some(sent.elapsed().as_millis() as u32);
@@ -954,7 +1288,11 @@ fn receive(
                 clipboard.lock().unwrap().accept_image_capability(&f.payload);
             }
             Some(kind @ (MsgType::ClipboardSync | MsgType::ClipboardImage)) => {
-                clipboard.lock().unwrap().receive(kind, &f.payload);
+                if f.seq & 3 <= 1 {
+                    // A new remote copy invalidates our last successful upload.
+                    out.clipboard_epoch.fetch_add(1, Ordering::AcqRel);
+                }
+                clipboard.lock().unwrap().receive_part(kind, f.seq, &f.payload);
             }
             Some(MsgType::Stat) => {
                 let mut r = Reader::new(&f.payload);
@@ -974,6 +1312,12 @@ fn receive(
                 }
             }
             Some(MsgType::Error) => {
+                if f.seq != 0 {
+                    // A failed host write must be retransmitted on the next paste.
+                    let _ = out.cached_image_transfer.compare_exchange(
+                        f.seq, 0, Ordering::AcqRel, Ordering::Acquire,
+                    );
+                }
                 if let Ok(message) = Reader::new(&f.payload).str() {
                     emit(events, NetEvent::Error(message));
                 }
@@ -1354,6 +1698,139 @@ mod input_tests {
     use super::*;
 
     #[test]
+    fn image_parts_yield_to_live_input_and_only_the_paste_tap_waits() {
+        for (vk, modifier) in [(0x56, 0x11), (0x2d, 0x10)] {
+            let out = Outbox::default();
+            let (request_tx, request_rx) = mpsc::channel::<PasteRequest>();
+            std::thread::scope(|scope| {
+                let out = &out;
+                scope.spawn(move || {
+                    let image = vec![0; 700 * 1024];
+                    send_scheduled_parts(MsgType::ClipboardImage, image, true, |part, bytes| {
+                        out.write_clipboard(
+                            ClipboardWork::Part(Frame::new(MsgType::ClipboardImage, part, bytes)),
+                            0,
+                        )
+                    })
+                    .unwrap();
+                    let request = request_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert_eq!(request.version.local, 17);
+                    out.write_clipboard(ClipboardWork::Paste(request.stroke, 7), 0)
+                        .unwrap();
+                    out.send(MsgType::Disconnect, vec![]);
+                });
+                let mut events = Vec::new();
+                let mut delayed_pong = None;
+                let ended = out
+                    .write_commands(request_tx, |frame| {
+                        match MsgType::from_u16(frame.msg_type).unwrap() {
+                            MsgType::ClipboardImage => {
+                                events.push((0, frame.seq as u8));
+                                if frame.seq == 1 {
+                                    // New inputs arrive while the first write is still in progress.
+                                    out.queue
+                                        .lock()
+                                        .unwrap()
+                                        .push_back(Command::RefreshForPaste(ClipboardVersion {
+                                            local: 17,
+                                            peer_epoch: 0,
+                                        }));
+                                    for (key, down) in [
+                                        (modifier, 1),
+                                        (vk, 1),
+                                        (modifier, 0),
+                                        (vk, 0),
+                                        (0x41, 1),
+                                        (0x41, 0),
+                                    ] {
+                                        out.send(MsgType::KeyEvent, vec![0, key, 0, down]);
+                                    }
+                                    out.send(MsgType::MouseMove, vec![]);
+                                }
+                            }
+                            MsgType::KeyEvent => {
+                                let is_paste_press =
+                                    frame.payload[1] == vk && frame.payload[3] == 1;
+                                assert_eq!(frame.seq, if is_paste_press { 7 } else { 0 });
+                                events.push((frame.payload[1], frame.payload[3]));
+                            }
+                            MsgType::Ping if events.len() == 1 => delayed_pong = Some(frame.seq),
+                            MsgType::Ping => out.clipboard_pong(frame.seq),
+                            MsgType::MouseMove => {
+                                events.push((0xfe, 0));
+                                out.clipboard_pong(delayed_pong.take().unwrap());
+                            }
+                            MsgType::Disconnect => events.push((0xff, 0)),
+                            _ => unreachable!(),
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                assert!(ended);
+                assert_eq!(
+                    events,
+                    [
+                        (0, 1),
+                        (modifier, 1),
+                        (modifier, 0),
+                        (0x41, 1),
+                        (0x41, 0),
+                        (0xfe, 0),
+                        (0, 2),
+                        (0, 3),
+                        (modifier, 1),
+                        (vk, 1),
+                        (vk, 0),
+                        (modifier, 0),
+                        (0xff, 0)
+                    ]
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn disconnect_during_first_part_releases_the_producer_without_sending_the_rest() {
+        let out = Outbox::default();
+        std::thread::scope(|scope| {
+            let producer = scope.spawn(|| {
+                send_scheduled_parts(
+                    MsgType::ClipboardImage,
+                    vec![0; 900 * 1024],
+                    true,
+                    |part, bytes| {
+                        out.write_clipboard(
+                            ClipboardWork::Part(Frame::new(MsgType::ClipboardImage, part, bytes)),
+                            0,
+                        )
+                    },
+                )
+            });
+            let (requests, _) = mpsc::channel();
+            let mut kinds = Vec::new();
+            assert!(out
+                .write_commands(requests, |frame| {
+                    kinds.push(frame.msg_type);
+                    if frame.msg_type == MsgType::ClipboardImage as u16 {
+                        out.send(MsgType::Disconnect, vec![]);
+                    }
+                    Ok(())
+                })
+                .unwrap());
+            out.close();
+            assert!(producer.join().unwrap().is_err());
+            assert_eq!(
+                kinds,
+                [
+                    MsgType::ClipboardImage as u16,
+                    MsgType::Ping as u16,
+                    MsgType::Disconnect as u16
+                ]
+            );
+        });
+    }
+
+    #[test]
     fn only_adjacent_pointer_moves_are_merged() {
         let mut queue = VecDeque::new();
         for (index, kind) in [
@@ -1380,7 +1857,13 @@ mod input_tests {
             );
         }
         assert_eq!(
-            queue.iter().map(|m| m.payload[0]).collect::<Vec<_>>(),
+            queue
+                .iter()
+                .filter_map(|command| match command {
+                    Command::Send(m) => Some(m.payload[0]),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
             [1, 2, 4, 5, 6]
         );
     }
