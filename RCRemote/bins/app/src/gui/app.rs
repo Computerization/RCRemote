@@ -813,14 +813,21 @@ impl Controller {
                 }
             });
 
-        let confirming = self.organization_page.confirming_logout();
-        if confirming {
+        let confirming_logout = self.organization_page.confirming_logout();
+        if confirming_logout {
             if let Some(action) = self.organization_page.confirm_logout(ctx, self.organization.state.signed_in) {
                 self.organization_action(ctx, action);
             }
         }
+        let update_prompt = snapshot.update_prompt.as_deref().filter(|_| !confirming_logout);
+        if let Some(version) = update_prompt {
+            if let Some(action) = update_prompt_action(ctx, version) {
+                self.backend.action(ctx, action, 0, &mut self.fields);
+                ctx.request_repaint();
+            }
+        }
         self.layout = layout;
-        if !confirming && !self.local_menu(ctx) {
+        if !confirming_logout && update_prompt.is_none() && !self.local_menu(ctx) {
             self.input(ctx);
         }
         self.backend.finish(ctx);
@@ -852,6 +859,40 @@ impl Controller {
                 let canvas = Canvas::new(painter, ctx, width);
                 view::disconnect_toast(&canvas, &layout);
             });
+    }
+}
+
+fn update_prompt_action(ctx: &Context, version: &str) -> Option<Action> {
+    let colors = theme::palette();
+    let ink = theme::color(colors.ink);
+    let modal = egui::Modal::new(egui::Id::new("update-reminder"))
+        .frame(egui::Frame::new().inner_margin(16).fill(theme::color(colors.panel))
+            .stroke(egui::Stroke::new(1.0_f32, theme::color(colors.rule))))
+        .show(ctx, |ui| {
+            let text = |label: &str, size, face: theme::Face| {
+                egui::RichText::new(label).font(face.id(size)).color(ink)
+            };
+            ui.label(text(&format!("RCRemote {version} 已发布"), 20, theme::Face::Bold));
+            ui.label(text("下载后将重启 RCRemote，正在进行的连接会断开。", 15, theme::Face::Body));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let later = egui::Button::new(text("稍后", 15, theme::Face::Body))
+                    .fill(theme::color(colors.chip));
+                let update = egui::Button::new(text("立即更新", 15, theme::Face::Bold)
+                    .color(theme::color(colors.on_accent)))
+                    .fill(theme::color(colors.accent));
+                let later = ui.add_sized([82.0, 34.0], later).clicked();
+                let update = ui.add_sized([112.0, 34.0], update).clicked();
+                (later, update)
+            }).inner
+        });
+    let (later, update) = modal.inner;
+    if update {
+        Some(Action::ConfirmUpdate)
+    } else if later || modal.should_close() {
+        Some(Action::DeferUpdate)
+    } else {
+        None
     }
 }
 
@@ -920,6 +961,36 @@ mod tests {
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(980.0, 610.0))),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn update_reminder_waits_for_a_decision() {
+        for (label, expected) in [("稍后", Action::DeferUpdate), ("立即更新", Action::ConfirmUpdate)] {
+            let ctx = Context::default();
+            theme::load_fonts(&ctx);
+            let decision = std::cell::Cell::new(None);
+            let render = |events| {
+                ctx.run(egui::RawInput { events, ..input() }, |ctx| {
+                    decision.set(update_prompt_action(ctx, "v1.99.0"));
+                })
+            };
+            let _ = render(Vec::new());
+            let output = render(Vec::new());
+            assert_eq!(decision.get(), None);
+            let position = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text.visual_bounding_rect().center()),
+                _ => None,
+            }).expect("visible update reminder button");
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = render(vec![egui::Event::PointerMoved(position), pointer(true)]);
+            let _ = render(vec![pointer(false)]);
+            assert_eq!(decision.get(), Some(expected));
         }
     }
 

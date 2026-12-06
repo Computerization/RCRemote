@@ -5,12 +5,19 @@ use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver};
 
 const RELEASES: &str = "https://github.com/Computerization/RCRemote/releases";
 const MANIFEST: &str = "rcr-windows-x64.manifest";
 const ASSET: &str = "rcr-windows-x64.exe";
+const MANIFEST_LIMIT: usize = 1024;
+const ASSET_LIMIT: usize = 32 * 1024 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+pub struct Release {
+    pub version: String,
+    expected_sha256: String,
+}
 
 pub struct Update {
     pub version: String,
@@ -21,53 +28,80 @@ pub use crate::gui::state::UpdateStatus;
 
 pub enum UpdateEvent {
     Status(UpdateStatus),
+    Available(Release),
     Ready(Update),
 }
 
-pub fn check_in_background() -> Receiver<UpdateEvent> {
+/// Checks the manifest on the caller's scheduler thread.
+pub(crate) fn check_release() -> UpdateEvent {
+    match discover_release(rcremote::VERSION_STR, download) {
+        Ok(Some(release)) => UpdateEvent::Available(release),
+        Ok(None) => UpdateEvent::Status(UpdateStatus::Current),
+        Err(error) => {
+            rcremote::warn2!("[update] check_failed error={error}");
+            UpdateEvent::Status(UpdateStatus::Failed)
+        }
+    }
+}
+
+/// Downloads the selected release after the caller has accepted it.
+pub fn download_in_background(release: Release) -> Receiver<UpdateEvent> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let event = match check(&tx) {
-            Ok(Some(update)) => UpdateEvent::Ready(update),
-            Ok(None) => UpdateEvent::Status(UpdateStatus::Current),
+        let event = match download_release(release, download) {
+            Ok(update) => UpdateEvent::Ready(update),
             Err(error) => {
-                rcremote::warn2!("[update] check_failed error={error}");
+                rcremote::warn2!("[update] download_failed error={error}");
                 UpdateEvent::Status(UpdateStatus::Failed)
             }
         };
-        emit(&tx, event);
+        if tx.send(event).is_ok() {
+            crate::gui::wake();
+        }
     });
     rx
 }
 
-fn emit(tx: &Sender<UpdateEvent>, event: UpdateEvent) {
-    if tx.send(event).is_ok() {
-        crate::gui::wake();
-    }
-}
-
-fn check(tx: &Sender<UpdateEvent>) -> Result<Option<Update>, String> {
-    let manifest = download(&format!("{RELEASES}/latest/download/{MANIFEST}"), 1024)?
-        .ok_or("release manifest missing")?;
+fn discover_release(
+    installed: &str,
+    fetch: impl FnOnce(&str, usize) -> Result<Option<Vec<u8>>, String>,
+) -> Result<Option<Release>, String> {
+    let manifest = fetch(
+        &format!("{RELEASES}/latest/download/{MANIFEST}"),
+        MANIFEST_LIMIT,
+    )?
+    .ok_or("release manifest missing")?;
     let (version, expected_sha256) = parse_manifest(&manifest)?;
-    let installed = version_tuple(rcremote::VERSION_STR).ok_or("invalid app version")?;
+    let installed = version_tuple(installed).ok_or("invalid app version")?;
     if version <= installed {
         return Ok(None);
     }
     let [major, minor, patch] = version;
-    let version = format!("v{major}.{minor}.{patch}");
+    Ok(Some(Release {
+        version: format!("v{major}.{minor}.{patch}"),
+        expected_sha256,
+    }))
+}
+
+fn download_release(
+    release: Release,
+    fetch: impl FnOnce(&str, usize) -> Result<Option<Vec<u8>>, String>,
+) -> Result<Update, String> {
+    let Release {
+        version,
+        expected_sha256,
+    } = release;
+    if version.strip_prefix('v').and_then(version_tuple).is_none() {
+        return Err("invalid selected release version".into());
+    }
     let url = format!("{RELEASES}/download/{version}/{ASSET}");
-    emit(
-        tx,
-        UpdateEvent::Status(UpdateStatus::Downloading(version.clone())),
-    );
-    let executable = download(&url, 32 * 1024 * 1024)?.ok_or("release asset missing")?;
+    let executable = fetch(&url, ASSET_LIMIT)?.ok_or("release asset missing")?;
     verify_executable(&executable, &expected_sha256)?;
     rcremote::info!("[update] ready version={version}");
-    Ok(Some(Update {
+    Ok(Update {
         version,
         executable,
-    }))
+    })
 }
 
 fn version_tuple(version: &str) -> Option<[u32; 3]> {
@@ -227,6 +261,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn checking_only_fetches_metadata_and_download_uses_the_selected_release() {
+        let exe = b"MZ example executable";
+        let hash = format!("{:x}", Sha256::digest(exe));
+        let manifest = format!("1.10.0\n{hash}\n");
+        let metadata = |url: &str, limit| {
+            assert_eq!(url, format!("{RELEASES}/latest/download/{MANIFEST}"));
+            assert_eq!(limit, MANIFEST_LIMIT);
+            Ok(Some(manifest.as_bytes().to_vec()))
+        };
+
+        assert!(discover_release("1.10.0", metadata).unwrap().is_none());
+        let selected = discover_release("1.9.12", metadata).unwrap().unwrap();
+        assert_eq!(selected.version, "v1.10.0");
+        let update = download_release(selected, |url, limit| {
+            assert_eq!(url, format!("{RELEASES}/download/v1.10.0/{ASSET}"));
+            assert_eq!(limit, ASSET_LIMIT);
+            Ok(Some(exe.to_vec()))
+        })
+        .unwrap();
+        assert_eq!(update.version, "v1.10.0");
+        assert_eq!(update.executable, exe);
+
+        let selected = discover_release("1.9.12", metadata).unwrap().unwrap();
+        assert!(
+            download_release(selected, |_, _| Ok(Some(b"MZ different file".to_vec()))).is_err()
+        );
+    }
+
+    #[test]
     fn release_manifest_and_integrity() {
         let exe = b"MZ example executable";
         let hash = format!("{:X}", Sha256::digest(exe));
@@ -239,4 +302,3 @@ mod tests {
         assert!(parse_manifest(b"1.10.0\nmissing").is_err());
     }
 }
-

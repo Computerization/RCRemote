@@ -33,7 +33,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-下表对应 **v1.7.0**。 The table describes **v1.7.0**.
+下表对应 **v1.7.1**。 The table describes **v1.7.1**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 
@@ -72,7 +72,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 - **中文**　两端打开程序，把被控端的连接码粘贴到主控端。粘贴本机连接码时，主控端会提示更换。[使用说明与中继配置](RCRemote/README.md)
 - **English**　Open the app on both PCs and paste the host’s connection code into the controller. If you paste this device’s own code, the app asks for the other device’s code.
 
-首页「设置」可配置登录 Windows 后自动启动 RCRemote，也可手动检查更新并查看版本。Windows x64 图形版默认在打开时检查更新，下载校验完成后在退出程序时安装，并自动重新打开。[GitHub Releases](https://github.com/Computerization/RCRemote/releases)
+首页「设置」可配置开机自启、自动检查更新，也可手动检查更新。Windows x64 图形版默认在启动和运行期间每四小时检查一次。发现新版后由用户确认下载和重启，选择「稍后」后可在设置里更新该版本。[GitHub Releases](https://github.com/Computerization/RCRemote/releases)
 
 Open Settings from the home screen to start RCRemote at Windows sign-in, change what closing the window does, or check for updates. The Windows x64 app checks at launch by default and installs verified updates when you quit, then reopens automatically. [GitHub Releases](https://github.com/Computerization/RCRemote/releases)
 

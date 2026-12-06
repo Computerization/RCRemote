@@ -47,6 +47,7 @@ pub enum UpdateStatus {
     Idle,
     Checking,
     Current,
+    Available(String),
     Downloading(String),
     Ready(String),
     Failed,
@@ -117,6 +118,8 @@ pub struct Snapshot {
     pub startup: Startup,
     pub auto_update: bool,
     pub update_status: UpdateStatus,
+    /// Version waiting for download consent in the root window.
+    pub update_prompt: Option<String>,
     pub close_behavior: CloseChoice,
     pub appearance: Appearance,
     /// Which settings row shows its explanation, if any. 9 is the relay page.
@@ -149,6 +152,7 @@ impl Default for Snapshot {
             startup: Startup::default(),
             auto_update: true,
             update_status: UpdateStatus::default(),
+            update_prompt: None,
             close_behavior: CloseChoice::default(),
             appearance: Appearance::System,
             note_row: None,

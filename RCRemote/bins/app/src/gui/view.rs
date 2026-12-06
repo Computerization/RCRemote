@@ -412,7 +412,7 @@ fn draw_settings(
     let version = format!("软件更新 · V{}", rcremote::VERSION_STR);
     let labels: [&str; 6] = [
         "开机自启",
-        "启动时检查更新",
+        "自动检查更新",
         &version,
         "中继接入与节点",
         "外观",
@@ -435,9 +435,10 @@ fn draw_settings(
             UpdateStatus::Idle => "尚未检查".into(),
             UpdateStatus::Checking => "正在检查".into(),
             UpdateStatus::Current => "已是最新版本".into(),
+            UpdateStatus::Available(v) => format!("发现新版本 {v}"),
             UpdateStatus::Downloading(v) => format!("正在下载 {v}"),
             UpdateStatus::Ready(v) => format!("{v} 已就绪"),
-            UpdateStatus::Failed => "检查失败".into(),
+            UpdateStatus::Failed => "更新失败".into(),
             UpdateStatus::Unsupported => "需要手动下载".into(),
         },
         match &state.relay_registration {
@@ -463,7 +464,11 @@ fn draw_settings(
                 Align::Left,
             );
             let text_left = row.left + p(52);
-            let text_right = row.right - p(20 + 420);
+            let text_right = layout
+                .buttons
+                .iter()
+                .find(|button| button.kind == Kind::Help && usize::from(button.group) == index)
+                .map_or(row.right - p(20), |button| button.rect.left - p(12));
             dc.type_line(
                 rc(text_left, row.top + p(12), text_right, row.top + p(36)),
                 labels[index],
@@ -566,8 +571,8 @@ fn draw_tooltip(dc: &Canvas, anchor: RECT, title: &str, text: &str, pal: Palette
 fn setting_note(index: u8) -> &'static str {
     match index {
         0 => "开启后，登录 Windows 时自动打开 RCRemote。关闭后需要手动打开。",
-        1 => "开启后，启动时从 GitHub 检查新版本并下载。关闭后只在手动点击「检查更新」时下载。",
-        2 => "从 GitHub Releases 下载新版，校验后替换当前程序并重新打开。",
+        1 => "开启后，启动时及运行期间每隔 4 小时从 GitHub 检查更新。关闭后仍可手动检查。下载和安装重启前都需要你确认。",
+        2 => "发现新版本后可查看更新并确认下载。下载完成后，点击「安装并重启」应用新版。",
         3 => "首页「本机远程访问」里的「接入中继」，可以把中继节点给出的接入信息粘贴进来，生成跨网连接码。中继节点可以在本机运行，也可以在另一台有公网地址的机器上运行。",
         4 => "跟随系统时，外观随 Windows 的深浅色设置变化。也可以固定为浅色或深色。",
         5 => "点 × 时：每次询问、缩到托盘继续接受连接，或者直接退出。",
@@ -758,7 +763,7 @@ fn draw_button(
             // as the colour.
             let track = b.rect;
             dc.clipped_corner(track, cut, if b.on { pal.accent } else { pal.chip });
-            dc.outline(track, cut, pal.ink, 1);
+            dc.outline(track, cut, if b.enabled { pal.ink } else { pal.rule }, 1);
             let knob = p(20);
             let inset = p(7);
             let x = if b.on {

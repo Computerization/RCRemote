@@ -596,7 +596,7 @@ impl Session {
             self.bitrate = rate::snap_kbps((custom * 1000.0).round() as u32).min(rates.custom_max);
             self.tune();
         }
-        if self.allocated_cap.is_some_and(|cap| cap > 0 && cap < self.bitrate)
+        if self.allocated_cap.is_some_and(|cap| cap > 0 && (cap < self.bitrate || self.bitrate == 0))
             && row(ui, "重新连接并申请所选码率", false, true)
         {
             self.reallocate = true;

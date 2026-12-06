@@ -23,6 +23,8 @@ pub enum Action {
     ToggleAutoUpdate,
     CheckUpdate,
     InstallUpdate,
+    ConfirmUpdate,
+    DeferUpdate,
     Appearance,
     PublicRoute,
     CopyPublicCode,
@@ -212,7 +214,8 @@ impl Layout {
                 true,
                 state.startup != Startup::Off,
             );
-            // Row 2: check for updates at start-up.
+            // Row 2: check for updates automatically.
+            let update_supported = !matches!(state.update_status, UpdateStatus::Unsupported);
             add(
                 ToggleAutoUpdate,
                 control_right_rect(
@@ -223,39 +226,25 @@ impl Layout {
                 ),
                 "",
                 Kind::Switch,
-                true,
-                state.auto_update && !matches!(state.update_status, UpdateStatus::Unsupported),
+                update_supported,
+                state.auto_update && update_supported,
             );
             // Row 3: software update.
-            if matches!(state.update_status, UpdateStatus::Ready(_)) {
-                add(
-                    InstallUpdate,
-                    control_right_rect(
-                        control_right,
-                        p(132),
-                        row_mid(settings_rows[2]),
-                        p(BUTTON_H),
-                    ),
-                    "安装并重启",
-                    Kind::Primary,
-                    true,
-                    false,
-                );
-            } else {
-                add(
-                    CheckUpdate,
-                    control_right_rect(
-                        control_right,
-                        p(112),
-                        row_mid(settings_rows[2]),
-                        p(BUTTON_H),
-                    ),
-                    "检查更新",
-                    Kind::Quiet,
-                    state.update_status.can_check(),
-                    false,
-                );
-            }
+            let (update_action, update_label, update_kind, update_enabled) =
+                match &state.update_status {
+                    UpdateStatus::Available(_) => (InstallUpdate, "查看新版本", Kind::Primary, true),
+                    UpdateStatus::Ready(_) => (InstallUpdate, "安装并重启", Kind::Primary, true),
+                    status => (CheckUpdate, "检查更新", Kind::Quiet, status.can_check()),
+                };
+            let update_w = p(132);
+            add(
+                update_action,
+                control_right_rect(control_right, update_w, row_mid(settings_rows[2]), p(BUTTON_H)),
+                update_label,
+                update_kind,
+                update_enabled,
+                false,
+            );
             // Row 4: relay. Always available, so this opens the node page
             // rather than switching anything off.
             add(
@@ -331,7 +320,7 @@ impl Layout {
             let widths = [
                 switch_w,
                 switch_w,
-                p(132),
+                update_w,
                 p(132),
                 appearance_w * 3,
                 seg_w * 3,
@@ -717,6 +706,50 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_update_control_matches_the_update_status() {
+        use UpdateStatus::*;
+
+        let mut state = Snapshot {
+            page: Page::Settings,
+            ..Snapshot::default()
+        };
+        assert!(state.update_prompt.is_none());
+        for (status, action, label, enabled) in [
+            (Idle, Action::CheckUpdate, "检查更新", true),
+            (Current, Action::CheckUpdate, "检查更新", true),
+            (Failed, Action::CheckUpdate, "检查更新", true),
+            (Checking, Action::CheckUpdate, "检查更新", false),
+            (Downloading("2.0.0".into()), Action::CheckUpdate, "检查更新", false),
+            (Unsupported, Action::CheckUpdate, "检查更新", false),
+            (Available("2.0.0".into()), Action::InstallUpdate, "查看新版本", true),
+            (Ready("2.0.0".into()), Action::InstallUpdate, "安装并重启", true),
+        ] {
+            state.update_status = status;
+            let layout = Layout::new(rc(0, 0, 560, 400), 96, &state);
+            let toggle = layout
+                .buttons
+                .iter()
+                .find(|button| button.action == Action::ToggleAutoUpdate)
+                .expect("automatic update toggle");
+            let supported = !matches!(state.update_status, Unsupported);
+            assert_eq!((toggle.enabled, toggle.on), (supported, supported));
+            assert_eq!(layout.centre_of(Action::ToggleAutoUpdate, 0).is_some(), supported);
+            let button = layout
+                .buttons
+                .iter()
+                .find(|button| matches!(button.action, Action::CheckUpdate | Action::InstallUpdate))
+                .expect("update button");
+            assert_eq!((button.action, button.label, button.enabled), (action, label, enabled));
+            let help = layout
+                .buttons
+                .iter()
+                .find(|button| button.kind == Kind::Help && button.group == 2)
+                .expect("update help");
+            assert!(help.rect.right < button.rect.left);
+        }
+    }
 
     #[test]
     fn minimum_window_keeps_home_notices_and_settings_controls_inside() {

@@ -15,7 +15,7 @@ use crate::hostsvc::{self, HostState};
 use crate::preferences;
 use crate::relayui::{Profile, RelayUi};
 use crate::tray::Tray;
-use crate::updater::{self, Update, UpdateEvent};
+use crate::updater::{self, Release, Update, UpdateEvent};
 use eframe::egui::{self, Context};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::net::SocketAddrV4;
@@ -23,6 +23,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HWND;
+
+mod update_checks;
 
 pub struct WindowsBackend {
     host: Arc<Mutex<HostState>>,
@@ -37,8 +39,12 @@ pub struct WindowsBackend {
     tray: Option<Tray>,
     close_prompt: bool,
     closing: bool,
-    updates: Option<Receiver<UpdateEvent>>,
+    update_checks: Option<update_checks::Checks>,
+    downloads: Option<Receiver<UpdateEvent>>,
+    available_update: Option<Release>,
     ready_update: Option<Update>,
+    update_prompt: bool,
+    deferred_update: String,
 }
 
 impl WindowsBackend {
@@ -62,14 +68,15 @@ impl WindowsBackend {
                 Startup::Off
             });
         let auto_update = preferences::auto_update().unwrap_or(false);
-        let mut backend = Self {
+        let supported_updates = cfg!(target_arch = "x86_64");
+        Self {
             host,
             node_preview: Preview::default(),
             relay: RelayUi::restore(profile),
             startup,
             auto_update,
             close_behavior: preferences::CloseChoice::load(),
-            update_status: if cfg!(target_arch = "x86_64") {
+            update_status: if supported_updates {
                 UpdateStatus::Idle
             } else {
                 UpdateStatus::Unsupported
@@ -79,30 +86,72 @@ impl WindowsBackend {
             tray,
             close_prompt: false,
             closing: false,
-            updates: None,
+            update_checks: supported_updates.then(|| update_checks::Checks::start(auto_update)),
+            downloads: None,
+            available_update: None,
             ready_update: None,
-        };
-        if auto_update {
-            backend.check_update();
+            update_prompt: false,
+            deferred_update: std::fs::read_to_string(update_reminder_path()).unwrap_or_default(),
         }
-        backend
     }
 
     fn check_update(&mut self) {
-        if self.update_status.can_check() {
+        if let Some(checks) = self.update_checks.as_ref().filter(|_| self.update_status.can_check()) {
             self.update_status = UpdateStatus::Checking;
-            self.updates = Some(updater::check_in_background());
+            checks.check_now();
         }
     }
 
     fn poll_updates(&mut self) {
-        while let Some(event) = self.updates.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        while let Some((automatic, event)) = self.update_checks.as_ref().and_then(|checks| checks.events.try_recv().ok()) {
+            if (automatic && !self.auto_update) || self.downloads.is_some() || self.ready_update.is_some() {
+                continue;
+            }
             match event {
-                UpdateEvent::Status(status) => self.update_status = status,
+                UpdateEvent::Available(update) => {
+                    let unchanged = self.available_update.as_ref().is_some_and(|current| current.version == update.version);
+                    self.update_prompt = (unchanged && self.update_prompt)
+                        || !automatic || update.version != self.deferred_update;
+                    self.update_status = UpdateStatus::Available(update.version.clone());
+                    self.available_update = Some(update);
+                }
+                UpdateEvent::Status(UpdateStatus::Current) => {
+                    self.update_status = UpdateStatus::Current;
+                    self.available_update = None;
+                    self.update_prompt = false;
+                }
+                UpdateEvent::Status(status) if self.available_update.is_none() => self.update_status = status,
+                _ => {}
+            }
+        }
+        if let Some(event) = self.downloads.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.downloads = None;
+            match event {
                 UpdateEvent::Ready(update) => {
                     self.update_status = UpdateStatus::Ready(update.version.clone());
                     self.ready_update = Some(update);
                 }
+                _ => self.update_status = UpdateStatus::Failed,
+            }
+        }
+    }
+
+    fn confirm_update(&mut self) {
+        if self.update_prompt {
+            if let Some(update) = self.available_update.take() {
+                self.update_prompt = false;
+                self.update_status = UpdateStatus::Downloading(update.version.clone());
+                self.downloads = Some(updater::download_in_background(update));
+            }
+        }
+    }
+
+    fn defer_update(&mut self) {
+        self.update_prompt = false;
+        if let Some(update) = &self.available_update {
+            self.deferred_update.clone_from(&update.version);
+            if let Err(error) = std::fs::write(update_reminder_path(), &self.deferred_update) {
+                rcremote::warn2!("[update] could not save reminder preference: {error}");
             }
         }
     }
@@ -115,15 +164,19 @@ impl WindowsBackend {
     }
 
     fn quit(&mut self, ctx: &Context) {
+        self.closing = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn install_update(&mut self, ctx: &Context) {
         if let Some(update) = self.ready_update.take() {
             if let Err(error) = update.install_after_exit() {
                 self.update_status = UpdateStatus::Failed;
                 self.notice = format!("无法安装更新 / {error}");
-                return;
+            } else {
+                self.quit(ctx);
             }
         }
-        self.closing = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn hide(&mut self) {
@@ -195,6 +248,8 @@ impl Backend for WindowsBackend {
         out.startup = self.startup;
         out.auto_update = self.auto_update;
         out.update_status = self.update_status.clone();
+        out.update_prompt = self.available_update.as_ref().filter(|_| self.update_prompt && !self.close_prompt)
+            .map(|update| update.version.clone());
         out.close_behavior = self.close_behavior;
         if !self.notice.is_empty() {
             out.status = self.notice.clone();
@@ -234,7 +289,12 @@ impl Backend for WindowsBackend {
             ToggleAutoUpdate => {
                 let enabled = !self.auto_update;
                 match preferences::set_auto_update(enabled) {
-                    Ok(()) => self.auto_update = enabled,
+                    Ok(()) => {
+                        self.auto_update = enabled;
+                        if let Some(checks) = &self.update_checks {
+                            checks.set_automatic(enabled);
+                        }
+                    }
                     Err(error) => self.notice = format!("无法保存更新设置 / {error}"),
                 }
                 return true;
@@ -244,7 +304,20 @@ impl Backend for WindowsBackend {
                 return true;
             }
             InstallUpdate => {
-                self.quit(ctx);
+                if self.available_update.is_some() {
+                    self.update_prompt = true;
+                    ctx.request_repaint();
+                } else {
+                    self.install_update(ctx);
+                }
+                return true;
+            }
+            ConfirmUpdate => {
+                self.confirm_update();
+                return true;
+            }
+            DeferUpdate => {
+                self.defer_update();
                 return true;
             }
             Action::CloseBehavior => {
@@ -403,6 +476,10 @@ impl Backend for WindowsBackend {
         if self.closing {
             return;
         }
+        self.install_update(ctx);
+        if self.closing {
+            return;
+        }
         if self.tray.as_ref().is_some_and(Tray::take_quit) {
             self.quit(ctx);
         } else if ctx.input(|input| input.viewport().close_requested()) {
@@ -458,6 +535,10 @@ impl Drop for WindowsBackend {
     fn drop(&mut self) {
         hostsvc::close_public_route(&self.host);
     }
+}
+
+fn update_reminder_path() -> PathBuf {
+    crate::paths::data_root().join("deferred-update")
 }
 
 
