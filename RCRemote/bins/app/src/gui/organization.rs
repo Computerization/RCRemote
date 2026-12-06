@@ -177,19 +177,26 @@ impl Page {
             SignOut::Account => "退出登录？",
             SignOut::Organization => "退出组织服务？",
         };
-        let modal = egui::Modal::new(egui::Id::new("confirm-sign-out")).show(ctx, |ui| {
-            configure(ui);
-            ui.label(text(title, 20, true));
-            if joined {
-                ui.label(text("本机将从组织设备列表下线。", 15, false));
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let cancel = button(ui, "取消", 84.0, false, true);
-                let confirm = button(ui, "确认退出", 112.0, true, true);
-                (cancel, confirm)
-            }).inner
-        });
+        let pal = theme::palette();
+        let frame = egui::Frame::new()
+            .inner_margin(14)
+            .fill(theme::color(pal.panel))
+            .stroke(egui::Stroke::new(1.0_f32, theme::color(pal.rule)));
+        let modal = egui::Modal::new(egui::Id::new("confirm-sign-out"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                configure(ui);
+                ui.label(text(title, 20, true));
+                if joined {
+                    ui.label(text("本机将从组织设备列表下线。", 15, false));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let cancel = button(ui, "取消", 84.0, false, true);
+                    let confirm = button(ui, "确认退出", 112.0, true, true);
+                    (cancel, confirm)
+                }).inner
+            });
         let (cancel, confirm) = modal.inner;
         if confirm || cancel || modal.should_close() {
             self.sign_out = None;
