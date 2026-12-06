@@ -17,7 +17,9 @@ pub struct Motion {
     status: Option<Instant>,
     /// When the notice for this panel last changed, and what it said.
     notice: Option<(Instant, String)>,
-    hover: Option<(Action, Instant)>,
+    /// Which block the pointer is on: its action and, for a control with
+    /// several parts, which part.
+    hover: Option<((Action, u8), Instant)>,
     press: Option<(Action, Instant)>,
 }
 
@@ -29,7 +31,7 @@ pub struct MotionFrame {
     /// Milliseconds since the panel notice changed, or `None` when there is
     /// none.
     pub notice_ms: Option<u64>,
-    hover: Option<(Action, u64)>,
+    hover: Option<((Action, u8), u64)>,
     press: Option<(Action, u64)>,
 }
 
@@ -65,8 +67,8 @@ impl Motion {
         fresh
     }
 
-    pub fn hover(&mut self, action: Option<Action>) {
-        self.hover = action.map(|action| (action, Instant::now()));
+    pub fn hover(&mut self, target: Option<(Action, u8)>) {
+        self.hover = target.map(|target| (target, Instant::now()));
     }
 
     pub fn press(&mut self, action: Action) {
@@ -116,7 +118,7 @@ impl Motion {
             scene_ms: elapsed(self.scene),
             status_ms: self.status.map_or(STATUS_MS, elapsed),
             notice_ms: self.notice.as_ref().map(|(at, _)| elapsed(*at)),
-            hover: self.hover.map(|(action, at)| (action, elapsed(at))),
+            hover: self.hover.map(|(target, at)| (target, elapsed(at))),
             press: self.press.map(|(action, at)| (action, elapsed(at))),
         }
     }
@@ -128,10 +130,12 @@ pub fn progress(elapsed: u64, delay: u64, duration: u64) -> f32 {
 }
 
 impl MotionFrame {
-    pub fn hover_fill(self, action: Action) -> f32 {
+    /// How far the accent has wiped into the block under the pointer. Zero for
+    /// every other block, so hovering one never lights up its neighbours.
+    pub fn hover_fill(self, action: Action, group: u8) -> f32 {
         match self.hover {
-            Some((target, ms)) if target == action => progress(ms, 0, HOVER_MS),
-            _ => 1.0,
+            Some((target, ms)) if target == (action, group) => progress(ms, 0, HOVER_MS),
+            _ => 0.0,
         }
     }
 

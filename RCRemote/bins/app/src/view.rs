@@ -664,6 +664,11 @@ impl Layout {
 
     /// Which pressable block, if any, is under the point.
     pub fn hit(&self, point: (i32, i32)) -> Option<Action> {
+        self.block_at(point).map(|(action, _)| action)
+    }
+
+    /// The block under the point, with the part of a multi-part control.
+    pub fn block_at(&self, point: (i32, i32)) -> Option<(Action, u8)> {
         let cut = scale(8, self.dpi);
         self.buttons
             .iter()
@@ -680,7 +685,7 @@ impl Layout {
                     inside_cut(b.rect, cut, point)
                 }
             })
-            .map(|b| b.action)
+            .map(|b| (b.action, b.group))
     }
 
     /// The centre of a block for keyboard activation. For an action with
@@ -736,7 +741,7 @@ pub fn chrome(
     dc: HDC,
     layout: &Layout,
     state: &AppState,
-    hover: Option<Action>,
+    hover: Option<(Action, u8)>,
     focus: Option<(Action, u8)>,
     motion: MotionFrame,
 ) {
@@ -777,7 +782,7 @@ pub fn chrome(
 fn draw_bar(
     dc: HDC,
     layout: &Layout,
-    hover: Option<Action>,
+    hover: Option<(Action, u8)>,
     focus: Option<(Action, u8)>,
     motion: MotionFrame,
     pal: Palette,
@@ -840,7 +845,7 @@ fn draw_home(
     dc: HDC,
     layout: &Layout,
     state: &AppState,
-    hover: Option<Action>,
+    hover: Option<(Action, u8)>,
     focus: Option<(Action, u8)>,
     motion: MotionFrame,
     pal: Palette,
@@ -1120,7 +1125,7 @@ fn draw_settings(
     dc: HDC,
     layout: &Layout,
     state: &AppState,
-    hover: Option<Action>,
+    hover: Option<(Action, u8)>,
     focus: Option<(Action, u8)>,
     motion: MotionFrame,
     pal: Palette,
@@ -1213,40 +1218,105 @@ fn draw_settings(
         }
     }
 
-    // The explanation for the open row, as a panel with a hairline frame.
-    if let Some(index) = state.note_row {
-        let text = setting_note(index);
-        let panel = layout.note;
-        reveal(dc, panel, progress(motion.status_ms, 0, 280), p(16), || {
-            fill(dc, panel, pal.panel);
-            frame(dc, panel, pal.ink);
-            type_line(
-                dc,
-                rc(panel.left + p(20), panel.top + p(12), panel.right - p(20), panel.top + p(36)),
-                labels.get(index as usize).copied().unwrap_or("说明"),
-                pal.ink,
-                p(16),
-                Face::Bold,
-                DT_LEFT,
-            );
-            type_block(
-                dc,
-                rc(
-                    panel.left + p(20),
-                    panel.top + p(40),
-                    panel.right - p(20),
-                    panel.bottom - p(12),
-                ),
-                text,
-                pal.ink,
-                p(15),
-                Face::Body,
-            );
-        });
+    // The explanation appears as a floating panel while the pointer is on a
+    // row's help button. No click is needed.
+    if let Some((Action::ToggleNote, index)) = hover {
+        let title = labels.get(index as usize).copied().unwrap_or("说明");
+        if let Some(anchor) = layout
+            .buttons
+            .iter()
+            .find(|b| b.kind == Kind::Help && b.group == index)
+            .map(|b| b.rect)
+        {
+            draw_tooltip(dc, anchor, title, setting_note(index), pal, layout.dpi);
+        }
     }
 }
 
 /// The explanation shown for one settings row.
+/// The explanation as a floating panel beside the block it belongs to. It
+/// opens to the left of the button so it covers the row's text, never the
+/// controls on the right. Drawn after everything else so it sits on top.
+fn draw_tooltip(dc: HDC, anchor: RECT, title: &str, text: &str, pal: Palette, dpi: u32) {
+    let p = |n| scale(n, dpi);
+    let surface = dc_width(dc);
+    let width = p(340).min(surface - p(24));
+    let height = p(34) + measure_block_height(dc, text, width - p(32), p(14)) + p(12);
+    // Left of the button, vertically centred on it, kept on screen.
+    let left = (anchor.left - p(10) - width).max(p(12));
+    let top = (anchor.top + (anchor.bottom - anchor.top) / 2 - height / 2).max(p(8));
+    let panel = rc(left, top, left + width, top + height);
+    fill(dc, panel, pal.panel);
+    frame(dc, panel, pal.ink);
+    // The accent edge on the side that faces the button.
+    fill(
+        dc,
+        rc(panel.right - p(5), panel.top, panel.right, panel.bottom),
+        pal.accent,
+    );
+    // The stem that points at the button.
+    fill(
+        dc,
+        rc(panel.right, anchor.top + (anchor.bottom - anchor.top) / 2 - p(1), anchor.left, anchor.top + (anchor.bottom - anchor.top) / 2 + p(1)),
+        pal.ink,
+    );
+    type_line(
+        dc,
+        rc(panel.left + p(16), panel.top + p(8), panel.right - p(14), panel.top + p(32)),
+        title,
+        pal.ink,
+        p(15),
+        Face::Bold,
+        DT_LEFT,
+    );
+    type_block(
+        dc,
+        rc(
+            panel.left + p(16),
+            panel.top + p(34),
+            panel.right - p(14),
+            panel.bottom - p(10),
+        ),
+        text,
+        pal.ink,
+        p(14),
+        Face::Body,
+    );
+}
+
+/// How tall a wrapped block of text will be at the given width.
+fn measure_block_height(dc: HDC, text: &str, width: i32, size: i32) -> i32 {
+    if width <= 0 || text.is_empty() {
+        return size;
+    }
+    let mut rect = rc(0, 0, width, 0);
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let old = SelectObject(dc, font(size, Face::Body));
+        let _ = DrawTextW(
+            dc,
+            &mut units,
+            &mut rect,
+            DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT,
+        );
+        SelectObject(dc, old);
+    }
+    rect.bottom - rect.top
+}
+
+/// The width of the drawing surface, used to keep a tooltip on screen.
+fn dc_width(dc: HDC) -> i32 {
+    let mut clip = RECT::default();
+    unsafe {
+        let _ = GetClipBox(dc, &mut clip);
+    }
+    if clip.right > clip.left {
+        clip.right
+    } else {
+        1600
+    }
+}
+
 fn setting_note(index: u8) -> &'static str {
     match index {
         0 => "开启后，登录 Windows 时自动打开 RCRemote。关闭后需要手动打开。",
@@ -1265,7 +1335,7 @@ fn draw_relay(
     dc: HDC,
     layout: &Layout,
     state: &AppState,
-    hover: Option<Action>,
+    hover: Option<(Action, u8)>,
     focus: Option<(Action, u8)>,
     motion: MotionFrame,
     pal: Palette,
@@ -1366,39 +1436,20 @@ fn draw_relay(
         }
     }
 
-    if state.note_row == Some(9) {
-        let panel = layout.relay_note;
+    if hover == Some((Action::ToggleNote, 9)) {
         let text = if node_page {
-            "节点要有公网地址，主控端和被控端都连它。有公网 IP 的云服务器：在防火墙放行监听端口，公网地址填 IP 和端口。家用宽带：把公网端口转发到本机监听端口。没有公网 IP：用内网穿透把 TCP 转发到本机监听端口，公网地址填穿透分配的域名和端口。接入信息只发给需要上线的被控端。"
+            "节点要有公网地址，主控端和被控端都连它。有公网 IP 的云服务器：在防火墙放行监听端口，公网地址填 IP 和端口。家用宽带：把公网端口转发到本机监听端口。没有公网 IP：用内网穿透把 TCP 转发到本机监听端口，公网地址填穿透分配的域名和端口。接入信息只发给信任的被控端。"
         } else {
             "把中继节点给出的整行接入信息粘贴到输入框，点「接入中继」。上线后复制生成的连接码，交给主控端。主控端只需要连接码。"
         };
-        reveal(dc, panel, progress(motion.status_ms, 0, 280), p(16), || {
-            fill(dc, panel, pal.panel);
-            frame(dc, panel, pal.ink);
-            type_line(
-                dc,
-                rc(panel.left + p(20), panel.top + p(12), panel.right - p(20), panel.top + p(36)),
-                "说明",
-                pal.ink,
-                p(16),
-                Face::Bold,
-                DT_LEFT,
-            );
-            type_block(
-                dc,
-                rc(
-                    panel.left + p(20),
-                    panel.top + p(40),
-                    panel.right - p(20),
-                    panel.bottom - p(12),
-                ),
-                text,
-                pal.ink,
-                p(15),
-                Face::Body,
-            );
-        });
+        if let Some(anchor) = layout
+            .buttons
+            .iter()
+            .find(|b| b.kind == Kind::Help && b.group == 9)
+            .map(|b| b.rect)
+        {
+            draw_tooltip(dc, anchor, "说明", text, pal, layout.dpi);
+        }
     }
 }
 
@@ -1408,7 +1459,7 @@ fn draw_session_bar(
     dc: HDC,
     layout: &Layout,
     state: &AppState,
-    hover: Option<Action>,
+    hover: Option<(Action, u8)>,
     focus: Option<(Action, u8)>,
     motion: MotionFrame,
     pal: Palette,
@@ -1509,7 +1560,7 @@ pub fn draw_input(dc: HDC, input: RECT, pal: Palette, dpi: u32) {
 fn draw_button(
     dc: HDC,
     b: &Button,
-    hover: Option<Action>,
+    hover: Option<(Action, u8)>,
     focus: Option<(Action, u8)>,
     motion: MotionFrame,
     dpi: u32,
@@ -1518,7 +1569,7 @@ fn draw_button(
     let p = |n| scale(n, dpi);
     let cut = p(8);
     let focused = focus == Some((b.action, b.group)) && b.enabled;
-    let hovered = hover == Some(b.action) && b.enabled;
+    let hovered = hover == Some((b.action, b.group)) && b.enabled;
     let cx = (b.rect.left + b.rect.right) / 2;
     let cy = (b.rect.top + b.rect.bottom) / 2;
     let chevron = |color: u32, dx: i32, dy: i32| {
@@ -1605,9 +1656,8 @@ fn draw_button(
         Kind::Help => {
             // A circle with a question mark. Filled with the accent while its
             // note is open, so the open state is obvious.
-            let r = (b.rect.right - b.rect.left) / 2;
-            let colour = if b.on { pal.accent } else { pal.panel };
-            let ring = if b.on { pal.ink } else { pal.ink2 };
+            let colour = if hovered { pal.accent } else { pal.panel };
+            let ring = if hovered { pal.ink } else { pal.ink2 };
             let pen = unsafe { CreatePen(PS_SOLID, p(2), COLORREF(ring)) };
             let brush = unsafe { CreateSolidBrush(COLORREF(colour)) };
             unsafe {
@@ -1621,7 +1671,7 @@ fn draw_button(
             }
             // The question mark is drawn as a polyline so it matches the ring's
             // weight and needs no font coverage. The hook is five segments.
-            let ink = if b.on { pal.on_accent } else { pal.ink };
+            let ink = pal.ink;
             let pen = unsafe { CreatePen(PS_SOLID, p(2), COLORREF(ink)) };
             let hook = [
                 (cx - p(4), cy - p(4)),
@@ -1644,25 +1694,9 @@ fn draw_button(
             }
             // The dot.
             fill(dc, rc(cx - p(2), cy + p(5), cx + p(2), cy + p(9)), ink);
-            if hovered {
-                let pen = unsafe { CreatePen(PS_SOLID, p(2), COLORREF(pal.trace)) };
-                unsafe {
-                    let old = SelectObject(dc, pen);
-                    let _ = Ellipse(
-                        dc,
-                        b.rect.left - p(3),
-                        b.rect.top - p(3),
-                        b.rect.right + p(3),
-                        b.rect.bottom + p(3),
-                    );
-                    SelectObject(dc, old);
-                    let _ = DeleteObject(pen);
-                }
-            }
             if focused {
                 outline(dc, grow(b.rect, p(5)), 0, pal.trace, p(2));
             }
-            let _ = r;
             return;
         }
         _ => {}
@@ -1686,7 +1720,7 @@ fn draw_button(
         hatch(dc, b.rect, base, p(7));
     }
     if hovered && b.enabled {
-        reveal(dc, b.rect, motion.hover_fill(b.action), 0, || {
+        reveal(dc, b.rect, motion.hover_fill(b.action, b.group), 0, || {
             clipped_corner(dc, b.rect, cut, pal.accent);
             if b.kind == Kind::Menu {
                 menu_label(wiped_ink);
@@ -1826,7 +1860,7 @@ mod tests {
     #[test]
     fn settings_text_stays_clear_of_the_controls() {
         let window = rc(0, 0, 990, 650);
-        let mut s = state(Page::Settings);
+        let s = state(Page::Settings);
         let layout = Layout::new(window, 96, &s);
         let p = |n| scale(n, 96);
         for (index, row) in layout.settings_rows.iter().enumerate() {
@@ -1946,6 +1980,66 @@ mod tests {
                 back.rect,
                 layout.relay_panel.top
             );
+        }
+    }
+
+    /// Hovering one block must not light up any other block. Blocks that share
+    /// an action are told apart by their group.
+    #[test]
+    fn hovering_one_block_lights_only_that_block() {
+        let window = rc(0, 0, 990, 650);
+        let s = state(Page::Settings);
+        let layout = Layout::new(window, 96, &s);
+        for b in &layout.buttons {
+            if !b.enabled {
+                continue;
+            }
+            let target = (b.action, b.group);
+            let lit = layout
+                .buttons
+                .iter()
+                .filter(|other| {
+                    other.enabled
+                        && motion_hover_matches(target, other.action, other.group)
+                })
+                .count();
+            assert_eq!(
+                lit, 1,
+                "hovering {:?} group {} lit {lit} blocks",
+                b.action, b.group
+            );
+        }
+    }
+
+    /// The same rule as the drawing code: a block is hovered when both its
+    /// action and its group match the pointer's block.
+    fn motion_hover_matches(target: (Action, u8), action: Action, group: u8) -> bool {
+        target == (action, group)
+    }
+
+    /// The block under a point is exactly one block, and every block can be
+    /// reached by the pointer.
+    #[test]
+    fn the_pointer_reaches_exactly_one_block() {
+        let window = rc(0, 0, 990, 650);
+        for page in [Page::Home, Page::Settings, Page::RelayHost, Page::RelayNode] {
+            let mut s = state(page);
+                let layout = Layout::new(window, 96, &s);
+            for b in &layout.buttons {
+                if !b.enabled {
+                    continue;
+                }
+                let centre = ((b.rect.left + b.rect.right) / 2, (b.rect.top + b.rect.bottom) / 2);
+                let hit = layout.block_at(centre);
+                assert_eq!(
+                    hit,
+                    Some((b.action, b.group)),
+                    "{page:?}: centre of {:?} group {} resolved to {:?}",
+                    b.action,
+                    b.group,
+                    hit
+                );
+            }
         }
     }
 
