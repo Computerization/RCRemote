@@ -281,9 +281,12 @@ pub fn load_fonts(ctx: &egui::Context) {
         fonts
             .font_data
             .insert(name.into(), Arc::new(egui::FontData::from_static(bytes)));
-        fonts
-            .families
-            .insert(FontFamily::Name(name.into()), vec![name.into()]);
+        // A bundled Latin face has no Chinese glyphs, so every family falls
+        // back to the system sans for them.
+        fonts.families.insert(
+            FontFamily::Name(name.into()),
+            vec![name.into(), "cjk".into(), "cjk-bold".into()],
+        );
     }
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
@@ -868,6 +871,7 @@ mod tests {
         }
     }
 }
+
 
 
 
