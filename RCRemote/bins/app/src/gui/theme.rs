@@ -192,6 +192,15 @@ pub fn load_appearance() -> Appearance {
     }
 }
 
+pub fn save_appearance(appearance: Appearance) -> std::io::Result<()> {
+    let value: &[u8] = match appearance {
+        Appearance::System => b"system",
+        Appearance::Light => b"light",
+        Appearance::Dark => b"dark",
+    };
+    std::fs::write(crate::paths::data_root().join("appearance"), value)
+}
+
 pub fn appearance() -> Appearance {
     Appearance::of(APPEARANCE.load(Ordering::Relaxed))
 }
@@ -210,10 +219,10 @@ fn apply_appearance() {
     DARK_MODE.store(dark, Ordering::Relaxed);
 }
 
-/// Reads the host appearance and applies the user's choice over it. Call at
-/// start-up and whenever the host broadcasts a settings change.
-pub fn refresh_system_theme() {
-    apply_appearance();
+pub fn refresh_system_theme(system_theme: Option<egui::Theme>) {
+    if let (Appearance::System, Some(system_theme)) = (appearance(), system_theme) {
+        DARK_MODE.store(system_theme == egui::Theme::Dark, Ordering::Relaxed);
+    }
 }
 
 /// The colour of a stored `0xBBGGRR` value.

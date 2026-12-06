@@ -164,13 +164,20 @@ const NOTE_H: i32 = 132;
 impl Layout {
     pub fn new(window: RECT, dpi: u32, state: &Snapshot) -> Self {
         use Action::*;
-        let p = |n| scale(n, dpi);
         let (w, h) = (window.right, window.bottom);
         let page = if state.connected {
             Page::Remote
         } else {
             state.page
         };
+        // Keep the fixed-size home and settings grids in view as the window
+        // shrinks. The session and organization pages lay themselves out.
+        let dpi = if matches!(page, Page::Remote | Page::Organization) {
+            dpi
+        } else {
+            dpi.min((w * 96 / 880).min(h * 96 / 600).max(1) as u32)
+        };
+        let p = |n| scale(n, dpi);
         let mut buttons: Vec<Button> = Vec::new();
         let mut add = |action, rect, label, kind, enabled, on| {
             buttons.push(Button {
@@ -712,7 +719,13 @@ impl Layout {
             let bottom = top + p(336);
             panels[0] = rc(left, top, split, bottom);
             panels[1] = rc(split + gap, top, right, bottom);
-            notice = rc(left, bottom + p(18), right, bottom + p(18 + 42));
+            let notice_top = bottom
+                + if matches!(state.public_status, PublicStatus::Unavailable(_)) {
+                    p(78)
+                } else {
+                    p(18)
+                };
+            notice = rc(left, notice_top, right, notice_top + p(42));
             let connecting = state.connecting;
             let x = panels[0].left + p(28);
             let end = panels[0].right - p(28);
@@ -986,6 +999,38 @@ impl Layout {
                 dx * dx + dy * dy <= r * r
             })
             .map(|b| b.group)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimum_window_keeps_home_notices_and_settings_controls_inside() {
+        let window = rc(0, 0, 560, 400);
+        let mut state = Snapshot {
+            public_status: PublicStatus::Unavailable("测试".into()),
+            ..Snapshot::default()
+        };
+        let home = Layout::new(window, 96, &state);
+        assert!(home.notice.top >= home.panels[1].bottom + scale(68, home.dpi));
+        assert!(home.notice.bottom <= window.bottom);
+        for action in [Action::Connect, Action::Devices] {
+            let button = home.buttons.iter().find(|button| button.action == action).unwrap();
+            assert!(button.rect.right <= home.panels[0].right);
+        }
+
+        state.page = Page::Settings;
+        let settings = Layout::new(window, 96, &state);
+        for action in [Action::Appearance, Action::CloseBehavior] {
+            for group in 0..3 {
+                let point = settings.centre_of(action, group).expect("segment");
+                assert!(inside(window, point));
+                assert_eq!(settings.block_at(point), Some((action, group)));
+                assert_eq!(settings.segment_of(action, point), group);
+            }
+        }
     }
 }
 

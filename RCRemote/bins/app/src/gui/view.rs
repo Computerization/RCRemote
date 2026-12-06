@@ -34,14 +34,13 @@ pub fn chrome(
     let pal = palette();
     let p = |n| scale(n, layout.dpi);
     let w = layout.window.right;
-    let h = layout.window.bottom;
 
     if layout.remote() {
-        dc.fill(rc(0, 0, w, h), CANVAS);
         draw_session_bar(dc, layout, state, hover, focus, motion, pal);
         return;
     }
 
+    let h = layout.window.bottom;
     dc.fill(rc(0, 0, w, h), pal.paper);
     draw_bar(dc, layout, hover, focus, motion, pal);
 
@@ -520,6 +519,12 @@ fn draw_settings(
         }
     }
 
+    if !state.status.is_empty() {
+        let row = rows[5];
+        let top = row.bottom + p(12);
+        draw_status_line(dc, rc(row.left, top, row.right, top + p(36)), &state.status, pal, p(14));
+    }
+
     // The explanation appears as a floating panel while the pointer is on a
     // row's help button. No click is needed.
     if let Some((Action::ToggleNote, index)) = hover {
@@ -695,13 +700,9 @@ fn draw_relay(
         });
     }
     if !node_page {
-        let text = state
-            .relay_node_line
-            .clone()
-            .or_else(|| state.preview.first().cloned());
-        if let Some(text) = text {
+        if let Some(text) = &state.relay_node_line {
             let y = layout.relay_note.top + if status.is_empty() { 0 } else { p(90) };
-            draw_status_line(dc, rc(left, y, right, y + p(34)), &text, pal, p(15));
+            draw_status_line(dc, rc(left, y, right, y + p(34)), text, pal, p(15));
         }
     } else if state.relay_node_running {
         let text = format!(

@@ -10,7 +10,6 @@ use super::state::{
     CloseChoice, RelayRegistration, Snapshot, Startup, UpdateStatus,
     HOST_KIND_LISTEN,
 };
-use super::theme;
 use crate::connection::Preview;
 use crate::devices::{self, Device};
 use crate::hostsvc::{self, HostState};
@@ -45,9 +44,6 @@ pub struct WindowsBackend {
     ready_update: Option<Update>,
     /// A saved device was chosen, so the controller should connect.
     pub pending_connect: bool,
-    /// The layout of the last frame, so a segmented control knows which
-    /// segment was pressed.
-    layout: super::layout::Layout,
 }
 
 impl WindowsBackend {
@@ -97,11 +93,6 @@ impl WindowsBackend {
             updates: None,
             ready_update: None,
             pending_connect: false,
-            layout: super::layout::Layout::new(
-                theme::rc(0, 0, 980, 610),
-                96,
-                &Snapshot::default(),
-            ),
         };
         if auto_update {
             backend.check_update();
@@ -208,18 +199,16 @@ impl Backend for WindowsBackend {
             .map(|registration| registration.status())
             .unwrap_or_default();
         out.relay_registration_notice = self.relay.registration_notice.clone();
-        out.relay_node_line = self
-            .relay
-            .registration
-            .as_ref()
-            .and_then(|registration| registration.node_status());
+        out.relay_node_line = match &self.relay.registration {
+            Some(registration) => registration.node_status(),
+            None => self.node_preview.lines().into_iter().next(),
+        };
 
         out.saved_devices = self.devices.len();
         out.startup = self.startup;
         out.auto_update = self.auto_update;
         out.update_status = self.update_status.clone();
         out.close_behavior = self.close_behavior;
-        out.appearance = theme::load_appearance();
         if !self.notice.is_empty() {
             out.status = self.notice.clone();
         }
@@ -229,7 +218,7 @@ impl Backend for WindowsBackend {
         &mut self,
         ctx: &Context,
         action: Action,
-        at: Option<(i32, i32)>,
+        group: u8,
         fields: &mut [String; 4],
     ) -> bool {
         use Action::*;
@@ -271,18 +260,8 @@ impl Backend for WindowsBackend {
                 self.quit(ctx);
                 return true;
             }
-            Appearance => {
-                let segment = at.map_or(0, |point| self.layout.segment_of(action, point));
-                let choice = theme::Appearance::of(segment);
-                if let Err(error) = preferences::save_appearance(choice) {
-                    self.notice = format!("无法保存外观设置 / {error}");
-                }
-                theme::set_appearance(choice);
-                return true;
-            }
             Action::CloseBehavior => {
-                let segment = at.map_or(0, |point| self.layout.segment_of(action, point));
-                let behavior = match segment {
+                let behavior = match group {
                     0 => CloseChoice::Ask,
                     1 => CloseChoice::Tray,
                     _ => CloseChoice::Quit,
@@ -539,7 +518,12 @@ impl Backend for WindowsBackend {
                 .map(|()| "已保存唤醒网卡".into())
                 .unwrap_or_else(|error| error);
         }
-        self.node_preview.poll();
+        if self.node_preview.poll() {
+            ctx.request_repaint();
+        }
+        if self.node_preview.pending() {
+            ctx.request_repaint_after(crate::connection::POLL_INTERVAL);
+        }
         if self.closing {
             return;
         }

@@ -18,6 +18,7 @@ pub fn draw_overlay(dc: &Canvas, layout: &Layout, state: &Snapshot) {
         route: state.route,
         peer: state.peer.as_ref(),
         size: state.remote_size,
+        screen_size: state.screen_size,
         fps: state.fps,
         kbps: state.kbps,
         rtt: state.rtt,

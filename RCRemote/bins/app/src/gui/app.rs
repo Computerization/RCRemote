@@ -85,7 +85,7 @@ pub trait Backend {
         &mut self,
         ctx: &Context,
         action: Action,
-        at: Option<(i32, i32)>,
+        group: u8,
         fields: &mut [String; 4],
     ) -> bool;
     /// The entries of a menu this platform owns, if it has one for `action`.
@@ -113,7 +113,7 @@ impl Backend for NoBackend {
         out.update_status = super::state::UpdateStatus::Unsupported;
     }
 
-    fn action(&mut self, _: &Context, _: Action, _: Option<(i32, i32)>, _: &mut [String; 4]) -> bool {
+    fn action(&mut self, _: &Context, _: Action, _: u8, _: &mut [String; 4]) -> bool {
         false
     }
 
@@ -282,16 +282,20 @@ impl Controller {
         let mut snapshot = Snapshot::default();
         self.backend.snapshot(&mut snapshot);
         snapshot.page = self.page;
+        snapshot.appearance = theme::appearance();
         snapshot.note_row = self.note_row;
         snapshot.session_bar = self.session_bar;
         snapshot.overlay = self.overlay;
         snapshot.rate_panel = self.rate_panel;
         snapshot.connecting = (self.handle.is_some() || self.managed.is_some()) && self.route.is_none();
-        snapshot.status = self.status.clone();
+        if !self.status.is_empty() || self.route.is_some() {
+            snapshot.status = self.status.clone();
+        }
         snapshot.connected = self.route.is_some();
         snapshot.route = self.route.unwrap_or(TransportKind::Direct);
         snapshot.peer = self.peer.clone();
         snapshot.remote_size = (self.size[0], self.size[1]);
+        snapshot.screen_size = (self.screen_size[0], self.screen_size[1]);
         snapshot.fps = self.fps;
         snapshot.kbps = self.kbps;
         snapshot.rtt = self.rtt;
@@ -333,8 +337,10 @@ impl Controller {
             match rcremote::relay::parse_invitation(&code) {
                 Err(error) => self.status = error,
                 Ok(_) => {
-                    // A node invitation is for this machine's relay page, not
-                    // for a connection: hand it over and open that page.
+                    if !cfg!(windows) {
+                        self.status = "这是节点接入信息。请使用被控端生成的中继连接码".into();
+                        return;
+                    }
                     self.fields[FIELD_INVITATION] = code;
                     self.backend.field_changed(
                         FIELD_INVITATION,
@@ -567,6 +573,7 @@ impl Controller {
                 } => {
                     if [w, h] != self.screen_size || monitor != self.monitor {
                         self.texture = None;
+                        self.size = [0, 0];
                     }
                     self.screen_size = [w, h];
                     self.monitor = monitor;
@@ -911,7 +918,7 @@ impl Controller {
             Settings => {
                 self.set_page(Page::Settings);
                 let fields = &mut self.fields;
-                self.backend.action(ctx, action, at, fields);
+                self.backend.action(ctx, action, 0, fields);
                 return;
             }
             Back => {
@@ -931,11 +938,24 @@ impl Controller {
                 return;
             }
             RelayHostPage => {
+                self.backend.field_changed(FIELD_INVITATION, &self.fields[FIELD_INVITATION], ctx);
                 self.set_page(Page::RelayHost);
                 return;
             }
             RelayNodePage => {
                 self.set_page(Page::RelayNode);
+                return;
+            }
+            Appearance => {
+                let group = at.map_or(0, |point| self.layout.segment_of(action, point));
+                let choice = theme::Appearance::of(group);
+                match theme::save_appearance(choice) {
+                    Ok(()) => {
+                        theme::set_appearance(choice);
+                        self.status.clear();
+                    }
+                    Err(error) => self.status = format!("无法保存外观设置 / {error}"),
+                }
                 return;
             }
             _ => {}
@@ -1077,7 +1097,8 @@ impl Controller {
             }
         }
         let fields = &mut self.fields;
-        self.backend.action(ctx, action, at, fields);
+        let group = at.map_or(0, |point| self.layout.segment_of(action, point));
+        self.backend.action(ctx, action, group, fields);
     }
 
     /// Runs one menu command.
@@ -1153,49 +1174,29 @@ impl Controller {
         let Some(rect) = self.field_rect(layout, index) else { return };
         let dpi = layout.dpi;
         let p = |n| scale(n, dpi);
-        let area = rect.rect();
         // The field's own text uses the figures face; the cue and any Chinese
         // fall back to the system sans through the proportional family.
         let font = egui::FontId::new(p(17) as f32, egui::FontFamily::Name("cjk".into()));
+        let area = rect.rect();
         let read_only = self.backend.field_read_only(index);
-        // The editor is as tall as one line of text and is centred in the
-        // field, so the characters and the caret sit on the field's middle
-        // line instead of its top edge.
-        let row = ui.fonts(|fonts| fonts.row_height(&font));
-        let inner = egui::Rect::from_min_max(
-            egui::pos2(area.left() + p(8) as f32, area.center().y - row / 2.0),
-            egui::pos2(area.right() - p(8) as f32, area.center().y + row / 2.0),
-        );
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(area), |ui| {
-            ui.set_clip_rect(area);
-            // Place the editor so its text row is centred in the field: the
-            // editor's own height is larger than the row, so the row is
-            // measured and the editor is offset by the difference.
-            let editor_height = row + p(8) as f32;
-            let top = area.center().y - editor_height / 2.0;
-            ui.add_space((top - area.top()).max(0.0));
+        ui.scope(|ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(area));
             let pal = theme::palette();
             ui.visuals_mut().override_text_color = Some(theme::color(pal.ink));
             ui.visuals_mut().selection.bg_fill = theme::color(pal.accent);
             ui.visuals_mut().selection.stroke.color = theme::color(pal.on_accent);
-            let mut edit = egui::TextEdit::singleline(&mut self.fields[index])
+            let edit = egui::TextEdit::singleline(&mut self.fields[index])
+                .id(egui::Id::new(("connection-field", index)))
                 .font(font)
                 .hint_text(cue)
                 .password(secret)
                 .char_limit(768)
                 .frame(false)
-                .desired_width(inner.width())
-                .text_color(theme::color(theme::palette().ink));
-            if read_only {
-                edit = edit.interactive(false);
-            }
-            let response = ui.add(edit);
-            ui.painter().rect_stroke(
-                area,
-                0.0,
-                egui::Stroke::new(1.0_f32, egui::Color32::TRANSPARENT),
-                egui::StrokeKind::Outside,
-            );
+                .margin(egui::Margin::symmetric(p(8) as i8, 0))
+                .min_size(area.size())
+                .vertical_align(egui::Align::Center)
+                .interactive(!read_only);
+            let response = ui.put(area, edit);
             if response.changed() {
                 self.status.clear();
                 let text = self.fields[index].clone();
@@ -1213,11 +1214,11 @@ impl Controller {
             FIELD_CODE => self.connect(),
             FIELD_NODE_PORT | FIELD_NODE_ADDRESS => {
                 let fields = &mut self.fields;
-                self.backend.action(ctx, Action::NodeToggle, None, fields);
+                self.backend.action(ctx, Action::NodeToggle, 0, fields);
             }
             FIELD_INVITATION => {
                 let fields = &mut self.fields;
-                self.backend.action(ctx, Action::RegistrationToggle, None, fields);
+                self.backend.action(ctx, Action::RegistrationToggle, 0, fields);
             }
             _ => {}
         }
@@ -1226,14 +1227,10 @@ impl Controller {
 
 impl Controller {
     /// The picture the remote machine is sending, scaled into the canvas.
-    fn picture(&mut self, ui: &mut egui::Ui) {
+    fn picture(&mut self, ui: &mut egui::Ui, canvas: RECT) {
         let Some(texture) = self.texture.clone() else {
             return;
         };
-        let Some(handle) = self.handle.as_ref() else {
-            return;
-        };
-        let canvas = self.layout.canvas;
         let available = canvas.rect();
         let [width, height] = self.size.map(|value| value.max(1));
         let scale = (available.width() / width as f32).min(available.height() / height as f32);
@@ -1249,21 +1246,19 @@ impl Controller {
             Color32::WHITE,
         );
         let input_size = if self.screen_size.contains(&0) { self.size } else { self.screen_size };
-        self.input
-            .forward(ui, &response, handle, input_size, self.view_only);
+        if let Some(handle) = self.handle.as_ref() {
+            self.input
+                .forward(ui, &response, handle, input_size, self.view_only);
+        }
     }
 
     /// One frame: rebuild the snapshot, paint the page, then take input.
     fn frame(&mut self, ctx: &Context) {
+        theme::refresh_system_theme(ctx.system_theme());
         self.refresh();
         self.update_code_preview();
         let (width, height) = Self::surface(ctx);
-        let dpi = 96;
-        self.layout = Layout::new(theme::rc(0, 0, width, height), dpi, &self.snapshot);
-        let layout = std::mem::replace(
-            &mut self.layout,
-            Layout::new(theme::rc(0, 0, width, height), dpi, &Snapshot::default()),
-        );
+        let layout = Layout::new(theme::rc(0, 0, width, height), 96, &self.snapshot);
         let snapshot = self.snapshot.clone();
         let motion = self.motion.sample();
         // Hover is sampled before painting, so the block under the pointer
@@ -1281,10 +1276,11 @@ impl Controller {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
-                if layout.remote() {
-                    self.picture(ui);
-                }
                 let painter = ui.painter().clone();
+                if layout.remote() {
+                    painter.rect_filled(layout.canvas.rect(), 0.0, theme::color(theme::CANVAS));
+                    self.picture(ui, layout.canvas);
+                }
                 let canvas = Canvas::new(painter, ctx, width);
                 view::chrome(&canvas, &layout, &snapshot, hover, focus, motion);
                 if layout.page == Page::Organization {
@@ -1588,5 +1584,71 @@ impl eframe::App for Controller {
 impl Drop for Controller {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    fn input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(980.0, 610.0))),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn session_paints_the_remote_texture_over_the_background() {
+        let ctx = Context::default();
+        theme::load_fonts(&ctx);
+        let mut controller = Controller::new(String::new(), Box::new(NoBackend));
+        controller.route = Some(TransportKind::Direct);
+        controller.size = [2, 2];
+        let texture = ctx.load_texture(
+            "test-screen",
+            egui::ColorImage::new([2, 2], Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        let texture_id = texture.id();
+        controller.texture = Some(texture);
+
+        let output = ctx.run(input(), |ctx| controller.frame(ctx));
+        let (index, picture) = output
+            .shapes
+            .iter()
+            .enumerate()
+            .find_map(|(index, shape)| match &shape.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == texture_id => Some((index, mesh.calc_bounds())),
+                _ => None,
+            })
+            .expect("remote texture was drawn");
+        let canvas = controller.layout.canvas.rect();
+        assert_eq!(picture.center(), canvas.center());
+        assert_eq!(picture.size(), egui::Vec2::splat(canvas.height()));
+        assert!(output.shapes[..index].iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == canvas && rect.fill == theme::color(theme::CANVAS))
+        }));
+        assert!(!output.shapes[index + 1..].iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill.a() == 255 && rect.rect.contains(picture.center()))
+        }));
+    }
+
+    #[test]
+    fn connection_code_caret_is_centered_in_the_field() {
+        let ctx = Context::default();
+        theme::load_fonts(&ctx);
+        let mut controller = Controller::new(String::new(), Box::new(NoBackend));
+        controller.fields[FIELD_CODE] = "ABCD-EFGH".into();
+        let layout = Layout::new(theme::rc(0, 0, 980, 610), 96, &Snapshot::default());
+        let output = ctx.run(input(), |ctx| {
+            ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(("connection-field", FIELD_CODE))));
+            egui::CentralPanel::default().show(ctx, |ui| {
+                controller.field(ui, &layout, FIELD_CODE, true, "粘贴到这里");
+            });
+        });
+
+        let caret = output.platform_output.ime.expect("focused editor").cursor_rect;
+        assert!((caret.center().y - layout.input.rect().center().y).abs() <= 1.0);
     }
 }

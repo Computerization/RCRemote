@@ -13,6 +13,7 @@ pub struct SessionStats<'a> {
     pub route: TransportKind,
     pub peer: Option<&'a PeerInfo>,
     pub size: (u32, u32),
+    pub screen_size: (u32, u32),
     pub fps: u32,
     pub kbps: u32,
     pub rtt: Option<u32>,
@@ -62,7 +63,7 @@ impl SessionStats<'_> {
         };
         let mut rows = vec![
             ("线路", self.route.label().into()),
-            ("分辨率", resolution),
+            ("接收分辨率", resolution),
             ("接收帧率", format!("{} FPS", self.fps)),
             ("当前码率", bitrate),
             (
@@ -81,6 +82,10 @@ impl SessionStats<'_> {
             ("画面", format!("{screen} / {color}")),
             ("操作", operation.into()),
         ];
+        let (screen_w, screen_h) = self.screen_size;
+        if screen_w > 0 && screen_h > 0 && self.screen_size != self.size {
+            rows.insert(2, ("远端屏幕", format!("{screen_w} × {screen_h}")));
+        }
         if let Some(cap) = self.allocated_bitrate_cap.filter(|&cap| self.bitrate_cap == 0 || cap < self.bitrate_cap) {
             rows.push(("分配上限", preset_label(cap)));
         }

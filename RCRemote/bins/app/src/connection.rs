@@ -170,8 +170,7 @@ impl PreviewTarget {
                     }
                     report = match endpoint {
                         Endpoint::Direct(address) => {
-                            let host =
-                                direct_preview(address, attempt).unwrap_or(Status::Unavailable);
+                            let host = direct_preview(address, attempt);
                             Report {
                                 host: Some(host),
                                 node: None,
@@ -200,15 +199,22 @@ impl PreviewTarget {
     }
 }
 
-fn direct_preview(address: &str, attempt: &ConnectAttempt) -> Option<Status> {
-    let transport = quic::QuicTransport::connect(address, TIMEOUT, attempt).ok()?;
-    let mut connection = Conn::new(Box::new(transport)).ok()?;
-    let (peer, encryption_matches) =
-        rcremote::session::preview_host(&mut connection, true, TIMEOUT).ok()?;
-    Some(Status::Detected {
+fn direct_preview(address: &str, attempt: &ConnectAttempt) -> Status {
+    let Ok(transport) = quic::QuicTransport::connect(address, TIMEOUT, attempt) else {
+        return Status::Unavailable;
+    };
+    let Ok(mut connection) = Conn::new(Box::new(transport)) else {
+        return Status::Unknown;
+    };
+    let Ok((peer, encryption_matches)) =
+        rcremote::session::preview_host(&mut connection, true, TIMEOUT)
+    else {
+        return Status::Unknown;
+    };
+    Status::Detected {
         compatible: encryption_matches && peer.compatible_with(quic::VERSION),
         peer,
-    })
+    }
 }
 
 fn relay_report(
@@ -263,7 +269,7 @@ enum Status {
 impl Status {
     fn text(&self, role: &str) -> String {
         match self {
-            Self::Unavailable => format!("未检测到{role}"),
+            Self::Unavailable => format!("未收到{role}的 UDP 响应"),
             Self::NotWaiting => format!("{role}暂未等待连接"),
             Self::Unknown => format!("无法确认{role}状态"),
             Self::LegacyNode => format!("{role}已响应 / 版本与兼容性未知"),

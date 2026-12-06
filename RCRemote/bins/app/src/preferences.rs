@@ -10,17 +10,6 @@ const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("RCRemote");
 
 pub use crate::gui::state::{CloseChoice, Startup};
-pub use crate::gui::theme::Appearance;
-
-
-pub fn save_appearance(appearance: Appearance) -> io::Result<()> {
-    let value = match appearance {
-        Appearance::System => b"system".as_slice(),
-        Appearance::Light => b"light",
-        Appearance::Dark => b"dark",
-    };
-    std::fs::write(crate::paths::data_root().join("appearance"), value)
-}
 
 impl CloseChoice {
     pub fn load() -> Self {

@@ -59,8 +59,8 @@ The table describes **v1.6.2** in source. The download links point to the latest
   Windows, Linux, and macOS share the egui controller interface, including connection setup, session menus, the statistics overlay, and appearance settings. The Windows app also provides hosting, relay setup, the system tray, sign-in startup, and automatic updates. Updates continue for Apple Silicon.
 - Windows 图形版重新打开时会恢复已启用的中继节点和接入，沿用原连接码。
   On launch, the Windows app restores enabled relay nodes and registrations and reuses their access codes.
-- 兼容性按连接协议和加密设置判断。未提供版本信息的对端会显示兼容性未知，仍可尝试连接。
-  Compatibility is based on the connection protocol and encryption settings. Peers without version reporting show unknown compatibility and can still be tried.
+- 兼容性按连接协议和加密设置判断。收到 UDP 响应后才会显示可识别的对端版本或兼容性。只支持 TCP 的旧版不会响应开发版的 UDP 预览，需要两端同步升级。
+  Compatibility depends on the connection protocol and encryption settings. Version and compatibility appear when the peer responds over UDP. Older TCP-only builds require a coordinated upgrade.
 
 ## 使用 / Usage
 
