@@ -220,7 +220,8 @@ struct App {
     ready_update: Option<Update>,
     dpi: u32,
     layout: Layout,
-    hover: Option<Action>,
+    /// The block the pointer is on, drawn with the accent wipe.
+    hover: Option<(Action, u8)>,
     /// The block the keyboard is on, drawn with a focus outline.
     focus: Option<Action>,
     /// Which segment or row of that block the keyboard is on.
@@ -738,7 +739,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let point = mouse_point(lp);
             let app = &mut *APP;
             let hover = if app.buttons.is_empty() {
-                app.layout.hit(point)
+                app.layout.block_at(point)
             } else {
                 None
             };
@@ -1037,7 +1038,7 @@ unsafe fn invalidate_chrome(app: &App) {
     }
 }
 
-unsafe fn set_hover(app: &mut App, hover: Option<Action>) {
+unsafe fn set_hover(app: &mut App, hover: Option<(Action, u8)>) {
     if app.hover == hover {
         return;
     }
@@ -1812,6 +1813,79 @@ fn close_choice(segment: u8) -> Option<CloseBehavior> {
 }
 
 unsafe fn run_action(hwnd: HWND, action: Action, at: Option<(i32, i32)>) {
+    if action == Action::PublicRoute {
+        let open = (*APP).shared.lock().unwrap().public_route.is_none();
+        if open {
+            crate::hostsvc::open_public_route((*APP).shared.clone());
+        } else {
+            crate::hostsvc::close_public_route(&(*APP).shared);
+        }
+        layout_window(hwnd);
+        invalidate_chrome(&*APP);
+        return;
+    }
+    if action == Action::CopyPublicCode {
+        let code = (*APP)
+            .shared
+            .lock()
+            .unwrap()
+            .public_route
+            .as_ref()
+            .map(|route| route.code.clone());
+        if let Some(code) = code {
+            let copied = crate::clipboard::set_text(&code);
+            (*APP).shared.lock().unwrap().host_notice = Some(if copied {
+                "已复制公网连接码"
+            } else {
+                "无法访问剪贴板"
+            });
+        }
+        sync_status(&mut *APP);
+        layout_window(hwnd);
+        invalidate_chrome(&*APP);
+        return;
+    }
+    if action == Action::Appearance {
+        let segment = at.map_or(0, |point| (*APP).layout.segment_of(action, point));
+        let choice = theme::Appearance::of(segment);
+        let saved = preferences::set_appearance(choice);
+        theme::set_appearance(choice);
+        let mut state = (*APP).shared.lock().unwrap();
+        state.appearance = choice;
+        if let Err(error) = saved {
+            rcremote::warn2!("[settings] write_appearance_failed error={error}");
+            state.status = "无法保存外观设置".into();
+        }
+        drop(state);
+        layout_window(hwnd);
+        sync_status(&mut *APP);
+        invalidate_chrome(&*APP);
+        return;
+    }
+    if action == Action::CloseBehavior {
+        // The click was on the segmented control; the segment decides the value.
+        let segment = at.map_or(0, |point| (*APP).layout.segment_of(action, point));
+        if let Some(behavior) = close_choice(segment) {
+            let mut state = (*APP).shared.lock().unwrap();
+            if state.close_behavior != behavior {
+                match behavior.save() {
+                    Ok(()) => state.close_behavior = behavior,
+                    Err(error) => {
+                        rcremote::warn2!("[tray] save_close_behavior_failed error={error}");
+                        state.status = "无法保存关窗设置".into();
+                    }
+                }
+            }
+        }
+        layout_window(hwnd);
+        sync_status(&mut *APP);
+        invalidate_chrome(&*APP);
+        return;
+    }
+    if action == Action::ToggleNote {
+        // The explanation follows the pointer, so there is nothing to toggle.
+        return;
+    }
     if action == Action::PublicRoute {
         let open = (*APP).shared.lock().unwrap().public_route.is_none();
         if open {
