@@ -301,6 +301,11 @@ impl Registration {
         }
     }
 
+    /// The registered destination stays the same while the relay reconnects.
+    pub fn target(&self) -> &str {
+        self.code.split_once(' ').unwrap().0
+    }
+
     pub fn code(&self) -> Option<&str> {
         matches!(
             *self.status.lock().unwrap(),
