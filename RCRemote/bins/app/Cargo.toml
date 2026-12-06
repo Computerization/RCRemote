@@ -1,6 +1,6 @@
 [package]
 name = "rcr"
-version = "1.6.2"
+version = "1.6.3"
 edition = "2021"
 build = "build.rs"
 description = "RCRemote 单一可执行文件（主控端 + 被控端 + 中继 + 诊断）"
@@ -17,6 +17,7 @@ serde_json = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 fontdb = { version = "0.23", default-features = false, features = ["fs"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [target.'cfg(not(windows))'.dependencies]
 arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }

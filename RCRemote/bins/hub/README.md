@@ -1,11 +1,11 @@
 # RCRemote 组织自部署
 
-组织部署一个独立的 rcrhub，并按网络覆盖和带宽需求部署托管中继。主控和被控端填写同一个组织地址。Windows 设备开启组织远程访问后，已授权主控可在设备列表中直接连接。组织服务负责登录、授权、在线目录和线路调度。画面、输入、声音和文件沿端到端连接，通过直连或者组织的中继传输。
+组织部署独立的 rcrhub，并按网络覆盖和带宽需求部署托管中继。主控和被控端用同一个组织接入码完成 GitHub 授权。已接入的 Windows 设备随客户端保持在线，获准的主控可从首页设备列表直接连接。组织服务负责登录、授权、在线目录和线路调度。画面、输入、声音和文件沿端到端连接，通过直连或者组织中继传输。
 
 ## 部署组织服务
 
 1. 在 GitHub 创建自己的 OAuth App，开启 **Device Flow**，记录 Client ID。服务端请求设备授权码，并读取 GitHub 数字用户 ID 和用户名。每个组织共用一个 OAuth App。[GitHub OAuth 应用设置](https://github.com/settings/developers)
-2. 下载服务器平台对应的 `rcrhub` 和 `rcrrelay`，也可从源码运行 `cargo build --release --locked -p rcrhub -p rcrrelay`。复制示例为 `hub.json`，替换域名、OAuth Client ID 和 GitHub 数字用户 ID。创建配置中的数据库父目录和密钥目录。限制这些目录的读写权限。[发行包](https://github.com/Computerization/RCRemote/releases/latest) · [示例配置](hub.example.json)
+2. 下载服务器平台对应的 `rcrhub` 和 `rcrrelay`，也可从源码运行 `cargo build --release --locked -p rcrhub -p rcrrelay`。复制示例为 `hub.json`，替换域名、OAuth Client ID 和 GitHub 数字用户 ID。创建数据库父目录和密钥目录，为 `admin_key_file` 和 `join_key_file` 分别生成 32 位十六进制随机密钥，例如执行两次 `openssl rand -hex 16` 并分别保存。限制这些目录的读写权限。[发行包](https://github.com/Computerization/RCRemote/releases/latest) · [示例配置](hub.example.json)
 3. 在各机房启动托管中继。首次启动会生成该节点的密钥文件。通过管理通道把同一份密钥复制到组织服务对应的 `key_file`。开放中继 UDP 端口，保持节点与组织服务的时钟同步。
 
    ```sh
@@ -22,7 +22,20 @@
    ```
 
 5. 执行 `rcrhub --config hub.json --check` 校验配置，再执行 `rcrhub --config hub.json` 启动。用 systemd 或 Windows 服务管理工具托管进程。访问 HTTPS 地址的 `GET /api/v1/health`，返回 `ok` 时代理已连到组织服务。
-6. 客户端打开「设置 → 组织接入」，填写组织地址和本机名称，完成 GitHub 授权。Windows 被控端勾选「允许组织账号控制此设备」并保存。主控端从首页「设备 → 组织设备」选择在线设备。普通连接码可用于临时协助。
+6. 执行 `rcrhub --config hub.json --join-code https://remote.example.org` 生成一串接入码，发给组织成员。成员在客户端右上角打开「登录 → 接入组织服务」，粘贴接入码并完成 GitHub 授权。登录后在首页选择在线设备。使用设备连接码的个人用户可以保持匿名。
+
+### 在托管节点上同时开放独立中继
+
+为独立入口分配另一个公网 UDP 端口和密钥文件，并放行该端口。
+
+```sh
+rcrrelay --managed --port 9100 --public-address relay.example.org:9100 \
+  --key-file managed.key --max-rooms 12 \
+  --personal-port 9101 --personal-address relay.example.org:9101 \
+  --personal-key-file personal.key
+```
+
+组织服务使用 `managed.key`。独立入口启动时输出 `RCR-NODE:…`，将它交给需要登记到独立入口的 Windows 被控端。两个入口分别限制房间数。组织调度只统计托管端口的用量，部署在同一条网络上时，请为独立入口预留带宽。可用 `--quiet-invite` 避免将接入码写入服务日志。
 
 ## 中继节点配置
 
@@ -63,6 +76,7 @@
 ## 权限与运维
 
 - `github_users` 限定组织成员。`allow_any_github_user` 用于明确允许公开注册的场景。
+- 配置 `join_key_file` 后，服务只为携带有效组织接入码的请求发起 GitHub 授权。轮换接入密钥并重启服务后，旧码无法发起新的登录。已有设备授权可用 `--revoke` 单独撤销。自 v1.6.3 起支持带密钥的接入码。
 - `same_account_connections` 控制同账号免码连接。跨账号授权写入 `access_rules`，例如 `{"controller": 12345678, "host_owner": 87654321}`。可用 `controller_device`、`host_device` 设备 ID 收窄权限。被控端需单独允许管理员授权的其他账号。
 - `rcrhub --config hub.json --devices` 查看已登记设备。`--revoke DEVICE_ID` 撤销设备。`--audit` 读取最近 200 条审计事件，其中含设备 ID、选用节点和连接结果。
 - 可选的 `admin_key_file` 保存独立生成的 32 位十六进制随机密钥。以 `Authorization: Bearer <管理员密钥>` 调用 `GET /api/v1/admin/relays`，可查看机房、配置带宽与容量、节点版本、健康状态、活跃和预留会话。仅需直连时可将 `relays` 配置为空数组。

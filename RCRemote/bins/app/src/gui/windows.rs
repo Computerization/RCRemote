@@ -475,7 +475,7 @@ impl Backend for WindowsBackend {
         }
         let local = crate::relayui::parse_invitation(text)
             .ok()
-            .and_then(|(address, key)| self.relay.local_node(address, key));
+            .and_then(|(address, key)| self.relay.local_node(&address, &key));
         self.node_preview
             .set_target(crate::connection::PreviewTarget::invitation(text, local));
         self.relay.registration_notice.clear();

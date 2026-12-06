@@ -1,16 +1,18 @@
 [package]
 name = "rcremote"
-version = "1.6.2"
+version = "1.6.3"
 edition = "2021"
 description = "RCRemote - 低延迟自建远程控制软件"
 authors = ["RCRemote"]
 
 [features]
-hub = ["dep:serde", "dep:x25519-dalek"]
+hub = ["dep:base64", "dep:serde", "dep:url", "dep:x25519-dalek"]
 udp-relay = []
 quic = ["udp-relay", "dep:quinn", "dep:rustls", "dep:rcgen", "dep:tokio"]
 
 [dependencies]
+base64 = { version = "0.22", optional = true }
+url = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 x25519-dalek = { version = "2", features = ["static_secrets", "getrandom"], optional = true }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

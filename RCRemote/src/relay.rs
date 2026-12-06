@@ -28,17 +28,30 @@ pub const PRIVATE_VERSION: u8 = 2;
 pub(crate) const ANNOUNCE_HOST: u8 = 2;
 pub const RESERVATION_LIFETIME: Duration = Duration::from_secs(45);
 
-pub fn parse_invitation(input: &str) -> Result<(&str, &str), String> {
-    let mut words = input.split_whitespace();
-    if let (Some("RCR-NODE"), Some(address), Some(key), None) =
-        (words.next(), words.next(), words.next(), words.next())
-    {
-        if valid_secret(key) {
-            validate_address(address)?;
-            return Ok((address, key));
-        }
+const INVITATION_PREFIX: &str = "RCR-NODE:";
+
+pub fn invitation(address: &str, key: &str) -> String {
+    format!("{INVITATION_PREFIX}{address}/{key}")
+}
+
+pub fn is_invitation(input: &str) -> bool {
+    input.trim_start().starts_with(INVITATION_PREFIX)
+        || input.split_whitespace().next() == Some("RCR-NODE")
+}
+
+pub fn parse_invitation(input: &str) -> Result<(String, String), String> {
+    let compact: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    let parts = compact.strip_prefix(INVITATION_PREFIX).and_then(|code| code.split_once('/'));
+    let mut old = input.split_whitespace();
+    let parts = parts.or_else(|| match (old.next(), old.next(), old.next(), old.next()) {
+        (Some("RCR-NODE"), Some(address), Some(key), None) => Some((address, key)),
+        _ => None,
+    });
+    if let Some((address, key)) = parts.filter(|(_, key)| valid_secret(key)) {
+        validate_address(address)?;
+        return Ok((address.into(), key.into()));
     }
-    Err("请粘贴节点复制的完整接入信息".into())
+    Err("请粘贴完整的中继接入码".into())
 }
 
 pub fn random_secret() -> String {

@@ -16,6 +16,16 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(60);
 /// 中继或手工地址需要在地址后明确提供令牌；两者分开传给网络层。
 pub fn parse_target(input: &str) -> Result<(String, String), String> {
     let raw = input.trim();
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    if let Some((addr, token)) = compact.rsplit_once('/').filter(|(addr, _)| {
+        addr.strip_prefix("rcr-relay://").is_some_and(|rest| rest.contains('/'))
+    }) {
+        build_endpoints(addr)?;
+        if !relay::valid_secret(token) {
+            return Err("中继连接码不完整，请重新复制".into());
+        }
+        return Ok((addr.into(), token.into()));
+    }
     if raw.starts_with("rcr-relay://") || raw.starts_with("relay://") || raw.starts_with("auto://")
     {
         let mut words = raw.split_whitespace();
@@ -30,7 +40,9 @@ pub fn parse_target(input: &str) -> Result<(String, String), String> {
         }
         return Ok((addr.into(), token.into()));
     }
-    if let Some((addr, token)) = raw.split_once(char::is_whitespace) {
+    if let Some((addr, token)) = raw.split_once(char::is_whitespace).filter(|(addr, _)| {
+        !addr.to_ascii_uppercase().starts_with("RCR-") && *addr != "RCR"
+    }) {
         let dst = rcremote::conncode::decode(addr)?;
         let token = token.trim();
         if !dst.plain_addr || token.is_empty() || token.contains(char::is_whitespace) {
@@ -38,7 +50,7 @@ pub fn parse_target(input: &str) -> Result<(String, String), String> {
         }
         return Ok((format!("{}:{}", dst.host, dst.port), token.into()));
     }
-    let info = rcremote::conncode::decode(raw)?;
+    let info = rcremote::conncode::decode(&compact)?;
     if info.plain_addr {
         return Err("仅输入地址不能鉴权；请在地址后加空格和令牌".into());
     }
@@ -136,7 +148,7 @@ impl PreviewTarget {
     pub fn from_input(input: &str) -> Option<Self> {
         let input = input.trim();
         if let Ok((address, _)) = relay::parse_invitation(input) {
-            return Some(Self::Node(address.into()));
+            return Some(Self::Node(address));
         }
         // Bare tokens are a manual loopback shortcut, not a complete preview target.
         if !input.contains(char::is_whitespace) && !input.to_ascii_uppercase().starts_with("RCR") {
@@ -156,7 +168,7 @@ impl PreviewTarget {
 
     pub fn invitation(input: &str, local_address: Option<String>) -> Option<Self> {
         let (address, _) = relay::parse_invitation(input).ok()?;
-        Some(Self::Node(local_address.unwrap_or_else(|| address.into())))
+        Some(Self::Node(local_address.unwrap_or(address)))
     }
 
     fn inspect(&self, attempt: &ConnectAttempt) -> Report {
@@ -491,5 +503,15 @@ mod tests {
         assert!(!preview.poll());
         assert!(preview.lines().is_empty());
         assert!(preview.pending());
+    }
+    #[test]
+    fn compact_and_legacy_relay_codes_select_the_same_route() {
+        let room = relay::random_secret();
+        let token = relay::random_secret();
+        let address = format!("rcr-relay://node.example.org:9100/{room}");
+        let legacy = format!("{address} {token}");
+        let compact = format!("{address}/{token}");
+        assert_eq!(parse_target(&compact), parse_target(&legacy));
+        assert!(matches!(PreviewTarget::from_input(&compact), Some(PreviewTarget::Device(_))));
     }
 }

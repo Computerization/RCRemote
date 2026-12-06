@@ -1,5 +1,6 @@
 //! Messages shared by a self-hosted account service and its desktop clients.
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -8,7 +9,93 @@ use std::net::SocketAddrV4;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 pub const API: &str = "/api/v1";
+pub const JOIN_PREFIX: &str = "RCR-ORG-";
+pub const JOIN_HEADER: &str = "x-rcr-join";
 pub const DIRECT_MARKER: [u8; 4] = [0xe7, b'R', b'C', b'D'];
+
+pub fn service_url(input: &str) -> Result<String, String> {
+    let input = input.trim();
+    let candidate = if input.contains("://") {
+        input.to_owned()
+    } else {
+        format!("https://{input}")
+    };
+    let url = url::Url::parse(&candidate).map_err(|_| "组织服务地址无效")?;
+    let loopback = match url.host() {
+        Some(url::Host::Domain(host)) => host == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+        return Err("组织服务需要 HTTPS，本机测试可使用 HTTP".into());
+    }
+    if url.host().is_none()
+        || url.port() == Some(0)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || candidate.chars().any(char::is_whitespace)
+        || candidate.len() > 300
+    {
+        return Err("组织服务地址无效".into());
+    }
+    Ok(url.as_str().trim_end_matches('/').into())
+}
+
+pub fn join_code(url: &str, secret: Option<&str>) -> Result<String, String> {
+    let url = service_url(url)?;
+    if secret.is_some_and(|key| !crate::relay::valid_secret(key)) {
+        return Err("组织接入密钥无效".into());
+    }
+    Ok(format!(
+        "{JOIN_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(format!("{url}|{}", secret.unwrap_or_default()))
+    ))
+}
+
+pub fn parse_join_code(input: &str) -> Result<(String, Option<String>), String> {
+    let input: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    let encoded = input
+        .strip_prefix(JOIN_PREFIX)
+        .filter(|s| s.len() <= 448)
+        .ok_or("请粘贴完整的组织接入码")?;
+    let plain = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or("组织接入码无效，请重新复制")?;
+    let (url, secret) = plain.split_once('|').ok_or("组织接入码不完整")?;
+    if !secret.is_empty() && !crate::relay::valid_secret(secret) {
+        return Err("组织接入码无效，请重新复制".into());
+    }
+    Ok((
+        service_url(url)?,
+        (!secret.is_empty()).then(|| secret.to_owned()),
+    ))
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+
+    #[test]
+    fn organization_codes_are_portable_and_require_a_trusted_transport() {
+        let secret = crate::relay::random_secret();
+        let code = join_code("remote.example.org:8443", Some(&secret)).unwrap();
+        assert!(!code.contains(char::is_whitespace));
+        let wrapped = format!("{}\n{}", &code[..25], &code[25..]);
+        assert_eq!(
+            parse_join_code(&wrapped).unwrap(),
+            ("https://remote.example.org:8443".into(), Some(secret)),
+        );
+        assert!(join_code("http://remote.example.org", None).is_err());
+        assert!(join_code("https://remote.example.org/user", None).is_err());
+        assert!(parse_join_code("RCR-ORG-invalid").is_err());
+    }
+}
 
 pub fn direct_proof(token: &str, nonce: &[u8; 16], id: &str) -> [u8; 32] {
     let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes()).expect("HMAC key");
@@ -35,8 +122,17 @@ pub struct LoginPoll {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum LoginReply {
-    Pending { interval: u64 },
-    Authorized { token: String, account: String },
+    Pending {
+        interval: u64,
+    },
+    Authorized {
+        token: String,
+        account: String,
+        #[serde(default)]
+        display_name: String,
+        #[serde(default)]
+        github_id: u64,
+    },
     Expired,
 }
 
@@ -86,6 +182,10 @@ pub struct ConnectRequest {
 #[derive(Deserialize, Serialize)]
 pub struct SyncReply {
     pub account: String,
+    #[serde(default)]
+    pub github_id: u64,
+    #[serde(default)]
+    pub version: String,
     pub devices: Vec<Device>,
     pub relays: Vec<RelayNode>,
     pub offers: Vec<HostOffer>,

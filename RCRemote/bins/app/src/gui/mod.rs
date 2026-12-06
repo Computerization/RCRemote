@@ -15,6 +15,7 @@ pub mod view;
 mod file_picker;
 mod input;
 mod organization;
+mod favorites;
 #[cfg(windows)]
 mod windows;
 

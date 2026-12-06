@@ -437,14 +437,6 @@ impl Layout {
             let switch_w = p(56);
             let help_d = p(36);
             let gap = p(10);
-            add(
-                Organization,
-                rc(w - pad - p(112), p(13), w - pad, p(13 + BUTTON_H)),
-                "组织接入",
-                Kind::Bar,
-                true,
-                false,
-            );
             // Row 1: start with Windows.
             add(
                 ToggleStartup,
@@ -665,7 +657,7 @@ impl Layout {
                     add(
                         RegistrationToggle,
                         secondary,
-                        "停止跨网接入",
+                        "解除中继接入",
                         Kind::Quiet,
                         true,
                         false,
@@ -710,8 +702,8 @@ impl Layout {
                 on: state.note_row == Some(9),
                 group: 9,
             });
-        } else {
-            // Home: two panels of equal height.
+        } else if !state.organization_home {
+            // Home before joining an organization.
             let gap = p(24);
             let split = left + (column - gap) * 54 / 100;
             let spare = h - bar_h - p(36) - p(336) - p(84);
@@ -862,14 +854,6 @@ impl Layout {
                 ),
                 "本机选项",
                 Kind::Menu,
-                true,
-                false,
-            );
-            add(
-                Settings,
-                rc(w - pad - p(96), p(13), w - pad, p(13 + BUTTON_H)),
-                "设置",
-                Kind::Bar,
                 true,
                 false,
             );

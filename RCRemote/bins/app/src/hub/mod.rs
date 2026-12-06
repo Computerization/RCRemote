@@ -1,6 +1,6 @@
 #[cfg(windows)]
 mod host;
-mod profile;
+pub(crate) mod profile;
 
 #[cfg(windows)]
 pub use host::DirectGrants;
@@ -50,10 +50,14 @@ impl From<&Profile> for Settings {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct State {
     pub settings: Settings,
     pub signed_in: bool,
     pub account: String,
+    pub display_name: String,
+    pub github_id: u64,
+    pub service_version: String,
     pub online: bool,
     pub busy: bool,
     pub connecting: bool,
@@ -67,7 +71,10 @@ impl State {
         Self {
             settings: profile.into(),
             signed_in: profile.token.is_some(),
-            account: String::new(),
+            account: profile.account.clone(),
+            display_name: profile.display_name.clone(),
+            github_id: profile.github_id,
+            service_version: String::new(),
             online: false,
             busy: false,
             connecting: false,
@@ -80,7 +87,7 @@ impl State {
 
 enum Command {
     Apply(Settings),
-    Login(Settings),
+    Login(Option<(String, Option<String>)>),
     CancelLogin,
     Logout,
     Connect {
@@ -144,11 +151,12 @@ impl Agent {
         {
             Ok(http) => {
                 std::thread::spawn(move || {
+                    let state = State::new(&profile, status);
                     Worker {
                         http,
                         profile,
                         output: out,
-                        state: State::new(&Profile::default(), status),
+                        state,
                         #[cfg(windows)]
                         hosting: host::Hosting::new(platform_host),
                         #[cfg(windows)]
@@ -196,9 +204,21 @@ impl Agent {
         self.send(Command::Apply(settings));
     }
 
-    pub fn login(&mut self, settings: Settings) {
+    pub fn login(&mut self, code: &str) {
+        let code = if code.trim().is_empty() {
+            None
+        } else {
+            match rcremote::hub::parse_join_code(code) {
+                Ok(code) => Some(code),
+                Err(error) => {
+                    self.state.status = error;
+                    return;
+                }
+            }
+        };
         self.state.busy = true;
-        self.send(Command::Login(settings));
+        self.state.status = "正在连接组织服务".into();
+        self.send(Command::Login(code));
     }
 
     pub fn cancel_login(&mut self) {
@@ -318,8 +338,8 @@ impl Worker {
                     Err(error) => error,
                 };
             }
-            Command::Login(settings) => {
-                if let Err(error) = self.apply(settings).and_then(|_| self.begin_login()) {
+            Command::Login(code) => {
+                if let Err(error) = self.begin_login(code) {
                     self.state.status = error;
                 }
             }
@@ -408,18 +428,8 @@ impl Worker {
     fn publish(&mut self) {
         self.state.settings = Settings::from(&self.profile);
         self.state.signed_in = self.profile.token.is_some();
-        let state = State {
-            settings: self.state.settings.clone(),
-            signed_in: self.state.signed_in,
-            account: self.state.account.clone(),
-            online: self.state.online,
-            busy: false,
-            connecting: self.job.as_ref().is_some_and(|job| !job.active),
-            challenge: self.state.challenge.clone(),
-            devices: self.state.devices.clone(),
-            status: self.state.status.clone(),
-        };
-        let _ = self.output.send(Update::State(Box::new(state)));
+        self.state.connecting = self.job.as_ref().is_some_and(|job| !job.active);
+        let _ = self.output.send(Update::State(Box::new(self.state.clone())));
         crate::gui::wake();
     }
 
@@ -448,7 +458,7 @@ impl Worker {
             region: settings.region.trim().chars().take(32).collect(),
             can_host: host,
             allow_cross_account: host && settings.allow_cross_account,
-            token: self.profile.token.clone(),
+            ..self.profile.clone()
         };
         profile
             .save()
@@ -461,14 +471,29 @@ impl Worker {
         Ok(())
     }
 
-    fn begin_login(&mut self) -> Result<(), String> {
+    fn begin_login(&mut self, code: Option<(String, Option<String>)>) -> Result<(), String> {
         if self.login_at.is_some() {
             return Ok(());
         }
-        if self.profile.url.is_empty() || self.profile.token.is_some() {
-            return Err("请先保存组织服务地址".into());
+        if self.profile.token.is_some() {
+            return Err("切换组织服务前请先退出当前账号".into());
         }
-        let challenge: LoginChallenge = json(self.request("/login"))?;
+        let (url, join_secret) =
+            code.unwrap_or_else(|| (self.profile.url.clone(), self.profile.join_secret.clone()));
+        if url.is_empty() {
+            return Err("请输入管理员提供的组织接入码".into());
+        }
+        let mut request = self.http.post(format!("{url}{API}/login"));
+        if let Some(key) = &join_secret {
+            request = request.header(rcremote::hub::JOIN_HEADER, key);
+        }
+        let response = request
+            .send()
+            .map_err(|_| "无法连接组织服务，请核对组织接入码")?;
+        if response.status() == reqwest::StatusCode::FORBIDDEN {
+            return Err("组织接入码已失效或不匹配，请向管理员获取新码".into());
+        }
+        let challenge: LoginChallenge = response_json(response)?;
         if challenge.verification_uri != "https://github.com/login/device" {
             return Err("组织服务返回了无效的 GitHub 登录地址".into());
         }
@@ -479,6 +504,8 @@ impl Worker {
         ));
         self.state.challenge = Some(challenge);
         self.state.status = "等待 GitHub 授权".into();
+        self.profile.url = url;
+        self.profile.join_secret = join_secret;
         Ok(())
     }
 
@@ -502,13 +529,17 @@ impl Worker {
                 ));
                 return;
             }
-            Ok(LoginReply::Authorized { token, account })
+            Ok(LoginReply::Authorized { token, account, display_name, github_id })
                 if rcremote::relay::valid_secret(&token) =>
             {
                 self.profile.token = Some(token);
+                self.profile.can_host = cfg!(windows);
+                self.profile.account = account;
+                self.profile.display_name = display_name;
+                self.profile.github_id = github_id;
                 match self.profile.save() {
                     Ok(()) => {
-                        self.state.account = account;
+                        self.update_identity();
                         self.state.status = "已登录，正在同步设备".into();
                         self.next_sync = Instant::now();
                     }
@@ -546,7 +577,11 @@ impl Worker {
         self.profile.token = None;
         self.profile.can_host = false;
         self.profile.allow_cross_account = false;
-        self.state.account.clear();
+        self.profile.account.clear();
+        self.profile.display_name.clear();
+        self.profile.github_id = 0;
+        self.update_identity();
+        self.state.service_version.clear();
         self.state.devices.clear();
         self.state.online = false;
         self.reports.clear();
@@ -629,7 +664,15 @@ impl Worker {
         }
         self.last_sync = Some(Instant::now());
         self.state.online = true;
-        self.state.account = reply.account;
+        if self.profile.account != reply.account || self.profile.github_id != reply.github_id && reply.github_id != 0 {
+            self.profile.account = reply.account;
+            if reply.github_id != 0 {
+                self.profile.github_id = reply.github_id;
+            }
+            let _ = self.profile.save();
+            self.update_identity();
+        }
+        self.state.service_version = reply.version;
         self.state.devices = reply.devices;
         self.reports.clear();
         self.cancel = false;
@@ -641,6 +684,12 @@ impl Worker {
         }
         self.handle_route(reply.outgoing);
         self.start_probes(reply.relays);
+    }
+
+    fn update_identity(&mut self) {
+        self.state.account.clone_from(&self.profile.account);
+        self.state.display_name.clone_from(&self.profile.display_name);
+        self.state.github_id = self.profile.github_id;
     }
 
     fn handle_route(&mut self, outgoing: Option<Outgoing>) {
@@ -728,6 +777,10 @@ fn json<T: serde::de::DeserializeOwned>(request: RequestBuilder) -> Result<T, St
     let response = request
         .send()
         .map_err(|_| "无法连接组织服务，请核对地址和 HTTPS 证书")?;
+    response_json(response)
+}
+
+fn response_json<T: serde::de::DeserializeOwned>(response: reqwest::blocking::Response) -> Result<T, String> {
     if !response.status().is_success() {
         return Err(http_message(response.status()));
     }

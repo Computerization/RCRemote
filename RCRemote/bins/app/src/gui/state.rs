@@ -117,6 +117,7 @@ pub struct Snapshot {
 
     // ── Pages and settings ──
     pub page: Page,
+    pub organization_home: bool,
     pub startup: Startup,
     pub auto_update: bool,
     pub update_status: UpdateStatus,
@@ -171,6 +172,7 @@ impl Default for Snapshot {
             preview: Vec::new(),
             saved_devices: 0,
             page: Page::Home,
+            organization_home: false,
             startup: Startup::default(),
             auto_update: true,
             update_status: UpdateStatus::default(),

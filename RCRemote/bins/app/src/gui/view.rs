@@ -61,7 +61,8 @@ pub fn chrome(
         Page::RelayHost | Page::RelayNode => {
             draw_relay(dc, layout, state, hover, focus, motion, pal)
         }
-        _ => draw_home(dc, layout, state, hover, focus, motion, pal),
+        _ if !state.organization_home => draw_home(dc, layout, state, hover, focus, motion, pal),
+        _ => {}
     }
 }
 
@@ -106,20 +107,19 @@ fn draw_bar(
     // The version is a fact about the app, so it lives with the other facts in
     // the bar rather than in a bottom bar.
     let version = format!("V{}", rcremote::VERSION_STR);
-    let reserved = match layout.page {
-        Page::Home => p(96 + 16),
-        Page::Settings => p(112 + 16),
-        _ => 0,
-    };
-    dc.type_tracked(
-        rc(w - p(32) - reserved - p(100), p(22), w - p(32) - reserved, p(44)),
-        &version,
-        pal.bar_ink2,
-        p(13),
-        Face::Field,
-        p(1),
-        Align::Right,
-    );
+    let right = w - 180 - 27 - p(12);
+    let left = (right - p(100)).max(crumb.right + p(12));
+    if right - left >= p(56) {
+        dc.type_tracked(
+            rc(left, p(22), right, p(44)),
+            &version,
+            pal.bar_ink2,
+            p(13),
+            Face::Field,
+            p(1),
+            Align::Right,
+        );
+    }
 
     for b in &layout.buttons {
         if b.rect.bottom <= bottom {

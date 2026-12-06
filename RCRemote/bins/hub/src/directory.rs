@@ -303,6 +303,8 @@ impl Directory {
             .collect();
         Ok(Some(SyncReply {
             account: user.login,
+            github_id: user.account,
+            version: rcremote::VERSION_STR.into(),
             devices,
             relays,
             offers,

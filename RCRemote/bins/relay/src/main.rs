@@ -1,7 +1,7 @@
 //! Standalone RCRemote relay for headless hosts.
 
-use rcremote::udp_relay::Service;
 use rcremote::relay::{self, random_secret, valid_secret};
+use rcremote::udp_relay::Service;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -13,6 +13,10 @@ fn main() -> Result<(), String> {
     let mut managed = false;
     let mut public_address = None;
     let mut key_file = None;
+    let mut personal_address = None;
+    let mut personal_port = None;
+    let mut personal_key_file = None;
+    let mut quiet_invite = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -32,6 +36,25 @@ fn main() -> Result<(), String> {
             }
             "--verbose" | "-v" => verbose = true,
             "--managed" => managed = true,
+            "--personal-port" => {
+                personal_port = Some(
+                    args.next()
+                        .and_then(|value| value.parse::<u16>().ok())
+                        .filter(|port| *port > 0)
+                        .ok_or("请为 --personal-port 提供有效端口")?,
+                );
+            }
+            "--personal-address" => {
+                let address = args.next().ok_or("请为 --personal-address 提供地址")?;
+                relay::validate_address(&address)?;
+                personal_address = Some(address);
+            }
+            "--personal-key-file" => {
+                personal_key_file = Some(PathBuf::from(
+                    args.next().ok_or("请为 --personal-key-file 提供路径")?,
+                ));
+            }
+            "--quiet-invite" => quiet_invite = true,
             "--public-address" => {
                 let address = args.next().ok_or("请为 --public-address 提供地址")?;
                 relay::validate_address(&address)?;
@@ -50,6 +73,8 @@ fn main() -> Result<(), String> {
                 println!(
                     "RCRemote 中继服务器 v{}\n\
                      rcrrelay --public-address HOST:PORT [--port 9100] [--key-file rcrrelay.key] [--managed]\n\
+                     托管节点可同时指定 --personal-port 9101 --personal-address HOST:9101 --personal-key-file personal.key\n\
+                     --quiet-invite 隐藏启动日志中的中继接入码\n\
                      rcrrelay --port 9100 [--max-rooms 256]（UDP）",
                     rcremote::VERSION_STR
                 );
@@ -59,6 +84,15 @@ fn main() -> Result<(), String> {
         }
     }
 
+    let personal = match (personal_port, personal_address, personal_key_file) {
+        (None, None, None) => None,
+        (Some(port), Some(address), Some(key_file))
+            if managed && public_address.as_ref() != Some(&address) =>
+        {
+            Some((port, address, key_file))
+        }
+        _ => return Err("独立入口需要托管模式、独立公网地址、监听端口和密钥文件".into()),
+    };
     let Some(address) = public_address else {
         if key_file.is_some() || managed {
             return Err("--key-file 与 --managed 需要和 --public-address 一起使用".into());
@@ -68,13 +102,39 @@ fn main() -> Result<(), String> {
     let key_file = key_file.unwrap_or_else(|| PathBuf::from("rcrrelay.key"));
     let key = load_or_create_key(&key_file)
         .map_err(|error| format!("无法读取或保存密钥文件 {}：{error}", key_file.display()))?;
-    let node = Service::start_with_options(port, Some(key.clone()), max_rooms.unwrap_or(64), managed)?;
-    if verbose { eprintln!("传输方式为 UDP 转发，QUIC 端到端加密"); }
+    let node =
+        Service::start_with_options(port, Some(key.clone()), max_rooms.unwrap_or(64), managed)?;
+    let personal = personal
+        .map(|(port, address, file)| -> Result<_, String> {
+            let access_key = load_or_create_key(&file).map_err(|error| {
+                format!("无法读取或保存独立中继密钥 {}：{error}", file.display())
+            })?;
+            if access_key.eq_ignore_ascii_case(&key) {
+                return Err("独立中继与托管中继必须使用不同的密钥".into());
+            }
+            let service = Service::start_with_options(
+                port,
+                Some(access_key.clone()),
+                max_rooms.unwrap_or(64),
+                false,
+            )?;
+            Ok((service, relay::invitation(&address, &access_key)))
+        })
+        .transpose()?;
+    if verbose {
+        eprintln!("传输方式为 UDP 转发，QUIC 端到端加密");
+    }
     println!("中继已启动，监听 UDP {}", node.port());
     if managed {
         println!("托管节点 {address} 已就绪");
-    } else {
-        println!("RCR-NODE {address} {key}");
+    } else if !quiet_invite {
+        println!("{}", relay::invitation(&address, &key));
+    }
+    if let Some((service, invitation)) = &personal {
+        println!("独立节点已启动，监听 UDP {}", service.port());
+        if !quiet_invite {
+            println!("{invitation}");
+        }
     }
     node.wait()
 }

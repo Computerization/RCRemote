@@ -4,6 +4,7 @@
 //! hands the drawing layer a snapshot each frame. Platform services (the host,
 //! the relay, the tray, updates) live behind [`Backend`].
 
+use super::favorites::{Favorites, Target};
 use super::input;
 use super::layout::{scale, Action, Layout, Page};
 use super::motion::Motion;
@@ -169,6 +170,7 @@ pub struct Controller {
     organization: hub::Agent,
     organization_page: organization::Page,
     organization_from: Page,
+    favorites: Favorites,
     managed: Option<ManagedSession>,
 
     handle: Option<ClientHandle>,
@@ -216,7 +218,11 @@ impl Controller {
         let mut fields: [String; 4] = Default::default();
         fields[FIELD_CODE] = code;
         let organization = hub::Agent::new(backend.organization_host());
-        let organization_page = organization::Page::new(organization.state.settings.clone());
+        let organization_page = organization::Page::default();
+        let (favorites, status) = match Favorites::load() {
+            Ok(favorites) => (favorites, String::new()),
+            Err(error) => (Favorites::default(), format!("无法读取收藏 / {error}")),
+        };
         let mut controller = Self {
             fields,
             backend,
@@ -233,10 +239,11 @@ impl Controller {
             session_bar: false,
             overlay: false,
             rate_panel: false,
-            status: String::new(),
+            status,
             organization,
             organization_page,
             organization_from: Page::Home,
+            favorites,
             managed: None,
             handle: None,
             events: None,
@@ -282,6 +289,7 @@ impl Controller {
         let mut snapshot = Snapshot::default();
         self.backend.snapshot(&mut snapshot);
         snapshot.page = self.page;
+        snapshot.organization_home = self.organization.state.signed_in && self.page == Page::Home;
         snapshot.appearance = theme::appearance();
         snapshot.note_row = self.note_row;
         snapshot.session_bar = self.session_bar;
@@ -333,7 +341,23 @@ impl Controller {
             return;
         }
         let code = self.fields[FIELD_CODE].trim().to_owned();
-        if code.split_whitespace().next() == Some("RCR-NODE") {
+        if code.starts_with(rcremote::hub::JOIN_PREFIX) {
+            match rcremote::hub::parse_join_code(&code) {
+                Ok(_) if self.organization.state.signed_in => {
+                    self.status = "切换组织服务前请先退出当前账号".into();
+                }
+                Ok(_) => {
+                    self.organization_page.prefill(&code);
+                    self.organization_from = self.page;
+                    self.set_page(Page::Organization);
+                    self.fields[FIELD_CODE].clear();
+                    self.status.clear();
+                }
+                Err(error) => self.status = error,
+            }
+            return;
+        }
+        if rcremote::relay::is_invitation(&code) {
             match rcremote::relay::parse_invitation(&code) {
                 Err(error) => self.status = error,
                 Ok(_) => {
@@ -341,12 +365,13 @@ impl Controller {
                         self.status = "这是节点接入信息。请使用被控端生成的中继连接码".into();
                         return;
                     }
-                    self.fields[FIELD_INVITATION] = code;
-                    self.backend.field_changed(
-                        FIELD_INVITATION,
-                        &self.fields[FIELD_INVITATION],
-                        &egui::Context::default(),
-                    );
+                    if self.snapshot.relay_registration.is_none() {
+                        self.fields[FIELD_INVITATION] = code;
+                        self.backend.action(&egui::Context::default(), Action::RegistrationToggle, 0, &mut self.fields);
+                    } else if rcremote::relay::parse_invitation(&code) != rcremote::relay::parse_invitation(&self.fields[FIELD_INVITATION]) {
+                        self.status = "当前已接入中继。请先在中继页解除旧接入，再粘贴新接入码".into();
+                        return;
+                    }
                     self.set_page(Page::RelayHost);
                     self.status.clear();
                 }
@@ -388,7 +413,13 @@ impl Controller {
     }
 
     fn update_organization(&mut self, ctx: &Context) {
-        for event in self.organization.poll() {
+        let was_signed_in = self.organization.state.signed_in;
+        let events = self.organization.poll();
+        if !was_signed_in && self.organization.state.signed_in && self.page == Page::Organization {
+            self.organization_page.prefill("");
+            self.set_page(Page::Home);
+        }
+        for event in events {
             match event {
                 hub::Event::Dial(route, token) if self.managed.is_some() => {
                     if let Some(previous) = self.handle.take() {
@@ -412,6 +443,51 @@ impl Controller {
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn organization_action(&mut self, ctx: &Context, action: organization::Action) {
+        use organization::Action as Org;
+        match action {
+            Org::Back => self.run(ctx, Action::Back, None),
+            Org::Settings => self.run(ctx, Action::Settings, None),
+            Org::Join => self.run(ctx, Action::Organization, None),
+            Org::Connect => self.connect(),
+            Org::Cancel => self.run(ctx, Action::CancelConnect, None),
+            Org::Logout => self.organization.logout(),
+            Org::Open(Target::Code(code)) => {
+                self.fields[FIELD_CODE] = code;
+                self.connect();
+            }
+            Org::Open(Target::Organization { id, .. }) => self.connect_organization(id),
+            Org::Favorite(device) => {
+                self.status = match self.favorites.toggle(device) {
+                    Ok(true) => "已收藏设备".into(),
+                    Ok(false) => "已取消收藏".into(),
+                    Err(error) => error,
+                };
+            }
+            Org::CopyHost => {
+                let copy = if self.snapshot.relay_registration.as_ref().is_some_and(|host| host.code.is_some()) {
+                    Action::CopyRelayCode
+                } else if matches!(self.snapshot.public_status, super::state::PublicStatus::Open) {
+                    Action::CopyPublicCode
+                } else {
+                    Action::Copy
+                };
+                self.backend.action(ctx, copy, 0, &mut self.fields);
+                self.status = if copy == Action::CopyRelayCode {
+                    self.refresh();
+                    match self.snapshot.relay_registration.as_ref().and_then(|host| host.copy_result) {
+                        Some(true) => "已复制中继连接码".into(),
+                        _ => "无法复制中继连接码".into(),
+                    }
+                } else {
+                    String::new()
+                };
+            }
+            Org::RelayAccess => self.run(ctx, Action::RelayHostPage, None),
+            Org::RelayNode => self.run(ctx, Action::RelayNodePage, None),
         }
     }
 
@@ -1283,16 +1359,40 @@ impl Controller {
                 }
                 let canvas = Canvas::new(painter, ctx, width);
                 view::chrome(&canvas, &layout, &snapshot, hover, focus, motion);
+                if !layout.remote() {
+                    let button_width = if self.organization.state.signed_in { 180.0 } else { 144.0 };
+                    let area = egui::Rect::from_min_size(
+                        egui::pos2(width as f32 - button_width - 27.0, (layout.header.bottom as f32 - 36.0) / 2.0),
+                        egui::vec2(button_width + 2.0, 37.0),
+                    );
+                    let action = ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+                        self.organization_page.account(ui, &self.organization.state, button_width)
+                    }).inner;
+                    if let Some(action) = action {
+                        self.organization_action(ctx, action);
+                    }
+                }
                 if layout.page == Page::Organization {
-                    let rect = theme::rc(0, layout.header.bottom + theme::STRIP_H, width, height).rect();
+                    let side = ((width - 760) / 2).max(28);
+                    let rect = theme::rc(side, layout.header.bottom + theme::STRIP_H + 24, width - side, height - 18).rect();
                     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                         ui.set_clip_rect(rect);
-                        let action = self.organization_page.draw(ui, &mut self.organization);
-                        match action {
-                            Some(organization::Action::Back) => self.run(ctx, Action::Back, None),
-                            Some(organization::Action::Connect(id)) => self.connect_organization(id),
-                            Some(organization::Action::Cancel) => self.run(ctx, Action::CancelConnect, None),
-                            None => {}
+                        if let Some(action) = self.organization_page.draw(ui, &mut self.organization) {
+                            self.organization_action(ctx, action);
+                        }
+                    });
+                }
+                if snapshot.organization_home {
+                    let side = ((width - 1080) / 2).max(28);
+                    let rect = theme::rc(side, layout.header.bottom + theme::STRIP_H + 24, width - side, height - 18).rect();
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                        let old_code = self.fields[FIELD_CODE].clone();
+                        let action = organization::dashboard(ui, &snapshot, &self.organization.state, &self.favorites, &mut self.fields[FIELD_CODE]);
+                        if old_code != self.fields[FIELD_CODE] {
+                            self.status.clear();
+                        }
+                        if let Some(action) = action {
+                            self.organization_action(ctx, action);
                         }
                     });
                 }
@@ -1305,7 +1405,7 @@ impl Controller {
         egui::Area::new(egui::Id::new("fields"))
             .fixed_pos(egui::pos2(0.0, 0.0))
             .show(ctx, |ui| {
-                if layout.home() && self.motion.input_ready() {
+                if layout.home() && !snapshot.organization_home && self.motion.input_ready() {
                     self.field(ui, &layout, FIELD_CODE, true, "粘贴到这里");
                 }
                 for index in [FIELD_NODE_PORT, FIELD_NODE_ADDRESS, FIELD_INVITATION] {

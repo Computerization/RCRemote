@@ -25,6 +25,7 @@ struct Config {
     github_client_id: String,
     database: PathBuf,
     admin_key_file: Option<PathBuf>,
+    join_key_file: Option<PathBuf>,
     #[serde(default = "directory::enabled")]
     same_account_connections: bool,
     #[serde(default)]
@@ -49,6 +50,7 @@ struct App {
     github_users: Arc<HashSet<u64>>,
     allow_any_github_user: bool,
     admin_hash: Option<[u8; 32]>,
+    join_hash: Option<[u8; 32]>,
 }
 
 impl App {
@@ -68,7 +70,7 @@ async fn main() -> Result<(), String> {
         }
         None | Some("--help" | "-h") => {
             println!(
-                "rcrhub --config hub.json [--check | --devices | --revoke DEVICE_ID | --audit]"
+                "rcrhub --config hub.json [--check | --join-code URL | --devices | --revoke DEVICE_ID | --audit]"
             );
             return Ok(());
         }
@@ -80,14 +82,28 @@ async fn main() -> Result<(), String> {
         serde_json::from_slice(&bytes).map_err(|error| format!("服务端配置格式无效 / {error}"))?;
     let root = path.parent().unwrap_or_else(|| Path::new("."));
     let args = (args.next(), args.next(), args.next());
+    let join_key = config.join_key_file.as_ref()
+        .map(|path| read_key(&root.join(path))).transpose()?;
+    let admin_key = config.admin_key_file.as_ref()
+        .map(|path| read_key(&root.join(path))).transpose()?;
+    if let Some(key) = &join_key {
+        if admin_key.as_ref().is_some_and(|admin| admin.eq_ignore_ascii_case(key))
+            || config.relays.iter().any(|node| {
+                read_key(&root.join(&node.key_file)).is_ok_and(|node_key| node_key.eq_ignore_ascii_case(key))
+            })
+        {
+            return Err("组织接入密钥必须与管理和中继密钥分开".into());
+        }
+    }
+    if let (Some("--join-code"), Some(url), None) = (args.0.as_deref(), &args.1, &args.2) {
+        println!("{}", rcremote::hub::join_code(url, join_key.as_deref())?);
+        return Ok(());
+    }
     if matches!(
         (&args.0.as_deref(), &args.1, &args.2),
         (Some("--check"), None, None)
     ) {
         load_nodes(root, &config)?;
-        if let Some(path) = &config.admin_key_file {
-            read_key(&root.join(path))?;
-        }
         println!("组织服务配置有效");
         return Ok(());
     }
@@ -134,11 +150,8 @@ async fn main() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     lock.try_lock()
         .map_err(|error| format!("无法锁定组织服务数据库 / {error}"))?;
-    let admin_hash = config
-        .admin_key_file
-        .as_ref()
-        .map(|path| read_key(&root.join(path)).map(|key| store::token_hash(&key)))
-        .transpose()?;
+    let admin_hash = admin_key.as_deref().map(store::token_hash);
+    let join_hash = join_key.as_deref().map(store::token_hash);
     let app = App {
         directory: Arc::new(Mutex::new(Directory::new(
             store,
@@ -160,6 +173,7 @@ async fn main() -> Result<(), String> {
         github_users: Arc::new(config.github_users),
         allow_any_github_user: config.allow_any_github_user,
         admin_hash,
+        join_hash,
     };
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await

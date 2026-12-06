@@ -1,4 +1,4 @@
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::{extract::State, Json};
 use rcremote::hub::{LoginChallenge, LoginPoll, LoginReply};
 use rcremote::relay::random_secret;
@@ -34,9 +34,18 @@ struct GithubToken {
 struct GithubUser {
     id: u64,
     login: String,
+    name: Option<String>,
 }
 
-pub async fn begin(State(app): State<App>) -> Result<Json<LoginChallenge>, StatusCode> {
+pub async fn begin(State(app): State<App>, headers: HeaderMap) -> Result<Json<LoginChallenge>, StatusCode> {
+    if let Some(expected) = app.join_hash {
+        let supplied = headers.get(rcremote::hub::JOIN_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| rcremote::relay::valid_secret(value));
+        if !supplied.is_some_and(|value| rcremote::crypto::ct_eq(&crate::store::token_hash(value), &expected)) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
     let _request = app
         .oauth_requests
         .try_acquire()
@@ -134,6 +143,8 @@ pub async fn poll(
             Ok(Json(LoginReply::Authorized {
                 token,
                 account: user.login,
+                display_name: user.name.unwrap_or_default(),
+                github_id: user.id,
             }))
         }
         Ok(GithubResult::Expired) => {

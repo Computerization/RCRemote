@@ -1864,6 +1864,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3031,12 +3033,13 @@ dependencies = [
 
 [[package]]
 name = "rcr"
-version = "1.6.2"
+version = "1.6.3"
 dependencies = [
  "arboard",
  "eframe",
  "flate2",
  "fontdb",
+ "image",
  "raw-window-handle",
  "rcremote",
  "reqwest",
@@ -3048,7 +3051,7 @@ dependencies = [
 
 [[package]]
 name = "rcr-client"
-version = "1.6.2"
+version = "1.6.3"
 dependencies = [
  "rcr",
  "rcremote",
@@ -3074,9 +3077,10 @@ dependencies = [
 
 [[package]]
 name = "rcremote"
-version = "1.6.2"
+version = "1.6.3"
 dependencies = [
  "aes-gcm",
+ "base64 0.22.1",
  "flate2",
  "getrandom 0.2.17",
  "hmac",
@@ -3087,13 +3091,14 @@ dependencies = [
  "serde",
  "sha2",
  "tokio",
+ "url",
  "windows",
  "x25519-dalek",
 ]
 
 [[package]]
 name = "rcrhub"
-version = "1.6.2"
+version = "1.6.3"
 dependencies = [
  "axum",
  "rcremote",

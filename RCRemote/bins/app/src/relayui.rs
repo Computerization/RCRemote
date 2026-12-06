@@ -81,16 +81,16 @@ impl RelayUi {
     }
 
     pub fn invitation(&self) -> String {
-        format!("RCR-NODE {} {}", self.profile.address, self.profile.key)
+        rcremote::relay::invitation(&self.profile.address, &self.profile.key)
     }
 
     pub fn start_registration(&mut self, input: &str) -> Result<(), String> {
         let (address, key) = parse_invitation(input)?;
         let mut profile = self.profile.clone();
-        if parse_invitation(&profile.invitation).ok() != Some((address, key)) {
+        if !parse_invitation(&profile.invitation).is_ok_and(|old| old.0 == address && old.1 == key) {
             profile.connection = None;
         }
-        profile.invitation = format!("RCR-NODE {address} {key}");
+        profile.invitation = rcremote::relay::invitation(&address, &key);
         profile.connection.get_or_insert_with(ConnectionCode::new);
         profile.resume_registration = true;
         let registration = self.register(&profile)?;
@@ -105,9 +105,9 @@ impl RelayUi {
         let connection = profile.connection.clone().ok_or("没有已保存的中继连接码")?;
         // A local registration can bypass the node's public endpoint.
         let endpoint = self
-            .local_node(address, key)
-            .unwrap_or_else(|| address.to_owned());
-        Registration::start(address, endpoint, key.to_owned(), connection)
+            .local_node(&address, &key)
+            .unwrap_or_else(|| address.clone());
+        Registration::start(&address, endpoint, key, connection)
     }
 
     pub fn stop_registration(&mut self) -> Result<(), String> {
@@ -135,7 +135,7 @@ impl RelayUi {
             .as_mut()
             .ok_or("没有已保存的中继连接码")?;
         connection.token = random_secret();
-        let code = connection.at(address);
+        let code = connection.at(&address);
         let token = connection.token.clone();
         profile.save()?;
         *registration.token.lock().unwrap() = token;
@@ -176,7 +176,7 @@ impl ConnectionCode {
     }
 
     fn at(&self, address: &str) -> String {
-        format!("rcr-relay://{address}/{} {}", self.room, self.token)
+        format!("rcr-relay://{address}/{}/{}", self.room, self.token)
     }
 }
 

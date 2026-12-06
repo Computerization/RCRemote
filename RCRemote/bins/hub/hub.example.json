@@ -5,6 +5,7 @@
   "allow_any_github_user": false,
   "database": "state/hub.sqlite3",
   "admin_key_file": "keys/admin.key",
+  "join_key_file": "keys/join.key",
   "same_account_connections": true,
   "max_session_mbps": 100,
   "relay_policy": {
