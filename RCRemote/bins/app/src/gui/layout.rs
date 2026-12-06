@@ -15,7 +15,6 @@ pub enum Action {
     RenewRelayCode,
     Connect,
     CancelConnect,
-    Devices,
     LocalOptions,
     Settings,
     Organization,
@@ -740,19 +739,6 @@ impl Layout {
                 true,
                 false,
             );
-            add(
-                Devices,
-                rc(
-                    x + p(142),
-                    action_top,
-                    x + p(142 + 132),
-                    action_top + p(BUTTON_H),
-                ),
-                "设备",
-                Kind::Menu,
-                !connecting,
-                false,
-            );
             // Right panel: one row per access route, each with its action.
             let hright = panels[1].right - p(28);
             let row_top = top + p(116);
@@ -1000,10 +986,12 @@ mod tests {
         let home = Layout::new(window, 96, &state);
         assert!(home.notice.top >= home.panels[1].bottom + scale(68, home.dpi));
         assert!(home.notice.bottom <= window.bottom);
-        for action in [Action::Connect, Action::Devices] {
-            let button = home.buttons.iter().find(|button| button.action == action).unwrap();
-            assert!(button.rect.right <= home.panels[0].right);
-        }
+        let connect = home
+            .buttons
+            .iter()
+            .find(|button| button.action == Action::Connect)
+            .unwrap();
+        assert!(connect.rect.right <= home.panels[0].right);
 
         state.page = Page::Settings;
         let settings = Layout::new(window, 96, &state);

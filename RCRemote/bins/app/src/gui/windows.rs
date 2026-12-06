@@ -4,14 +4,13 @@
 //! tray, the update flow and the registry-backed preferences. The shared
 //! controller asks through [`Backend`] and never sees any of it.
 
-use super::app::{Backend, Command, MenuItem, FIELD_CODE, FIELD_INVITATION, FIELD_NODE_ADDRESS, FIELD_NODE_PORT};
+use super::app::{Backend, FIELD_INVITATION, FIELD_NODE_ADDRESS, FIELD_NODE_PORT};
 use super::layout::Action;
 use super::state::{
     CloseChoice, RelayRegistration, Snapshot, Startup, UpdateStatus,
     HOST_KIND_LISTEN,
 };
 use crate::connection::Preview;
-use crate::devices::{self, Device};
 use crate::hostsvc::{self, HostState};
 use crate::preferences;
 use crate::relayui::{Profile, RelayUi};
@@ -29,8 +28,6 @@ pub struct WindowsBackend {
     host: Arc<Mutex<HostState>>,
     relay: RelayUi,
     node_preview: Preview,
-    devices: Vec<Device>,
-    device_result: Option<Receiver<(String, Result<[u8; 6], String>)>>,
     startup: Startup,
     auto_update: bool,
     close_behavior: CloseChoice,
@@ -42,8 +39,6 @@ pub struct WindowsBackend {
     closing: bool,
     updates: Option<Receiver<UpdateEvent>>,
     ready_update: Option<Update>,
-    /// A saved device was chosen, so the controller should connect.
-    pub pending_connect: bool,
 }
 
 impl WindowsBackend {
@@ -60,10 +55,6 @@ impl WindowsBackend {
             notice = format!("无法读取中继配置 / {error}");
             Profile::default()
         });
-        let devices = devices::load().unwrap_or_else(|error| {
-            notice = format!("无法读取收藏设备 / {error}");
-            Vec::new()
-        });
         let startup = preferences::startup()
             .map(Startup::from)
             .unwrap_or_else(|error| {
@@ -75,8 +66,6 @@ impl WindowsBackend {
             host,
             node_preview: Preview::default(),
             relay: RelayUi::restore(profile),
-            devices,
-            device_result: None,
             startup,
             auto_update,
             close_behavior: preferences::CloseChoice::load(),
@@ -92,7 +81,6 @@ impl WindowsBackend {
             closing: false,
             updates: None,
             ready_update: None,
-            pending_connect: false,
         };
         if auto_update {
             backend.check_update();
@@ -204,7 +192,6 @@ impl Backend for WindowsBackend {
             None => self.node_preview.lines().into_iter().next(),
         };
 
-        out.saved_devices = self.devices.len();
         out.startup = self.startup;
         out.auto_update = self.auto_update;
         out.update_status = self.update_status.clone();
@@ -368,99 +355,7 @@ impl Backend for WindowsBackend {
             }
             _ => {}
         }
-        let _ = (ctx, FIELD_CODE);
         false
-    }
-
-    fn menu(&mut self, action: Action) -> Option<Vec<MenuItem>> {
-        if action != Action::Devices {
-            return None;
-        }
-        let mut items = Vec::new();
-        items.push(MenuItem::new(
-            "收藏当前连接码",
-            false,
-            true,
-            Command::Bookmark,
-        ));
-        for (index, device) in self.devices.iter().enumerate() {
-            items.push(MenuItem::new(
-                format!("连接 {}", device.label()),
-                false,
-                true,
-                Command::ConnectDevice(index),
-            ));
-            if let Some(address) = device.lan_address() {
-                let _ = address;
-                items.push(MenuItem::new(
-                    format!("识别网卡 {}", device.label()),
-                    false,
-                    self.device_result.is_none(),
-                    Command::DiscoverDevice(index),
-                ));
-                if device.mac.is_some() {
-                    items.push(MenuItem::new(
-                        format!("唤醒 {}", device.label()),
-                        false,
-                        true,
-                        Command::WakeDevice(index),
-                    ));
-                }
-            }
-            items.push(MenuItem::new(
-                format!("移除 {}", device.label()),
-                false,
-                true,
-                Command::RemoveDevice(index),
-            ));
-        }
-        Some(items)
-    }
-
-    fn menu_command(&mut self, ctx: &Context, command: Command, fields: &mut [String; 4]) {
-        match command {
-            Command::Bookmark => {
-                if let Ok(()) = devices::bookmark(&mut self.devices, &fields[FIELD_CODE]) {
-                    self.notice = "已收藏设备".into();
-                }
-            }
-            Command::ConnectDevice(index) => {
-                if let Some(device) = self.devices.get(index) {
-                    fields[FIELD_CODE] = device.input.clone();
-                    self.notice.clear();
-                    // The controller connects on its next frame.
-                    self.pending_connect = true;
-                }
-            }
-            Command::RemoveDevice(index) => {
-                let mut updated = self.devices.clone();
-                if index < updated.len() {
-                    updated.remove(index);
-                    if let Err(error) = devices::update(&mut self.devices, updated) {
-                        self.notice = error;
-                    }
-                }
-            }
-            Command::DiscoverDevice(index) => {
-                if let Some(device) = self.devices.get(index) {
-                    if let Some(address) = device.lan_address() {
-                        self.device_result = Some(discover(device, address));
-                    }
-                }
-            }
-            Command::WakeDevice(index) => {
-                if let Some(device) = self.devices.get(index) {
-                    if let (Some(address), Some(mac)) = (device.lan_address(), device.mac) {
-                        match devices::wake(address, mac) {
-                            Ok(()) => self.notice = "已发送局域网唤醒请求".into(),
-                            Err(error) => self.notice = error,
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        let _ = ctx;
     }
 
     fn seed_fields(&mut self, fields: &mut [String; 4]) {
@@ -499,25 +394,6 @@ impl Backend for WindowsBackend {
     }
 
     fn finish(&mut self, ctx: &Context) {
-        if let Some((address, outcome)) = self
-            .device_result
-            .as_ref()
-            .and_then(|result| result.try_recv().ok())
-        {
-            self.device_result = None;
-            let mut updated = self.devices.clone();
-            self.notice = outcome
-                .and_then(|mac| {
-                    let device = updated
-                        .iter_mut()
-                        .find(|device| device.addr == address)
-                        .ok_or("设备已移除")?;
-                    device.mac = Some(mac);
-                    devices::update(&mut self.devices, updated)
-                })
-                .map(|()| "已保存唤醒网卡".into())
-                .unwrap_or_else(|error| error);
-        }
         if self.node_preview.poll() {
             ctx.request_repaint();
         }
@@ -576,19 +452,6 @@ impl WindowsBackend {
         }
         true
     }
-}
-
-fn discover(
-    device: &Device,
-    target: std::net::SocketAddrV4,
-) -> Receiver<(String, Result<[u8; 6], String>)> {
-    let (send, receive) = std::sync::mpsc::channel();
-    let addr = device.addr.clone();
-    std::thread::spawn(move || {
-        let _ = send.send((addr, devices::discover(target)));
-        super::wake();
-    });
-    receive
 }
 
 impl Drop for WindowsBackend {

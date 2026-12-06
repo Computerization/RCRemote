@@ -1,6 +1,6 @@
 [package]
 name = "rcr"
-version = "1.6.3"
+version = "1.6.4"
 edition = "2021"
 build = "build.rs"
 description = "RCRemote 单一可执行文件（主控端 + 被控端 + 中继 + 诊断）"
@@ -54,6 +54,5 @@ windows = { version = "0.58", features = [
   "Win32_System_ProcessStatus",
   "Win32_Security",
   "Win32_Security_Cryptography",
-  "Win32_NetworkManagement_IpHelper",
   "Win32_Media_Audio",
 ] }

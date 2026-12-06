@@ -18,7 +18,7 @@ pub mod transfer;
 #[cfg(windows)]
 mod capturer;
 #[cfg(windows)]
-mod devices;
+mod dpapi;
 #[cfg(windows)]
 mod dxgi;
 #[cfg(windows)]

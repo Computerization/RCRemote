@@ -1,4 +1,3 @@
-use super::favorites::{Favorites, SavedDevice, Target};
 use super::state::{PublicStatus, Snapshot};
 use super::theme::{self, Face};
 use crate::hub::{Agent, Settings, State};
@@ -15,8 +14,7 @@ pub enum Action {
     Logout,
     Connect,
     Cancel,
-    Open(Target),
-    Favorite(SavedDevice),
+    OpenDevice(String),
     CopyHost,
     RelayAccess,
     RelayNode,
@@ -219,7 +217,6 @@ pub fn dashboard(
     ui: &mut Ui,
     snapshot: &Snapshot,
     state: &State,
-    favorites: &Favorites,
     code: &mut String,
 ) -> Option<Action> {
     configure(ui);
@@ -242,8 +239,6 @@ pub fn dashboard(
             "正在重新连接组织服务"
         };
         status(ui, connection, !state.online);
-        let service = &state.settings.url;
-        let account = &state.account;
         if state.devices.is_empty() && state.online {
             ui.label(text(
                 "使用同一 GitHub 账号接入的其他设备会显示在这里。",
@@ -252,56 +247,12 @@ pub fn dashboard(
             ));
         }
         for device in &state.devices {
-            let target = Target::organization(service, account, device);
-            let saved = favorites
-                .entries()
-                .iter()
-                .any(|entry| entry.target == target);
             let compatible = device.protocol == rcremote::quic::VERSION;
             let detail = device_details(device, compatible);
             let can_connect = device.can_host && compatible && !snapshot.connecting;
-            if let Some(chosen) = device_row(ui, &device.name, &detail, &target, saved, can_connect)
-            {
-                action = Some(chosen);
+            if device_row(ui, &device.name, &detail, can_connect) {
+                action = Some(Action::OpenDevice(device.id.clone()));
             }
-        }
-        ui.add_space(16.0);
-        ui.label(text("收藏", 20, true));
-        let mut empty = true;
-        for device in favorites
-            .entries()
-            .iter()
-            .filter(|entry| entry.target.belongs_to(service, account))
-        {
-            let (name, detail, reachable) = match &device.target {
-                Target::Code(_) => (&device.name, String::from("连接码设备"), true),
-                Target::Organization { id, .. } => {
-                    if let Some(online) = state.devices.iter().find(|device| &device.id == id) {
-                        let compatible = online.protocol == rcremote::quic::VERSION;
-                        (
-                            &online.name,
-                            device_details(online, compatible),
-                            compatible && online.can_host,
-                        )
-                    } else {
-                        (&device.name, String::from("离线"), false)
-                    }
-                }
-            };
-            empty = false;
-            if let Some(chosen) = device_row(
-                ui,
-                name,
-                &detail,
-                &device.target,
-                true,
-                reachable && !snapshot.connecting,
-            ) {
-                action = Some(chosen);
-            }
-        }
-        if empty {
-            ui.label(text("收藏的设备会保存在此。", 15, false));
         }
     });
     column(ui, right, "organization-connect", |ui| {
@@ -367,10 +318,6 @@ pub fn dashboard(
         } else if rcremote::relay::is_invitation(trimmed) {
             input_type = Some("中继接入码");
         }
-        let candidate = input_type
-            .is_none()
-            .then(|| crate::connection::parse_target(trimmed).ok())
-            .flatten();
         if let Some(label) = input_type {
             ui.label(text(label, 15, true));
         } else if !snapshot.connecting {
@@ -378,45 +325,17 @@ pub fn dashboard(
                 ui.label(text(line, 15, true));
             }
         }
-        ui.horizontal_wrapped(|ui| {
-            if snapshot.connecting {
-                if button(ui, "取消连接", 125.0, true, true) {
-                    action = Some(Action::Cancel);
-                }
-            } else {
-                let ready = !trimmed.is_empty();
-                if button(
-                    ui,
-                    if input_type.is_some() {
-                        "接入"
-                    } else {
-                        "连接"
-                    },
-                    92.0,
-                    true,
-                    ready,
-                ) || ready && submitted(ui, &field)
-                {
-                    action = Some(Action::Connect);
-                }
-                if let Some((address, _)) = candidate {
-                    let target = Target::Code(trimmed.into());
-                    let saved = favorites
-                        .entries()
-                        .iter()
-                        .any(|entry| entry.target == target);
-                    if button(ui, if saved { "已收藏" } else { "收藏" }, 86.0, false, true) {
-                        let name = address
-                            .trim_start_matches("rcr-relay://")
-                            .split('/')
-                            .next()
-                            .unwrap_or(&address)
-                            .to_owned();
-                        action = Some(Action::Favorite(SavedDevice { name, target }));
-                    }
-                }
+        if snapshot.connecting {
+            if button(ui, "取消连接", 125.0, true, true) {
+                action = Some(Action::Cancel);
             }
-        });
+        } else {
+            let label = if input_type.is_some() { "接入" } else { "连接" };
+            let ready = !trimmed.is_empty();
+            if button(ui, label, 92.0, true, ready) || ready && submitted(ui, &field) {
+                action = Some(Action::Connect);
+            }
+        }
         if !snapshot.status.is_empty() {
             status(ui, &snapshot.status, true);
         }
@@ -431,14 +350,7 @@ fn column(ui: &mut Ui, rect: egui::Rect, id: &'static str, draw: impl FnOnce(&mu
     });
 }
 
-fn device_row(
-    ui: &mut Ui,
-    name: &str,
-    detail: &str,
-    target: &Target,
-    saved: bool,
-    can_connect: bool,
-) -> Option<Action> {
+fn device_row(ui: &mut Ui, name: &str, detail: &str, can_connect: bool) -> bool {
     let pal = theme::palette();
     egui::Frame::NONE
         .fill(theme::color(pal.panel))
@@ -450,27 +362,7 @@ fn device_row(
                 .on_hover_text(name);
             ui.add(egui::Label::new(text(detail, 15, false)).truncate())
                 .on_hover_text(detail);
-            ui.horizontal_wrapped(|ui| {
-                let connect = button(ui, "连接", 84.0, false, can_connect);
-                let favorite = button(
-                    ui,
-                    if saved { "取消收藏" } else { "收藏" },
-                    98.0,
-                    false,
-                    true,
-                );
-                if connect {
-                    Some(Action::Open(target.clone()))
-                } else if favorite {
-                    Some(Action::Favorite(SavedDevice {
-                        name: name.into(),
-                        target: target.clone(),
-                    }))
-                } else {
-                    None
-                }
-            })
-            .inner
+            button(ui, "连接", 84.0, false, can_connect)
         })
         .inner
 }
@@ -484,14 +376,6 @@ fn device_details(device: &Device, compatible: bool) -> String {
         "仅主控"
     };
     format!("{status} / @{} / v{}", device.account, device.version)
-}
-
-pub fn device_label(device: &Device) -> String {
-    format!(
-        "{} / {}",
-        device.name,
-        device_details(device, device.protocol == rcremote::quic::VERSION)
-    )
 }
 
 fn account_name(state: &State) -> &str {

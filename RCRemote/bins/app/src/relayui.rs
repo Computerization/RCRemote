@@ -1,6 +1,6 @@
 //! Settings and background tasks shared by the three relay roles.
 
-use crate::{devices, gui, paths, server};
+use crate::{dpapi, gui, paths, server};
 use rcremote::proto::{Reader, Writer};
 pub(crate) use rcremote::relay::parse_invitation;
 pub use rcremote::relay::validate_address;
@@ -206,7 +206,7 @@ impl Profile {
 
     fn read(root: &Path, filename: &str) -> Result<Option<Vec<u8>>, String> {
         match std::fs::read(root.join(filename)) {
-            Ok(bytes) => devices::protected(&bytes, false).map(Some),
+            Ok(bytes) => dpapi::protected(&bytes, false).map(Some),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.to_string()),
         }
@@ -276,7 +276,7 @@ impl Profile {
     }
 
     fn save(&self) -> Result<(), String> {
-        devices::save_protected(&paths::data_root().join(PROFILE_FILE), &self.encode())
+        dpapi::save_protected(&paths::data_root().join(PROFILE_FILE), &self.encode())
     }
 }
 

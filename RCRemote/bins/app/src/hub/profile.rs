@@ -73,13 +73,13 @@ pub(crate) fn read_private(path: &std::path::Path, limit: usize) -> Result<Optio
         Err(error) => return Err(error.to_string()),
     };
     #[cfg(windows)]
-    let bytes = crate::devices::protected(&bytes, false)?;
+    let bytes = crate::dpapi::protected(&bytes, false)?;
     Ok(Some(bytes))
 }
 
 #[cfg(windows)]
 pub(crate) fn write_private(path: PathBuf, data: &[u8]) -> Result<(), String> {
-    crate::devices::save_protected(&path, data)
+    crate::dpapi::save_protected(&path, data)
 }
 
 #[cfg(unix)]

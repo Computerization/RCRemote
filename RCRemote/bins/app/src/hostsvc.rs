@@ -1,7 +1,7 @@
 //! GUI 被控服务：持有一次绑定的监听器，换码只更新鉴权令牌。
 
 use crate::server::{self, ServerConfig};
-use crate::{devices, paths};
+use crate::{dpapi, paths};
 use rcremote::conncode;
 use rcremote::proto::{Reader, Writer};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -54,7 +54,7 @@ fn load_access() -> Result<Option<(u16, String)>, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
-    let clear = devices::protected(&encrypted, false)?;
+    let clear = dpapi::protected(&encrypted, false)?;
     let mut reader = Reader::new(&clear);
     let port = reader.u16()?;
     let token = reader.str()?;
@@ -67,7 +67,7 @@ fn load_access() -> Result<Option<(u16, String)>, String> {
 fn save_access(port: u16, token: &str) -> Result<(), String> {
     let mut writer = Writer::new();
     writer.u16(port).str(token);
-    devices::save_protected(&access_path(), &writer.finish())
+    dpapi::save_protected(&access_path(), &writer.finish())
 }
 
 fn code(ip: Ipv4Addr, port: u16, token: &str) -> String {

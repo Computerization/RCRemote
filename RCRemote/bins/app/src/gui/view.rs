@@ -210,26 +210,6 @@ fn draw_home(
             p(14),
         );
     }
-    // A real figure that belongs to this panel: how many devices are saved.
-    let saved_label = match state.saved_devices {
-        0 => "还没有收藏设备".to_string(),
-        1 => "已收藏 1 台设备".to_string(),
-        n => format!("已收藏 {n} 台设备"),
-    };
-    dc.type_line(
-        rc(
-            guest.left + p(28),
-            guest.bottom - p(28) - p(24),
-            guest.right - p(28),
-            guest.bottom - p(28),
-        ),
-        &saved_label,
-        pal.ink2,
-        p(14),
-        Face::Note,
-        Align::Left,
-    );
-
     // Right panel: this machine's remote access, one row per route.
     dc.reveal(host, progress(t, 100, 360), p(24), |dc| {
         let x = host.left + p(28);

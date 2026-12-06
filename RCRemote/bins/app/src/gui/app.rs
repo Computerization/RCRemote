@@ -4,7 +4,6 @@
 //! hands the drawing layer a snapshot each frame. Platform services (the host,
 //! the relay, the tray, updates) live behind [`Backend`].
 
-use super::favorites::{Favorites, Target};
 use super::input;
 use super::layout::{scale, Action, Layout, Page};
 use super::motion::Motion;
@@ -34,12 +33,6 @@ pub enum Command {
     Fps(u32),
     StreamProfile(rcremote::rate::adaptive::Profile),
     Bandwidth(u32),
-    Bookmark,
-    ConnectDevice(usize),
-    OrganizationDevice(String),
-    RemoveDevice(usize),
-    DiscoverDevice(usize),
-    WakeDevice(usize),
     Download(usize),
     /// Opens one of this machine's folders: 0 received, 1 shared.
     OpenFolder(usize),
@@ -89,10 +82,6 @@ pub trait Backend {
         group: u8,
         fields: &mut [String; 4],
     ) -> bool;
-    /// The entries of a menu this platform owns, if it has one for `action`.
-    fn menu(&mut self, action: Action) -> Option<Vec<MenuItem>>;
-    /// Runs a menu command this platform owns.
-    fn menu_command(&mut self, ctx: &Context, command: Command, fields: &mut [String; 4]);
     /// Fills in the fields with what this platform has saved.
     fn seed_fields(&mut self, fields: &mut [String; 4]);
     /// A field changed, so a preview may need refreshing.
@@ -117,12 +106,6 @@ impl Backend for NoBackend {
     fn action(&mut self, _: &Context, _: Action, _: u8, _: &mut [String; 4]) -> bool {
         false
     }
-
-    fn menu(&mut self, _: Action) -> Option<Vec<MenuItem>> {
-        None
-    }
-
-    fn menu_command(&mut self, _: &Context, _: Command, _: &mut [String; 4]) {}
 
     fn seed_fields(&mut self, _: &mut [String; 4]) {}
 
@@ -170,7 +153,6 @@ pub struct Controller {
     organization: hub::Agent,
     organization_page: organization::Page,
     organization_from: Page,
-    favorites: Favorites,
     managed: Option<ManagedSession>,
 
     handle: Option<ClientHandle>,
@@ -219,10 +201,6 @@ impl Controller {
         fields[FIELD_CODE] = code;
         let organization = hub::Agent::new(backend.organization_host());
         let organization_page = organization::Page::default();
-        let (favorites, status) = match Favorites::load() {
-            Ok(favorites) => (favorites, String::new()),
-            Err(error) => (Favorites::default(), format!("无法读取收藏 / {error}")),
-        };
         let mut controller = Self {
             fields,
             backend,
@@ -239,11 +217,10 @@ impl Controller {
             session_bar: false,
             overlay: false,
             rate_panel: false,
-            status,
+            status: String::new(),
             organization,
             organization_page,
             organization_from: Page::Home,
-            favorites,
             managed: None,
             handle: None,
             events: None,
@@ -455,18 +432,7 @@ impl Controller {
             Org::Connect => self.connect(),
             Org::Cancel => self.run(ctx, Action::CancelConnect, None),
             Org::Logout => self.organization.logout(),
-            Org::Open(Target::Code(code)) => {
-                self.fields[FIELD_CODE] = code;
-                self.connect();
-            }
-            Org::Open(Target::Organization { id, .. }) => self.connect_organization(id),
-            Org::Favorite(device) => {
-                self.status = match self.favorites.toggle(device) {
-                    Ok(true) => "已收藏设备".into(),
-                    Ok(false) => "已取消收藏".into(),
-                    Err(error) => error,
-                };
-            }
+            Org::OpenDevice(id) => self.connect_organization(id),
             Org::CopyHost => {
                 let copy = if self.snapshot.relay_registration.as_ref().is_some_and(|host| host.code.is_some()) {
                     Action::CopyRelayCode
@@ -882,18 +848,6 @@ impl Controller {
                     Command::OpenFolder(0),
                 ));
             }
-            Devices => {
-                items.push(MenuItem::new("组织设备…", false, true, Command::Action(Organization)));
-                for device in self.organization.state.devices.iter().filter(|device| device.can_host).take(5) {
-                    items.push(MenuItem::new(
-                        organization::device_label(device), false, self.managed.is_none(),
-                        Command::OrganizationDevice(device.id.clone()),
-                    ));
-                }
-                if let Some(extra) = self.backend.menu(Devices) {
-                    items.extend(extra);
-                }
-            }
             LocalOptions => {
                 items.push(MenuItem::new(
                     "打开接收目录",
@@ -1052,7 +1006,7 @@ impl Controller {
             }
             return;
         }
-        if action == Devices || action == LocalOptions {
+        if action == LocalOptions {
             if let Some(button) = self.layout.buttons.iter().find(|b| b.action == action) {
                 let anchor = button.rect;
                 self.open_menu(action, anchor);
@@ -1181,7 +1135,6 @@ impl Controller {
     fn command(&mut self, ctx: &Context, command: Command) {
         match command {
             Command::Action(action) => self.run(ctx, action, None),
-            Command::OrganizationDevice(id) => self.connect_organization(id),
             Command::Monitor(index) => {
                 if let Some(handle) = &self.handle {
                     handle.select_monitor(index);
@@ -1221,13 +1174,7 @@ impl Controller {
                     self.status = format!("无法打开目录 / {error}");
                 }
             }
-            other => self.backend_menu_command(ctx, other),
         }
-    }
-
-    fn backend_menu_command(&mut self, ctx: &Context, command: Command) {
-        let fields = &mut self.fields;
-        self.backend.menu_command(ctx, command, fields);
     }
 }
 
@@ -1387,7 +1334,12 @@ impl Controller {
                     let rect = theme::rc(side, layout.header.bottom + theme::STRIP_H + 24, width - side, height - 18).rect();
                     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                         let old_code = self.fields[FIELD_CODE].clone();
-                        let action = organization::dashboard(ui, &snapshot, &self.organization.state, &self.favorites, &mut self.fields[FIELD_CODE]);
+                        let action = organization::dashboard(
+                            ui,
+                            &snapshot,
+                            &self.organization.state,
+                            &mut self.fields[FIELD_CODE],
+                        );
                         if old_code != self.fields[FIELD_CODE] {
                             self.status.clear();
                         }

@@ -113,7 +113,6 @@ pub struct Snapshot {
     pub connected: bool,
     pub status: String,
     pub preview: Vec<String>,
-    pub saved_devices: usize,
 
     // ── Pages and settings ──
     pub page: Page,
@@ -170,7 +169,6 @@ impl Default for Snapshot {
             connected: false,
             status: String::new(),
             preview: Vec::new(),
-            saved_devices: 0,
             page: Page::Home,
             organization_home: false,
             startup: Startup::default(),
