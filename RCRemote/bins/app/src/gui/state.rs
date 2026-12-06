@@ -9,6 +9,7 @@ use super::layout::Page;
 use super::theme::Appearance;
 use rcremote::peer::PeerInfo;
 use rcremote::transport::TransportKind;
+use std::net::SocketAddrV4;
 
 pub const HOST_KIND_IDLE: u8 = 0;
 pub const HOST_KIND_LISTEN: u8 = 1;
@@ -78,6 +79,8 @@ pub enum PublicStatus {
 /// What the relay page shows about a registration on a relay node.
 #[derive(Clone, Default)]
 pub struct RelayRegistration {
+    /// The destination stays reserved while the registration reconnects.
+    pub target: String,
     /// The connection code, once the node has accepted us.
     pub code: Option<String>,
     pub copy_result: Option<bool>,
@@ -90,11 +93,11 @@ pub struct Snapshot {
     pub host_status: String,
     pub host_notice: Option<&'static str>,
     pub host_kind: u8,
-    pub host_port: Option<u16>,
+    pub host_address: Option<SocketAddrV4>,
     /// A controller connected to this machine, if any.
     pub controller: Option<String>,
-    /// The address, external port and connection code the router opened.
-    pub public_route: Option<(String, u16, String)>,
+    /// The public socket address the router opened.
+    pub public_address: Option<SocketAddrV4>,
     pub public_status: PublicStatus,
 
     // ── The relay pages ──
@@ -150,9 +153,9 @@ impl Default for Snapshot {
             host_status: "正在启动被控服务".into(),
             host_notice: None,
             host_kind: HOST_KIND_IDLE,
-            host_port: None,
+            host_address: None,
             controller: None,
-            public_route: None,
+            public_address: None,
             public_status: PublicStatus::Closed,
             relay_node_running: false,
             relay_node_status: String::new(),

@@ -56,8 +56,8 @@ The table describes **v1.6.2** in source. The download links point to the latest
 
 ## 使用 / Usage
 
-- **中文**　两端打开程序，把被控端的连接码粘贴到主控端。[使用说明与中继配置](RCRemote/README.md)
-- **English**　Open the app on both PCs and paste the host’s connection code into the controller.
+- **中文**　两端打开程序，把被控端的连接码粘贴到主控端。粘贴本机连接码时，主控端会提示更换。[使用说明与中继配置](RCRemote/README.md)
+- **English**　Open the app on both PCs and paste the host’s connection code into the controller. If you paste this device’s own code, the app asks for the other device’s code.
 
 首页「设置」可配置登录 Windows 后自动启动 RCRemote，也可手动检查更新并查看版本。Windows x64 图形版默认在打开时检查更新，下载校验完成后在退出程序时安装，并自动重新打开。[GitHub Releases](https://github.com/Computerization/RCRemote/releases)
 

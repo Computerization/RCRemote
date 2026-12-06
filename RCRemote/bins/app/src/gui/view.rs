@@ -258,7 +258,7 @@ fn draw_home(
             Align::Left,
         );
 
-        let port = state.host_port;
+        let port = state.host_address.map(|address| address.port());
         let row_top = host.top + p(116);
         let text_right = end - p(136);
         let route = |y: i32, name: &str, status: &str, live: bool| {
@@ -305,10 +305,7 @@ fn draw_home(
         route(row_top + p(52), "跨网连接", &label, live);
         let (public_label, public_live) = match &state.public_status {
             PublicStatus::Open => {
-                let address = state
-                    .public_route
-                    .as_ref()
-                    .map_or(String::new(), |(address, port, _)| format!("{address}:{port}"));
+                let address = state.public_address.map_or(String::new(), |address| address.to_string());
                 (format!("已开放 · {address}"), true)
             }
             PublicStatus::Working => ("正在请路由器开放端口".to_string(), false),

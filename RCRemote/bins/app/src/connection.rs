@@ -4,6 +4,7 @@ use rcremote::net::Conn;
 use rcremote::peer::PeerInfo;
 use rcremote::relay::{self, RelayInspection, WaitingHost};
 use rcremote::transport::{ConnectAttempt, DirectTransport, Endpoint};
+use std::net::{IpAddr, SocketAddrV4};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -86,6 +87,42 @@ pub(crate) fn build_endpoints(addr: &str) -> Result<Vec<rcremote::transport::End
         return Err("自动格式：auto://中继地址:端口/房间/直连地址:端口 令牌".into());
     }
     Ok(vec![Endpoint::Direct(addr.into())])
+}
+
+/// Match routes independently of the token, which can change on the same host.
+pub(crate) fn is_local_target(
+    endpoints: &[Endpoint],
+    lan: Option<SocketAddrV4>,
+    public: Option<SocketAddrV4>,
+    relay: Option<&str>,
+) -> bool {
+    let private_room = relay
+        .and_then(|target| target.strip_prefix("rcr-relay://"))
+        .and_then(|target| target.split_once('/'));
+
+    endpoints.iter().any(|endpoint| match endpoint {
+        Endpoint::Direct(address) => {
+            if public.is_some_and(|public| address.parse().ok() == Some(public)) {
+                return true;
+            }
+            lan.is_some_and(|local| {
+                let Some((host, port)) = address.rsplit_once(':') else {
+                    return false;
+                };
+                if port.parse().ok() != Some(local.port()) {
+                    return false;
+                }
+                host.eq_ignore_ascii_case("localhost")
+                    || host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|ip| {
+                        ip == IpAddr::V4(*local.ip()) || ip.is_loopback() || ip.is_unspecified()
+                    })
+            })
+        }
+        Endpoint::PrivateRelay { addr, room } => private_room.is_some_and(|(node, own_room)| {
+            node.eq_ignore_ascii_case(addr) && own_room == room
+        }),
+        Endpoint::Relay { .. } => false,
+    })
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -365,6 +402,68 @@ impl Drop for Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcremote::conncode;
+
+    fn targets_this_host(code: &str) -> bool {
+        let (address, _) = parse_target(code).unwrap();
+        let routes = build_endpoints(&address).unwrap();
+        is_local_target(
+            &routes,
+            Some("192.0.2.10:9000".parse().unwrap()),
+            Some("203.0.113.10:9001".parse().unwrap()),
+            Some("rcr-relay://node.example.org:9100/0123456789abcdef0123456789abcdef"),
+        )
+    }
+
+    #[test]
+    fn local_compact_and_legacy_codes_match_even_with_a_different_token() {
+        let token = "ABCD-EFGH-JKLM";
+        let compact = conncode::encode_compact("192.0.2.10".parse().unwrap(), 9000, token).unwrap();
+        let compact = compact.to_lowercase().replace('-', "");
+        assert!(targets_this_host(&format!("  {compact}  ")));
+        assert!(targets_this_host(&conncode::encode("192.0.2.10", 9000, token)));
+    }
+
+    #[test]
+    fn direct_connection_requires_the_listening_address_and_port() {
+        assert!(targets_this_host("192.0.2.10:9000 token"));
+        assert!(!targets_this_host("192.0.2.11:9000 token"));
+        assert!(!targets_this_host("192.0.2.10:9001 token"));
+    }
+
+    #[test]
+    fn loopback_uses_the_local_listening_port() {
+        for address in ["127.0.0.1", "127.0.0.2", "LOCALHOST", "[::1]", "0.0.0.0"] {
+            assert!(targets_this_host(&format!("{address}:9000 token")));
+            assert!(!targets_this_host(&format!("{address}:9001 token")));
+        }
+        let routes = build_endpoints("127.0.0.1:9000").unwrap();
+        assert!(!is_local_target(&routes, None, None, None));
+    }
+
+    #[test]
+    fn public_route_requires_the_mapped_address_and_port() {
+        assert!(targets_this_host("203.0.113.10:9001 token"));
+        assert!(!targets_this_host("203.0.113.11:9001 token"));
+        assert!(!targets_this_host("203.0.113.10:9000 token"));
+    }
+
+    #[test]
+    fn private_relay_requires_the_same_node_and_room() {
+        let token = "fedcba9876543210fedcba9876543210";
+        let room = "0123456789abcdef0123456789abcdef";
+        let other_room = "00000000000000000000000000000000";
+        assert!(targets_this_host(&format!("rcr-relay://Node.Example.Org:9100/{room} {token}")));
+        assert!(!targets_this_host(&format!("rcr-relay://node.example.org:9100/{other_room} {token}")));
+        assert!(!targets_this_host(&format!("rcr-relay://elsewhere.example.org:9100/{room} {token}")));
+        assert!(!targets_this_host(&format!("relay://node.example.org:9100/{room} {token}")));
+    }
+
+    #[test]
+    fn auto_checks_the_direct_route() {
+        assert!(targets_this_host("auto://node.example.org:9100/room/192.0.2.10:9000 token"));
+        assert!(!targets_this_host("auto://node.example.org:9100/room/192.0.2.11:9000 token"));
+    }
 
     #[test]
     fn changing_the_code_discards_a_queued_preview() {

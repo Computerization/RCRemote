@@ -20,6 +20,7 @@ use crate::tray::Tray;
 use crate::updater::{self, Update, UpdateEvent};
 use eframe::egui::{self, Context};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
@@ -159,20 +160,17 @@ impl WindowsBackend {
 impl Backend for WindowsBackend {
     fn snapshot(&mut self, out: &mut Snapshot) {
         self.poll_updates();
-        let (code, status, notice, public_status, public_route, controllers) = {
+        let (code, status, notice, address, public_status, public_address, controllers) = {
             let host = self.host.lock().unwrap();
             (
                 host.host_code.clone(),
                 host.host_status.clone(),
                 host.host_notice,
+                host.address(),
                 host.public_status.clone(),
-                host.public_route.as_ref().map(|route| {
-                    (
-                        route.address.to_string(),
-                        route.external_port,
-                        route.code.clone(),
-                    )
-                }),
+                host.public_route
+                    .as_ref()
+                    .map(|route| SocketAddrV4::new(route.address, route.external_port)),
                 host.controllers.status(),
             )
         };
@@ -184,18 +182,16 @@ impl Backend for WindowsBackend {
         } else {
             HOST_KIND_LISTEN
         };
-        out.host_port = out
-            .host_status
-            .rsplit_once("端口 ")
-            .and_then(|(_, port)| port.trim().parse().ok());
+        out.host_address = address;
         out.controller = controllers;
         out.public_status = public_status;
-        out.public_route = public_route;
+        out.public_address = public_address;
 
         out.relay_node_running = self.relay.node.is_some();
         out.relay_node_status = self.relay.node_status.clone();
         out.relay_registration = self.relay.registration.as_ref().map(|registration| {
             RelayRegistration {
+                target: registration.target().into(),
                 code: registration.code().map(str::to_owned),
                 copy_result: registration.copy_result,
             }

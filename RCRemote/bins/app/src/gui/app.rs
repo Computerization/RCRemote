@@ -11,14 +11,16 @@ use super::state::Snapshot;
 use super::theme::{self, Align, Canvas, Face, RECT};
 use super::view;
 use crate::client::{self, ClientHandle, FrameInfo, NetEvent};
-use crate::connection::{Preview, POLL_INTERVAL};
+use crate::connection::{self, Preview, PreviewTarget, POLL_INTERVAL};
 use crate::display::{DisplayModes, Resolution};
 use crate::telemetry::Timing;
 use eframe::egui::{self, Color32, Context, TextureHandle};
 use rcremote::peer::PeerInfo;
-use rcremote::transport::TransportKind;
+use rcremote::transport::{Endpoint, TransportKind};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
+
+const OWN_CONNECTION: &str = "这是本机的连接码，请输入另一台设备的连接码。";
 
 /// What a menu entry does when it is chosen.
 #[derive(Clone)]
@@ -258,7 +260,6 @@ impl Controller {
         snapshot.connecting = self.handle.is_some() && self.route.is_none();
         snapshot.status = self.status.clone();
         snapshot.connected = self.route.is_some();
-        snapshot.preview = self.preview.lines();
         snapshot.route = self.route.unwrap_or(TransportKind::Direct);
         snapshot.peer = self.peer.clone();
         snapshot.remote_size = (self.size[0], self.size[1]);
@@ -309,14 +310,6 @@ impl Controller {
             self.status = "只有一段密钥，请复制完整的连接码".into();
             return;
         }
-        // The snapshot is rebuilt every frame; refresh it so the codes this
-        // machine currently offers are the ones compared against.
-        self.refresh();
-        if let Some(reason) = self.own_code_reason(&code) {
-            self.status = reason;
-            self.motion.status();
-            return;
-        }
         let (address, token) = match client::parse_target(&code) {
             Ok(destination) => destination,
             Err(error) => {
@@ -324,6 +317,12 @@ impl Controller {
                 return;
             }
         };
+        self.refresh();
+        if connection::build_endpoints(&address).is_ok_and(|routes| self.is_local_target(&routes)) {
+            self.status = OWN_CONNECTION.into();
+            self.motion.status();
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         self.events = Some(rx);
         self.status = "正在连接".into();
@@ -331,26 +330,28 @@ impl Controller {
         self.handle = Some(client::start(address, token, true, tx));
     }
 
-    /// Whether `code` is one of this machine's own connection codes. A machine
-    /// cannot usefully control itself, so the input is refused with the reason.
-    fn own_code_reason(&self, code: &str) -> Option<String> {
-        let registration = self
-            .snapshot
-            .relay_registration
-            .as_ref()
-            .and_then(|registration| registration.code.as_deref());
-        let public = self
-            .snapshot
-            .public_route
-            .as_ref()
-            .map(|(_, _, code)| code.as_str());
-        own_code_reason(
-            &self.snapshot.host_code,
-            public,
-            registration,
-            self.snapshot.host_port,
-            code,
+    fn is_local_target(&self, routes: &[Endpoint]) -> bool {
+        connection::is_local_target(
+            routes,
+            self.snapshot.host_address,
+            self.snapshot.public_address,
+            self.snapshot.relay_registration.as_ref().map(|entry| entry.target.as_str()),
         )
+    }
+
+    fn update_code_preview(&mut self) {
+        let mut target = if self.page == Page::Home && self.handle.is_none() {
+            PreviewTarget::from_input(&self.fields[FIELD_CODE])
+        } else {
+            None
+        };
+        if matches!(&target, Some(PreviewTarget::Device(routes)) if self.is_local_target(routes)) {
+            self.snapshot.status = OWN_CONNECTION.into();
+            target = None;
+        }
+        self.preview.set_target(target);
+        self.preview.poll();
+        self.snapshot.preview = self.preview.lines();
     }
 
     fn tune(&self) {
@@ -1122,6 +1123,7 @@ impl Controller {
     /// One frame: rebuild the snapshot, paint the page, then take input.
     fn frame(&mut self, ctx: &Context) {
         self.refresh();
+        self.update_code_preview();
         let (width, height) = Self::surface(ctx);
         let dpi = 96;
         self.layout = Layout::new(theme::rc(0, 0, width, height), dpi, &self.snapshot);
@@ -1441,97 +1443,3 @@ impl Drop for Controller {
         self.stop();
     }
 }
-
-/// Why `code` may not be connected to, given the codes this machine offers.
-/// A code that names this machine's own listening port is refused as well, so
-/// a second copy on the same computer cannot be used to control this one.
-/// Returns `None` when the code belongs to another machine.
-fn own_code_reason(
-    host_code: &str,
-    public_code: Option<&str>,
-    relay_code: Option<&str>,
-    own_port: Option<u16>,
-    code: &str,
-) -> Option<String> {
-    const REASON: &str = "这是本机的连接码，不能连接自己。请粘贴另一台设备的连接码。";
-    let code = code.trim();
-    let same_code = [Some(host_code), public_code, relay_code]
-        .into_iter()
-        .flatten()
-        .any(|own| !own.is_empty() && own.eq_ignore_ascii_case(code));
-    if same_code {
-        return Some(REASON.to_owned());
-    }
-    // A code that names this machine's own port on a loopback address is this
-    // machine's code, even when the copy that issued it has another token.
-    let own_port = own_port?;
-    let (address, _) = client::parse_target(code).ok()?;
-    let local = address
-        .rsplit_once(':')
-        .and_then(|(host, port)| Some((host.trim_matches(|c| c == '[' || c == ']'), port.parse::<u16>().ok()?)))
-        .is_some_and(|(host, port)| {
-            port == own_port
-                && matches!(host, "127.0.0.1" | "localhost" | "::1" | "0.0.0.0")
-        });
-    local.then(|| REASON.to_owned())
-}
-
-#[cfg(test)]
-mod own_code_tests {
-    use super::own_code_reason;
-
-    const LAN: &str = "RCR-AAAA-BBBB-CCCC";
-    const PUBLIC: &str = "RCR-DDDD-EEEE-FFFF";
-    const RELAY: &str = "rcr-relay://relay.example.net:9100/room token";
-    const OTHER: &str = "RCR-9999-8888-7777";
-    const PORT: u16 = 9000;
-
-    #[test]
-    fn this_machines_own_codes_are_refused() {
-        for own in [LAN, PUBLIC, RELAY] {
-            let reason = own_code_reason(LAN, Some(PUBLIC), Some(RELAY), Some(PORT), own);
-            assert!(reason.is_some(), "{own} should be refused");
-        }
-    }
-
-    #[test]
-    fn another_machines_code_is_allowed() {
-        assert!(own_code_reason(LAN, Some(PUBLIC), Some(RELAY), Some(PORT), OTHER).is_none());
-    }
-
-    #[test]
-    fn surrounding_space_and_case_do_not_matter() {
-        assert!(own_code_reason(LAN, None, None, Some(PORT), "  rcr-aaaa-bbbb-cccc ").is_some());
-    }
-
-    #[test]
-    fn an_empty_own_code_never_matches() {
-        assert!(own_code_reason("", None, None, Some(PORT), "").is_none());
-        assert!(own_code_reason("", None, None, Some(PORT), OTHER).is_none());
-    }
-
-    #[test]
-    fn a_code_for_this_machines_own_port_is_refused() {
-        // A second copy on the same computer issues a different token for the
-        // same port; it is still this machine.
-        for code in [
-            "127.0.0.1:9000 othertoken",
-            "localhost:9000 othertoken",
-        ] {
-            let reason = own_code_reason(LAN, None, None, Some(PORT), code);
-            assert!(reason.is_some(), "{code} should be refused");
-        }
-    }
-
-    #[test]
-    fn a_code_for_another_port_is_allowed() {
-        assert!(own_code_reason(LAN, None, None, Some(PORT), "127.0.0.1:9001 token").is_none());
-        assert!(own_code_reason(LAN, None, None, Some(PORT), "192.168.1.9:9000 token").is_none());
-    }
-}
-
-
-
-
-
-

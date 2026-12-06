@@ -296,6 +296,10 @@ impl Registration {
         self.node_status.lock().unwrap().clone()
     }
 
+    pub fn target(&self) -> &str {
+        self.code.split_once(' ').map_or(&self.code, |(target, _)| target)
+    }
+
     pub fn code(&self) -> Option<&str> {
         matches!(
             *self.status.lock().unwrap(),

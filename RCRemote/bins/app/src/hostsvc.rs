@@ -4,7 +4,7 @@ use crate::server::{self, ServerConfig};
 use crate::{devices, paths};
 use rcremote::conncode;
 use rcremote::proto::{Reader, Writer};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -19,6 +19,12 @@ pub struct HostState {
     pub public_status: PublicStatus,
     pub public_route: Option<PublicRoute>,
     session: Option<(Ipv4Addr, u16, Arc<Mutex<String>>)>,
+}
+
+impl HostState {
+    pub fn address(&self) -> Option<SocketAddrV4> {
+        self.session.as_ref().map(|(ip, port, _)| SocketAddrV4::new(*ip, *port))
+    }
 }
 
 impl Default for HostState {
