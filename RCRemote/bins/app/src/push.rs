@@ -6,11 +6,15 @@ use crate::telemetry::Timing;
 use rcremote::codec::{self, FrameBegin, FrameMode, TileDesc};
 use rcremote::net::ConnWriter;
 use rcremote::proto::*;
+use rcremote::rate::adaptive::{Adaptation, Policy, Stage};
 use rcremote::rate::RateLimiter;
 use rcremote::util;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod picture;
+use picture::Picture;
 
 pub struct PushCtx {
     pub cfg: Arc<crate::server::ServerConfig>,
@@ -30,11 +34,19 @@ struct StreamWindow {
     faults: u64,
     full: u64,
     rate_waits: u64,
+    ticks: u64,
+    replaced: u64,
     bytes: u64,
 }
 
 impl StreamWindow {
-    fn report(self, ctx: &PushCtx, elapsed: Duration, backend: &str) {
+    fn pressure(&self, elapsed: Duration) -> u32 {
+        let waits = self.rate_waits * 100 / self.ticks.max(1);
+        let writes = self.send.total().as_micros() * 100 / elapsed.as_micros().max(1);
+        waits.max(writes.min(100) as u64) as u32
+    }
+
+    fn report(self, ctx: &PushCtx, elapsed: Duration, backend: &str, live_fps: u32) {
         let frames = self.send.count();
         let fps = (frames as f64 / elapsed.as_secs_f64()).round() as u64;
         let kbps = (self.bytes as f64 * 0.008 / elapsed.as_secs_f64()).round() as u64;
@@ -45,9 +57,9 @@ impl StreamWindow {
             .store(u64::from(self.rate_waits > 0), Ordering::Relaxed);
         let target_fps = ctx.state.lock().unwrap().fps;
         rcremote::info!(
-            "[host:{:016x}] stream window_ms={} backend={backend} target_fps={target_fps} capture_ticks={} idle={} unchanged={} failures={} sent={} fps={fps} kbps={kbps} full={} rate_wait_ticks={} capture_ms={} encode_ms={} send_ms={}",
+            "[host:{:016x}] stream window_ms={} backend={backend} target_fps={target_fps} adaptive_fps={live_fps} capture_ticks={} idle={} unchanged={} failures={} sent={} fps={fps} kbps={kbps} full={} rate_wait_ticks={} replaced={} capture_ms={} encode_ms={} send_ms={}",
             ctx.session, elapsed.as_millis(), self.capture.count(), self.idle, self.unchanged,
-            self.faults, frames, self.full, self.rate_waits, self.capture, self.encode, self.send
+            self.faults, frames, self.full, self.rate_waits, self.replaced, self.capture, self.encode, self.send
         );
     }
 }
@@ -56,8 +68,8 @@ struct PreparedFrame {
     begin: FrameBegin,
     tiles: Vec<TileDesc>,
     payload: Vec<u8>,
-    data: Vec<u8>,
-    first_for_screen: bool,
+    data: Arc<Vec<u8>>,
+    picture: Picture,
 }
 
 pub fn run(ctx: PushCtx) -> Result<(), String> {
@@ -67,18 +79,37 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         .map(|n| (n.get() / 2).clamp(1, 8))
         .unwrap_or(2);
     let mut frame_id = 1u32;
-    let mut previous = Vec::new();
+    let policy = load_policy(ctx.cfg.media_policy.as_ref());
+    let max_frame_age = Duration::from_millis(policy.max_frame_age_ms);
+    let report_interval = Duration::from_millis(policy.sample_ms);
+    let message_overhead = ctx.writer.lock().unwrap().framing_bytes();
+    let mut adaptive = Adaptation::default();
+    let mut previous = None::<(Picture, Arc<Vec<u8>>)>;
+    let mut latest = None::<Arc<Vec<u8>>>;
     let mut pending: Option<PreparedFrame> = None;
     let mut display_change = None::<(DisplayChange, Instant)>;
-    let mut last_format = codec::FMT_RGB565;
     let mut limiter = RateLimiter::new(ctx.cfg.bitrate_kbps);
     let mut next_frame = Instant::now();
+    let mut capture_at = Instant::now();
     let mut last_report = Instant::now();
     let mut window = StreamWindow::default();
     let mut last_fps = 0;
+    let mut need_keyframe = true;
+    let mut encoding = None;
 
     loop {
-        let (alive, fps, quality, bitrate, paused, monitor, true_color, keyframe, display_request) = {
+        let (
+            alive,
+            target_fps,
+            quality,
+            bitrate,
+            paused,
+            monitor,
+            true_color,
+            profile,
+            keyframe,
+            display_request,
+        ) = {
             let mut s = ctx.state.lock().unwrap();
             (
                 s.alive.load(Ordering::Acquire),
@@ -88,17 +119,37 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 s.paused,
                 s.monitor,
                 s.true_color,
-                s.want_keyframe,
+                s.stream_profile,
+                std::mem::take(&mut s.want_keyframe),
                 s.display_request.take(),
             )
         };
         if !alive || util::is_shutdown() {
             break;
         }
-        if last_report.elapsed() >= Duration::from_secs(2) {
-            std::mem::take(&mut window).report(&ctx, last_report.elapsed(), cap.backend_name());
+        adaptive.configure(&policy, profile, bitrate);
+        let elapsed = last_report.elapsed();
+        if elapsed >= report_interval {
+            if !paused {
+                adaptive.observe(&policy, window.pressure(elapsed), window.send.count());
+            }
+            std::mem::take(&mut window).report(&ctx, elapsed, cap.backend_name(), last_fps);
             last_report = Instant::now();
         }
+        let stage = adaptive.stage(&policy);
+        let fps = if stage.max_fps == 0 {
+            target_fps
+        } else {
+            target_fps.min(stage.max_fps)
+        };
+        let next_encoding = (true_color, quality, stage);
+        if keyframe || encoding != Some(next_encoding) {
+            if let Some(frame) = pending.take() {
+                recycle(&mut cap, frame.data);
+            }
+            encoding = Some(next_encoding);
+        }
+        need_keyframe |= keyframe;
         limiter.set_kbps(bitrate);
         cap.set_target_fps(fps);
         if last_fps != fps {
@@ -120,12 +171,14 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                         );
                         display_change = Some((change, Instant::now() + Duration::from_secs(6)));
                         pending = None;
-                        previous.clear();
+                        previous = None;
+                        latest = None;
                         cap.display_changed();
                     }
                     Ok(None) => {
                         pending = None;
-                        previous.clear();
+                        previous = None;
+                        latest = None;
                         cap.needs_keyframe = true;
                     }
                     Err(error) => send_error(&ctx.writer, &error)?,
@@ -139,7 +192,8 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             let (change, _) = display_change.take().unwrap();
             let restored = change.restore();
             pending = None;
-            previous.clear();
+            previous = None;
+            latest = None;
             cap.display_changed();
             send_error(
                 &ctx.writer,
@@ -175,17 +229,17 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         let start = Instant::now();
         let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
         next_frame = (next_frame + interval).max(start + interval / 2);
+        window.ticks += 1;
 
-        if keyframe || cap.needs_keyframe {
-            if let Some(frame) = pending.take() {
-                cap.recycle(frame.data);
-            }
-        }
-        if pending.is_none() {
+        if pending.is_none() || capture_at.elapsed() >= max_frame_age || cap.needs_keyframe {
             let grabbed = cap.grab();
             window.capture.record(start.elapsed());
+            capture_at = start;
             if cap.needs_keyframe {
-                previous.clear();
+                previous = None;
+                latest = None;
+                pending = None;
+                need_keyframe = true;
                 cap.needs_keyframe = false;
                 {
                     let mut state = ctx.state.lock().unwrap();
@@ -207,25 +261,31 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             let width = usize::from(size.0);
             let height = usize::from(size.1);
             let stride = cap.stride;
-            let format = if true_color && width * height * 4 <= rcremote::assembler::MAX_FRAME_BYTES
-            {
-                codec::FMT_BGRA
-            } else {
-                codec::FMT_RGB565
-            };
-            let data = match grabbed {
-                Ok(Some(data)) => data,
+            let changed = match grabbed {
+                Ok(Some(data)) => {
+                    if display_change
+                        .as_ref()
+                        .is_some_and(|(change, _)| size != change.target)
+                    {
+                        cap.recycle(data);
+                        continue;
+                    }
+                    if let Some(frame) = pending.take() {
+                        window.replaced += 1;
+                        recycle(&mut cap, frame.data);
+                    }
+                    if let Some(old) = latest.replace(Arc::new(data)) {
+                        recycle(&mut cap, old);
+                    }
+                    true
+                }
                 Ok(None) => {
                     if cap.consecutive_failures == 0 {
                         window.idle += 1;
                     } else {
                         window.faults += 1;
                     }
-                    if (keyframe || format != last_format) && !previous.is_empty() {
-                        previous.clone()
-                    } else {
-                        continue;
-                    }
+                    false
                 }
                 Err(_) if display_change.is_some() => {
                     window.faults += 1;
@@ -233,88 +293,39 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 }
                 Err(e) => return Err(format!("采集失败: {e}")),
             };
-            if display_change
+            let picture = Picture::new(width, height, true_color, stage);
+            let full = need_keyframe || previous.as_ref().is_none_or(|(sent, _)| *sent != picture);
+            if let Some(source) = latest
                 .as_ref()
-                .is_some_and(|(change, _)| size != change.target)
+                .filter(|_| changed || (pending.is_none() && full))
             {
-                cap.recycle(data);
-                continue;
-            }
-
-            let requested = std::mem::take(&mut ctx.state.lock().unwrap().want_keyframe);
-            let first_for_screen = previous.len() != data.len();
-            let start = Instant::now();
-            let mut full = first_for_screen || requested || format != last_format;
-            let dirty = if full {
-                Vec::new()
-            } else {
-                codec::detect_dirty_tiles(&previous, &data, stride, width, height, codec::TILE)
-            };
-            if !full && dirty.is_empty() {
-                window.unchanged += 1;
+                let start = Instant::now();
+                let data = picture.pixels(source, width, height, stride);
+                pending = prepare_frame(
+                    picture,
+                    data,
+                    previous
+                        .as_ref()
+                        .map(|(_, pixels)| pixels.as_slice())
+                        .filter(|_| !full),
+                    stage,
+                    quality,
+                    policy.dense_tiles_percent,
+                    workers,
+                    frame_id,
+                    cap.monitor_index as u8,
+                    ctx.cfg.chunk_size,
+                );
                 window.encode.record(start.elapsed());
-                cap.recycle(data);
-                continue;
+                window.unchanged += u64::from(pending.is_none());
             }
-            let screen_tiles = width.div_ceil(codec::TILE) * height.div_ceil(codec::TILE);
-            let dense = dirty.len() > screen_tiles / 2;
-            full |= dense;
-            let (tiles, payload) = if full {
-                let level = if dense {
-                    1
-                } else {
-                    (quality * 8 / 100 + 1).min(3)
-                };
-                let level = codec::adaptive_level(level, width * height);
-                let mut rgb = Vec::new();
-                let source = if format == codec::FMT_BGRA {
-                    data.as_slice()
-                } else {
-                    codec::bgra_to_rgb565(&data, width * height, &mut rgb);
-                    &rgb
-                };
-                let comp = codec::compress(source, level);
-                let payload = if comp.len() + 128 < source.len() {
-                    comp
-                } else {
-                    source.to_vec()
-                };
-                (Vec::new(), payload)
-            } else {
-                encode_tiles(&data, stride, &dirty, workers, format)
-            };
-
-            let begin = FrameBegin {
-                frame_id,
-                width: size.0,
-                height: size.1,
-                stride: stride as u32,
-                fmt: format,
-                chunks: payload.len().div_ceil(ctx.cfg.chunk_size) as u16,
-                comp: 1,
-                crc: util::crc32(&payload),
-                monitor: cap.monitor_index as u8,
-                ts_ms: util::now_ms(),
-                mode: if full {
-                    FrameMode::Full
-                } else {
-                    FrameMode::Tiles
-                } as u8,
-                tile: codec::TILE as u16,
-                tile_count: tiles.len() as u16,
-            };
-            window.encode.record(start.elapsed());
-            pending = Some(PreparedFrame {
-                begin,
-                tiles,
-                payload,
-                data,
-                first_for_screen,
-            });
         }
 
-        let prepared = pending.as_ref().unwrap();
-        if !prepared.first_for_screen && !limiter.can_send_frame(prepared.payload.len()) {
+        let Some(prepared) = pending.as_ref() else {
+            continue;
+        };
+        let bytes = prepared.wire_bytes(message_overhead);
+        if previous.is_some() && !limiter.can_send_frame(bytes) {
             window.rate_waits += 1;
             continue;
         }
@@ -326,35 +337,164 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             tiles,
             payload,
             data,
-            ..
+            picture,
         } = pending.take().unwrap();
         let sent = Instant::now();
         if let Err(error) = send_frame(&ctx.writer, &begin, &tiles, &payload, ctx.cfg.chunk_size) {
             if !ctx.state.lock().unwrap().alive.load(Ordering::Acquire) || util::is_shutdown() {
                 break;
             }
-            window.report(&ctx, last_report.elapsed(), cap.backend_name());
+            window.report(&ctx, last_report.elapsed(), cap.backend_name(), last_fps);
             return Err(error);
         }
         if let Some((change, _)) = display_change.take() {
             change.confirm();
         }
         window.send.record(sent.elapsed());
-        last_format = begin.fmt;
+        need_keyframe = false;
         window.full += u64::from(begin.mode == FrameMode::Full as u8);
         window.bytes += payload.len() as u64;
-        limiter.consume(payload.len());
+        limiter.consume(bytes);
         ctx.stats.frames.fetch_add(1, Ordering::Relaxed);
         ctx.stats
             .bytes
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
         frame_id = frame_id.wrapping_add(1);
-        cap.recycle(std::mem::replace(&mut previous, data));
+        if let Some((_, old)) = previous.replace((picture, data)) {
+            recycle(&mut cap, old);
+        }
     }
     if window.capture.count() != 0 || window.rate_waits != 0 {
-        window.report(&ctx, last_report.elapsed(), cap.backend_name());
+        window.report(&ctx, last_report.elapsed(), cap.backend_name(), last_fps);
     }
     Ok(())
+}
+
+impl PreparedFrame {
+    fn wire_bytes(&self, framing: usize) -> usize {
+        let (chunks, tiles) = (usize::from(self.begin.chunks), self.tiles.len());
+        // Begin, tile descriptors, chunk headers and End.
+        self.payload.len() + 34 + tiles * 16 + chunks * 6 + (tiles + chunks + 2) * framing
+    }
+}
+
+fn recycle(cap: &mut Capturer, pixels: Arc<Vec<u8>>) {
+    if let Ok(pixels) = Arc::try_unwrap(pixels) {
+        cap.recycle(pixels);
+    }
+}
+
+fn load_policy(override_policy: Option<&Policy>) -> Policy {
+    if let Some(policy) = override_policy.filter(|policy| policy.validate().is_ok()) {
+        return policy.clone();
+    }
+    let path = crate::paths::data_root().join("media-policy.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<Policy>(&bytes) {
+            Ok(policy) => match policy.validate() {
+                Ok(()) => return policy,
+                Err(error) => rcremote::warn2!("无效的画质策略 {} / {error}", path.display()),
+            },
+            Err(error) => rcremote::warn2!("无法解析画质策略 {} / {error}", path.display()),
+        },
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            rcremote::warn2!("无法读取画质策略 {} / {error}", path.display());
+        }
+        Err(_) => {}
+    }
+    Policy::default()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_frame(
+    picture: Picture,
+    data: Arc<Vec<u8>>,
+    previous: Option<&[u8]>,
+    stage: Stage,
+    quality: u32,
+    dense_percent: u32,
+    workers: usize,
+    frame_id: u32,
+    monitor: u8,
+    chunk_size: usize,
+) -> Option<PreparedFrame> {
+    let Picture {
+        width,
+        height,
+        format,
+    } = picture;
+    let stride = picture.stride();
+    let dirty = previous
+        .map(|source| codec::detect_dirty_tiles(source, &data, stride, width, height, codec::TILE));
+    if dirty.as_ref().is_some_and(Vec::is_empty) {
+        return None;
+    }
+    let tile_count = width.div_ceil(codec::TILE) * height.div_ceil(codec::TILE);
+    let dense = dirty
+        .as_ref()
+        .is_some_and(|dirty| dirty.len() * 100 > tile_count * dense_percent as usize);
+    let full = dense || dirty.is_none();
+    let (tiles, payload) = if full {
+        let level = if stage.full_zlib_level > 0 {
+            stage.full_zlib_level
+        } else {
+            let baseline = if dense {
+                1
+            } else {
+                (quality * 8 / 100 + 1).min(3)
+            };
+            codec::adaptive_level(baseline, width * height)
+        };
+        let mut rgb = Vec::new();
+        let source = if format == codec::FMT_BGRA {
+            data.as_slice()
+        } else {
+            codec::bgra_to_rgb565(&data, width * height, &mut rgb);
+            &rgb
+        };
+        let comp = codec::compress(source, level);
+        let payload = if comp.len() + 128 < source.len() {
+            comp
+        } else {
+            source.to_vec()
+        };
+        (Vec::new(), payload)
+    } else {
+        encode_tiles(
+            &data,
+            stride,
+            &dirty.unwrap(),
+            workers,
+            format,
+            stage.tile_zlib_level,
+        )
+    };
+    let begin = FrameBegin {
+        frame_id,
+        width: width as u16,
+        height: height as u16,
+        stride: stride as u32,
+        fmt: format,
+        chunks: payload.len().div_ceil(chunk_size) as u16,
+        comp: 1,
+        crc: util::crc32(&payload),
+        monitor,
+        ts_ms: util::now_ms(),
+        mode: if full {
+            FrameMode::Full
+        } else {
+            FrameMode::Tiles
+        } as u8,
+        tile: codec::TILE as u16,
+        tile_count: tiles.len() as u16,
+    };
+    Some(PreparedFrame {
+        begin,
+        tiles,
+        payload,
+        data,
+        picture,
+    })
 }
 
 fn send_error(writer: &Mutex<ConnWriter>, error: &str) -> Result<(), String> {
@@ -373,6 +513,7 @@ fn encode_tiles(
     dirty: &[(usize, usize, usize, usize)],
     workers: usize,
     format: u8,
+    zlib_level: u32,
 ) -> (Vec<TileDesc>, Vec<u8>) {
     let mut tiles = Vec::with_capacity(dirty.len());
     let mut payload = Vec::new();
@@ -397,7 +538,7 @@ fn encode_tiles(
         .zip(dirty)
         .map(|(rgb, geometry)| (rgb.as_slice(), *geometry))
         .collect();
-    for (body, &(x, y, w, h)) in codec::compress_tiles_parallel(&refs, workers)
+    for (body, &(x, y, w, h)) in codec::compress_tiles(&refs, workers, zlib_level)
         .into_iter()
         .zip(dirty)
     {
@@ -469,6 +610,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scaled_keyframe_and_fresh_delta_use_the_last_delivered_baseline() {
+        let stage = Stage {
+            max_edge: 320,
+            standard_color: true,
+            tile_zlib_level: 1,
+            ..Stage::default()
+        };
+        let (width, height) = (640, 360);
+        let picture = Picture::new(width, height, true, stage);
+        let original = Arc::new([0, 0, 0, 255].repeat(width * height));
+        let initial = picture.pixels(&original, width, height, width * 4);
+        let first = prepare_frame(
+            picture,
+            initial.clone(),
+            None,
+            stage,
+            78,
+            50,
+            1,
+            1,
+            0,
+            96 * 1024,
+        )
+        .unwrap();
+        let mut discarded = original.as_ref().clone();
+        discarded[..8].copy_from_slice(&[0, 0, 255, 255, 0, 0, 255, 255]);
+        let old = picture.pixels(&Arc::new(discarded), width, height, width * 4);
+        assert!(prepare_frame(
+            picture,
+            old,
+            Some(&initial),
+            stage,
+            78,
+            50,
+            1,
+            2,
+            0,
+            96 * 1024
+        )
+        .is_some());
+        let mut current = original.as_ref().clone();
+        let offset = (width * 2 + 320) * 4;
+        current[offset..offset + 8].copy_from_slice(&[255, 0, 0, 255, 255, 0, 0, 255]);
+        let newest = picture.pixels(&Arc::new(current), width, height, width * 4);
+        let update = prepare_frame(
+            picture,
+            newest,
+            Some(&initial),
+            stage,
+            78,
+            50,
+            1,
+            2,
+            0,
+            96 * 1024,
+        )
+        .unwrap();
+        let mut assembler = rcremote::assembler::FrameAssembler::new();
+        assembler
+            .assemble(&first.begin, &first.tiles, &first.payload)
+            .unwrap()
+            .unwrap();
+        let result = assembler
+            .assemble(&update.begin, &update.tiles, &update.payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&result[..4], &[0, 0, 0, 255]);
+        assert!(result[(picture.width + 160) * 4] > 0);
+        assert_eq!((assembler.width, assembler.height), (320, 180));
+    }
+
+    #[test]
     fn true_color_preserves_pixels_and_switching_requires_a_keyframe() {
         let mut assembler = rcremote::assembler::FrameAssembler::new();
         let original = [12, 23, 34, 255, 45, 56, 67, 255];
@@ -490,7 +703,7 @@ mod tests {
         };
         let first = assembler.assemble(&begin, &[], &original).unwrap().unwrap();
         assert_eq!(first.as_slice(), original);
-        let (tiles, payload) = encode_tiles(&updated, 8, &[(1, 0, 1, 1)], 1, codec::FMT_BGRA);
+        let (tiles, payload) = encode_tiles(&updated, 8, &[(1, 0, 1, 1)], 1, codec::FMT_BGRA, 0);
         begin.frame_id += 1;
         begin.mode = FrameMode::Tiles as u8;
         begin.tile_count = 1;
@@ -525,7 +738,7 @@ mod tests {
         }
         let after = vec![255; stride * height];
         let dirty = codec::detect_dirty_tiles(&before, &after, stride, width, height, codec::TILE);
-        let (tiles, payload) = encode_tiles(&after, stride, &dirty, 1, codec::FMT_BGRA);
+        let (tiles, payload) = encode_tiles(&after, stride, &dirty, 1, codec::FMT_BGRA, 0);
         assert_eq!(tiles.len(), 4);
         let mut assembler = rcremote::assembler::FrameAssembler::new();
         let mut begin = FrameBegin {

@@ -11,6 +11,7 @@ use rcremote::input::{vk_to_scancode, InputInjector, KeyMsg, MouseMsg};
 use rcremote::net::{Conn, ConnWriter};
 use rcremote::peer::PeerInfo;
 use rcremote::proto::*;
+use rcremote::rate::adaptive::{Policy as MediaPolicy, Profile};
 use rcremote::transport::{DirectTransport, Transport};
 use rcremote::util;
 use rcremote::{info, warn2};
@@ -29,6 +30,8 @@ pub struct ServerConfig {
     pub quality: u32,
     /// 码率上限（千比特/秒），0 = 不限
     pub bitrate_kbps: u32,
+    pub max_bitrate_kbps: Option<u32>,
+    pub media_policy: Option<MediaPolicy>,
     pub encrypt: bool,
     pub chunk_size: usize,
     pub max_clients: usize,
@@ -39,6 +42,7 @@ pub struct ServerConfig {
     /// 中继房间号
     pub relay_room: Option<String>,
     pub controllers: Option<Arc<ActiveControllers>>,
+    pub organization_grants: Option<Arc<crate::hub::DirectGrants>>,
 }
 
 impl Default for ServerConfig {
@@ -51,6 +55,8 @@ impl Default for ServerConfig {
             quality: 78,
             // 默认限 20 Mbps：4K30 的合理上限，同时不会打爆家用上行
             bitrate_kbps: 20_000,
+            max_bitrate_kbps: None,
+            media_policy: None,
             encrypt: true,
             chunk_size: 96 * 1024,
             max_clients: 4,
@@ -58,6 +64,7 @@ impl Default for ServerConfig {
             relay_addr: None,
             relay_room: None,
             controllers: None,
+            organization_grants: None,
         }
     }
 }
@@ -109,9 +116,11 @@ pub struct SessionState {
     pub fps: u32,
     /// 码率上限 kbps，0 = 不限
     pub bitrate_kbps: u32,
+    max_bitrate_kbps: Option<u32>,
     pub monitor: usize,
     pub display_request: Option<(u8, crate::display::Resolution)>,
     pub true_color: bool,
+    pub stream_profile: Option<Profile>,
     lock_after_disconnect: bool,
     pub want_keyframe: bool,
     pub paused: bool,
@@ -175,7 +184,7 @@ pub fn run_listener(cfg: Arc<ServerConfig>, listener: TcpListener) -> Result<(),
             break;
         }
         match stream {
-            Ok(s) => {
+            Ok(mut s) => {
                 if active.load(Ordering::SeqCst) as usize >= cfg.max_clients {
                     warn2!("拒绝连接：已达最大会话数 {}", cfg.max_clients);
                     let _ = s.shutdown(std::net::Shutdown::Both);
@@ -190,6 +199,12 @@ pub fn run_listener(cfg: Arc<ServerConfig>, listener: TcpListener) -> Result<(),
                 let active2 = active.clone();
                 active2.fetch_add(1, Ordering::SeqCst);
                 std::thread::spawn(move || {
+                    if let Some(grants) = &cfg2.organization_grants {
+                        if !matches!(grants.serve_if_managed(&mut s), Ok(false)) {
+                            active2.fetch_sub(1, Ordering::SeqCst);
+                            return;
+                        }
+                    }
                     let t: Result<Box<dyn Transport>, String> =
                         DirectTransport::from_stream(s, peer)
                             .map(|d| Box::new(d) as Box<dyn Transport>)
@@ -248,9 +263,11 @@ pub(crate) fn handle_client(
         quality: cfg.quality,
         fps: cfg.fps,
         bitrate_kbps: cfg.bitrate_kbps,
+        max_bitrate_kbps: cfg.max_bitrate_kbps,
         monitor: 0,
         display_request: None,
         true_color: false,
+        stream_profile: conn.adaptive_viewport.then_some(Profile::Balanced),
         lock_after_disconnect: false,
         want_keyframe: true,
         paused: false,
@@ -575,6 +592,7 @@ fn handle_control(
             let bitrate = r.u32().ok().map(|v| v.min(1_000_000));
             let true_color = r.u8().ok().map(|mode| mode == 1);
             let lock_after_disconnect = r.u8().ok().map(|mode| mode == 1);
+            let profile = r.u8().ok().and_then(Profile::from_wire);
             let mut s = state.lock().unwrap();
             if let Some(true_color) = true_color {
                 s.want_keyframe |= s.true_color != true_color;
@@ -583,11 +601,14 @@ fn handle_control(
             if let Some(lock) = lock_after_disconnect {
                 s.lock_after_disconnect = lock;
             }
+            if let Some(profile) = profile {
+                s.stream_profile = Some(profile);
+            }
             s.want_keyframe |= s.quality != q;
             s.quality = q;
             s.fps = fps;
             if let Some(b) = bitrate {
-                s.bitrate_kbps = b;
+                s.bitrate_kbps = s.max_bitrate_kbps.map_or(b, |cap| if b == 0 { cap } else { b.min(cap) });
             }
             info!(
                 "[host:{session:016x}] settings quality={q} fps={fps} bitrate={}",

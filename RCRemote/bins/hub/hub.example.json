@@ -1,0 +1,59 @@
+{
+  "listen": "127.0.0.1:9800",
+  "github_client_id": "YOURGITHUBOAUTHAPPCLIENTID",
+  "github_users": [12345678],
+  "allow_any_github_user": false,
+  "database": "state/hub.sqlite3",
+  "admin_key_file": "keys/admin.key",
+  "same_account_connections": true,
+  "max_session_mbps": 100,
+  "relay_policy": {
+    "scheduling": {
+      "headroom_percent": 20,
+      "load_weight_ms": 100,
+      "same_region_rtt_ms": 130,
+      "same_country_rtt_ms": 200,
+      "unknown_rtt_ms": 350,
+      "allow_reduced_bitrate": true,
+      "min_session_kbps": 500
+    },
+    "media": {
+      "enabled": true,
+      "sample_ms": 2000,
+      "downgrade_percent": 30,
+      "recover_percent": 8,
+      "recover_windows": 5,
+      "max_frame_age_ms": 180,
+      "dense_tiles_percent": 50
+    }
+  },
+  "access_rules": [],
+  "relays": [
+    {
+      "id": "shanghai-1",
+      "address": "shanghai-relay.example.org:9100",
+      "country": "CN",
+      "region": "CN-EAST",
+      "city": "上海",
+      "ingress_mbps": 100,
+      "egress_mbps": 80,
+      "capacity": 12,
+      "priority": 10,
+      "enabled": true,
+      "key_file": "keys/shanghai-1.key"
+    },
+    {
+      "id": "singapore-1",
+      "address": "singapore-relay.example.org:9100",
+      "country": "SG",
+      "region": "SG",
+      "city": "新加坡",
+      "ingress_mbps": 200,
+      "egress_mbps": 200,
+      "capacity": 20,
+      "priority": 20,
+      "enabled": true,
+      "key_file": "keys/singapore-1.key"
+    }
+  ]
+}

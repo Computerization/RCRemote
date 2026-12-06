@@ -16,6 +16,8 @@ pub mod codec;
 pub mod filetx;
 pub mod conncode;
 pub mod crypto;
+#[cfg(feature = "hub")]
+pub mod hub;
 pub mod nat;
 pub mod net;
 pub mod peer;

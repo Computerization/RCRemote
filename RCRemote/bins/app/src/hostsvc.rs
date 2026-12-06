@@ -16,6 +16,7 @@ pub struct HostState {
     pub host_status: String,
     pub host_notice: Option<&'static str>,
     pub controllers: Arc<server::ActiveControllers>,
+    pub organization_grants: Arc<crate::hub::DirectGrants>,
     pub public_status: PublicStatus,
     pub public_route: Option<PublicRoute>,
     session: Option<(Ipv4Addr, u16, Arc<Mutex<String>>)>,
@@ -34,6 +35,7 @@ impl Default for HostState {
             host_status: "正在启动被控服务".into(),
             host_notice: None,
             controllers: Arc::default(),
+            organization_grants: Arc::default(),
             public_status: PublicStatus::default(),
             public_route: None,
             session: None,
@@ -118,10 +120,15 @@ pub fn start(state: SharedState, initial_token: String) {
     } else {
         initial_token
     };
+    let (controllers, organization_grants) = {
+        let state = state.lock().unwrap();
+        (state.controllers.clone(), state.organization_grants.clone())
+    };
     let cfg = Arc::new(ServerConfig {
         port,
         token: Arc::new(Mutex::new(token.clone())),
-        controllers: Some(state.lock().unwrap().controllers.clone()),
+        controllers: Some(controllers),
+        organization_grants: Some(organization_grants),
         ..Default::default()
     });
     {

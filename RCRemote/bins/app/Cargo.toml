@@ -10,7 +10,10 @@ name = "rcr"
 path = "src/main.rs"
 
 [dependencies]
-rcremote = { path = "../.." }
+rcremote = { path = "../..", features = ["hub"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 fontdb = { version = "0.23", default-features = false, features = ["fs"] }

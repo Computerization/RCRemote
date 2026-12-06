@@ -10,6 +10,7 @@ pub mod connection;
 pub mod display;
 pub mod frontend;
 pub mod gui;
+mod hub;
 pub mod paths;
 pub mod telemetry;
 pub mod transfer;

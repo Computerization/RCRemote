@@ -1,0 +1,379 @@
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::{
+    routing::{get, post},
+    Json, Router,
+};
+use rcremote::hub::{SyncReply, SyncRequest, API};
+use rcremote::relay;
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+mod directory;
+mod oauth;
+mod store;
+
+use directory::{AccessRule, Directory, Node, NodeConfig, RelayPolicy};
+
+#[derive(Deserialize)]
+struct Config {
+    listen: SocketAddr,
+    github_client_id: String,
+    database: PathBuf,
+    admin_key_file: Option<PathBuf>,
+    #[serde(default = "directory::enabled")]
+    same_account_connections: bool,
+    #[serde(default)]
+    github_users: HashSet<u64>,
+    #[serde(default)]
+    allow_any_github_user: bool,
+    #[serde(default)]
+    access_rules: Vec<AccessRule>,
+    max_session_mbps: u32,
+    #[serde(default)]
+    relay_policy: RelayPolicy,
+    relays: Vec<NodeConfig>,
+}
+
+#[derive(Clone)]
+struct App {
+    directory: Arc<Mutex<Directory>>,
+    pending: Arc<Mutex<HashMap<String, oauth::Pending>>>,
+    oauth_requests: Arc<tokio::sync::Semaphore>,
+    http: reqwest::Client,
+    github_client_id: String,
+    github_users: Arc<HashSet<u64>>,
+    allow_any_github_user: bool,
+    admin_hash: Option<[u8; 32]>,
+}
+
+impl App {
+    fn admits(&self, account: u64) -> bool {
+        self.allow_any_github_user || self.github_users.contains(&account)
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), String> {
+    let mut args = std::env::args().skip(1);
+    let path = match args.next().as_deref() {
+        Some("--config") => args.next().ok_or("--config 需要配置文件路径")?,
+        Some("--version") => {
+            println!("rcrhub {}", rcremote::VERSION_STR);
+            return Ok(());
+        }
+        None | Some("--help" | "-h") => {
+            println!(
+                "rcrhub --config hub.json [--check | --devices | --revoke DEVICE_ID | --audit]"
+            );
+            return Ok(());
+        }
+        _ => return Err("用法：rcrhub --config hub.json".into()),
+    };
+    let path = Path::new(&path);
+    let bytes = std::fs::read(path).map_err(|error| format!("无法读取服务端配置 / {error}"))?;
+    let config: Config =
+        serde_json::from_slice(&bytes).map_err(|error| format!("服务端配置格式无效 / {error}"))?;
+    let root = path.parent().unwrap_or_else(|| Path::new("."));
+    let args = (args.next(), args.next(), args.next());
+    if matches!(
+        (&args.0.as_deref(), &args.1, &args.2),
+        (Some("--check"), None, None)
+    ) {
+        load_nodes(root, &config)?;
+        if let Some(path) = &config.admin_key_file {
+            read_key(&root.join(path))?;
+        }
+        println!("组织服务配置有效");
+        return Ok(());
+    }
+    let database = root.join(&config.database);
+    let mut store = store::Store::open(&database).map_err(|error| error.to_string())?;
+    match (args.0.as_deref(), args.1, args.2) {
+        (Some("--devices"), None, None) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&store.devices().map_err(|e| e.to_string())?).unwrap()
+            );
+            return Ok(());
+        }
+        (Some("--revoke"), Some(id), None) if relay::valid_secret(&id) => {
+            let revoked = store
+                .revoke(&id, "device_revoked")
+                .map_err(|error| error.to_string())?;
+            if !revoked {
+                return Err("找不到该设备".into());
+            }
+            println!("设备接入权限已撤销");
+            return Ok(());
+        }
+        (Some("--audit"), None, None) => {
+            for event in store.recent_audit().map_err(|error| error.to_string())? {
+                println!("{event}");
+            }
+            return Ok(());
+        }
+        (None, None, None) => {}
+        _ => return Err(
+            "用法：rcrhub --config hub.json [--check | --devices | --revoke DEVICE_ID | --audit]"
+                .into(),
+        ),
+    }
+    let nodes = load_nodes(root, &config)?;
+    let mut lock_path = database.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| error.to_string())?;
+    lock.try_lock()
+        .map_err(|error| format!("无法锁定组织服务数据库 / {error}"))?;
+    let admin_hash = config
+        .admin_key_file
+        .as_ref()
+        .map(|path| read_key(&root.join(path)).map(|key| store::token_hash(&key)))
+        .transpose()?;
+    let app = App {
+        directory: Arc::new(Mutex::new(Directory::new(
+            store,
+            nodes,
+            config.access_rules,
+            config.same_account_connections,
+            config.max_session_mbps * 1000,
+            config.relay_policy,
+        ))),
+        pending: Arc::default(),
+        oauth_requests: Arc::new(tokio::sync::Semaphore::new(8)),
+        http: reqwest::Client::builder()
+            .user_agent("RCRemote-Hub")
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(8))
+            .build()
+            .map_err(|error| error.to_string())?,
+        github_client_id: config.github_client_id,
+        github_users: Arc::new(config.github_users),
+        allow_any_github_user: config.allow_any_github_user,
+        admin_hash,
+    };
+    let listener = tokio::net::TcpListener::bind(config.listen)
+        .await
+        .map_err(|error| error.to_string())?;
+    start_relay_checks(&app);
+    tokio::spawn(refresh_authorizations(app.clone()));
+    println!(
+        "RCRemote Hub {} · {}",
+        rcremote::VERSION_STR,
+        listener.local_addr().map_err(|error| error.to_string())?
+    );
+    axum::serve(listener, router(app))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+fn router(app: App) -> Router {
+    let api = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/login", post(oauth::begin))
+        .route("/login/poll", post(oauth::poll))
+        .route("/sync", post(sync))
+        .route("/logout", post(logout))
+        .route("/admin/relays", get(relay_status))
+        .layer(DefaultBodyLimit::max(16 * 1024));
+    Router::new().nest(API, api).with_state(app)
+}
+
+fn load_nodes(root: &Path, config: &Config) -> Result<Vec<Node>, String> {
+    if !config.listen.ip().is_loopback() {
+        return Err("listen 须绑定环回地址，远程客户端请通过 HTTPS 反向代理接入".into());
+    }
+    if config.github_client_id.is_empty()
+        || !config
+            .github_client_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric())
+    {
+        return Err("github_client_id 须为已启用 Device Flow 的 GitHub OAuth 应用 ID".into());
+    }
+    if config.github_users.is_empty() && !config.allow_any_github_user {
+        return Err("请配置 github_users，或明确开启 allow_any_github_user".into());
+    }
+    if config.relays.len() > 32 {
+        return Err("当前支持最多 32 个托管中继节点".into());
+    }
+    if !(1..=150).contains(&config.max_session_mbps) {
+        return Err("max_session_mbps 须为 1–150".into());
+    }
+    config.relay_policy.validate(config.max_session_mbps * 1000)?;
+    let mut ids = HashSet::new();
+    let mut addresses = HashSet::new();
+    let mut keys = HashSet::new();
+    let mut nodes = Vec::new();
+    for relay in &config.relays {
+        let id = &relay.public.id;
+        if id.is_empty()
+            || id.len() > 32
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            || !ids.insert(id)
+            || !addresses.insert(&relay.public.address)
+            || !(1..=100_000).contains(&relay.capacity)
+            || !(1..=100_000).contains(&relay.ingress_mbps)
+            || !(1..=100_000).contains(&relay.egress_mbps)
+            || relay.public.region.trim().is_empty()
+            || relay.public.region.len() > 32
+            || relay.public.country.len() != 2
+            || !relay
+                .public
+                .country
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase())
+            || relay.public.city.trim().is_empty()
+            || relay.public.city.len() > 64
+        {
+            return Err(format!("节点 ID、地区、地址或容量无效 / {id}"));
+        }
+        relay::validate_address(&relay.public.address)?;
+        if let Some(probe_address) = &relay.probe_address {
+            relay::validate_address(probe_address)?;
+        }
+        let key = read_key(&root.join(&relay.key_file))
+            .map_err(|error| format!("节点 {id} / {error}"))?;
+        if !keys.insert(key.clone()) {
+            return Err(format!("节点 {id} 需要独立密钥"));
+        }
+        nodes.push(Node {
+            config: relay.clone(),
+            root_key: key,
+            health: None,
+        });
+    }
+    Ok(nodes)
+}
+
+fn read_key(path: &Path) -> Result<String, String> {
+    let key = std::fs::read_to_string(path).map_err(|error| format!("无法读取密钥 / {error}"))?;
+    if !relay::valid_secret(key.trim()) {
+        return Err("密钥格式无效".into());
+    }
+    Ok(key.trim().into())
+}
+
+async fn sync(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(request): Json<SyncRequest>,
+) -> Result<Json<SyncReply>, StatusCode> {
+    let token = bearer(&headers)?;
+    app.directory
+        .lock()
+        .unwrap()
+        .sync(token, request, Instant::now(), |account| {
+            app.admits(account)
+        })
+        .map_err(database_error)?
+        .map(Json)
+        .ok_or(StatusCode::UNAUTHORIZED)
+}
+
+async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<StatusCode, StatusCode> {
+    app.directory
+        .lock()
+        .unwrap()
+        .logout(bearer(&headers)?)
+        .map_err(database_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn database_error(error: rusqlite::Error) -> StatusCode {
+    eprintln!("组织服务数据库异常 / {error}");
+    StatusCode::SERVICE_UNAVAILABLE
+}
+
+async fn relay_status(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let expected = app.admin_hash.ok_or(StatusCode::NOT_FOUND)?;
+    let provided = store::token_hash(bearer(&headers)?);
+    if !rcremote::crypto::ct_eq(&expected, &provided) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(Json(serde_json::json!({
+        "version": rcremote::VERSION_STR,
+        "relays": app.directory.lock().unwrap().node_status()
+    })))
+}
+
+fn bearer(headers: &HeaderMap) -> Result<&str, StatusCode> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|token| relay::valid_secret(token))
+        .ok_or(StatusCode::UNAUTHORIZED)
+}
+
+async fn refresh_authorizations(app: App) {
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    loop {
+        tick.tick().await;
+        app.directory
+            .lock()
+            .unwrap()
+            .refresh_authorizations(Instant::now(), |account| app.admits(account));
+    }
+}
+
+fn start_relay_checks(app: &App) {
+    let directory = app.directory.lock().unwrap();
+    for (index, node) in directory.nodes.iter().enumerate() {
+        let address = node
+            .config
+            .probe_address
+            .as_ref()
+            .unwrap_or(&node.config.public.address);
+        let relay = (address.clone(), node.root_key.clone());
+        let directory = app.directory.clone();
+        tokio::spawn(async move {
+            loop {
+                let (address, key) = relay.clone();
+                let mut probe = tokio::task::spawn_blocking(move || {
+                    relay::probe_managed(&address, &key, Duration::from_secs(2)).ok()
+                });
+                match tokio::time::timeout(Duration::from_secs(3), &mut probe).await {
+                    Ok(health) => set_relay_health(&directory, index, health.unwrap_or(None)),
+                    Err(_) => {
+                        set_relay_health(&directory, index, None);
+                        // Wait for this node's DNS lookup before starting another.
+                        let _ = probe.await;
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+    }
+}
+
+fn set_relay_health(
+    directory: &Mutex<Directory>,
+    index: usize,
+    health: Option<relay::ManagedHealth>,
+) {
+    let mut directory = directory.lock().unwrap();
+    let node = &mut directory.nodes[index];
+    if health.is_some() != node.health.is_some() {
+        println!(
+            "relay={} health={}",
+            node.config.public.id,
+            if health.is_some() { "up" } else { "down" }
+        );
+    }
+    node.health = health;
+}

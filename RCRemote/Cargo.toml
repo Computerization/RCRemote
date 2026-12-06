@@ -5,7 +5,12 @@ edition = "2021"
 description = "RCRemote - 低延迟自建远程控制软件"
 authors = ["RCRemote"]
 
+[features]
+hub = ["dep:serde", "dep:x25519-dalek"]
+
 [dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+x25519-dalek = { version = "2", features = ["static_secrets", "getrandom"], optional = true }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 aes-gcm = { version = "0.10", default-features = true, features = ["aes", "alloc"] }
 sha2 = "0.10"

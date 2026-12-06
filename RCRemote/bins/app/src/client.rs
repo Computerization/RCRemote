@@ -289,13 +289,15 @@ impl ClientHandle {
         kbps: u32,
         true_color: bool,
         lock_after_disconnect: bool,
+        profile: rcremote::rate::adaptive::Profile,
     ) {
         let mut w = Writer::new();
         w.u32(quality)
             .u32(fps)
             .u32(kbps)
             .u8(u8::from(true_color))
-            .u8(u8::from(lock_after_disconnect));
+            .u8(u8::from(lock_after_disconnect))
+            .u8(profile as u8);
         rcremote::info!(
             "[client:{:016x}] settings target_fps={fps} bitrate_kbps={kbps} true_color={true_color}",
             self.session
@@ -478,6 +480,38 @@ fn emit(tx: &Sender<NetEvent>, event: NetEvent) {
 }
 
 pub fn start(addr: String, token: String, encrypt: bool, events: Sender<NetEvent>) -> ClientHandle {
+    start_with(events, move |events, pending| connect(&addr, &token, encrypt, events, pending))
+}
+
+pub(crate) fn start_organization(
+    route: rcremote::hub::Dial,
+    token: String,
+    events: Sender<NetEvent>,
+) -> ClientHandle {
+    use rcremote::hub::Path;
+    use rcremote::transport::{DirectTransport, Transport};
+    start_with(events, move |events, pending| match route.path {
+        Path::Relay { relay, room } => connect(
+            &format!("rcr-relay://{}/{room}", relay.address), &token, true, events, pending,
+        ),
+        Path::Direct { addresses } => {
+            let transport = addresses.into_iter().take(4).find_map(|address| {
+                let result = DirectTransport::connect_organization(address.into(), &route.id, &token, pending);
+                if result.is_err() { pending.finish(); }
+                result.ok()
+            }).ok_or("直连暂不可用")?;
+            let mut conn = Conn::new(Box::new(transport) as Box<dyn Transport>).map_err(|e| e.to_string())?;
+            let version = rcremote::session::authenticate_client_with_viewport(&mut conn, "RCRemote", &token, true)?;
+            Ok((conn, rcremote::peer::PeerInfo::new(version, rcremote::PROTO_VERSION)))
+        }
+    })
+}
+
+fn start_with(
+    events: Sender<NetEvent>,
+    establish: impl FnOnce(&Sender<NetEvent>, &ConnectAttempt) -> Result<(Conn, rcremote::peer::PeerInfo), String>
+        + Send + 'static,
+) -> ClientHandle {
     static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
     let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
     let handle_events = events.clone();
@@ -494,7 +528,7 @@ pub fn start(addr: String, token: String, encrypt: bool, events: Sender<NetEvent
     let worker_disconnect = disconnecting.clone();
     let worker_pending = pending.clone();
     std::thread::spawn(move || {
-        let connection = connect(&addr, &token, encrypt, &events, &worker_pending);
+        let connection = establish(&events, &worker_pending);
         if worker_pending.is_cancelled() {
             worker_out.close();
             return;
@@ -584,7 +618,7 @@ fn connect(
     let mut conn = Conn::new(transport).map_err(|e| e.to_string())?;
     let auth = Instant::now();
     let version =
-        match rcremote::session::authenticate_client(&mut conn, "RCRemote", token, encrypt) {
+        match rcremote::session::authenticate_client_with_viewport(&mut conn, "RCRemote", token, encrypt) {
             Ok(version) => version,
             Err(error) => {
                 rcremote::warn2!(

@@ -380,12 +380,33 @@ pub fn compress_tiles_parallel(
     strips: &[(&[u8], (usize, usize, usize, usize))],
     max_threads: usize,
 ) -> Vec<Vec<u8>> {
+    compress_tiles(strips, max_threads, 0)
+}
+
+pub fn compress_tiles(
+    strips: &[(&[u8], (usize, usize, usize, usize))],
+    max_threads: usize,
+    zlib_level: u32,
+) -> Vec<Vec<u8>> {
+    let encode = |data: &[u8]| {
+        let fast = compress_fast(data);
+        if zlib_level == 0 {
+            return fast;
+        }
+        let tight = compress(data, zlib_level);
+        // A body of the uncompressed length is reserved for legacy raw tiles.
+        if tight.len() < data.len() && tight.len() < fast.len() {
+            tight
+        } else {
+            fast
+        }
+    };
     let n = strips.len();
     if n == 0 {
         return Vec::new();
     }
     if n < 8 || max_threads <= 1 {
-        return strips.iter().map(|(d, _)| compress_fast(d)).collect();
+        return strips.iter().map(|(d, _)| encode(d)).collect();
     }
 
     let threads = max_threads.min(n).max(1);
@@ -400,7 +421,7 @@ pub fn compress_tiles_parallel(
             let part = &strips[base..base + out_chunk.len()];
             handles.push(scope.spawn(move || {
                 for (i, (d, _)) in part.iter().enumerate() {
-                    out_chunk[i] = compress_fast(d);
+                    out_chunk[i] = encode(d);
                 }
             }));
         }

@@ -20,6 +20,11 @@ impl Timing {
     pub fn count(&self) -> u64 {
         self.count
     }
+
+    #[cfg(windows)]
+    pub fn total(&self) -> Duration {
+        self.total
+    }
 }
 
 impl fmt::Display for Timing {

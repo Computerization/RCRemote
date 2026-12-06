@@ -47,7 +47,7 @@ impl ConnectAttempt {
         self.socket.lock().unwrap().take();
     }
 
-    pub(crate) fn attach(&self, stream: &TcpStream) -> io::Result<()> {
+    pub fn attach(&self, stream: &TcpStream) -> io::Result<()> {
         let mut socket = self.socket.lock().unwrap();
         if self.is_cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
@@ -157,6 +157,30 @@ impl DirectTransport {
     pub fn from_stream(stream: TcpStream, peer: SocketAddr) -> std::io::Result<Self> {
         stream.set_nodelay(true)?;
         Ok(DirectTransport { stream, peer })
+    }
+
+    #[cfg(feature = "hub")]
+    pub fn connect_organization(
+        addr: SocketAddr,
+        id: &str,
+        token: &str,
+        attempt: &ConnectAttempt,
+    ) -> io::Result<Self> {
+        use crate::hub::{direct_proof, DIRECT_MARKER};
+        if !crate::relay::valid_secret(id) || attempt.is_cancelled() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(480))?;
+        attempt.attach(&stream)?;
+        stream.set_nodelay(true)?;
+        stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+        let mut header = Vec::from(DIRECT_MARKER);
+        header.extend_from_slice(id.as_bytes());
+        stream.write_all(&header)?;
+        let mut nonce = [0; 16];
+        attempt.read_relay_reply(&mut stream, &mut nonce, Duration::from_millis(650))?;
+        stream.write_all(&direct_proof(token, &nonce, id))?;
+        Ok(Self { stream, peer: addr })
     }
 }
 

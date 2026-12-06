@@ -21,6 +21,7 @@ pub struct Conn {
     pub peer_desc: String,
     pub kind: TransportKind,
     pub session_id: u64,
+    pub adaptive_viewport: bool,
 }
 
 pub struct ConnReader {
@@ -66,6 +67,7 @@ impl Conn {
             peer_desc,
             kind,
             session_id: 0,
+            adaptive_viewport: false,
         })
     }
 
@@ -109,6 +111,11 @@ impl Conn {
 }
 
 impl ConnWriter {
+    pub fn framing_bytes(&self) -> usize {
+        4 + crate::proto::HEADER_LEN
+            + if self.cipher.enabled { 4 + crate::crypto::TAG_LEN } else { 0 }
+    }
+
     pub fn shutdown(&self) {
         self.transport.shutdown();
     }

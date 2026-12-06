@@ -9,6 +9,7 @@ use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const PREVIEW: u8 = 1;
+const ADAPTIVE_VIEWPORT: &[u8] = b"RCRV\x01";
 
 fn recv(conn: &mut Conn, expected: MsgType) -> Result<Frame, String> {
     let frame = conn
@@ -80,6 +81,27 @@ pub fn authenticate_client(
     token: &str,
     encrypt: bool,
 ) -> Result<String, String> {
+    authenticate(conn, client_name, token, encrypt, &[])
+}
+
+/// Advertise that mouse coordinates are based on ScreenInfo even when the
+/// decoded image is smaller. Legacy hosts read the token and ignore the tail.
+pub fn authenticate_client_with_viewport(
+    conn: &mut Conn,
+    client_name: &str,
+    token: &str,
+    encrypt: bool,
+) -> Result<String, String> {
+    authenticate(conn, client_name, token, encrypt, ADAPTIVE_VIEWPORT)
+}
+
+fn authenticate(
+    conn: &mut Conn,
+    client_name: &str,
+    token: &str,
+    encrypt: bool,
+    auth_extension: &[u8],
+) -> Result<String, String> {
     if token.is_empty() {
         return Err("缺少连接令牌".into());
     }
@@ -93,7 +115,7 @@ pub fn authenticate_client(
         conn.set_cipher_pair(rx, tx);
     }
     let mut auth = Writer::new();
-    auth.str(token);
+    auth.str(token).bytes(auth_extension);
     send(conn, MsgType::Auth, auth)?;
     let result = recv(conn, MsgType::AuthResult)?;
     let mut r = Reader::new(&result.payload);
@@ -141,7 +163,9 @@ pub fn authenticate_host(
         conn.set_cipher_pair(rx, tx);
     }
     let frame = recv(conn, MsgType::Auth)?;
-    let supplied = Reader::new(&frame.payload).str()?;
+    let mut auth = Reader::new(&frame.payload);
+    let supplied = auth.str()?;
+    let adaptive_viewport = auth.take(auth.remaining())? == ADAPTIVE_VIEWPORT;
     // 换码前已开始但未完成鉴权的旧连接也会失效。
     let accepted = crypto::ct_eq(supplied.as_bytes(), snapshot.as_bytes())
         && crypto::ct_eq(snapshot.as_bytes(), token.lock().unwrap().as_bytes());
@@ -156,5 +180,6 @@ pub fn authenticate_host(
         return Err("鉴权失败".into());
     }
     conn.session_id = u64::from_le_bytes(salt[..8].try_into().unwrap());
+    conn.adaptive_viewport = adaptive_viewport;
     Ok(Some(client))
 }

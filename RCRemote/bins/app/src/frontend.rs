@@ -18,6 +18,7 @@ pub struct SessionStats<'a> {
     pub rtt: Option<u32>,
     pub target_fps: u32,
     pub bitrate_cap: u32,
+    pub allocated_bitrate_cap: Option<u32>,
     pub monitor: u8,
     pub monitors: usize,
     pub true_color: bool,
@@ -80,6 +81,9 @@ impl SessionStats<'_> {
             ("画面", format!("{screen} / {color}")),
             ("操作", operation.into()),
         ];
+        if let Some(cap) = self.allocated_bitrate_cap.filter(|&cap| self.bitrate_cap == 0 || cap < self.bitrate_cap) {
+            rows.push(("分配上限", preset_label(cap)));
+        }
         if let Some(peer) = self.peer {
             rows.push(("被控端", crate::connection::peer_line("", peer, true)));
         }

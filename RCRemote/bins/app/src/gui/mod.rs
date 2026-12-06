@@ -14,6 +14,7 @@ pub mod view;
 #[cfg(windows)]
 mod file_picker;
 mod input;
+mod organization;
 #[cfg(windows)]
 mod windows;
 

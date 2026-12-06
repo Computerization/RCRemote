@@ -2,7 +2,9 @@ use rcremote::net::Conn;
 use rcremote::peer::PeerInfo;
 use rcremote::proto::{Frame, MsgType, Writer};
 use rcremote::relay::{self, RelayInspection, Service, WaitingHost};
-use rcremote::session::{authenticate_client, authenticate_host, preview_host};
+use rcremote::session::{
+    authenticate_client, authenticate_client_with_viewport, authenticate_host, preview_host,
+};
 use rcremote::transport::{ConnectAttempt, DirectTransport, RelayTransport};
 use rcremote::PROTO_VERSION;
 use std::io::{Read, Write};
@@ -35,6 +37,10 @@ fn direct_preview_leaves_authentication_and_peer_announcement_to_connect() {
             .unwrap()
             .unwrap();
         assert_eq!(peer, PeerInfo::local(PROTO_VERSION));
+        assert!(!session.adaptive_viewport);
+        let mut revised = connection(listener.accept().unwrap().0);
+        assert!(authenticate_host(&mut revised, &token, true).unwrap().is_some());
+        assert!(revised.adaptive_viewport);
     });
     let mut preview = connection(TcpStream::connect(address).unwrap());
     assert_eq!(
@@ -44,6 +50,11 @@ fn direct_preview_leaves_authentication_and_peer_announcement_to_connect() {
     let mut session = connection(TcpStream::connect(address).unwrap());
     assert_eq!(
         authenticate_client(&mut session, "test", "test-token", true).unwrap(),
+        rcremote::VERSION_STR
+    );
+    let mut revised = connection(TcpStream::connect(address).unwrap());
+    assert_eq!(
+        authenticate_client_with_viewport(&mut revised, "test", "test-token", true).unwrap(),
         rcremote::VERSION_STR
     );
     worker.join().unwrap();

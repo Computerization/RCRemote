@@ -23,6 +23,7 @@ pub fn draw_overlay(dc: &Canvas, layout: &Layout, state: &Snapshot) {
         rtt: state.rtt,
         target_fps: state.target_fps,
         bitrate_cap: state.bitrate_kbps,
+        allocated_bitrate_cap: state.allocated_bitrate_kbps,
         monitor: state.monitor,
         monitors: state.monitors,
         true_color: state.actual_true_color,

@@ -1,5 +1,5 @@
 [workspace]
-members = ["RCRemote", "RCRemote/bins/app", "RCRemote/bins/portable", "RCRemote/bins/desktop", "RCRemote/bins/control", "RCRemote/bins/control/tests/client", "RCRemote/bins/netdiag", "RCRemote/bins/relay"]
+members = ["RCRemote", "RCRemote/bins/app", "RCRemote/bins/portable", "RCRemote/bins/desktop", "RCRemote/bins/control", "RCRemote/bins/control/tests/client", "RCRemote/bins/netdiag", "RCRemote/bins/relay", "RCRemote/bins/hub"]
 resolver = "2"
 
 [profile.release]

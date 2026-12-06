@@ -36,6 +36,8 @@
 
 use std::time::{Duration, Instant};
 
+pub mod adaptive;
+
 /// 码率上限的几种预设，0 表示不限速
 pub const BITRATE_PRESETS_KBPS: &[u32] = &[
     0,       // 不限

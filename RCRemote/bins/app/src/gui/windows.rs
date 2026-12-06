@@ -155,6 +155,14 @@ impl WindowsBackend {
 }
 
 impl Backend for WindowsBackend {
+    fn organization_host(&self) -> crate::hub::PlatformHost {
+        let state = self.host.lock().unwrap();
+        crate::hub::PlatformHost {
+            grants: state.organization_grants.clone(),
+            controllers: state.controllers.clone(),
+        }
+    }
+
     fn snapshot(&mut self, out: &mut Snapshot) {
         self.poll_updates();
         let (code, status, notice, address, public_status, public_address, controllers) = {

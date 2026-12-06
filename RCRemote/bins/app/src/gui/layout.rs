@@ -18,6 +18,7 @@ pub enum Action {
     Devices,
     LocalOptions,
     Settings,
+    Organization,
     Back,
     ToggleStartup,
     ToggleAutoUpdate,
@@ -67,6 +68,7 @@ pub enum Action {
 pub enum Page {
     Home,
     Settings,
+    Organization,
     RelayHost,
     RelayNode,
     Remote,
@@ -396,6 +398,9 @@ impl Layout {
             canvas = rc(0, bar_h_now, w, h);
             crumb = "远程会话";
             crumb_width = p(76);
+        } else if page == Page::Organization {
+            crumb = "组织接入";
+            crumb_width = p(76);
         } else if page == Page::Settings {
             crumb = "设置";
             crumb_width = p(56);
@@ -425,6 +430,14 @@ impl Layout {
             let switch_w = p(56);
             let help_d = p(36);
             let gap = p(10);
+            add(
+                Organization,
+                rc(w - pad - p(112), p(13), w - pad, p(13 + BUTTON_H)),
+                "组织接入",
+                Kind::Bar,
+                true,
+                false,
+            );
             // Row 1: start with Windows.
             add(
                 ToggleStartup,
@@ -730,7 +743,7 @@ impl Layout {
                     x + p(142 + 132),
                     action_top + p(BUTTON_H),
                 ),
-                "收藏设备",
+                "设备",
                 Kind::Menu,
                 !connecting,
                 false,

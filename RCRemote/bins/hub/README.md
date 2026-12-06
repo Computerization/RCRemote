@@ -1,0 +1,74 @@
+# RCRemote 组织自部署
+
+组织部署一个独立的 rcrhub，并按网络覆盖和带宽需求部署托管中继。主控和被控端填写同一个组织地址。Windows 设备开启组织远程访问后，已授权主控可在设备列表中直接连接。组织服务负责登录、授权、在线目录和线路调度。画面、输入、声音和文件沿端到端连接，通过直连或者组织的中继传输。
+
+## 部署组织服务
+
+1. 在 GitHub 创建自己的 OAuth App，开启 **Device Flow**，记录 Client ID。服务端请求设备授权码，并读取 GitHub 数字用户 ID 和用户名。每个组织共用一个 OAuth App。[GitHub OAuth 应用设置](https://github.com/settings/developers)
+2. 在 Linux x64 或 Windows x64 构建 `cargo build --release --locked -p rcrhub -p rcrrelay`。复制示例为 `hub.json`，替换域名、OAuth Client ID 和 GitHub 数字用户 ID。创建配置中的数据库父目录和密钥目录。限制这些目录的读写权限。[示例配置](hub.example.json)
+3. 在各机房启动托管中继。首次启动会生成该节点的密钥文件。通过管理通道把同一份密钥复制到组织服务对应的 `key_file`。开放中继 TCP 端口，保持节点与组织服务的时钟同步。
+
+   ```sh
+   rcrrelay --managed --port 9100 --public-address shanghai-relay.example.org:9100 \
+     --max-rooms 12 --key-file shanghai-1.key
+   ```
+
+4. 在组织服务同机配置 HTTPS 反向代理。证书须受客户端系统信任，直接填 IP 时证书需包含该 IP。以下是 Caddy 配置示例。
+
+   ```caddyfile
+   remote.example.org {
+       reverse_proxy 127.0.0.1:9800
+   }
+   ```
+
+5. 执行 `rcrhub --config hub.json --check` 校验配置，再执行 `rcrhub --config hub.json` 启动。用 systemd 或 Windows 服务管理工具托管进程。访问 HTTPS 地址的 `GET /api/v1/health`，返回 `ok` 时代理已连到组织服务。
+6. 客户端打开「设置 → 组织接入」，填写组织地址和本机名称，完成 GitHub 授权。Windows 被控端勾选「允许组织账号控制此设备」并保存。主控端从首页「设备 → 组织设备」选择在线设备。普通连接码可用于临时协助。
+
+## 中继节点配置
+
+| 字段 | 管理员填写的值 |
+| --- | --- |
+| `id` | 唯一节点 ID，使用字母、数字和连字符。 |
+| `address` | 两端实际连入的 DNS 名称或 IP 与 TCP 端口。 |
+| `country`、`region`、`city` | ISO 两字母国家代码、组织定义的地区代码、实际机房城市。例如 `CN`、`CN-EAST`、上海。客户端地区使用同一套地区代码。 |
+| `ingress_mbps`、`egress_mbps` | 节点可用于本服务的持续入站和出站带宽，单位 Mbps。填写扣除其他业务后的可持续值。 |
+| `capacity` | 节点等待与活跃会话的总上限。调度使用此值与节点实际 `--max-rooms` 中的较小值。 |
+| `probe_address` | 可选。组织服务到节点的探测地址。客户端始终测实际接入地址。 |
+| `priority`、`enabled` | 分数相同优先选择较小的优先级数字。设 `enabled: false` 禁止分配。修改配置后重启组织服务生效。 |
+| `key_file` | 节点密钥文件。各节点分别使用独立密钥。 |
+
+调度先尝试被控端公布的局域网地址和已有公网映射的地址。直连不可用时，筛掉不健康、任一端探测不可达或带宽与会话数不足的节点。剩余节点按两端探测耗时和占用率排序。缺少测量时优先同地区，其次同国家。公网直连需要被控端具备可达公网地址或端口映射。
+
+中继按分配码率和余量预留资源。例如 20 Mbps 会话默认占用 24 Mbps 预算。80 Mbps 节点可同时预留三条这样的会话，剩余 8 Mbps 预算默认还能接入一条较低码率的会话。服务端签发限时、房间专用的登记凭据。中继限速按单会话双向总流量计算。建立会话失败时继续尝试其他节点。已连接会话意外中断时，客户端尝试重连一次。
+
+## 带宽与画质策略
+
+在 `hub.json` 的 `relay_policy.scheduling` 中配置预留余量 `headroom_percent`、负载评分权重 `load_weight_ms` 和无探测数据时的地区延迟估计。默认开启 `allow_reduced_bitrate`。节点余量不足时，低于 `min_session_kbps` 的降配候选会被排除。`max_session_mbps` 仍是单个组织会话的上限。修改后重启组织服务。
+
+会话工具栏的「画面」菜单提供均衡、省流、清晰优先。发送端结合有效码率、等额度的时间和写入耗时调整画质。静止画面沿用差分检测。未发送的旧帧在采到更新画面后可以被替换，差分以最后发出的完整画面为基准。分辨率调整只作用于视频流，保留被控屏幕的实际像素坐标。
+
+管理员可通过 `relay_policy.media` 为组织中继会话下发画质策略。Windows 被控端也可在数据目录放置 `media-policy.json`，供没有收到组织画质策略的新会话读取。两处使用相同字段，省略字段沿用默认值。
+
+| 字段 | 用途 |
+| --- | --- |
+| `enabled` | 开关自适应画质。 |
+| `sample_ms`、`downgrade_percent`、`recover_percent`、`recover_windows` | 采样窗口、降档和恢复阈值、连续满足恢复条件的窗口数。 |
+| `max_frame_age_ms` | 待发送画面超过该时间后尝试重新采集。 |
+| `dense_tiles_percent` | 变化块占比超过此阈值时使用整帧编码。 |
+| `balanced`、`data_saver`、`sharp` | 档位数组。每档包含码率门槛 `min_kbps`、画面长边上限 `max_edge`、帧率上限 `max_fps`、16 位色开关 `standard_color`，以及可选的 `tile_zlib_level` 和 `full_zlib_level`。长边或帧率为 0 时使用原有目标，压缩级别为 0 时使用原有选择。码率门槛从高到低排列，最后一档为 0。 |
+
+运行 `rcrhub --config hub.json --check` 可验证策略和节点配置。[示例配置](hub.example.json)
+
+## 权限与运维
+
+- `github_users` 限定组织成员。`allow_any_github_user` 用于明确允许公开注册的场景。
+- `same_account_connections` 控制同账号免码连接。跨账号授权写入 `access_rules`，例如 `{"controller": 12345678, "host_owner": 87654321}`。可用 `controller_device`、`host_device` 设备 ID 收窄权限。被控端需单独允许管理员授权的其他账号。
+- `rcrhub --config hub.json --devices` 查看已登记设备。`--revoke DEVICE_ID` 撤销设备。`--audit` 读取最近 200 条审计事件，其中含设备 ID、选用节点和连接结果。
+- 可选的 `admin_key_file` 保存独立生成的 32 位十六进制随机密钥。以 `Authorization: Bearer <管理员密钥>` 调用 `GET /api/v1/admin/relays`，可查看机房、配置带宽与容量、节点版本、健康状态、活跃和预留会话。仅需直连时可将 `relays` 配置为空数组。
+- SQLite 保留设备登记、凭据哈希和审计。在线状态与线路分配保存在进程内。可使用 SQLite 在线备份，另行保护配置和节点密钥。重启组织服务会触发设备重新登记，受影响的会话需要重新建立连接。一个数据库对应一个运行中的组织服务进程。
+
+## 传输路线
+
+现有组织连接使用 TCP。两端使用临时 X25519 公钥协商每次会话密钥。组织服务负责绑定公钥和设备身份，企业须信任自己部署的组织服务。画面在被控端压缩后加密，托管中继只转发密文。
+
+计划在同一入口加入 UDP 候选地址探测、P2P 打洞和 UDP 中继。画面使用带有效期的数据报，丢帧通过后续关键帧恢复。按键、剪贴板和文件使用可靠流。UDP 不可用时回退到现有 TCP 路线。会话内迁移需验证备用路径、输入去重和文件续传。

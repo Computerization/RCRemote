@@ -261,7 +261,7 @@ impl Face {
         }
     }
 
-    fn id(self, size: i32) -> FontId {
+    pub(super) fn id(self, size: i32) -> FontId {
         FontId::new(size as f32, FontFamily::Name(self.family().into()))
     }
 }

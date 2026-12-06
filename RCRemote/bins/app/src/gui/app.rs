@@ -7,12 +7,14 @@
 use super::input;
 use super::layout::{scale, Action, Layout, Page};
 use super::motion::Motion;
+use super::organization;
 use super::state::Snapshot;
 use super::theme::{self, Align, Canvas, Face, RECT};
 use super::view;
 use crate::client::{self, ClientHandle, FrameInfo, NetEvent};
 use crate::connection::{self, Preview, PreviewTarget, POLL_INTERVAL};
 use crate::display::{DisplayModes, Resolution};
+use crate::hub;
 use crate::telemetry::Timing;
 use eframe::egui::{self, Color32, Context, TextureHandle};
 use rcremote::peer::PeerInfo;
@@ -29,9 +31,11 @@ pub enum Command {
     Monitor(u8),
     Resolution(u8, Resolution),
     Fps(u32),
+    StreamProfile(rcremote::rate::adaptive::Profile),
     Bandwidth(u32),
     Bookmark,
     ConnectDevice(usize),
+    OrganizationDevice(String),
     RemoveDevice(usize),
     DiscoverDevice(usize),
     WakeDevice(usize),
@@ -69,6 +73,10 @@ pub const FIELD_INVITATION: usize = 3;
 /// What a platform provides behind the shared interface. Windows answers
 /// every question; the other desktops answer the controller-only ones.
 pub trait Backend {
+    fn organization_host(&self) -> hub::PlatformHost {
+        Default::default()
+    }
+
     /// Fills in everything this platform knows about itself.
     fn snapshot(&mut self, out: &mut Snapshot);
     /// Runs one action. `at` is where the pointer was, for controls with
@@ -158,6 +166,10 @@ pub struct Controller {
     rate_panel: bool,
     /// The message the session itself has to show.
     status: String,
+    organization: hub::Agent,
+    organization_page: organization::Page,
+    organization_from: Page,
+    managed: Option<ManagedSession>,
 
     handle: Option<ClientHandle>,
     events: Option<Receiver<NetEvent>>,
@@ -169,6 +181,7 @@ pub struct Controller {
     route: Option<TransportKind>,
     peer: Option<PeerInfo>,
     size: [u32; 2],
+    screen_size: [u32; 2],
     monitor: u8,
     monitors: usize,
     modes: Option<DisplayModes>,
@@ -180,6 +193,7 @@ pub struct Controller {
     goal: u32,
     quality: u32,
     bitrate: u32,
+    stream_profile: rcremote::rate::adaptive::Profile,
     true_color: bool,
     actual_true_color: bool,
     clipboard: bool,
@@ -190,10 +204,19 @@ pub struct Controller {
     audio: bool,
 }
 
+struct ManagedSession {
+    target: String,
+    can_retry: bool,
+    direct: bool,
+    bitrate_ceiling: Option<u32>,
+}
+
 impl Controller {
     pub fn new(code: String, backend: Box<dyn Backend>) -> Self {
         let mut fields: [String; 4] = Default::default();
         fields[FIELD_CODE] = code;
+        let organization = hub::Agent::new(backend.organization_host());
+        let organization_page = organization::Page::new(organization.state.settings.clone());
         let mut controller = Self {
             fields,
             backend,
@@ -211,6 +234,10 @@ impl Controller {
             overlay: false,
             rate_panel: false,
             status: String::new(),
+            organization,
+            organization_page,
+            organization_from: Page::Home,
+            managed: None,
             handle: None,
             events: None,
             preview: Preview::default(),
@@ -220,6 +247,7 @@ impl Controller {
             route: None,
             peer: None,
             size: [0, 0],
+            screen_size: [0, 0],
             monitor: 0,
             monitors: 0,
             modes: None,
@@ -231,6 +259,7 @@ impl Controller {
             goal: 30,
             quality: 78,
             bitrate: 20_000,
+            stream_profile: Default::default(),
             true_color: false,
             actual_true_color: false,
             clipboard: true,
@@ -257,7 +286,7 @@ impl Controller {
         snapshot.session_bar = self.session_bar;
         snapshot.overlay = self.overlay;
         snapshot.rate_panel = self.rate_panel;
-        snapshot.connecting = self.handle.is_some() && self.route.is_none();
+        snapshot.connecting = (self.handle.is_some() || self.managed.is_some()) && self.route.is_none();
         snapshot.status = self.status.clone();
         snapshot.connected = self.route.is_some();
         snapshot.route = self.route.unwrap_or(TransportKind::Direct);
@@ -268,12 +297,24 @@ impl Controller {
         snapshot.rtt = self.rtt;
         snapshot.target_fps = self.goal;
         snapshot.bitrate_kbps = self.bitrate;
+        snapshot.allocated_bitrate_kbps = self.managed.as_ref().and_then(|session| session.bitrate_ceiling);
         snapshot.monitor = self.monitor;
         snapshot.monitors = self.monitors;
         snapshot.actual_true_color = self.actual_true_color;
         snapshot.view_only = self.view_only;
         snapshot.clipboard_sync = self.clipboard;
         snapshot.limited = self.limited;
+        #[cfg(windows)]
+        {
+            let mut addresses = Vec::new();
+            if let Some(address) = snapshot.host_address.filter(|address| !address.ip().is_loopback()) {
+                addresses.push(address);
+            }
+            if let Some(address) = snapshot.public_address.filter(|address| !addresses.contains(address)) {
+                addresses.push(address);
+            }
+            self.organization.update_addresses(addresses);
+        }
         self.snapshot = snapshot;
     }
 
@@ -284,7 +325,7 @@ impl Controller {
 impl Controller {
 
     fn connect(&mut self) {
-        if self.handle.is_some() {
+        if self.handle.is_some() || self.managed.is_some() {
             return;
         }
         let code = self.fields[FIELD_CODE].trim().to_owned();
@@ -330,6 +371,44 @@ impl Controller {
         self.handle = Some(client::start(address, token, true, tx));
     }
 
+    fn connect_organization(&mut self, target: String) {
+        if self.handle.is_some() || self.managed.is_some() || !self.organization.state.online {
+            return;
+        }
+        self.organization.connect(target.clone(), self.bitrate, false);
+        self.managed = Some(ManagedSession { target, can_retry: true, direct: false, bitrate_ceiling: None });
+        self.status = "正在连接设备".into();
+        self.motion.status();
+    }
+
+    fn update_organization(&mut self, ctx: &Context) {
+        for event in self.organization.poll() {
+            match event {
+                hub::Event::Dial(route, token) if self.managed.is_some() => {
+                    if let Some(previous) = self.handle.take() {
+                        previous.cancel_connection();
+                    }
+                    if let Some(managed) = &mut self.managed {
+                        managed.direct = matches!(route.path, rcremote::hub::Path::Direct { .. });
+                        managed.bitrate_ceiling = Some(route.bitrate_kbps);
+                    }
+                    let (tx, rx) = mpsc::channel();
+                    self.events = Some(rx);
+                    self.handle = Some(client::start_organization(route, token, tx));
+                }
+                hub::Event::Stop(message) if self.managed.is_some() => {
+                    let connected = self.route.is_some();
+                    self.managed = None;
+                    self.stop();
+                    if connected { self.start_disconnect_notice(ctx); }
+                    self.status = message;
+                    self.motion.status();
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn is_local_target(&self, routes: &[Endpoint]) -> bool {
         connection::is_local_target(
             routes,
@@ -340,7 +419,7 @@ impl Controller {
     }
 
     fn update_code_preview(&mut self) {
-        let mut target = if self.page == Page::Home && self.handle.is_none() {
+        let mut target = if self.page == Page::Home && self.handle.is_none() && self.managed.is_none() {
             PreviewTarget::from_input(&self.fields[FIELD_CODE])
         } else {
             None
@@ -362,11 +441,15 @@ impl Controller {
                 self.bitrate,
                 self.true_color,
                 self.lock_after_disconnect,
+                self.stream_profile,
             );
         }
     }
 
     fn stop(&mut self) {
+        if self.managed.take().is_some() {
+            self.organization.cancel();
+        }
         if let Some(handle) = self.handle.take() {
             self.input.release(&handle);
             if self.route.is_some() {
@@ -387,6 +470,7 @@ impl Controller {
         self.presentation = PresentationStats::default();
         self.input = input::RemoteInput::default();
         self.size = [0, 0];
+        self.screen_size = [0, 0];
         self.monitor = 0;
         self.monitors = 0;
         self.modes = None;
@@ -427,6 +511,9 @@ impl Controller {
         while let Some(event) = self.events.as_ref().and_then(|rx| rx.try_recv().ok()) {
             match event {
                 NetEvent::Connected(route, peer) => {
+                    if self.managed.is_some() {
+                        self.organization.report(rcremote::hub::Phase::Active);
+                    }
                     self.page_before_session = self.page;
                     self.route = Some(route);
                     self.peer = Some(peer);
@@ -442,16 +529,33 @@ impl Controller {
                     }
                 }
                 NetEvent::Connecting(message) | NetEvent::Error(message) => {
-                    self.status = message;
-                    self.motion.status();
+                    if self.managed.is_none() || self.route.is_some() {
+                        self.status = message;
+                        self.motion.status();
+                    }
                 }
                 NetEvent::ConnectionFailed(message) => {
                     self.clear_session();
-                    self.status = message;
+                    if self.managed.is_some() {
+                        self.organization.report(rcremote::hub::Phase::Failed);
+                    } else {
+                        self.status = message;
+                    }
                     self.motion.status();
                 }
                 NetEvent::Disconnected(_) => {
                     self.clear_session();
+                    if let Some(managed) = &mut self.managed {
+                        self.organization.report(rcremote::hub::Phase::Finished);
+                        if managed.can_retry && self.organization.state.online {
+                            managed.can_retry = false;
+                            self.organization.connect(managed.target.clone(), self.bitrate, managed.direct);
+                            self.status = "连接中断，正在恢复".into();
+                            self.motion.status();
+                            continue;
+                        }
+                        self.managed = None;
+                    }
                     self.start_disconnect_notice(ctx);
                 }
                 NetEvent::DisplayModes(modes) => self.modes = Some(modes),
@@ -461,10 +565,10 @@ impl Controller {
                     monitor,
                     monitors,
                 } => {
-                    if [w, h] != self.size || monitor != self.monitor {
+                    if [w, h] != self.screen_size || monitor != self.monitor {
                         self.texture = None;
                     }
-                    self.size = [w, h];
+                    self.screen_size = [w, h];
                     self.monitor = monitor;
                     self.monitors = monitors;
                     frame = None;
@@ -577,7 +681,7 @@ impl Controller {
             Resolution => {
                 if let Some(display) = self.modes.as_ref().filter(|m| !m.modes.is_empty()) {
                     for &mode in &display.modes {
-                        let current = self.size == [u32::from(mode.0), u32::from(mode.1)];
+                        let current = self.screen_size == [u32::from(mode.0), u32::from(mode.1)];
                         items.push(MenuItem::new(
                             format!("{} × {}", mode.0, mode.1),
                             current,
@@ -603,6 +707,19 @@ impl Controller {
                     true,
                     Command::Action(Refresh),
                 ));
+                use rcremote::rate::adaptive::Profile;
+                for (label, profile) in [
+                    ("均衡", Profile::Balanced),
+                    ("省流", Profile::DataSaver),
+                    ("清晰优先", Profile::Sharp),
+                ] {
+                    items.push(MenuItem::new(
+                        format!("画质 / {label}"),
+                        self.stream_profile == profile,
+                        true,
+                        Command::StreamProfile(profile),
+                    ));
+                }
                 for &fps in crate::frontend::FRAME_RATES {
                     items.push(MenuItem::new(
                         format!("{fps} FPS"),
@@ -683,6 +800,13 @@ impl Controller {
                 ));
             }
             Devices => {
+                items.push(MenuItem::new("组织设备…", false, true, Command::Action(Organization)));
+                for device in self.organization.state.devices.iter().filter(|device| device.can_host).take(5) {
+                    items.push(MenuItem::new(
+                        organization::device_label(device), false, self.managed.is_none(),
+                        Command::OrganizationDevice(device.id.clone()),
+                    ));
+                }
                 if let Some(extra) = self.backend.menu(Devices) {
                     items.extend(extra);
                 }
@@ -791,12 +915,19 @@ impl Controller {
                 return;
             }
             Back => {
-                let page = if self.page == Page::RelayNode {
-                    Page::Settings
-                } else {
-                    Page::Home
+                let page = match self.page {
+                    Page::Organization => self.organization_from,
+                    Page::RelayNode => Page::Settings,
+                    _ => Page::Home,
                 };
                 self.set_page(page);
+                return;
+            }
+            Organization => {
+                if self.page != Page::Organization && self.route.is_none() {
+                    self.organization_from = self.page;
+                    self.set_page(Page::Organization);
+                }
                 return;
             }
             RelayHostPage => {
@@ -861,12 +992,8 @@ impl Controller {
         }
         if action == CancelConnect {
             if self.route.is_none() {
-                if let Some(handle) = self.handle.take() {
-                    self.events = None;
-                    handle.cancel_connection();
-                    self.status.clear();
-                    self.hover = None;
-                }
+                self.stop();
+                self.status.clear();
             }
             return;
         }
@@ -957,6 +1084,7 @@ impl Controller {
     fn command(&mut self, ctx: &Context, command: Command) {
         match command {
             Command::Action(action) => self.run(ctx, action, None),
+            Command::OrganizationDevice(id) => self.connect_organization(id),
             Command::Monitor(index) => {
                 if let Some(handle) = &self.handle {
                     handle.select_monitor(index);
@@ -969,6 +1097,10 @@ impl Controller {
             }
             Command::Fps(fps) => {
                 self.goal = fps;
+                self.tune();
+            }
+            Command::StreamProfile(profile) => {
+                self.stream_profile = profile;
                 self.tune();
             }
             Command::Bandwidth(kbps) => {
@@ -1116,8 +1248,9 @@ impl Controller {
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             Color32::WHITE,
         );
+        let input_size = if self.screen_size.contains(&0) { self.size } else { self.screen_size };
         self.input
-            .forward(ui, &response, handle, self.size, self.view_only);
+            .forward(ui, &response, handle, input_size, self.view_only);
     }
 
     /// One frame: rebuild the snapshot, paint the page, then take input.
@@ -1154,6 +1287,19 @@ impl Controller {
                 let painter = ui.painter().clone();
                 let canvas = Canvas::new(painter, ctx, width);
                 view::chrome(&canvas, &layout, &snapshot, hover, focus, motion);
+                if layout.page == Page::Organization {
+                    let rect = theme::rc(0, layout.header.bottom + theme::STRIP_H, width, height).rect();
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                        ui.set_clip_rect(rect);
+                        let action = self.organization_page.draw(ui, &mut self.organization);
+                        match action {
+                            Some(organization::Action::Back) => self.run(ctx, Action::Back, None),
+                            Some(organization::Action::Connect(id)) => self.connect_organization(id),
+                            Some(organization::Action::Cancel) => self.run(ctx, Action::CancelConnect, None),
+                            None => {}
+                        }
+                    });
+                }
                 if snapshot.overlay && layout.remote() {
                     view::draw_overlay(&canvas, &layout, &snapshot);
                 }
@@ -1397,7 +1543,7 @@ impl Controller {
         } else if !self.snapshot.connected
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            if self.handle.is_some() {
+            if self.handle.is_some() || self.managed.is_some() {
                 self.run(ctx, Action::CancelConnect, None);
             } else if self.page != Page::Home {
                 self.run(ctx, Action::Back, None);
@@ -1433,6 +1579,7 @@ impl PresentationStats {
 
 impl eframe::App for Controller {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.update_organization(ctx);
         self.update_session(ctx);
         self.frame(ctx);
     }

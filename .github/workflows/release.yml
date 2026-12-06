@@ -38,12 +38,34 @@ jobs:
           Copy-Item -LiteralPath target/x86_64-pc-windows-msvc/release/rcr.exe -Destination $asset
           $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
           @($version, $hash) | Set-Content -LiteralPath rcr-windows-x64.manifest -Encoding ascii
+          cargo build --release --locked -p rcrhub --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'RCRemote Hub build failed.' }
+          Copy-Item -LiteralPath target/x86_64-pc-windows-msvc/release/rcrhub.exe -Destination rcrhub-windows-x64.exe
       - uses: actions/upload-artifact@v4
         with:
           name: rcr-windows
           path: |
             rcr-windows-x64.exe
             rcr-windows-x64.manifest
+            rcrhub-windows-x64.exe
+          if-no-files-found: error
+
+  linux-hub:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      - name: Build and verify the standalone organization service
+        run: |
+          cargo test --locked -p rcrhub
+          cargo build --release --locked -p rcrhub
+          install -m 755 target/release/rcrhub rcrhub-linux-x64
+          ./rcrhub-linux-x64 --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rcr-linux-hub
+          path: rcrhub-linux-x64
           if-no-files-found: error
 
   linux-relay:
@@ -215,7 +237,7 @@ jobs:
 
   publish:
     runs-on: ubuntu-latest
-    needs: [windows-x64, linux-relay, windows-relay, desktop-client]
+    needs: [windows-x64, linux-hub, linux-relay, windows-relay, desktop-client]
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       GH_TOKEN: ${{ github.token }}
@@ -231,6 +253,7 @@ jobs:
       - name: Publish GitHub Release
         run: |
           gh release create "$RELEASE_TAG" rcr-windows-x64.exe rcr-windows-x64.manifest \
+            rcrhub-windows-x64.exe rcrhub-linux-x64 \
             rcrrelay-windows-x64.exe rcrrelay-linux-armv7 rcrrelay-linux-arm64 rcrrelay-linux-x64 \
             rcr-client-linux-x64.tar.gz rcr-client-macos-arm64.zip \
             --verify-tag --latest --title "RCRemote $RELEASE_TAG" --notes-from-tag

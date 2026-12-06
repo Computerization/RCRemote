@@ -9,6 +9,7 @@ fn main() -> Result<(), String> {
     let mut port = 9100;
     let mut max_rooms = None;
     let mut verbose = false;
+    let mut managed = false;
     let mut public_address = None;
     let mut key_file = None;
     let mut args = std::env::args().skip(1);
@@ -29,6 +30,7 @@ fn main() -> Result<(), String> {
                 );
             }
             "--verbose" | "-v" => verbose = true,
+            "--managed" => managed = true,
             "--public-address" => {
                 let address = args.next().ok_or("请为 --public-address 提供地址")?;
                 relay::validate_address(&address)?;
@@ -46,7 +48,7 @@ fn main() -> Result<(), String> {
             "--help" | "-h" => {
                 println!(
                     "RCRemote 中继服务器 v{}\n\
-                     rcrrelay --public-address HOST:PORT [--port 9100] [--key-file rcrrelay.key]\n\
+                     rcrrelay --public-address HOST:PORT [--port 9100] [--key-file rcrrelay.key] [--managed]\n\
                      rcrrelay --port 9100 [--max-rooms 256] [--verbose]（旧协议）",
                     rcremote::VERSION_STR
                 );
@@ -57,17 +59,25 @@ fn main() -> Result<(), String> {
     }
 
     let Some(address) = public_address else {
-        if key_file.is_some() {
-            return Err("--key-file 需要和 --public-address 一起使用".into());
+        if key_file.is_some() || managed {
+            return Err("--key-file 与 --managed 需要和 --public-address 一起使用".into());
         }
         return relay::serve(port, max_rooms.unwrap_or(256), verbose);
     };
     let key_file = key_file.unwrap_or_else(|| PathBuf::from("rcrrelay.key"));
     let key = load_or_create_key(&key_file)
         .map_err(|error| format!("无法读取或保存密钥文件 {}：{error}", key_file.display()))?;
-    let node = Service::start_with_options(port, key.clone(), max_rooms.unwrap_or(64), verbose)?;
+    let node = if managed {
+        Service::start_managed(port, key.clone(), max_rooms.unwrap_or(64), verbose)?
+    } else {
+        Service::start_with_options(port, key.clone(), max_rooms.unwrap_or(64), verbose)?
+    };
     println!("中继已启动，监听 TCP {}", node.port());
-    println!("RCR-NODE {address} {key}");
+    if managed {
+        println!("托管节点 {address} 已就绪");
+    } else {
+        println!("RCR-NODE {address} {key}");
+    }
     node.wait()
 }
 

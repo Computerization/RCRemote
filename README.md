@@ -12,6 +12,7 @@ RCRemote lets you control a Windows computer using a connection code. The portab
 - **一端复制，另一端粘贴 / Shared clipboard** — 双向自动同步文本，复制后可直接在另一端粘贴。 Copy text on either PC and paste it on the other.
 - **文件和声音 / Files and audio** — 拖入文件即可发送，从远端共享文件夹下载文件。Windows 主控端可播放远端声音。 Drop files into the session to upload and download from the host’s shared folder. The Windows controller can play remote audio.
 - **收藏设备 / Device favorites** — 保存常用连接，支持为已配置的局域网设备发送唤醒请求。 Save frequently used connections and wake configured devices on your LAN.
+- **组织自部署 / Self-hosted organization access** — 在开发版接入自己的组织服务，登录后从设备列表连接，自动选择直连或组织中继。 In the development version, connect from the signed-in device list through a direct route or your organization's relays. [部署指南 / Deployment guide](RCRemote/bins/hub/README.md)
 
 ## 下载 / Download
 
@@ -37,10 +38,12 @@ The table describes **v1.6.2** in source. The download links point to the latest
 | --- | --- | --- | --- |
 | 被控端（被远程控制）/ Host | 有 / Yes | 无 / No | 无 / No |
 | 主控端 / Controller | 有 / Yes | 有 / Yes | 有 / Yes |
+| 组织接入与设备发现（开发版）/ Organization access and discovery (development) | 主控与被控 / Both | 主控 / Controller | 主控，待真机验证 / Controller, device testing pending |
 | 统一界面（egui，三个桌面共用一套实现）/ One shared interface (egui, one implementation for all three desktops) | 有 / Yes | 有 / Yes | 有 / Yes |
 | 中继节点 / Relay node | 有 / Yes | 有 / Yes | 无 / No |
 | 码率上限 100 Mbps 预设 / 100 Mbps cap | 有 / Yes | 有 / Yes | 有 / Yes |
 | 自定义码率滑块 / Custom rate slider | 有 / Yes | 有 / Yes | 有 / Yes |
+| 自适应画质与省流档（开发版）/ Adaptive quality and data saver (development) | 主控与被控 / Both | 主控 / Controller | 主控，待真机验证 / Controller, device testing pending |
 | 参数浮层 / Stats overlay | 有 / Yes | 有 / Yes | 有 / Yes |
 | 连接前查看被控端和中继的版本、兼容性 / Host and relay compatibility preview | 有 / Yes | 有 / Yes | 有 / Yes |
 | 公网直连（UPnP）/ Public direct access | 有 / Yes | 无 / No | 无 / No |
