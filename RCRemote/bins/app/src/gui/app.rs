@@ -1329,7 +1329,7 @@ impl Controller {
                         }
                     });
                 }
-                if snapshot.organization_home {
+                if layout.home() && snapshot.organization_home {
                     let side = ((width - 1080) / 2).max(28);
                     let rect = theme::rc(side, layout.header.bottom + theme::STRIP_H + 24, width - side, height - 18).rect();
                     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
@@ -1639,7 +1639,7 @@ impl Drop for Controller {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1651,11 +1651,29 @@ mod tests {
     }
 
     #[test]
-    fn session_paints_the_remote_texture_over_the_background() {
+    fn session_paints_the_remote_texture_without_the_organization_home() {
         let ctx = Context::default();
         theme::load_fonts(&ctx);
         let mut controller = Controller::new(String::new(), Box::new(NoBackend));
-        controller.route = Some(TransportKind::Direct);
+        controller.organization.state.signed_in = true;
+        controller.organization.state.online = true;
+        let has_organization_home = |output: &egui::FullOutput| {
+            output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text)
+                    if matches!(text.galley.text(), "我的设备" | "通过连接码连接"))
+            })
+        };
+
+        let home = ctx.run(input(), |ctx| controller.frame(ctx));
+        assert!(has_organization_home(&home));
+
+        let (send, receive) = mpsc::channel();
+        controller.events = Some(receive);
+        send.send(NetEvent::Connected(
+            TransportKind::Direct,
+            PeerInfo::local(rcremote::quic::VERSION),
+        ))
+        .unwrap();
         controller.size = [2, 2];
         let texture = ctx.load_texture(
             "test-screen",
@@ -1665,7 +1683,15 @@ mod tests {
         let texture_id = texture.id();
         controller.texture = Some(texture);
 
-        let output = ctx.run(input(), |ctx| controller.frame(ctx));
+        let output = ctx.run(input(), |ctx| {
+            controller.update_session(ctx);
+            controller.frame(ctx);
+        });
+        assert!(controller.layout.remote());
+        assert!(
+            !has_organization_home(&output),
+            "organization controls covered the remote screen"
+        );
         let (index, picture) = output
             .shapes
             .iter()
@@ -1684,8 +1710,17 @@ mod tests {
         assert!(!output.shapes[index + 1..].iter().any(|shape| {
             matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill.a() == 255 && rect.rect.contains(picture.center()))
         }));
+
+        send.send(NetEvent::Disconnected(String::new())).unwrap();
+        let returned = ctx.run(input(), |ctx| {
+            controller.update_session(ctx);
+            controller.frame(ctx);
+        });
+        assert!(controller.layout.home());
+        assert!(has_organization_home(&returned));
     }
 
+    #[cfg(windows)]
     #[test]
     fn connection_code_caret_is_centered_in_the_field() {
         let ctx = Context::default();
