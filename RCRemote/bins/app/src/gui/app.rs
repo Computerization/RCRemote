@@ -11,6 +11,7 @@ use super::organization;
 use super::state::Snapshot;
 use super::theme::{self, Align, Canvas, Face, RECT};
 use super::view;
+use crate::account::Account;
 use crate::client::{self, ClientHandle, FrameInfo, NetEvent};
 use crate::connection::{self, Preview, PreviewTarget, POLL_INTERVAL};
 use crate::display::{DisplayModes, Resolution};
@@ -150,9 +151,12 @@ pub struct Controller {
     rate_panel: bool,
     /// The message the session itself has to show.
     status: String,
+    account: Account,
+    account_from: Page,
     organization: hub::Agent,
     organization_page: organization::Page,
     organization_from: Page,
+    logout_account_after_organization: bool,
     managed: Option<ManagedSession>,
 
     handle: Option<ClientHandle>,
@@ -218,9 +222,12 @@ impl Controller {
             overlay: false,
             rate_panel: false,
             status: String::new(),
+            account: Account::load(),
+            account_from: Page::Home,
             organization,
             organization_page,
             organization_from: Page::Home,
+            logout_account_after_organization: false,
             managed: None,
             handle: None,
             events: None,
@@ -391,13 +398,28 @@ impl Controller {
 
     fn update_organization(&mut self, ctx: &Context) {
         let was_signed_in = self.organization.state.signed_in;
+        let previous_challenge = self.organization.state.challenge.as_ref().map(|code| code.id.clone());
         let events = self.organization.poll();
-        if !was_signed_in && self.organization.state.signed_in && self.page == Page::Organization {
-            self.organization_page.prefill("");
-            self.set_page(Page::Home);
+        if self.page == Page::Organization {
+            if let Some(challenge) = self.organization.state.challenge.as_ref() {
+                if previous_challenge.as_deref() != Some(challenge.id.as_str()) {
+                    organization::open_github(ctx, &challenge.user_code);
+                }
+            }
+            if was_signed_in != self.organization.state.signed_in {
+                self.organization_page.prefill("");
+                self.set_page(Page::Home);
+            }
         }
         for event in events {
             match event {
+                hub::Event::LogoutFinished(success) => {
+                    if std::mem::take(&mut self.logout_account_after_organization) && success {
+                        if let Err(error) = self.account.logout() {
+                            self.status = error.into();
+                        }
+                    }
+                }
                 hub::Event::Dial(route, token) if self.managed.is_some() => {
                     if let Some(previous) = self.handle.take() {
                         previous.cancel_connection();
@@ -423,6 +445,17 @@ impl Controller {
         }
     }
 
+    fn update_account(&mut self, ctx: &Context) {
+        let was_signed_in = self.account.identity.is_some();
+        if let Some(code) = self.account.poll() {
+            organization::open_github(ctx, code);
+            ctx.request_repaint();
+        }
+        if !was_signed_in && self.account.identity.is_some() && self.page == Page::Account {
+            self.set_page(self.account_from);
+        }
+    }
+
     fn organization_action(&mut self, ctx: &Context, action: organization::Action) {
         use organization::Action as Org;
         match action {
@@ -431,7 +464,25 @@ impl Controller {
             Org::Join => self.run(ctx, Action::Organization, None),
             Org::Connect => self.connect(),
             Org::Cancel => self.run(ctx, Action::CancelConnect, None),
-            Org::Logout => self.organization.logout(),
+            Org::Login => {
+                if self.page != Page::Account {
+                    self.account_from = self.page;
+                    self.set_page(Page::Account);
+                }
+                self.account.start(ctx);
+            }
+            Org::Logout(scope) => {
+                let account_logout = matches!(scope, organization::SignOut::Account);
+                if self.organization.state.signed_in {
+                    self.logout_account_after_organization = account_logout;
+                    self.organization_from = Page::Home;
+                    self.set_page(Page::Organization);
+                    self.organization.logout();
+                } else if account_logout {
+                    self.set_page(Page::Home);
+                    self.status = self.account.logout().err().unwrap_or_default().into();
+                }
+            }
             Org::OpenDevice(id) => self.connect_organization(id),
             Org::CopyHost => {
                 let copy = if self.snapshot.relay_registration.as_ref().is_some_and(|host| host.code.is_some()) {
@@ -540,6 +591,14 @@ impl Controller {
 
     fn set_page(&mut self, page: Page) {
         if self.page != page {
+            if self.page == Page::Account {
+                self.account.cancel();
+            }
+            if self.page == Page::Organization && !self.organization.state.signed_in
+                && (self.organization.state.busy || self.organization.state.challenge.is_some())
+            {
+                self.organization.cancel_login();
+            }
             self.page = page;
             self.motion.enter();
             self.hover = None;
@@ -563,6 +622,7 @@ impl Controller {
                         self.organization.report(rcremote::hub::Phase::Active);
                     }
                     self.page_before_session = self.page;
+                    self.organization_page.cancel_confirmation();
                     self.route = Some(route);
                     self.peer = Some(peer);
                     self.preview.set_target(None);
@@ -954,6 +1014,7 @@ impl Controller {
             Back => {
                 let page = match self.page {
                     Page::Organization => self.organization_from,
+                    Page::Account => self.account_from,
                     Page::RelayNode => Page::Settings,
                     _ => Page::Home,
                 };
@@ -962,7 +1023,11 @@ impl Controller {
             }
             Organization => {
                 if self.page != Page::Organization && self.route.is_none() {
-                    self.organization_from = self.page;
+                    self.organization_from = match self.page {
+                        Page::Account if self.account_from == Page::Organization => self.organization_from,
+                        Page::Account => self.account_from,
+                        page => page,
+                    };
                     self.set_page(Page::Organization);
                 }
                 return;
@@ -1295,6 +1360,19 @@ impl Controller {
             self.motion.hover(hover);
         }
         let focus = None;
+        let account_area = (!layout.remote()).then(|| {
+            let width_to_right = width - 27 - scale(312, layout.dpi) - layout.crumb_width;
+            let button_width = organization::Page::account_width(
+                ctx,
+                &self.organization.state,
+                self.account.identity.as_ref(),
+                width_to_right.clamp(106, 280) as f32,
+            );
+            egui::Rect::from_min_size(
+                egui::pos2(width as f32 - button_width - 27.0, (layout.header.bottom as f32 - 36.0) / 2.0),
+                egui::vec2(button_width, 37.0),
+            )
+        });
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -1305,26 +1383,32 @@ impl Controller {
                     self.picture(ui, layout.canvas);
                 }
                 let canvas = Canvas::new(painter, ctx, width);
-                view::chrome(&canvas, &layout, &snapshot, hover, focus, motion);
-                if !layout.remote() {
-                    let button_width = if self.organization.state.signed_in { 180.0 } else { 144.0 };
-                    let area = egui::Rect::from_min_size(
-                        egui::pos2(width as f32 - button_width - 27.0, (layout.header.bottom as f32 - 36.0) / 2.0),
-                        egui::vec2(button_width + 2.0, 37.0),
-                    );
+                let account_left = account_area.map_or(width, |area| area.left() as i32);
+                view::chrome(&canvas, &layout, &snapshot, hover, focus, motion, account_left);
+                if let Some(area) = account_area {
                     let action = ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
-                        self.organization_page.account(ui, &self.organization.state, button_width)
+                        self.organization_page.account(
+                            ui,
+                            &self.organization.state,
+                            self.account.identity.as_ref(),
+                            area.width(),
+                        )
                     }).inner;
                     if let Some(action) = action {
                         self.organization_action(ctx, action);
                     }
                 }
-                if layout.page == Page::Organization {
+                if matches!(layout.page, Page::Organization | Page::Account) {
                     let side = ((width - 760) / 2).max(28);
                     let rect = theme::rc(side, layout.header.bottom + theme::STRIP_H + 24, width - side, height - 18).rect();
                     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                         ui.set_clip_rect(rect);
-                        if let Some(action) = self.organization_page.draw(ui, &mut self.organization) {
+                        let action = if layout.page == Page::Account {
+                            self.organization_page.draw_login(ui, &mut self.account)
+                        } else {
+                            self.organization_page.draw(ui, &mut self.organization)
+                        };
+                        if let Some(action) = action {
                             self.organization_action(ctx, action);
                         }
                     });
@@ -1376,8 +1460,16 @@ impl Controller {
             self.draw_menu(ctx, &menu);
             self.menu = Some(menu);
         }
+        let confirming = !layout.remote() && self.organization_page.confirming_logout();
+        if confirming {
+            if let Some(action) = self.organization_page.confirm_logout(ctx, self.organization.state.signed_in) {
+                self.organization_action(ctx, action);
+            }
+        }
         self.layout = layout;
-        self.input(ctx);
+        if !confirming {
+            self.input(ctx);
+        }
         self.backend.finish(ctx);
 
         if self.preview.pending() {
@@ -1627,6 +1719,7 @@ impl PresentationStats {
 
 impl eframe::App for Controller {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.update_account(ctx);
         self.update_organization(ctx);
         self.update_session(ctx);
         self.frame(ctx);

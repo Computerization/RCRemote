@@ -67,6 +67,7 @@ pub enum Action {
 pub enum Page {
     Home,
     Settings,
+    Account,
     Organization,
     RelayHost,
     RelayNode,
@@ -171,7 +172,7 @@ impl Layout {
         };
         // Keep the fixed-size home and settings grids in view as the window
         // shrinks. The session and organization pages lay themselves out.
-        let dpi = if matches!(page, Page::Remote | Page::Organization) {
+        let dpi = if matches!(page, Page::Remote | Page::Organization | Page::Account) {
             dpi
         } else {
             dpi.min((w * 96 / 880).min(h * 96 / 600).max(1) as u32)
@@ -404,8 +405,8 @@ impl Layout {
             canvas = rc(0, bar_h_now, w, h);
             crumb = "远程会话";
             crumb_width = p(76);
-        } else if page == Page::Organization {
-            crumb = "组织接入";
+        } else if matches!(page, Page::Organization | Page::Account) {
+            crumb = if page == Page::Account { "账号登录" } else { "组织接入" };
             crumb_width = p(76);
         } else if page == Page::Settings {
             crumb = "设置";

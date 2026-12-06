@@ -107,6 +107,7 @@ enum Command {
 pub(crate) enum Event {
     Dial(Dial, String),
     Stop(String),
+    LogoutFinished(bool),
 }
 
 enum Update {
@@ -349,10 +350,13 @@ impl Worker {
                 self.state.status = "已取消登录".into();
             }
             Command::Logout => {
-                self.state.status = match self.logout() {
-                    Ok(()) => "已退出组织账号".into(),
+                let result = self.logout();
+                let success = result.is_ok();
+                self.state.status = match result {
+                    Ok(()) => "已退出组织服务".into(),
                     Err(error) => error,
                 };
+                self.emit(Event::LogoutFinished(success));
             }
             Command::Connect {
                 target,

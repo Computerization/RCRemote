@@ -11,7 +11,8 @@ RCRemote lets you control a Windows computer using a connection code. The portab
 - **画面随手调 / Adjustable viewing** — 在会话中切换全屏、单屏或全部屏幕，按需开启真彩，查看实时帧率和延迟。 Switch between fullscreen, individual displays, and all displays, enable true color, and check live frame rate and latency.
 - **一端复制，另一端粘贴 / Shared clipboard** — 双向自动同步文本，复制后可直接在另一端粘贴。 Copy text on either PC and paste it on the other.
 - **文件和声音 / Files and audio** — 拖入文件即可发送，从远端共享文件夹下载文件。Windows 主控端可播放远端声音。 Drop files into the session to upload and download from the host’s shared folder. The Windows controller can play remote audio.
-- **组织自部署 / Self-hosted organization access** — 用组织接入码加入自部署服务，通过右上角登录 GitHub。在首页「我的设备」查看在线设备，连接时自动选择可用的直连线路或组织中继。 Join your self-hosted service with an organization code and sign in with GitHub. Find online devices under My Devices on the home screen and connect over an available direct route or a managed relay. [部署指南 / Deployment guide](RCRemote/bins/hub/README.md)
+- **可选 GitHub 登录 / Optional GitHub sign-in** — 从右上角登录，程序会复制验证码并打开 GitHub 授权页。连接码也可匿名使用。 Sign in from the top right. RCRemote copies the device code and opens GitHub for authorization. Connection codes also work without an account.
+- **组织自部署 / Self-hosted organization access** — 从右上角菜单输入组织接入码，按组织要求完成授权。在首页「我的设备」查看在线设备，连接时自动选择可用的直连线路或组织中继。 Enter an organization code from the account menu and authorize access. Find online devices under My Devices and connect over an available direct route or a managed relay. [部署指南 / Deployment guide](RCRemote/bins/hub/README.md)
 
 ## 下载 / Download
 
@@ -31,7 +32,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-下表对应 **v1.6.5**。 The table describes **v1.6.5**.
+下表对应 **v1.6.6**。 The table describes **v1.6.6**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 
@@ -39,7 +40,8 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 | --- | --- | --- | --- |
 | 被控端（被远程控制）/ Host | 有 / Yes | 无 / No | 无 / No |
 | 主控端 / Controller | 有 / Yes | 有 / Yes | 有 / Yes |
-| 组织接入码、GitHub 登录与设备发现 / Organization codes, GitHub sign-in and device discovery | 主控与被控 / Both | 主控 / Controller | 主控，待真机验证 / Controller, device testing pending |
+| 个人 GitHub 登录 / Personal GitHub sign-in | 有 / Yes | 有 / Yes | 有，待真机验证 / Yes, device testing pending |
+| 组织接入码与设备发现 / Organization codes and device discovery | 主控与被控 / Both | 主控 / Controller | 主控，待真机验证 / Controller, device testing pending |
 | UDP + QUIC 远控 / UDP + QUIC sessions | 主控、被控、中继 / Controller, host, relay | 主控、中继 / Controller, relay | 主控，待真机验证 / Controller, device testing pending |
 | 统一界面（egui，三个桌面共用一套实现）/ One shared interface (egui, one implementation for all three desktops) | 有 / Yes | 有 / Yes | 有 / Yes |
 | 中继节点 / Relay node | 有 / Yes | 有 / Yes | 无 / No |
@@ -85,6 +87,10 @@ On Linux or macOS, paste the Windows host’s direct or relay connection code on
 在 Windows x64 上安装 Rust MSVC 工具链、MSVC Build Tools 和 Windows SDK。
 
 On Windows x64, install the Rust MSVC toolchain, MSVC Build Tools, and the Windows SDK.
+
+自行构建时可设置环境变量 `RCR_GITHUB_CLIENT_ID`，使用自己的 GitHub OAuth 应用。请在应用设置里启用 Device Flow。
+
+Set `RCR_GITHUB_CLIENT_ID` at build time to use your own GitHub OAuth app. Enable Device Flow in that app's settings.
 
 ```powershell
 cargo build --release --locked -p rcr

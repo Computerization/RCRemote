@@ -1,5 +1,6 @@
 //! Shared desktop UI and controller backend, with Windows host services.
 
+mod account;
 #[cfg(windows)]
 pub mod audio;
 #[cfg(windows)]

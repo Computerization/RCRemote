@@ -1,5 +1,6 @@
 use super::state::{PublicStatus, Snapshot};
 use super::theme::{self, Face};
+use crate::account::{Account, Identity, VERIFY_URL};
 use crate::hub::{Agent, Settings, State};
 use eframe::egui::{self, Color32, RichText, Ui};
 use rcremote::hub::Device;
@@ -7,17 +8,29 @@ use std::io::Read;
 use std::sync::mpsc;
 use std::time::Duration;
 
+const AVATAR_SIZE: f32 = 23.0;
+const ACCOUNT_PADDING: f32 = 11.0;
+const ACCOUNT_AVATAR_GAP: f32 = 8.0;
+const ACCOUNT_NAME_OFFSET: f32 = ACCOUNT_PADDING + AVATAR_SIZE + ACCOUNT_AVATAR_GAP;
+
 pub enum Action {
     Back,
     Settings,
     Join,
-    Logout,
+    Login,
+    Logout(SignOut),
     Connect,
     Cancel,
     OpenDevice(String),
     CopyHost,
     RelayAccess,
     RelayNode,
+}
+
+#[derive(Clone, Copy)]
+pub enum SignOut {
+    Account,
+    Organization,
 }
 
 #[derive(Default)]
@@ -27,6 +40,7 @@ pub struct Page {
     avatar_result: Option<mpsc::Receiver<Option<egui::ColorImage>>>,
     avatar: Option<egui::TextureHandle>,
     device_settings: Option<(Settings, Settings)>,
+    sign_out: Option<SignOut>,
 }
 
 impl Page {
@@ -34,18 +48,46 @@ impl Page {
         self.code = code.chars().filter(|c| !c.is_whitespace()).collect();
     }
 
-    pub fn account(&mut self, ui: &mut Ui, state: &State, width: f32) -> Option<Action> {
-        self.update_avatar(ui.ctx(), if state.signed_in { state.github_id } else { 0 });
+    pub fn account_width(
+        ctx: &egui::Context,
+        state: &State,
+        identity: Option<&Identity>,
+        limit: f32,
+    ) -> f32 {
+        account_label(state, identity).map_or(106.0, |(name, _, _)| {
+            let text = ctx.fonts(|fonts| {
+                fonts.layout_no_wrap(name.into(), Face::Bold.id(15), Color32::WHITE)
+            });
+            (text.size().x.ceil() + ACCOUNT_NAME_OFFSET + ACCOUNT_PADDING).min(limit.max(106.0))
+        })
+    }
+
+    pub fn account(
+        &mut self,
+        ui: &mut Ui,
+        state: &State,
+        identity: Option<&Identity>,
+        width: f32,
+    ) -> Option<Action> {
         let pal = theme::palette();
-        let name = if state.signed_in {
-            account_name(state)
+        let identity_label = account_label(state, identity);
+        self.update_avatar(ui.ctx(), identity_label.map_or(0, |(_, _, id)| id));
+        let response = if let Some((name, username, _)) = identity_label {
+            control(ui, name, width, false, true, true, Some((self.avatar.as_ref(), username)))
         } else {
-            "登录"
+            let (login, menu) = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let login = control(ui, "登录", 64.0, false, true, true, None);
+                let menu = control(ui, "⋯", 36.0, false, true, true, None)
+                    .on_hover_text("组织服务和设置");
+                (login, menu)
+            }).inner;
+            if login.clicked() {
+                ui.memory_mut(|memory| memory.close_popup());
+                return Some(Action::Login);
+            }
+            menu
         };
-        let avatar = state
-            .signed_in
-            .then_some((self.avatar.as_ref(), state.account.as_str()));
-        let response = control(ui, name, width, false, true, true, avatar);
         let popup = response.id.with("account-menu");
         if response.clicked() {
             ui.memory_mut(|memory| memory.toggle_popup(popup));
@@ -55,41 +97,112 @@ impl Page {
         visuals.window_stroke = egui::Stroke::new(1.0_f32, theme::color(pal.rule));
         visuals.menu_corner_radius = egui::CornerRadius::ZERO;
         visuals.popup_shadow = egui::epaint::Shadow::NONE;
+        let menu_width = width.max(192.0);
+        let frame_width = egui::Frame::popup(ui.style()).total_margin().sum().x;
+        let mut anchor = response.clone();
+        anchor.rect.min.x = anchor.rect.right() - menu_width - frame_width;
         let action = egui::popup_below_widget(
             ui,
             popup,
-            &response,
+            &anchor,
             egui::PopupCloseBehavior::CloseOnClickOutside,
             |ui| {
                 let mut action = None;
                 configure(ui);
-                ui.set_width(width);
-                if state.signed_in {
-                    ui.label(text(format!("@{}", state.account), 15, true));
+                ui.set_width(menu_width);
+                if let Some((_, username, id)) = identity_label {
+                    ui.label(text(format!("@{username}"), 15, true));
+                    if state.signed_in && state.github_id != id {
+                        ui.label(text(format!("组织账号 @{}", state.account), 15, false));
+                    }
                     ui.separator();
+                }
+                if identity.is_none() && state.signed_in
+                    && button(ui, "登录个人 GitHub 账号", menu_width, false, true)
+                {
+                    action = Some(Action::Login);
                 }
                 let label = if state.signed_in {
                     "组织服务"
                 } else {
                     "接入组织服务"
                 };
-                if button(ui, label, width, !state.signed_in, true) {
+                if button(ui, label, menu_width, !state.signed_in, true) {
                     action = Some(Action::Join);
                 }
-                if button(ui, "设置", width, false, true) {
+                if button(ui, "设置", menu_width, false, true) {
                     action = Some(Action::Settings);
                 }
-                if state.signed_in && button(ui, "退出登录", width, false, !state.busy) {
-                    action = Some(Action::Logout);
+                if identity_label.is_some()
+                    && button(ui, "退出登录", menu_width, false, !state.busy)
+                {
+                    self.sign_out = Some(SignOut::Account);
                 }
                 action
             },
         )
         .flatten();
-        if action.is_some() {
+        if action.is_some() || self.sign_out.is_some() {
             ui.memory_mut(|memory| memory.close_popup());
         }
         action
+    }
+
+    pub fn draw_login(&mut self, ui: &mut Ui, account: &mut Account) -> Option<Action> {
+        configure(ui);
+        let mut action = None;
+        egui::ScrollArea::vertical().id_salt("github-login").show(ui, |ui| {
+            if button(ui, "返回", 84.0, false, true) {
+                action = Some(Action::Back);
+            }
+            ui.add_space(12.0);
+            title(ui, "GITHUB", "GitHub 登录");
+            if !account.status.is_empty() {
+                status(ui, &account.status, !account.busy());
+            }
+            if let Some(code) = account.code.as_deref() {
+                if device_code(ui, code) {
+                    action = Some(Action::Back);
+                }
+            } else if !account.busy() && button(ui, "使用 GitHub 登录", 190.0, true, true) {
+                account.start(ui.ctx());
+            }
+        });
+        action
+    }
+
+    pub fn confirm_logout(&mut self, ctx: &egui::Context, joined: bool) -> Option<Action> {
+        let scope = self.sign_out?;
+        let title = match scope {
+            SignOut::Account => "退出登录？",
+            SignOut::Organization => "退出组织服务？",
+        };
+        let modal = egui::Modal::new(egui::Id::new("confirm-sign-out")).show(ctx, |ui| {
+            configure(ui);
+            ui.label(text(title, 20, true));
+            if joined {
+                ui.label(text("本机将从组织设备列表下线。", 15, false));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let cancel = button(ui, "取消", 84.0, false, true);
+                let confirm = button(ui, "确认退出", 112.0, true, true);
+                (cancel, confirm)
+            }).inner
+        });
+        let (cancel, confirm) = modal.inner;
+        if confirm || cancel || modal.should_close() {
+            self.sign_out = None;
+        }
+        confirm.then_some(Action::Logout(scope))
+    }
+
+    pub fn confirming_logout(&self) -> bool {
+        self.sign_out.is_some()
+    }
+
+    pub fn cancel_confirmation(&mut self) {
+        self.sign_out = None;
     }
 
     pub fn draw(&mut self, ui: &mut Ui, agent: &mut Agent) -> Option<Action> {
@@ -113,24 +226,14 @@ impl Page {
                 }
                 ui.separator();
                 self.device_profile(ui, agent);
-                if button(ui, "退出登录", 130.0, false, !agent.state.busy) {
-                    agent.logout();
+                if button(ui, "退出组织服务", 144.0, false, !agent.state.busy) {
+                    self.sign_out = Some(SignOut::Organization);
                 }
-            } else if let Some(challenge) = agent.state.challenge.clone() {
+            } else if let Some(challenge) = agent.state.challenge.as_ref() {
                 self.device_settings = None;
-                ui.label(text("在 GitHub 输入验证码", 16, true));
-                ui.label(RichText::new(&challenge.user_code).font(Face::Field.id(29)));
-                ui.horizontal_wrapped(|ui| {
-                    if button(ui, "打开 GitHub", 140.0, true, true) {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(challenge.verification_uri));
-                    }
-                    if button(ui, "复制验证码", 130.0, false, true) {
-                        ui.ctx().copy_text(challenge.user_code);
-                    }
-                    if button(ui, "取消登录", 116.0, false, true) {
-                        agent.cancel_login();
-                    }
-                });
+                if device_code(ui, &challenge.user_code) {
+                    agent.cancel_login();
+                }
             } else {
                 ui.horizontal(|ui| {
                     ui.label(text("组织接入码", 16, true));
@@ -139,7 +242,7 @@ impl Page {
                 let width = ui.available_width().min(520.0);
                 let field = paste_field(ui, "join-code", &mut self.code, "粘贴组织接入码", width, !agent.state.busy);
                 let ready = !agent.state.busy && (!self.code.is_empty() || !agent.state.settings.url.is_empty());
-                if button(ui, "使用 GitHub 登录", 190.0, true, ready)
+                if button(ui, "接入组织服务", 190.0, true, ready)
                     || ready && submitted(ui, &field)
                 {
                     agent.login(&self.code);
@@ -388,6 +491,100 @@ fn account_name(state: &State) -> &str {
     }
 }
 
+fn account_label<'a>(state: &'a State, personal: Option<&'a Identity>) -> Option<(&'a str, &'a str, u64)> {
+    if let Some(account) = personal {
+        Some((account.display_name(), &account.login, account.id))
+    } else {
+        state.signed_in.then(|| (account_name(state), state.account.as_str(), state.github_id))
+    }
+}
+
+pub fn open_github(ctx: &egui::Context, code: &str) {
+    ctx.copy_text(code.to_owned());
+    ctx.open_url(egui::OpenUrl::new_tab(VERIFY_URL));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_chip_fits_short_names_and_truncates_long_names() {
+        let ctx = egui::Context::default();
+        theme::load_fonts(&ctx);
+        let mut agent = Agent::new(Default::default());
+        agent.state.signed_in = false;
+        let mut identity = Identity { id: 0, login: "A".into(), name: None };
+        let _ = ctx.run(Default::default(), |ctx| {
+            let short = Page::account_width(ctx, &agent.state, Some(&identity), 160.0);
+            assert!(short < 70.0);
+            identity.name = Some("A very long GitHub display name for a narrow window".into());
+            let long = Page::account_width(ctx, &agent.state, Some(&identity), 160.0);
+            assert_eq!(long, 160.0);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = control(ui, identity.display_name(), long, false, true, true, Some((None, "A")));
+                assert_eq!(response.rect.width(), long);
+            });
+        });
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                control(ui, identity.display_name(), 160.0, false, true, true, Some((None, "A")));
+            });
+        });
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.elided)
+        }));
+    }
+
+    #[test]
+    fn github_code_is_copied_before_opening_the_authorization_page() {
+        let ctx = egui::Context::default();
+        let output = ctx.run(Default::default(), |ctx| open_github(ctx, "WXYZ-1234"));
+        assert!(matches!(
+            output.platform_output.commands.as_slice(),
+            [egui::OutputCommand::CopyText(code), egui::OutputCommand::OpenUrl(page)]
+                if code == "WXYZ-1234" && page.url == VERIFY_URL
+        ));
+    }
+
+    #[test]
+    fn closing_sign_out_confirmation_does_not_log_out() {
+        let ctx = egui::Context::default();
+        theme::load_fonts(&ctx);
+        let mut page = Page { sign_out: Some(SignOut::Account), ..Default::default() };
+        let _ = ctx.run(Default::default(), |ctx| {
+            assert!(page.confirm_logout(ctx, true).is_none());
+        });
+        assert!(page.confirming_logout());
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| assert!(page.confirm_logout(ctx, true).is_none()));
+        assert!(!page.confirming_logout());
+    }
+}
+
+fn device_code(ui: &mut Ui, code: &str) -> bool {
+    ui.label(text("在 GitHub 粘贴验证码", 16, true));
+    ui.label(RichText::new(code).font(Face::Field.id(29)));
+    ui.horizontal_wrapped(|ui| {
+        if button(ui, "打开 GitHub", 140.0, true, true) {
+            open_github(ui.ctx(), code);
+        }
+        if button(ui, "复制验证码", 130.0, false, true) {
+            ui.ctx().copy_text(code.to_owned());
+        }
+        button(ui, "取消登录", 116.0, false, true)
+    }).inner
+}
+
 fn configure(ui: &mut Ui) {
     let pal = theme::palette();
     ui.spacing_mut().item_spacing = egui::vec2(8.0, 9.0);
@@ -556,12 +753,10 @@ fn control(
     } else {
         pal.ink2
     });
-    let inset = if rect.width() < 100.0 { 4.0 } else { 10.0 };
-    let mut label_area = rect.shrink2(egui::vec2(inset, 0.0));
     if let Some((texture, account)) = avatar {
         let at = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + 22.0, rect.center().y),
-            egui::vec2(23.0, 23.0),
+            egui::pos2(rect.left() + ACCOUNT_PADDING + AVATAR_SIZE / 2.0, rect.center().y),
+            egui::Vec2::splat(AVATAR_SIZE),
         );
         if let Some(texture) = texture {
             ui.painter().image(
@@ -580,19 +775,23 @@ fn control(
                 theme::color(pal.on_accent),
             );
         }
-        label_area.min.x = at.right() + 8.0;
+        let label_width = (rect.width() - ACCOUNT_NAME_OFFSET - ACCOUNT_PADDING).max(0.0);
+        let mut job = egui::text::LayoutJob::simple_singleline(label.into(), Face::Bold.id(15), ink);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(label_width);
+        let name = ui.painter().layout_job(job);
+        let elided = name.elided;
+        let pos = egui::pos2(
+            rect.left() + ACCOUNT_NAME_OFFSET,
+            rect.center().y - name.size().y / 2.0,
+        );
+        ui.painter().with_clip_rect(rect).galley(pos, name, ink);
+        return if elided { response.on_hover_text(label) } else { response };
     }
+    let inset = if rect.width() < 100.0 { 4.0 } else { 10.0 };
+    let label_area = rect.shrink2(egui::vec2(inset, 0.0));
     ui.painter().with_clip_rect(label_area).text(
-        if avatar.is_some() {
-            label_area.left_center()
-        } else {
-            label_area.center()
-        },
-        if avatar.is_some() {
-            egui::Align2::LEFT_CENTER
-        } else {
-            egui::Align2::CENTER_CENTER
-        },
+        label_area.center(),
+        egui::Align2::CENTER_CENTER,
         label,
         Face::Bold.id(15),
         ink,

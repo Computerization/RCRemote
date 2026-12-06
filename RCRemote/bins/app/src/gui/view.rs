@@ -30,6 +30,7 @@ pub fn chrome(
     hover: Option<(Action, u8)>,
     focus: Option<(Action, u8)>,
     motion: MotionFrame,
+    account_left: i32,
 ) {
     let pal = palette();
     let p = |n| scale(n, layout.dpi);
@@ -42,7 +43,7 @@ pub fn chrome(
 
     let h = layout.window.bottom;
     dc.fill(rc(0, 0, w, h), pal.paper);
-    draw_bar(dc, layout, hover, focus, motion, pal);
+    draw_bar(dc, layout, hover, focus, motion, pal, account_left);
 
     // The tri-colour strip closes the command bar and sweeps in once per page.
     // It is drawn before the page so a floating explanation is never covered
@@ -57,7 +58,7 @@ pub fn chrome(
 
     match layout.page {
         Page::Settings => draw_settings(dc, layout, state, hover, focus, motion, pal),
-        Page::Organization => {}
+        Page::Organization | Page::Account => {}
         Page::RelayHost | Page::RelayNode => {
             draw_relay(dc, layout, state, hover, focus, motion, pal)
         }
@@ -74,6 +75,7 @@ fn draw_bar(
     focus: Option<(Action, u8)>,
     motion: MotionFrame,
     pal: Palette,
+    account_left: i32,
 ) {
     let p = |n| scale(n, layout.dpi);
     let w = layout.window.right;
@@ -107,7 +109,7 @@ fn draw_bar(
     // The version is a fact about the app, so it lives with the other facts in
     // the bar rather than in a bottom bar.
     let version = format!("V{}", rcremote::VERSION_STR);
-    let right = w - 180 - 27 - p(12);
+    let right = account_left - p(12);
     let left = (right - p(100)).max(crumb.right + p(12));
     if right - left >= p(56) {
         dc.type_tracked(
