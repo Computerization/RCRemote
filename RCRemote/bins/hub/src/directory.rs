@@ -1,7 +1,7 @@
 use crate::store::{token_hash, Store};
 use rcremote::hub::{
-    ConnectRequest, Device, Dial, HostOffer, Outgoing, Path, Phase, RelayNode, Report, SyncReply,
-    SyncRequest, MAX_OUTGOING_SESSIONS, MAX_SYNC_REPORTS,
+    switch_slot, ConnectRequest, ConnectionMethod, Device, Dial, HostOffer, Outgoing, Path, Phase,
+    RelayNode, Report, SyncReply, SyncRequest, MAX_OUTGOING_SESSIONS, MAX_SYNC_REPORTS,
 };
 use rcremote::relay::{random_secret, reserve_room};
 use serde::{Deserialize, Serialize};
@@ -70,9 +70,14 @@ enum State {
     Ready,
     Dialing,
     Active,
+    Retiring,
 }
 
 struct Link {
+    // A handover temporarily owns a second offer for the same device pair.
+    // Only the controller can promote it after end-to-end authentication.
+    slot: String,
+    direct_checked: bool,
     controller: String,
     host: String,
     offer: HostOffer,
@@ -87,8 +92,19 @@ struct Link {
 impl Link {
     fn outgoing(&mut self) -> Option<Outgoing> {
         match self.state {
+            State::Retiring => None,
             State::Offering => Some(Outgoing::Waiting),
             State::Ready | State::Dialing => {
+                if self.request.connection_method == ConnectionMethod::Direct
+                    && !self.direct_checked
+                {
+                    if let Path::Direct { addresses } = &self.offer.path {
+                        return Some(Outgoing::CheckDirect {
+                            id: self.offer.id.clone(),
+                            addresses: addresses.clone(),
+                        });
+                    }
+                }
                 self.state = State::Dialing;
                 self.host_key.map(|peer_key| Outgoing::Ready {
                     route: Dial {
@@ -283,7 +299,9 @@ impl Directory {
                     .iter()
                     .take(MAX_OUTGOING_SESSIONS)
                     .find(|connect| &connect.target == target);
-                if replacement.is_none_or(|connect| !self.has_request(&id, connect)) {
+                if replacement
+                    .is_none_or(|connect| !self.has_request(&id, &connect.target, connect))
+                {
                     self.cancel_target(&id, target);
                 }
             }
@@ -296,18 +314,22 @@ impl Directory {
         for report in request.reports.iter().take(MAX_SYNC_REPORTS) {
             self.report(&id, report, now);
         }
+        for (offer, reachable) in request.direct_checks.iter().take(MAX_OUTGOING_SESSIONS * 2) {
+            self.confirm_direct(&id, offer, reachable, now);
+        }
         if request.multi_session {
+            self.reconcile_switches(&id, &request.route_switches, now);
             for connect in request.connect_many.into_iter().take(MAX_OUTGOING_SESSIONS) {
-                if self.has_request(&id, &connect) {
+                if self.has_request(&id, &connect.target, &connect) {
                     continue;
                 }
                 self.cancel_target(&id, &connect.target);
-                self.allocate(&id, connect, Vec::new(), now);
+                self.allocate(&id, connect.target.clone(), connect, Vec::new(), now);
             }
         } else if let Some(connect) = request.connect_to {
             if !self.links.iter().any(|link| link.controller == id) {
                 self.notices.remove(&id);
-                self.allocate(&id, connect, Vec::new(), now);
+                self.allocate(&id, connect.target.clone(), connect, Vec::new(), now);
             }
         }
 
@@ -326,14 +348,17 @@ impl Directory {
             .map(|link| link.offer.clone())
             .collect();
         let mut outgoing_many = BTreeMap::new();
-        let mut links = self.links.iter_mut().filter(|link| link.controller == id);
+        let mut links = self
+            .links
+            .iter_mut()
+            .filter(|link| link.controller == id && link.state != State::Retiring);
         let notices = self.notices.get(&id).into_iter().flatten();
         let outgoing = if request.multi_session {
             outgoing_many
                 .extend(notices.map(|(target, notice)| (target.clone(), notice.outgoing())));
             for link in links {
                 if let Some(outgoing) = link.outgoing() {
-                    outgoing_many.insert(link.host.clone(), outgoing);
+                    outgoing_many.insert(link.slot.clone(), outgoing);
                 }
             }
             None
@@ -359,6 +384,7 @@ impl Directory {
             offers,
             outgoing,
             supports_multi_session: true,
+            supports_route_switch: true,
             outgoing_many,
             relay_presets: Some(
                 self.relay_policy
@@ -368,6 +394,79 @@ impl Directory {
         }))
     }
 
+    fn confirm_direct(
+        &mut self,
+        controller: &str,
+        id: &str,
+        reachable: &[SocketAddrV4],
+        now: Instant,
+    ) {
+        let Some(i) = self.links.iter().position(|l| {
+            l.controller == controller
+                && l.offer.id == id
+                && l.state == State::Ready
+                && l.request.connection_method == ConnectionMethod::Direct
+                && !l.direct_checked
+        }) else {
+            return;
+        };
+        let link = &mut self.links[i];
+        if let Path::Direct { addresses } = &mut link.offer.path {
+            addresses.retain(|a| reachable.iter().take(4).any(|r| r == a));
+            if addresses.is_empty() {
+                self.fail_link(i, now);
+            } else {
+                link.direct_checked = true;
+                link.deadline = now + DIAL_TIMEOUT;
+            }
+        }
+    }
+
+    fn reconcile_switches(
+        &mut self,
+        controller: &str,
+        desired: &BTreeMap<String, ConnectRequest>,
+        now: Instant,
+    ) {
+        let wanted: BTreeMap<_, _> = desired
+            .iter()
+            .take(MAX_OUTGOING_SESSIONS)
+            .filter(|(id, _)| rcremote::relay::valid_secret(id))
+            .map(|(id, req)| (switch_slot(id), (id, req)))
+            .collect();
+        self.links.retain(|link| {
+            link.controller != controller
+                || link.slot == link.host
+                || wanted.get(&link.slot).is_some_and(|(_, req)| {
+                    req.public_key == link.request.public_key && req.target == link.host
+                })
+        });
+        if let Some(notices) = self.notices.get_mut(controller) {
+            notices.retain(|slot, notice| {
+                !slot.starts_with("switch:")
+                    || wanted
+                        .get(slot)
+                        .is_some_and(|(_, req)| req.public_key == notice.request_key)
+            });
+        }
+        for (slot, (id, req)) in wanted {
+            if self.has_request(controller, &slot, req) {
+                continue;
+            }
+            if self.links.iter().any(|l| {
+                l.offer.id == *id
+                    && l.controller == controller
+                    && l.slot == req.target
+                    && l.host == req.target
+                    && matches!(l.state, State::Dialing | State::Active)
+            }) {
+                self.allocate(controller, slot, req.clone(), Vec::new(), now);
+            } else {
+                self.notice(controller, &slot, req, "原连接已结束，请重新连接设备", now);
+            }
+        }
+    }
+
     fn report(&mut self, id: &str, report: &Report, now: Instant) {
         let Some(index) = self.links.iter().position(|link| {
             (link.host == id || link.controller == id) && link.offer.id == report.offer_id
@@ -375,6 +474,35 @@ impl Directory {
             return;
         };
         let link = &mut self.links[index];
+        if link.state == State::Retiring {
+            if matches!(report.phase, Phase::Finished | Phase::Failed) {
+                self.remove_link(index, "connection_finished");
+            }
+            return;
+        }
+        if report.phase == Phase::Active
+            && link.controller == id
+            && link.slot != link.host
+            && matches!(link.state, State::Dialing | State::Active)
+        {
+            let old_slot = std::mem::replace(&mut link.slot, link.host.clone());
+            link.state = State::Active;
+            if let Some(i) = self.links.iter().position(|previous| {
+                previous.controller == id && switch_slot(&previous.offer.id) == old_slot
+            }) {
+                // Let the controller flush key releases, the lock flag, and its
+                // graceful disconnect before the host revokes the old grant.
+                self.links[i].state = State::Retiring;
+                self.links[i].deadline = now + OFFER_TIMEOUT;
+                self.store.audit(
+                    "connection_route_replaced",
+                    id,
+                    &self.links[i].host,
+                    self.links[i].offer.path.node_id(),
+                );
+            }
+            return;
+        }
         match report.phase {
             Phase::Ready
                 if link.host == id
@@ -396,6 +524,16 @@ impl Directory {
             }
             Phase::Failed if link.state != State::Active || link.controller == id => {
                 self.fail_link(index, now);
+            }
+            Phase::Finished if link.slot != link.host => {
+                let link = self.remove_link(index, "connection_candidate_finished");
+                self.notice(
+                    &link.controller,
+                    &link.slot,
+                    &link.request,
+                    "候选线路已断开",
+                    now,
+                );
             }
             Phase::Finished => {
                 self.remove_link(index, "connection_finished");
@@ -431,11 +569,17 @@ impl Directory {
         let mut index = 0;
         while index < self.links.len() {
             let link = &self.links[index];
-            if self.authorized_pair(&link.controller, &link.host).is_none() {
+            if link.state == State::Retiring
+                && (now >= link.deadline
+                    || self.authorized_pair(&link.controller, &link.host).is_none())
+            {
+                self.remove_link(index, "connection_finished");
+            } else if self.authorized_pair(&link.controller, &link.host).is_none() {
                 let removed = self.remove_link(index, "connection_lease_ended");
                 if self.sessions.contains_key(&removed.controller) {
                     self.notice(
                         &removed.controller,
+                        &removed.slot,
                         &removed.request,
                         "设备离线或访问权限已撤销",
                         now,
@@ -471,7 +615,7 @@ impl Directory {
     }
 
     fn cancel_target(&mut self, controller: &str, target: &str) {
-        if let Some(index) = self
+        while let Some(index) = self
             .links
             .iter()
             .position(|link| link.controller == controller && link.host == target)
@@ -483,21 +627,28 @@ impl Directory {
         }
     }
 
-    fn has_request(&self, controller: &str, request: &ConnectRequest) -> bool {
+    fn has_request(&self, controller: &str, slot: &str, request: &ConnectRequest) -> bool {
         self.links.iter().any(|link| {
             link.controller == controller
-                && link.host == request.target
+                && link.slot == slot
                 && link.request.public_key == request.public_key
         }) || self
             .notices
             .get(controller)
-            .and_then(|notices| notices.get(&request.target))
+            .and_then(|notices| notices.get(slot))
             .is_some_and(|notice| notice.request_key == request.public_key)
     }
 
-    fn notice(&mut self, controller: &str, request: &ConnectRequest, message: &str, now: Instant) {
+    fn notice(
+        &mut self,
+        controller: &str,
+        slot: &str,
+        request: &ConnectRequest,
+        message: &str,
+        now: Instant,
+    ) {
         let notices = self.notices.entry(controller.into()).or_default();
-        if notices.len() >= MAX_OUTGOING_SESSIONS && !notices.contains_key(&request.target) {
+        if notices.len() >= 2 * MAX_OUTGOING_SESSIONS && !notices.contains_key(slot) {
             if let Some(target) = notices
                 .iter()
                 .min_by_key(|(_, notice)| notice.expires)
@@ -507,7 +658,7 @@ impl Directory {
             }
         }
         notices.insert(
-            request.target.clone(),
+            slot.into(),
             Notice {
                 request_key: request.public_key,
                 message: message.into(),
@@ -518,11 +669,25 @@ impl Directory {
 
     fn fail_link(&mut self, index: usize, now: Instant) {
         let mut link = self.remove_link(index, "connection_route_failed");
-        if link.state != State::Active {
+        if link.request.connection_method == ConnectionMethod::Direct {
+            self.notice(
+                &link.controller,
+                &link.slot,
+                &link.request,
+                "直连失败，双方之间没有可用的直连线路",
+                now,
+            );
+        } else if link.state != State::Active {
             link.request.relay_only |= matches!(link.offer.path, Path::Direct { .. });
-            self.allocate(&link.controller, link.request, link.tried, now);
+            self.allocate(&link.controller, link.slot, link.request, link.tried, now);
         } else {
-            self.notice(&link.controller, &link.request, "远程会话已断开", now);
+            self.notice(
+                &link.controller,
+                &link.slot,
+                &link.request,
+                "远程会话已断开",
+                now,
+            );
         }
     }
 
@@ -564,6 +729,7 @@ impl Directory {
     fn allocate(
         &mut self,
         controller: &str,
+        slot: String,
         request: ConnectRequest,
         mut tried: Vec<String>,
         now: Instant,
@@ -571,6 +737,7 @@ impl Directory {
         let Some((from, to)) = self.authorized_pair(controller, &request.target) else {
             self.notice(
                 controller,
+                &slot,
                 &request,
                 "目标设备离线、协议不兼容或未授权远程访问",
                 now,
@@ -584,28 +751,57 @@ impl Directory {
             .iter()
             .any(|link| link.controller == request.target && link.host == controller)
         {
-            self.notice(controller, &request, "正在接受该设备的远程控制", now);
+            self.notice(controller, &slot, &request, "正在接受该设备的远程控制", now);
             return;
         }
         if self
             .links
             .iter()
-            .filter(|link| link.controller == controller)
+            .filter(|link| {
+                link.controller == controller
+                    && link.state != State::Retiring
+                    && (link.slot == link.host) == (slot == request.target)
+            })
             .count()
             >= MAX_OUTGOING_SESSIONS
         {
-            self.notice(controller, &request, "远程会话数已达到上限", now);
+            self.notice(controller, &slot, &request, "远程会话数已达到上限", now);
             return;
         }
-        if self.links.iter().any(|link| link.host == request.target) {
-            self.notice(controller, &request, "目标设备正在处理另一条连接", now);
+        if self.links.iter().any(|link| {
+            link.host == request.target
+                && !(link.controller == controller
+                    && (link.state == State::Retiring || slot == switch_slot(&link.offer.id)))
+        }) {
+            self.notice(
+                controller,
+                &slot,
+                &request,
+                "目标设备正在处理另一条连接",
+                now,
+            );
             return;
         }
-        if !request.relay_only && !to.direct_addresses.is_empty() {
+        let direct = match request.connection_method {
+            ConnectionMethod::Auto => !request.relay_only,
+            ConnectionMethod::Direct => true,
+            ConnectionMethod::Relay => false,
+        };
+        if direct && !to.direct_addresses.is_empty() {
             let path = Path::Direct {
                 addresses: to.direct_addresses.clone(),
             };
-            self.offer(controller, request, tried, path, None, None, now);
+            self.offer(controller, slot, request, tried, path, None, None, now);
+            return;
+        }
+        if request.connection_method == ConnectionMethod::Direct {
+            self.notice(
+                controller,
+                &slot,
+                &request,
+                "目标设备没有发布可用的直连地址",
+                now,
+            );
             return;
         }
         let rate_policy = self
@@ -668,6 +864,7 @@ impl Directory {
         let Some((_, allocation, node)) = selected else {
             self.notice(
                 controller,
+                &slot,
                 &request,
                 "没有双方可达且有带宽与会话余量的中继节点",
                 now,
@@ -681,6 +878,7 @@ impl Directory {
         tried.push(relay.id.clone());
         self.offer(
             controller,
+            slot,
             request,
             tried,
             Path::Relay { relay, room },
@@ -693,6 +891,7 @@ impl Directory {
     fn offer(
         &mut self,
         controller: &str,
+        slot: String,
         request: ConnectRequest,
         tried: Vec<String>,
         path: Path,
@@ -701,7 +900,7 @@ impl Directory {
         now: Instant,
     ) {
         if let Some(notices) = self.notices.get_mut(controller) {
-            notices.remove(&request.target);
+            notices.remove(&slot);
         }
         self.store.audit(
             "connection_allocated",
@@ -719,6 +918,8 @@ impl Directory {
         let initial_bitrate_kbps = relay_limits.as_ref().map(|allocation| allocation.initial);
         let reserved_kbps = relay_limits.map_or(0, |allocation| allocation.reserved);
         self.links.push(Link {
+            slot,
+            direct_checked: false,
             controller: controller.into(),
             host: request.target.clone(),
             tried,

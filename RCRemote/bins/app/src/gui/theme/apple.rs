@@ -7,6 +7,12 @@ use std::{collections::HashMap, sync::OnceLock};
 pub(super) const TOUCH: f32 = 44.0;
 const GRID: f32 = 8.0;
 
+impl super::Canvas {
+    pub(in crate::gui) fn app_icon(&self, rect: RECT) {
+        crate::gui::paint_app_icon(&self.painter, rect.rect().translate(self.offset));
+    }
+}
+
 /// Page paper with inset groups. The rectangles come from the same responsive
 /// layout as the controls and never change hit testing or content placement.
 #[derive(Clone)]

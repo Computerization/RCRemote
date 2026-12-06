@@ -118,7 +118,45 @@ On Raspberry Pi OS, run `getconf LONG_BIT` and select ARMv7 for 32-bit or ARM64 
 - 剪贴板支持 Unicode 文本，两端均支持图像同步时也可传截图。发送文件请使用「文件」菜单。
 - 数据默认在 exe 同级 `RCRemote-Data/`，目录不可写时使用 `%LOCALAPPDATA%\RCRemote`。Windows 安全桌面上的锁屏和 UAC 需要在被控设备现场操作。
 
-## v1.8.0 新功能 / What is new in v1.8.0
+## v1.8.1 使用说明 / Usage
+
+**从托盘返回 / Restore from the tray**
+
+Windows 选择「缩到托盘」后，点击通知区域里的 RCRemote 图标即可恢复主窗口。终末地与 Apple 主页左上角使用同一个应用图标。
+
+On Windows, choose the tray option when closing the main window. Click the RCRemote icon in the notification area to reopen it. Both the Endfield and Apple home screens show the same app icon at the top left.
+
+**在会话中换线路 / Switch routes during a session**
+
+从「我的设备」连接组织设备后，打开远程窗口的「控制中心 → 高级 → 连接方式」。这里可查看当前线路。组织服务端支持手动切换且在线时，可在文件传输结束后选择线路。
+
+After connecting to an organization device from My Devices, open Control Center → Advanced → Connection Method in the session window. The panel shows the current route. You can switch when the organization server is online and supports switching. Wait for any file transfer to finish first.
+
+| 选择 / Choice | 行为 / Behavior |
+| --- | --- |
+| 自动 / Auto | 先尝试直连，必要时由组织服务端分配中继。 Tries a direct route first and requests a managed relay if needed. |
+| 直连 / Direct | 仅尝试可达的 QUIC 直连地址。没有可用地址时显示原因。 Tries only reachable direct QUIC addresses and reports when none is available. |
+| 中继 / Relay | 组织服务端根据两端的探测结果、节点负载和可用带宽选择中继，用户无需输入节点地址。 The organization server chooses a relay using measurements from both endpoints, node load and available bandwidth. No node address is needed. |
+
+切换期间可以继续使用原连接，也可以点「取消切换」。新线路通过鉴权后接管同一窗口，沿用所选屏幕、帧率、画质和剪贴板设置。取消或失败时仍使用原线路。普通连接码会话及仅支持自动选路的旧组织服务端继续自动选路。
+
+Keep using the original connection while the new route is being set up, or choose Cancel Switch. Once authenticated, the new route takes over the same window with the selected display, frame rate, quality and clipboard settings. Cancelling or a failed attempt leaves the original route active. Standalone code sessions and older organization servers use automatic routing.
+
+**使用 Apple 主页 / Navigate the Apple home screen**
+
+在右上角账号菜单打开「设置 → 界面风格」，选择 Apple。宽窗口用左侧栏导航，宽度小于 744 逻辑点时改用底部标签栏。设置表单分为「外观」「启动与关闭」「软件更新」「中继节点」四组。
+
+Choose Apple in the top-right account menu under Settings → Interface Style. Wide windows use a sidebar. Below 744 logical points, navigation moves to a bottom tab bar. Settings groups the controls under Appearance, Startup and Closing, Software Updates, and Relay Nodes.
+
+| 页面 / Page | 用途 / What you can do |
+| --- | --- |
+| 我的设备 / My Devices | 查看组织内同账号设备，连接设备或返回已打开的会话。 Find your devices in the organization, connect to one or return to its open session. |
+| 连接 / Connect | 输入或粘贴连接码，查看检测结果并发起连接。 Enter or paste a code, review the detected destination and connect. |
+| 本机 / This Device | 打开文件目录。在 Windows 上还可复制本机连接码、管理公网直连与中继接入。 Open local file folders. On Windows, also copy the host code and manage public direct access or relay registration. |
+
+本补丁仍待双机、公网 NAT、macOS 真机及完整跨版本升级验证。 Two-device sessions, public NAT traversal, use on Mac hardware and a full cross-version upgrade still await validation for this patch.
+
+## v1.8.1 新功能 / What is new in v1.8.1
 
 **选择界面 / Choose an interface.** 在「设置 → 界面风格」选择「终末地」或「Apple」。默认是终末地。Apple 支持浅色、深色和跟随系统。重启后保留所选风格和外观。
 

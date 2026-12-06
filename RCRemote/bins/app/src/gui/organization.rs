@@ -67,7 +67,7 @@ impl Page {
         identity: Option<&Identity>,
         limit: f32,
     ) -> f32 {
-        let anonymous_width = 64.0 + 6.0 + if apple() { TOUCH } else { 36.0 };
+        let anonymous_width = 64.0 + 6.0 + TOUCH;
         account_label(state, identity).map_or(anonymous_width, |(name, _, _)| {
             let text = ctx.fonts(|fonts| {
                 fonts.layout_no_wrap(name.into(), Face::Bold.id(15), Color32::WHITE)
@@ -86,7 +86,7 @@ impl Page {
         // The shared title bar may supply the original 37-point-high slot.
         // Centre a real 44-point target in that slot, including its clip area.
         let slot = ui.max_rect();
-        if apple() && slot.height() < TOUCH {
+        if slot.height() < TOUCH {
             let rect = egui::Rect::from_center_size(slot.center(), egui::vec2(slot.width(), TOUCH));
             return ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 self.account_menu(ui, state, identity, width)
@@ -105,7 +105,7 @@ impl Page {
             let (login, menu) = ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let login = control(ui, "登录", 64.0, false, !Self::menu_open(ui.ctx()), true, None);
-                let menu = control(ui, "⋯", if apple() { TOUCH } else { 36.0 }, false, true, true, None)
+                let menu = control(ui, "⋯", TOUCH, false, true, true, None)
                     .on_hover_text("组织服务和设置");
                 (login, menu)
             }).inner;
@@ -144,6 +144,7 @@ impl Page {
             |ui| {
                 let mut action = None;
                 configure(ui);
+                ui.spacing_mut().interact_size.y = TOUCH;
                 ui.set_width(menu_width);
                 if let Some((_, username, id)) = identity_label {
                     ui.label(text(format!("@{username}"), 15, true));
@@ -352,11 +353,62 @@ impl Page {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeviceSession {
     Idle,
     Connecting,
     Connected,
+    Recovering,
+}
+
+impl DeviceSession {
+    pub fn from_session(session: Option<&super::session::Session>) -> Self {
+        match session {
+            None => Self::Idle,
+            Some(s) if !s.opened() => Self::Connecting,
+            Some(s) if s.connected() => Self::Connected,
+            Some(_) => Self::Recovering,
+        }
+    }
+
+    pub fn status(self) -> Option<&'static str> {
+        match self {
+            Self::Idle => None,
+            Self::Connecting => Some("正在建立远程连接"),
+            Self::Connected => Some("已建立远程连接"),
+            Self::Recovering => Some("正在恢复远程连接"),
+        }
+    }
+
+    pub fn can_focus(self) -> bool {
+        matches!(self, Self::Connected | Self::Recovering)
+    }
+}
+
+pub struct ListedDevice<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub device: Option<&'a Device>,
+    pub session: DeviceSession,
+}
+
+impl ListedDevice<'_> {
+    pub fn availability(&self, online: bool) -> (&'static str, bool) {
+        match self.device {
+            None => ("等待设备同步", false),
+            Some(device) if device.protocol != rcremote::quic::VERSION => ("协议不兼容", false),
+            Some(device) if !device.can_host => ("仅主控", false),
+            Some(_) if !online => ("等待组织服务", false),
+            Some(_) => ("在线", true),
+        }
+    }
+
+    pub fn details(&self, status: &str) -> String {
+        match self.device {
+            Some(d) => format!("{status} · @{} · v{}", d.account, d.version),
+            None => status.to_owned(),
+        }
+    }
 }
 
 pub fn dashboard(
@@ -364,9 +416,10 @@ pub fn dashboard(
     snapshot: &Snapshot,
     state: &State,
     code: &mut String,
-    session_for: impl Fn(&str) -> DeviceSession,
+    devices: &[ListedDevice<'_>],
 ) -> Option<Action> {
     configure(ui);
+    ui.spacing_mut().interact_size.y = TOUCH;
     let mut action = None;
     let bounds = ui.max_rect();
     let gap = 28.0;
@@ -379,32 +432,29 @@ pub fn dashboard(
         egui::Stroke::new(1.0_f32, theme::color(theme::palette().rule)),
     );
     column(ui, left, "organization-devices", |ui| {
-        title(ui, "MY DEVICES", "我的设备");
+        dashboard_title(ui, "MY DEVICES", "我的设备");
         let connection = if state.online {
             "组织服务在线"
         } else {
             "正在重新连接组织服务"
         };
         status(ui, connection, !state.online);
-        if state.devices.is_empty() && state.online {
+        if devices.is_empty() && state.online {
             ui.label(text(
                 "使用同一 GitHub 账号接入的其他设备会显示在这里。",
                 15,
                 false,
             ));
         }
-        for device in &state.devices {
-            let compatible = device.protocol == rcremote::quic::VERSION;
-            let detail = device_details(device, compatible);
-            let session = session_for(&device.id);
-            let can_connect = device.can_host && compatible;
-            if device_row(ui, &device.name, &detail, session, can_connect) {
-                action = Some(Action::OpenDevice(device.id.clone()));
+        for row in devices {
+            let (availability, can_connect) = row.availability(state.online);
+            if device_row(ui, row, availability, can_connect) {
+                action = Some(Action::OpenDevice(row.id.to_owned()));
             }
         }
     });
     column(ui, right, "organization-connect", |ui| {
-        title(ui, "LOCAL ACCESS", "本机远程访问");
+        dashboard_title(ui, "LOCAL ACCESS", "本机远程访问");
         let width = ui.available_width();
         if cfg!(windows) {
             let can_copy = !snapshot.host_code.is_empty()
@@ -450,7 +500,7 @@ pub fn dashboard(
         }
         ui.add_space(12.0);
         ui.separator();
-        title(ui, "CONNECT", "通过连接码连接");
+        dashboard_title(ui, "CONNECT", "通过连接码连接");
         let field = paste_field(
             ui,
             "dashboard-code",
@@ -498,7 +548,15 @@ fn column(ui: &mut Ui, rect: egui::Rect, id: &'static str, draw: impl FnOnce(&mu
     });
 }
 
-fn device_row(ui: &mut Ui, name: &str, detail: &str, session: DeviceSession, can_connect: bool) -> bool {
+fn dashboard_title(ui: &mut Ui, eyebrow: &str, heading: &str) {
+    if ui.available_width() < 300.0 {
+        ui.label(text(heading, 22, true));
+    } else {
+        title(ui, eyebrow, heading);
+    }
+}
+
+fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, availability: &str, can_connect: bool) -> bool {
     let pal = theme::palette();
     egui::Frame::NONE
         .corner_radius(if apple() { 12 } else { 0 })
@@ -507,34 +565,25 @@ fn device_row(ui: &mut Ui, name: &str, detail: &str, session: DeviceSession, can
         .inner_margin(10)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.add(egui::Label::new(text(name, 17, true)).truncate())
-                .on_hover_text(name);
-            ui.add(egui::Label::new(text(detail, 15, false)).truncate())
-                .on_hover_text(detail);
-            match session {
-                DeviceSession::Idle => button(ui, "连接", 84.0, false, can_connect),
-                DeviceSession::Connecting => {
-                    status(ui, "正在建立远程连接", true);
-                    false
-                }
-                DeviceSession::Connected => {
-                    status(ui, "已建立远程连接", false);
-                    button(ui, "打开会话", 96.0, false, true)
-                }
+            ui.add(egui::Label::new(text(row.name, 17, true)).truncate())
+                .on_hover_text(row.name);
+            let detail = row.details(availability);
+            if let Some(device) = row.device.filter(|_| ui.available_width() < 300.0) {
+                ui.add(egui::Label::new(text(format!("{availability} · v{}", device.version), 15, false)).wrap())
+                    .on_hover_text(detail);
+            } else {
+                ui.add(egui::Label::new(text(&detail, 15, false)).truncate())
+                    .on_hover_text(detail);
+            }
+            let session = row.session;
+            if let Some(message) = session.status() {
+                status(ui, message, session != DeviceSession::Connected);
+                session.can_focus() && button(ui, "打开会话", 96.0, false, true)
+            } else {
+                button(ui, "连接", 84.0, false, can_connect)
             }
         })
         .inner
-}
-
-fn device_details(device: &Device, compatible: bool) -> String {
-    let status = if !compatible {
-        "协议不兼容"
-    } else if device.can_host {
-        "在线"
-    } else {
-        "仅主控"
-    };
-    format!("{status} / @{} / v{}", device.account, device.version)
 }
 
 fn account_name(state: &State) -> &str {
@@ -565,10 +614,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compact_dashboard_keeps_targets_and_device_version_visible() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::load_fonts(&ctx);
+        let mut hub = Agent::isolated();
+        hub.state.online = true;
+        let device = Device {
+            id: "desk".into(),
+            name: "上海设计教室 · 三楼主机 · 长设备名称".into(),
+            account: "long-organization-account-name".into(),
+            version: "1.8.1-rc.12".into(),
+            protocol: rcremote::quic::VERSION,
+            can_host: true,
+        };
+        let row = ListedDevice {
+            id: &device.id, name: &device.name, device: Some(&device), session: DeviceSession::Idle,
+        };
+        let screen = theme::rc(0, 0, 560, 400);
+        let snapshot = Snapshot::default();
+        let layout = super::super::layout::Layout::for_style(screen, 96, &snapshot, theme::ThemeStyle::Endfield);
+        let body = theme::rc(28, layout.header.bottom + theme::STRIP_H + 24, 532, 382).rect();
+        let frame = |time, events| ctx.run(egui::RawInput {
+            screen_rect: Some(screen.rect()), time: Some(time), events, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+                    dashboard(ui, &snapshot, &hub.state, &mut "test".into(), std::slice::from_ref(&row));
+                });
+            });
+        });
+        frame(0.0, vec![]);
+        let out = frame(0.1, vec![]);
+        let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let mut targets = Vec::new();
+        for (_, node) in &tree.nodes {
+            if node.role() == egui::accesskit::Role::Button {
+                let bounds = node.bounds().unwrap();
+                let rect = egui::Rect::from_min_max(
+                    egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                    egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+                );
+                assert!(rect.height() >= TOUCH && body.contains_rect(rect), "{:?} {rect:?}", node.label());
+                assert!(targets.iter().all(|other| !rect.intersect(*other).is_positive()));
+                targets.push(rect);
+            }
+        }
+        assert!(targets.len() >= 3, "device, paste and code-connect actions");
+        let detail = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "在线 · v1.8.1-rc.12" => {
+                let bounds = t.visual_bounding_rect();
+                assert!(!t.galley.elided && s.clip_rect.contains_rect(bounds) && body.contains_rect(bounds));
+                Some(bounds.center())
+            }
+            _ => None,
+        }).expect("visible version");
+        frame(0.2, vec![egui::Event::PointerMoved(detail)]);
+        frame(1.2, vec![]);
+        let hovered = frame(1.3, vec![]);
+        assert!(hovered.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.text() == row.details("在线"))));
+    }
+
+    #[test]
     fn anonymous_title_bar_opens_the_menu_from_its_edge_at_minimum_size() {
         let ctx = egui::Context::default();
         theme::load_fonts(&ctx);
-        let agent = Agent::new(Default::default());
+        let agent = Agent::isolated();
         let state = &agent.state;
         let mut page = Page::default();
         let mut styles = theme::NativeStyles::default();
@@ -588,7 +700,7 @@ mod tests {
                         super::super::layout::Layout::new(theme::rc(0, 0, 560, 400), 96, &Snapshot::default())
                             .header;
                     let slot = egui::Rect::from_min_size(
-                        egui::pos2(533.0 - w, (header.bottom as f32 - 36.0) / 2.0),
+                        egui::pos2(533.0 - w, (header.bottom as f32 - 37.0) / 2.0),
                         egui::vec2(w, 37.0),
                     );
                     egui::CentralPanel::default()
@@ -612,7 +724,9 @@ mod tests {
         let menu = label_clip(&output, "⋯").unwrap();
         let login = label_clip(&output, "登录").unwrap();
         assert!(login.right() < menu.left());
-        assert_eq!(menu.height(), if apple() { TOUCH } else { 36.0 });
+        assert_eq!(menu.height(), TOUCH);
+        assert_eq!(login.height(), TOUCH);
+        assert!(screen.contains_rect(menu) && screen.contains_rect(login));
         let at = egui::pos2(menu.right() - 1.0, menu.top() + 1.0);
         let click = |pressed| egui::Event::PointerButton {
             pos: at,
@@ -628,9 +742,7 @@ mod tests {
         let join = label_clip(&menu, "接入组织服务").expect("menu opened");
         let settings = label_clip(&menu, "设置").unwrap();
         assert!(join.bottom() <= settings.top() && screen.contains_rect(settings));
-        if apple() {
-            assert!(join.height() >= TOUCH && settings.height() >= TOUCH);
-        }
+        assert!(join.height() >= TOUCH && settings.height() >= TOUCH);
     }
 
     #[test]
@@ -960,7 +1072,7 @@ fn control(
             width
                 .min(ui.available_width())
                 .max(if apple { TOUCH } else { 16.0 }),
-            if apple { TOUCH } else { 36.0 },
+            if apple || bar { TOUCH } else { ui.spacing().interact_size.y.max(36.0) },
         ),
         if enabled {
             egui::Sense::click()

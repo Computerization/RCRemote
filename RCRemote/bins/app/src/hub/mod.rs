@@ -17,9 +17,9 @@ pub type PlatformHost = ();
 
 use profile::{normalize_url, Profile};
 use rcremote::hub::{
-    ConnectRequest, Device, Dial, LoginChallenge, LoginPoll, LoginReply, Outgoing, Path, Phase,
-    RelayNode, RelayPresets, Report, SessionKey, SyncReply, SyncRequest, API,
-    MAX_OUTGOING_SESSIONS, MAX_SYNC_REPORTS,
+    switch_slot, ConnectRequest, ConnectionMethod, Device, Dial, LoginChallenge, LoginPoll,
+    LoginReply, Outgoing, Path, Phase, RelayNode, RelayPresets, Report, SessionKey, SyncReply,
+    SyncRequest, API, MAX_OUTGOING_SESSIONS, MAX_SYNC_REPORTS,
 };
 use reqwest::blocking::{Client, RequestBuilder};
 use std::collections::{BTreeMap, BTreeSet};
@@ -102,6 +102,20 @@ enum Command {
         kbps: u32,
         relay_only: bool,
     },
+    Select {
+        target: String,
+        kbps: u32,
+        method: ConnectionMethod,
+        relay_only: bool,
+        purpose: JobPurpose,
+    },
+    SetRouteMethod {
+        target: String,
+        route_id: String,
+        method: ConnectionMethod,
+    },
+    CancelSwitch(Switch),
+    AcceptSwitch(Switch, String),
     Cancel(String),
     Report {
         target: String,
@@ -115,19 +129,35 @@ enum Command {
     Shutdown,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Switch {
+    pub current_id: String,
+    pub generation: u64,
+}
+
+enum JobPurpose {
+    Open,
+    Reconnect,
+    Switch(Switch),
+}
+
 pub(crate) enum Event {
+    SwitchDial(String, Switch, Dial, String),
+    SwitchFailed(String, Switch, String),
     Dial(String, Dial, String),
     Stop(String, String),
     LogoutFinished(bool),
 }
 
 enum Update {
+    RouteSupport(bool),
     State(Box<State>),
     Event(Event),
 }
 
 pub(crate) struct Agent {
     pub state: State,
+    pub supports_route_switch: bool,
     commands: Sender<Command>,
     updates: Receiver<Update>,
     #[cfg(windows)]
@@ -164,37 +194,28 @@ impl Agent {
             Ok(http) => {
                 std::thread::spawn(move || {
                     let state = State::new(&profile, status);
-                    Worker {
-                        http,
-                        profile,
-                        output: out,
-                        state,
-                        #[cfg(windows)]
-                        hosting: host::Hosting::new(platform_host),
-                        #[cfg(windows)]
-                        sender,
-                        addresses: Vec::new(),
-                        login_at: None,
-                        next_sync: Instant::now(),
-                        last_sync: None,
-                        next_probe: Instant::now(),
-                        probes: None,
-                        latency: BTreeMap::new(),
-                        reports: Vec::new(),
-                        jobs: BTreeMap::new(),
-                        cancels: BTreeSet::new(),
-                    }
-                    .run(rx);
+                    Worker::new(http, profile, state, out, platform_host, sender).run(rx);
                 });
             }
             Err(_) => state.status = "无法初始化组织服务的 HTTPS 客户端".into(),
         }
-        #[cfg(not(windows))]
-        let _ = (platform_host, sender);
         Self {
+            supports_route_switch: false,
             commands: tx,
             updates,
             state,
+            #[cfg(windows)]
+            addresses: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn isolated() -> Self {
+        Self {
+            state: State::new(&Profile::default(), String::new()),
+            supports_route_switch: true,
+            commands: mpsc::channel().0,
+            updates: mpsc::channel().1,
             #[cfg(windows)]
             addresses: Vec::new(),
         }
@@ -204,6 +225,7 @@ impl Agent {
         let mut events = Vec::new();
         while let Ok(update) = self.updates.try_recv() {
             match update {
+                Update::RouteSupport(supported) => self.supports_route_switch = supported,
                 Update::State(state) => self.state = *state,
                 Update::Event(event) => events.push(event),
             }
@@ -252,6 +274,48 @@ impl Agent {
         });
     }
 
+    pub fn select(
+        &self,
+        target: &str,
+        kbps: u32,
+        method: ConnectionMethod,
+        switch: Switch,
+    ) {
+        self.send(Command::Select {
+            target: target.into(),
+            kbps,
+            method,
+            relay_only: method == ConnectionMethod::Relay,
+            purpose: JobPurpose::Switch(switch),
+        });
+    }
+
+    pub fn reconnect(&self, target: &str, kbps: u32, method: ConnectionMethod, prefer_relay: bool) {
+        self.send(Command::Select {
+            target: target.into(),
+            kbps,
+            method,
+            relay_only: method == ConnectionMethod::Relay || (method == ConnectionMethod::Auto && prefer_relay),
+            purpose: JobPurpose::Reconnect,
+        });
+    }
+
+    pub fn set_route_method(&self, target: &str, route_id: &str, method: ConnectionMethod) {
+        self.send(Command::SetRouteMethod {
+            target: target.into(),
+            route_id: route_id.into(),
+            method,
+        });
+    }
+
+    pub fn cancel_switch(&self, switch: Switch) {
+        self.send(Command::CancelSwitch(switch));
+    }
+
+    pub fn accept_switch(&self, switch: Switch, new_id: String) {
+        self.send(Command::AcceptSwitch(switch, new_id));
+    }
+
     pub fn cancel(&self, target: &str) {
         self.send(Command::Cancel(target.into()));
     }
@@ -291,12 +355,55 @@ impl Drop for Agent {
     }
 }
 
+struct DirectCheck {
+    id: String,
+    attempt: std::sync::Arc<rcremote::transport::ConnectAttempt>,
+    result: std::sync::Arc<std::sync::Mutex<Option<Vec<SocketAddrV4>>>>,
+}
+
+impl DirectCheck {
+    fn start(id: String, addresses: Vec<SocketAddrV4>) -> Self {
+        let check = Self {
+            id,
+            attempt: Default::default(),
+            result: Default::default(),
+        };
+        let attempt = check.attempt.clone();
+        let result = check.result.clone();
+        std::thread::spawn(move || {
+            let mut reachable = Vec::new();
+            for address in addresses.into_iter().take(4) {
+                if attempt.is_cancelled() {
+                    break;
+                }
+                if crate::connection::direct_reachable(address, &attempt) {
+                    reachable.push(address);
+                }
+                attempt.finish();
+            }
+            *result.lock().unwrap() = Some(reachable);
+        });
+        check
+    }
+}
+
+impl Drop for DirectCheck {
+    fn drop(&mut self) {
+        self.attempt.cancel();
+    }
+}
+
 struct Job {
+    target: String,
+    method: ConnectionMethod,
+    switch: Option<Switch>,
+    check: Option<DirectCheck>,
     request: Option<ConnectRequest>,
     key: SessionKey,
     id: Option<String>,
     started: Instant,
     active: bool,
+    opening: bool,
 }
 
 struct Worker {
@@ -321,6 +428,38 @@ struct Worker {
 }
 
 impl Worker {
+    fn new(
+        http: Client,
+        profile: Profile,
+        state: State,
+        out: Sender<Update>,
+        platform_host: PlatformHost,
+        sender: Sender<Command>,
+    ) -> Self {
+        #[cfg(not(windows))]
+        let _ = (platform_host, sender);
+        Self {
+            http,
+            profile,
+            output: out,
+            state,
+            #[cfg(windows)]
+            hosting: host::Hosting::new(platform_host),
+            #[cfg(windows)]
+            sender,
+            addresses: Vec::new(),
+            login_at: None,
+            next_sync: Instant::now(),
+            last_sync: None,
+            next_probe: Instant::now(),
+            probes: None,
+            latency: BTreeMap::new(),
+            reports: Vec::new(),
+            jobs: BTreeMap::new(),
+            cancels: BTreeSet::new(),
+        }
+    }
+
     fn run(mut self, commands: Receiver<Command>) {
         self.publish();
         loop {
@@ -385,42 +524,56 @@ impl Worker {
                 kbps,
                 relay_only,
             } => {
-                if self.jobs.contains_key(&target) {
-                    return;
+                self.start_job(target, kbps, ConnectionMethod::Auto, relay_only, JobPurpose::Open);
+            }
+            Command::Select {
+                target,
+                kbps,
+                method,
+                relay_only,
+                purpose,
+            } => {
+                self.start_job(target, kbps, method, relay_only, purpose);
+            }
+            Command::SetRouteMethod { target, route_id, method } => {
+                if let Some(job) = self.jobs.get_mut(&target) {
+                    if job.active && job.id.as_deref() == Some(&route_id) {
+                        job.method = method;
+                    }
                 }
-                if !self.state.online {
-                    self.failed(&target, "组织服务尚未连接".into());
-                    return;
+            }
+            Command::CancelSwitch(switch) => {
+                let slot = switch_slot(&switch.current_id);
+                if self.jobs.get(&slot).and_then(|j| j.switch.as_ref()) == Some(&switch) {
+                    self.jobs.remove(&slot);
+                    self.next_sync = Instant::now();
                 }
-                if !self.state.multi_session && !self.jobs.is_empty() {
-                    self.failed(&target, "当前组织服务版本仅支持一个远程会话".into());
-                    return;
+            }
+            Command::AcceptSwitch(switch, id) => {
+                let slot = switch_slot(&switch.current_id);
+                if self.jobs.get(&slot).is_some_and(|j| {
+                    j.switch.as_ref() == Some(&switch) && j.id.as_ref() == Some(&id)
+                }) {
+                    let mut job = self.jobs.remove(&slot).unwrap();
+                    job.request = None;
+                    job.switch = None;
+                    job.active = true;
+                    self.jobs.insert(job.target.clone(), job);
+                    // Commit before withdrawing this proposal, even when ordinary reports fill a batch.
+                    self.reports.insert(
+                        0,
+                        Report {
+                            offer_id: id,
+                            phase: Phase::Active,
+                            public_key: None,
+                        },
+                    );
+                    self.next_sync = Instant::now();
                 }
-                if self.jobs.len() >= MAX_OUTGOING_SESSIONS {
-                    self.failed(&target, "远程会话数已达到上限".into());
-                    return;
-                }
-                let key = SessionKey::new();
-                self.jobs.insert(
-                    target.clone(),
-                    Job {
-                        request: Some(ConnectRequest {
-                            target,
-                            public_key: key.public_key(),
-                            bitrate_kbps: kbps,
-                            relay_only,
-                        }),
-                        key,
-                        id: None,
-                        started: Instant::now(),
-                        active: false,
-                    },
-                );
-                self.state.status = "正在连接设备".into();
-                self.next_sync = Instant::now();
             }
             Command::Cancel(target) => {
                 if self.jobs.remove(&target).is_some() {
+                    self.jobs.retain(|_, job| job.target != target);
                     self.cancels.insert(target);
                     self.state.status = "已取消连接".into();
                     self.next_sync = Instant::now();
@@ -477,10 +630,83 @@ impl Worker {
         }
     }
 
+    fn start_job(
+        &mut self,
+        target: String,
+        kbps: u32,
+        method: ConnectionMethod,
+        relay_only: bool,
+        purpose: JobPurpose,
+    ) {
+        let opening = matches!(purpose, JobPurpose::Open);
+        let switch = match purpose {
+            JobPurpose::Switch(s) => Some(s),
+            _ => None,
+        };
+        let slot = switch
+            .as_ref()
+            .map_or_else(|| target.clone(), |s| switch_slot(&s.current_id));
+        let error = if !self.state.online {
+            Some("组织服务尚未连接")
+        } else if let Some(s) = &switch {
+            (!self
+                .jobs
+                .get(&target)
+                .is_some_and(|job| job.active && job.id.as_ref() == Some(&s.current_id)))
+            .then_some("原连接已结束")
+        } else if self.jobs.contains_key(&target) {
+            return;
+        } else if !self.state.multi_session && !self.jobs.is_empty() {
+            Some("当前组织服务版本仅支持一个远程会话")
+        } else {
+            (self
+                .jobs
+                .values()
+                .filter(|job| job.switch.is_none())
+                .count()
+                >= MAX_OUTGOING_SESSIONS)
+                .then_some("远程会话数已达到上限")
+        };
+        if let Some(error) = error {
+            match switch {
+                Some(s) => self.emit(Event::SwitchFailed(target, s, error.into())),
+                None => self.failed(&target, error.into()),
+            }
+            return;
+        }
+        let key = SessionKey::new();
+        let request = ConnectRequest {
+            target: target.clone(),
+            bitrate_kbps: kbps,
+            relay_only,
+            public_key: key.public_key(),
+            connection_method: method,
+        };
+        self.jobs.insert(
+            slot,
+            Job {
+                target,
+                method,
+                switch,
+                check: None,
+                request: Some(request),
+                key,
+                id: None,
+                active: false,
+                opening,
+                started: Instant::now(),
+            },
+        );
+        if opening {
+            self.state.status = "正在连接设备".into();
+        }
+        self.next_sync = Instant::now();
+    }
+
     fn publish(&mut self) {
         self.state.settings = Settings::from(&self.profile);
         self.state.signed_in = self.profile.token.is_some();
-        self.state.connecting = self.jobs.values().any(|job| !job.active);
+        self.state.connecting = self.jobs.values().any(|job| job.opening && !job.active);
         let _ = self
             .output
             .send(Update::State(Box::new(self.state.clone())));
@@ -664,7 +890,11 @@ impl Worker {
             .take(MAX_OUTGOING_SESSIONS)
             .cloned()
             .collect();
-        let pending = self.jobs.values().filter_map(|job| job.request.as_ref());
+        let pending = self
+            .jobs
+            .values()
+            .filter(|job| job.switch.is_none())
+            .filter_map(|job| job.request.as_ref());
         let connect_many = if multi_session {
             pending
                 .clone()
@@ -688,7 +918,27 @@ impl Worker {
                 request
             })
         };
+        let route_switches = self
+            .jobs
+            .values()
+            .filter_map(|job| {
+                Some((
+                    job.switch.as_ref()?.current_id.clone(),
+                    job.request.clone()?,
+                ))
+            })
+            .collect();
+        let direct_checks = self
+            .jobs
+            .values()
+            .filter_map(|job| {
+                let check = job.check.as_ref()?;
+                Some((check.id.clone(), check.result.lock().unwrap().clone()?))
+            })
+            .collect();
         SyncRequest {
+            route_switches,
+            direct_checks,
             name: self.profile.name.clone(),
             can_host,
             allow_cross_account: can_host && self.profile.allow_cross_account,
@@ -728,8 +978,13 @@ impl Worker {
             .map(|(target, _)| target.clone())
             .collect();
         for target in expired {
+            let Some(job) = self.jobs.get(&target) else {
+                continue;
+            };
+            if job.switch.is_none() {
+                self.cancels.insert(target.clone());
+            }
             self.failed(&target, "连接超时".into());
-            self.cancels.insert(target);
         }
         if let Some(result) = self.probes.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.latency = result;
@@ -759,7 +1014,12 @@ impl Worker {
             self.state.status = "组织服务暂不可达，正在重试".into();
             if self.last_sync.is_none_or(|last| last.elapsed() >= LEASE) {
                 self.set_offers(Vec::new());
-                self.cancels.extend(self.jobs.keys().cloned());
+                self.cancels.extend(
+                    self.jobs
+                        .values()
+                        .filter(|j| j.switch.is_none())
+                        .map(|j| j.target.clone()),
+                );
                 self.stop_all("组织服务失去连接");
             }
             return;
@@ -778,6 +1038,20 @@ impl Worker {
             }
             let _ = self.profile.save();
             self.update_identity();
+        }
+        let _ = self
+            .output
+            .send(Update::RouteSupport(reply.supports_route_switch));
+        if !reply.supports_route_switch {
+            let candidates: Vec<_> = self
+                .jobs
+                .iter()
+                .filter(|(_, job)| job.switch.is_some())
+                .map(|(slot, _)| slot.clone())
+                .collect();
+            for slot in candidates {
+                self.failed(&slot, "当前组织服务版本不支持切换连接方式".into());
+            }
         }
         self.state.service_version = reply.version;
         self.state.devices = reply.devices;
@@ -817,7 +1091,22 @@ impl Worker {
                 }
             }
             for target in self.jobs.keys().cloned().collect::<Vec<_>>() {
-                if self.jobs[&target].request.is_none() {
+                // A host can finish the old grant while our GUI's accept command
+                // is queued behind this heartbeat. The local transport reports a
+                // genuine old-route disconnect independently.
+                if !outgoing_many.contains_key(&target)
+                    && self
+                        .jobs
+                        .values()
+                        .any(|j| j.target == target && j.switch.is_some())
+                {
+                    continue;
+                }
+                if self
+                    .jobs
+                    .get(&target)
+                    .is_some_and(|job| job.request.is_none() || job.switch.is_some())
+                {
                     self.handle_route(&target, outgoing_many.remove(&target));
                 }
             }
@@ -861,22 +1150,47 @@ impl Worker {
         };
         match outgoing {
             Some(Outgoing::Waiting) => {}
+            Some(Outgoing::CheckDirect { id, addresses }) => {
+                if job.method == ConnectionMethod::Direct
+                    && job.check.as_ref().is_none_or(|c| c.id != id)
+                {
+                    job.check = Some(DirectCheck::start(id, addresses));
+                }
+            }
             Some(Outgoing::Ready { mut route }) if job.id.as_ref() != Some(&route.id) => {
+                job.check = None;
+                if !job.method.allows(&route.path) {
+                    if job.switch.is_none() {
+                        self.cancels.insert(target.into());
+                    }
+                    self.failed(target, "组织服务返回的线路与所选连接方式不符".into());
+                    return;
+                }
                 match job.key.derive(route.peer_key, &route.id) {
                     Ok(token) => {
                         job.id = Some(route.id.clone());
                         if matches!(route.path, Path::Direct { .. }) {
                             route.bitrate_kbps = 0;
                         }
-                        self.emit(Event::Dial(target.into(), route, token));
+                        let event = match job.switch.clone() {
+                            Some(s) => Event::SwitchDial(job.target.clone(), s, route, token),
+                            None => Event::Dial(target.into(), route, token),
+                        };
+                        self.emit(event);
                     }
                     Err(error) => {
+                        if job.switch.is_none() {
+                            self.cancels.insert(target.into());
+                        }
                         self.failed(target, error.into());
-                        self.cancels.insert(target.into());
                     }
                 }
             }
-            Some(Outgoing::Active { id }) if job.id.as_ref() == Some(&id) => job.active = true,
+            Some(Outgoing::Active { id })
+                if job.id.as_ref() == Some(&id) && job.switch.is_none() =>
+            {
+                job.active = true
+            }
             Some(Outgoing::Failed { message }) => self.failed(target, message),
             None => self.failed(target, "组织连接已结束".into()),
             _ => {}
@@ -884,14 +1198,24 @@ impl Worker {
     }
 
     fn failed(&mut self, target: &str, message: String) {
-        self.jobs.remove(target);
+        if let Some(job) = self.jobs.remove(target) {
+            if let Some(s) = job.switch {
+                self.emit(Event::SwitchFailed(job.target, s, message));
+                self.next_sync = Instant::now();
+                return;
+            }
+            self.jobs.retain(|_, candidate| candidate.target != target);
+        }
         self.state.status = message.clone();
         self.emit(Event::Stop(target.into(), message));
     }
 
     fn stop_all(&mut self, message: &str) {
-        for target in std::mem::take(&mut self.jobs).into_keys() {
-            self.emit(Event::Stop(target, message.into()));
+        for job in std::mem::take(&mut self.jobs)
+            .into_values()
+            .filter(|j| j.switch.is_none())
+        {
+            self.emit(Event::Stop(job.target, message.into()));
         }
     }
 
@@ -971,5 +1295,253 @@ fn http_message(status: reqwest::StatusCode) -> String {
         429 => "登录请求过多，请稍后重试".into(),
         502 => "组织服务暂时无法完成 GitHub 授权".into(),
         value => format!("组织服务请求失败 / HTTP {value}"),
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    fn fixture() -> (Worker, Receiver<Update>) {
+        let (out, rx) = mpsc::channel();
+        let profile = Profile::default();
+        let mut state = State::new(&profile, String::new());
+        state.online = true;
+        state.multi_session = true;
+        let mut worker = Worker::new(
+            Client::new(),
+            profile,
+            state,
+            out,
+            Default::default(),
+            mpsc::channel().0,
+        );
+        worker.start_job("pc".into(), 20_000, ConnectionMethod::Auto, false, JobPurpose::Open);
+        assert_eq!(worker.state.status, "正在连接设备");
+        let old = worker.jobs.get_mut("pc").unwrap();
+        old.request = None;
+        old.active = true;
+        old.id = Some("old".into());
+        worker.command(Command::Report {
+            target: "pc".into(),
+            route_id: Some("old".into()),
+            phase: Phase::Active,
+        });
+        (worker, rx)
+    }
+
+    fn offer(id: &str, path: Path) -> Outgoing {
+        Outgoing::Ready {
+            route: Dial {
+                id: id.into(),
+                path,
+                peer_key: SessionKey::new().public_key(),
+                bitrate_kbps: 30_000,
+            },
+        }
+    }
+
+    #[test]
+    fn changing_policy_on_an_active_route_keeps_its_grant_and_ignores_stale_ids() {
+        let (mut worker, _) = fixture();
+        for (route_id, method) in [("old", ConnectionMethod::Relay), ("stale", ConnectionMethod::Direct)] {
+            worker.command(Command::SetRouteMethod {
+                target: "pc".into(), route_id: route_id.into(), method,
+            });
+            assert_eq!(worker.jobs.len(), 1);
+            assert_eq!(worker.jobs["pc"].method, ConnectionMethod::Relay);
+            assert_eq!(worker.jobs["pc"].id.as_deref(), Some("old"));
+            let heartbeat = worker.sync_request();
+            assert!(heartbeat.connect_many.is_empty() && heartbeat.route_switches.is_empty());
+        }
+    }
+
+    #[test]
+    fn reconnect_uses_selected_method_without_publishing_an_initial_connection() {
+        let (mut worker, _) = fixture();
+        let mut agent = Agent::isolated();
+        let (tx, rx) = mpsc::channel();
+        agent.commands = tx;
+        for (method, prefer_relay, relay_only) in [
+            (ConnectionMethod::Relay, false, true),
+            (ConnectionMethod::Direct, true, false),
+            (ConnectionMethod::Auto, true, true),
+            (ConnectionMethod::Auto, false, false),
+        ] {
+            worker.jobs.remove("pc");
+            agent.reconnect("pc", 30_000, method, prefer_relay);
+            worker.command(rx.try_recv().unwrap());
+            worker.publish();
+            let request = worker.sync_request();
+            let [route] = request.connect_many.as_slice() else { panic!("expected one reconnect") };
+            assert_eq!(route.connection_method, method);
+            assert_eq!(route.relay_only, relay_only);
+            assert_eq!(route.bitrate_kbps, 30_000);
+            assert!(request.route_switches.is_empty());
+            assert!(!worker.state.connecting);
+            assert_eq!(worker.state.status, "已接入组织服务");
+        }
+    }
+
+    #[test]
+    fn cancelled_and_failed_candidates_leave_original_active_and_ignore_stale_events() {
+        let (mut w, rx) = fixture();
+        let first = Switch {
+            current_id: "old".into(),
+            generation: 1,
+        };
+        let slot = switch_slot(&first.current_id);
+        let start = |w: &mut Worker, s: &Switch| {
+            w.start_job(
+                "pc".into(),
+                20_000,
+                ConnectionMethod::Relay,
+                true,
+                JobPurpose::Switch(s.clone()),
+            )
+        };
+        start(&mut w, &first);
+        w.publish();
+        assert!(matches!(rx.try_recv(), Ok(Update::State(state)) if !state.connecting && state.status == "已接入组织服务"));
+        let req = w.sync_request();
+        assert!(req.connect_many.is_empty() && req.cancel_targets.is_empty());
+        assert_eq!(
+            req.route_switches["old"].connection_method,
+            ConnectionMethod::Relay
+        );
+        let legacy: SyncReply = serde_json::from_str(
+            r#"{"account":"u","devices":[],"relays":[],"offers":[],"outgoing":null}"#,
+        )
+        .unwrap();
+        assert!(!legacy.supports_route_switch);
+        w.command(Command::CancelSwitch(first.clone()));
+        assert!(w.sync_request().route_switches.is_empty());
+        let second = Switch {
+            generation: 2,
+            ..first.clone()
+        };
+        start(&mut w, &second);
+        w.command(Command::CancelSwitch(first.clone()));
+        w.command(Command::AcceptSwitch(first, "stale".into()));
+        assert_eq!(w.jobs[&slot].switch, Some(second.clone()));
+        w.handle_route(
+            &slot,
+            Some(offer("wrong", Path::Direct { addresses: vec![] })),
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(Update::Event(Event::SwitchFailed(_, s, reason))) if s == second && reason.contains("不符"))
+        );
+        assert_eq!(w.jobs.len(), 1);
+        assert!(w.jobs["pc"].active);
+        assert_eq!(w.jobs["pc"].id.as_deref(), Some("old"));
+        assert!(w.sync_request().cancel_targets.is_empty());
+        assert_eq!(w.state.status, "已接入组织服务");
+    }
+
+    #[test]
+    fn authenticated_handover_promotes_only_the_matching_dial_and_commits_before_withdrawal() {
+        let (mut w, rx) = fixture();
+        let s = Switch {
+            current_id: "old".into(),
+            generation: 1,
+        };
+        let slot = switch_slot(&s.current_id);
+        w.start_job(
+            "pc".into(),
+            20_000,
+            ConnectionMethod::Direct,
+            false,
+            JobPurpose::Switch(s.clone()),
+        );
+        let req = w.sync_request();
+        // A heartbeat may see the old transport finish just before the GUI's accept command arrives.
+        w.sync_routes(
+            req,
+            true,
+            None,
+            BTreeMap::from([(
+                slot.clone(),
+                offer("new", Path::Direct { addresses: vec![] }),
+            )]),
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(Update::Event(Event::SwitchDial(target, version, d, _)))
+            if target == "pc" && version == s && d.id == "new" && d.bitrate_kbps == 0)
+        );
+        w.command(Command::AcceptSwitch(s.clone(), "wrong".into()));
+        assert!(w.jobs.contains_key(&slot));
+        w.reports = vec![
+            Report {
+                offer_id: "unrelated".into(),
+                phase: Phase::Ready,
+                public_key: None
+            };
+            MAX_SYNC_REPORTS
+        ];
+        w.command(Command::AcceptSwitch(s, "new".into()));
+        let req = w.sync_request();
+        assert!(req.route_switches.is_empty() && req.connect_many.is_empty() && !req.cancel);
+        assert!(req
+            .reports
+            .iter()
+            .any(|r| r.offer_id == "new" && r.phase == Phase::Active));
+        assert_eq!(w.jobs["pc"].id.as_deref(), Some("new"));
+        assert_eq!(w.jobs["pc"].method, ConnectionMethod::Direct);
+        assert_eq!(w.state.status, "已接入组织服务");
+        w.command(Command::Report {
+            target: "pc".into(),
+            route_id: Some("old".into()),
+            phase: Phase::Finished,
+        });
+        assert!(w.jobs["pc"].active);
+    }
+
+    #[test]
+    fn direct_check_probes_a_quic_peer_and_reports_only_reachable_candidates() {
+        use rcremote::{net::Conn, quic::Listener, transport::TransportKind};
+        let listener = Listener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(unreachable) = silent.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let (mut w, _) = fixture();
+        let s = Switch {
+            current_id: "old".into(),
+            generation: 3,
+        };
+        let slot = switch_slot(&s.current_id);
+        w.start_job("pc".into(), 0, ConnectionMethod::Direct, false, JobPurpose::Switch(s));
+        w.handle_route(
+            &slot,
+            Some(Outgoing::CheckDirect {
+                id: "probe".into(),
+                addresses: vec![address, unreachable],
+            }),
+        );
+        let (transport, _) = listener
+            .accept(Duration::from_secs(5))
+            .unwrap()
+            .establish(TransportKind::Direct)
+            .unwrap();
+        let mut conn = Conn::new(Box::new(transport)).unwrap();
+        assert!(rcremote::session::authenticate_host(
+            &mut conn,
+            &std::sync::Mutex::new("test".into()),
+            true
+        )
+        .unwrap()
+        .is_none());
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(result) = w.sync_request().direct_checks.get("probe") {
+                assert_eq!(result, &[address]);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

@@ -10,6 +10,7 @@ use crate::{
 };
 use eframe::egui::{self, Color32, Context, RichText, Ui, ViewportId};
 use rcremote::{
+    hub::ConnectionMethod,
     peer::PeerInfo,
     rate::{self, adaptive::Profile},
     transport::TransportKind,
@@ -41,26 +42,67 @@ enum Section {
     Bitrate,
     Controls,
     Files,
+    Advanced,
 }
 
 impl Section {
-    const MENU: [(Self, &'static str, &'static str); 6] = [
+    const MENU: [(Self, &'static str, &'static str); 7] = [
         (Self::Display, "屏幕与分辨率", "选择要查看的远端屏幕，或更改该屏幕的分辨率。"),
         (Self::FrameRate, "帧率", "设置被控端每秒最多发送多少帧。"),
         (Self::Quality, "画质", "选择传输画面的策略，也可以切换色彩或刷新画面。"),
         (Self::Bitrate, "码率", "查看直连状态，或设置中继传输的码率上限。"),
         (Self::Controls, "操作", "管理剪贴板、观看权限和连接参数浮层。"),
+        (Self::Advanced, "高级", "查看实际线路，或由组织服务切换连接方式。"),
         (Self::Files, "文件", "向被控端发送文件，或从远端共享目录下载文件。"),
     ];
 }
 
+fn method_label(method: ConnectionMethod) -> &'static str {
+    match method {
+        ConnectionMethod::Auto => "自动",
+        ConnectionMethod::Direct => "直连",
+        ConnectionMethod::Relay => "中继",
+    }
+}
+
+struct Candidate {
+    id: String,
+    handle: ClientHandle,
+    events: Receiver<NetEvent>,
+    cap: Option<u32>,
+}
+
+struct Handover {
+    switch: crate::hub::Switch,
+    method: ConnectionMethod,
+    progress: String,
+    dial_error: Option<String>,
+    candidate: Option<Candidate>,
+}
+
+impl Drop for Handover {
+    fn drop(&mut self) {
+        if let Some(candidate) = &self.candidate {
+            candidate.handle.cancel_connection();
+        }
+    }
+}
+
 pub struct Session {
+    method: ConnectionMethod,
+    switch_unavailable: Option<&'static str>,
+    handover: Option<Handover>,
+    switch_requested: Option<ConnectionMethod>,
+    cancel_requested: bool,
+    switch_result: String,
     id: ViewportId,
     title: String,
     opened: bool,
     focus_requested: bool,
     handle: Option<ClientHandle>,
     events: Option<Receiver<NetEvent>>,
+    // Events read after candidate authentication during the pre-commit drain.
+    promoted_events: std::vec::IntoIter<NetEvent>,
     route: Option<TransportKind>,
     route_id: Option<String>,
     can_retry: bool,
@@ -100,12 +142,19 @@ pub struct Session {
 impl Session {
     pub fn new(index: u64, title: String) -> Self {
         Self {
+            method: ConnectionMethod::Auto,
+            switch_unavailable: Some("连接码会话使用自动选路，无法手动切换。"),
+            handover: None,
+            switch_requested: None,
+            cancel_requested: false,
+            switch_result: String::new(),
             id: ViewportId::from_hash_of(("remote-session", index)),
             title,
             opened: false,
             focus_requested: false,
             handle: None,
             events: None,
+            promoted_events: Default::default(),
             route: None,
             route_id: None,
             can_retry: true,
@@ -155,6 +204,10 @@ impl Session {
         self.opened
     }
 
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
     pub fn set_route_id(&mut self, id: String) {
         self.route_id = Some(id);
     }
@@ -175,18 +228,200 @@ impl Session {
         false
     }
 
+    pub fn method(&self) -> ConnectionMethod {
+        self.method
+    }
+
+    pub fn connected(&self) -> bool {
+        self.route.is_some()
+    }
+
+    pub fn update_switch_availability(&mut self, agent: &crate::hub::Agent) {
+        self.switch_unavailable = if !agent.state.online {
+            Some("等待组织服务恢复连接后可切换。")
+        } else if !agent.supports_route_switch {
+            Some("当前组织服务仅支持自动选路，升级组织服务后可切换。")
+        } else if !self.connected() {
+            Some("等待远程连接建立后可切换。")
+        } else if self.handle.as_ref().is_some_and(|h| h.transferring()) {
+            Some("文件传输结束后可切换。")
+        } else {
+            None
+        };
+    }
+
+    fn begin_switch(&mut self, method: ConnectionMethod) -> Option<crate::hub::Switch> {
+        static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if self.handover.is_some() || self.switch_unavailable.is_some() || self.method == method {
+            return None;
+        }
+        let route = self.route?;
+        if method == ConnectionMethod::Auto
+            || matches!((method, route),
+                (ConnectionMethod::Direct, TransportKind::Direct | TransportKind::UdpPunch)
+                | (ConnectionMethod::Relay, TransportKind::Relay))
+        {
+            self.method = method;
+            if self.status == self.switch_result {
+                self.status.clear();
+            }
+            self.switch_result = format!("已使用{}线路，重连方式已设为{}", route.label(), method_label(method));
+            return None;
+        }
+        let switch = crate::hub::Switch {
+            current_id: self.route_id.clone()?,
+            generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        };
+        self.switch_result.clear();
+        self.status.clear();
+        self.handover = Some(Handover {
+            switch: switch.clone(),
+            method,
+            progress: match method {
+                ConnectionMethod::Direct => "正在检查主控端可达的直连地址",
+                ConnectionMethod::Relay => "正在由组织服务选择中继节点",
+                ConnectionMethod::Auto => "正在自动选择线路",
+            }
+            .into(),
+            dial_error: None,
+            candidate: None,
+        });
+        Some(switch)
+    }
+
+    fn end_switch(&mut self, switch: &crate::hub::Switch, reason: Option<String>) {
+        if !self.handover.as_ref().is_some_and(|h| &h.switch == switch) {
+            return;
+        }
+        let handover = self.handover.take().unwrap();
+        self.switch_result = if let Some(mut message) = reason {
+            if let Some(detail) = &handover.dial_error {
+                message.push_str(&format!(" · {detail}"));
+            }
+            format!("切换到{}失败 · {message}", method_label(handover.method))
+        } else {
+            "已取消切换".into()
+        };
+        self.status = self.switch_result.clone();
+    }
+
+    pub fn switch_failed(&mut self, switch: &crate::hub::Switch, reason: String) {
+        self.end_switch(switch, Some(reason));
+    }
+
+    pub fn dial_switch(&mut self, switch: &crate::hub::Switch, route: rcremote::hub::Dial, token: String) {
+        let Some(h) = self.handover.as_mut().filter(|h| &h.switch == switch) else {
+            return;
+        };
+        if let Some(prev) = h.candidate.take() {
+            prev.handle.cancel_connection();
+        }
+        let (tx, events) = std::sync::mpsc::channel();
+        let cap = matches!(route.path, rcremote::hub::Path::Relay { .. }).then_some(route.bitrate_kbps);
+        h.progress = if cap.is_some() {
+            "正在建立中继连接"
+        } else {
+            "正在验证直连连接"
+        }
+        .into();
+        h.candidate = Some(Candidate {
+            id: route.id.clone(),
+            cap,
+            events,
+            handle: crate::client::start_organization(route, token, tx),
+        });
+    }
+
+    pub fn cancel_switch(&mut self, agent: &crate::hub::Agent) {
+        if let Some(switch) = self.handover.as_ref().map(|h| h.switch.clone()) {
+            self.end_switch(&switch, None);
+            agent.cancel_switch(switch);
+        }
+    }
+
+    pub fn update_handover(&mut self, agent: &crate::hub::Agent, target: &str) {
+        if std::mem::take(&mut self.cancel_requested) {
+            self.cancel_switch(agent);
+        }
+        if let Some(method) = self.switch_requested.take() {
+            let previous = self.method;
+            if let Some(switch) = self.begin_switch(method) {
+                agent.select(target, self.bitrate, method, switch);
+            } else if self.method != previous {
+                if let Some(id) = &self.route_id {
+                    agent.set_route_method(target, id, self.method);
+                }
+            }
+        }
+        let Some(h) = &mut self.handover else { return };
+        let Some(candidate) = &h.candidate else { return };
+        let mut authenticated = None;
+        let mut queued = Vec::new();
+        loop {
+            let event = match candidate.events.try_recv() {
+                Ok(event) => event,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    NetEvent::Disconnected("候选连接已关闭".into())
+                }
+            };
+            match event {
+                NetEvent::Connecting(msg) => h.progress = msg,
+                NetEvent::ConnectionFailed(msg) | NetEvent::Disconnected(msg) => {
+                    h.progress = "正在等待组织服务确认可用线路".into();
+                    h.dial_error = Some(msg);
+                    agent.report_route(
+                        &rcremote::hub::switch_slot(&h.switch.current_id),
+                        &candidate.id,
+                        rcremote::hub::Phase::Failed,
+                    );
+                    h.candidate = None;
+                    return;
+                }
+                NetEvent::Connected(route, peer) => authenticated = Some((route, peer)),
+                event if authenticated.is_some() => queued.push(event),
+                _ => {}
+            }
+        }
+        let Some((route, peer)) = authenticated else { return };
+        let next = h.candidate.take().unwrap();
+        let handover = self.handover.take().unwrap();
+        // Only retire the original after checking for an already queued failure.
+        if self.lock_after_disconnect {
+            self.tune_lock(false);
+        }
+        let last_frame = self.texture.take();
+        self.attach(next.handle, next.events, next.cap);
+        self.promoted_events = queued.into_iter();
+        self.texture = last_frame;
+        self.rtt = None;
+        self.kbps = 0;
+        self.fps = 0;
+        self.limited = false;
+        self.route_id = Some(next.id.clone());
+        self.method = handover.method;
+        self.on_connected(route, peer);
+        self.switch_result = format!("已切换 · {}", route.label());
+        agent.accept_switch(handover.switch.clone(), next.id);
+    }
+
     pub fn prefer_relay(&self) -> bool {
         matches!(self.last_route, Some(TransportKind::Direct | TransportKind::UdpPunch))
     }
 
     pub fn take_reallocation(&mut self) -> bool {
-        if std::mem::take(&mut self.reallocate) {
+        if self.handover.is_none() && std::mem::take(&mut self.reallocate) && self.needs_reallocation() {
             self.detach();
             self.menu = None;
             self.status = "正在重新申请中继额度".into();
             return true;
         }
         false
+    }
+
+    fn needs_reallocation(&self) -> bool {
+        self.route == Some(TransportKind::Relay)
+            && self.allocated_cap.is_some_and(|cap| cap > 0 && (cap < self.bitrate || self.bitrate == 0))
     }
 
     pub fn focus(&mut self) {
@@ -202,6 +437,10 @@ impl Session {
     }
 
     fn tune(&self) {
+        self.tune_lock(self.lock_after_disconnect);
+    }
+
+    fn tune_lock(&self, lock: bool) {
         if let Some(handle) = &self.handle {
             let cap = if self.route == Some(TransportKind::Relay) { self.bitrate } else { 0 };
             handle.set_quality(
@@ -209,7 +448,7 @@ impl Session {
                 self.goal,
                 cap,
                 self.true_color,
-                self.lock_after_disconnect,
+                lock,
                 self.profile,
             );
         }
@@ -226,6 +465,7 @@ impl Session {
         }
         self.route = None;
         self.events = None;
+        self.promoted_events = Default::default();
         self.texture = None;
         self.input = RemoteInput::default();
         self.presentation = PresentationStats::default();
@@ -234,23 +474,13 @@ impl Session {
     pub fn poll(&mut self, ctx: &Context) -> Option<Lifecycle> {
         let mut frame = None;
         let mut lifecycle = None;
-        while let Some(event) = self.events.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        while let Some(event) = self.promoted_events.next()
+            .or_else(|| self.events.as_ref().and_then(|rx| rx.try_recv().ok()))
+        {
             match event {
                 NetEvent::Connected(route, peer) => {
-                    self.opened = true;
-                    self.focus();
-                    self.route = Some(route);
-                    self.last_route = Some(route);
-                    self.peer = Some(peer);
-                    self.status.clear();
+                    self.on_connected(route, peer);
                     lifecycle = Some(Lifecycle::Connected);
-                    self.tune();
-                    if let Some(handle) = &self.handle {
-                        handle.set_clipboard_sync(self.clipboard && !self.view_only);
-                        if !self.view_only {
-                            handle.query_shared_files();
-                        }
-                    }
                 }
                 NetEvent::Connecting(message) | NetEvent::Error(message) => self.status = message,
                 NetEvent::ConnectionFailed(message) => {
@@ -306,6 +536,31 @@ impl Session {
             self.present(ctx, &frame);
         }
         lifecycle
+    }
+
+    fn on_connected(&mut self, route: TransportKind, peer: PeerInfo) {
+        if !self.opened {
+            self.opened = true;
+            self.focus();
+        }
+        self.route = Some(route);
+        self.last_route = Some(route);
+        self.peer = Some(peer);
+        self.status.clear();
+        self.tune();
+        if let Some(handle) = &self.handle {
+            if self.monitor != 0 {
+                handle.select_monitor(self.monitor);
+            }
+            #[cfg(windows)]
+            if self.audio {
+                handle.set_audio(true);
+            }
+            handle.set_clipboard_sync(self.clipboard && !self.view_only);
+            if !self.view_only {
+                handle.query_shared_files();
+            }
+        }
     }
 
     fn present(&mut self, ctx: &Context, frame: &FrameInfo) {
@@ -452,7 +707,7 @@ impl Session {
                     });
                 });
         }
-        if !self.view_only {
+        if !self.view_only && self.handover.is_none() {
             let paths =
                 ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>());
             if let Some(handle) = self.handle.as_ref().filter(|_| !paths.is_empty()) {
@@ -519,12 +774,55 @@ impl Session {
                             Section::Quality => self.quality_controls(ui),
                             Section::Bitrate => self.bitrate_controls(ui, rates),
                             Section::Controls => self.operation_controls(ui),
+                            Section::Advanced => self.route_controls(ui),
                             Section::Files => self.file_controls(ui, backend),
                         });
                     });
                 });
             }
         });
+    }
+
+    fn route_controls(&mut self, ui: &mut Ui) {
+        ui.heading("连接方式");
+        ui.label(format!(
+            "当前线路 · {}",
+            self.route.map_or("连接中", |r| r.label())
+        ));
+        if let Some(h) = &self.handover {
+            ui.label(format!("目标方式 · {}", method_label(h.method)));
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.label(&h.progress);
+            });
+            if row(ui, "取消切换", "保留当前连接并释放候选线路。", false, true) {
+                self.cancel_requested = true;
+            }
+            return;
+        }
+        ui.label(format!("目标方式 · {}", method_label(self.method)));
+        if let Some(reason) = self.switch_unavailable {
+            ui.label(reason);
+        }
+        if !self.switch_result.is_empty() {
+            ui.label(&self.switch_result);
+        }
+        for (method, hint) in [
+            (ConnectionMethod::Auto, "先尝试直连，必要时由组织服务分配中继。"),
+            (ConnectionMethod::Direct, "仅通过双方可达的直连地址连接。"),
+            (ConnectionMethod::Relay, "由组织服务选择双方可达且有余量的中继。"),
+        ] {
+            if row(
+                ui,
+                method_label(method),
+                self.switch_unavailable.unwrap_or(hint),
+                self.method == method,
+                self.switch_unavailable.is_none(),
+            ) && self.method != method
+            {
+                self.switch_requested = Some(method);
+            }
+        }
     }
 
     fn display_controls(&mut self, ui: &mut Ui) {
@@ -685,13 +983,18 @@ impl Session {
             self.bitrate = rate::snap_kbps((custom * 1000.0).round() as u32).min(rates.custom_max);
             self.tune();
         }
-        if self.allocated_cap.is_some_and(|cap| cap > 0 && (cap < self.bitrate || self.bitrate == 0))
+        let switching = self.handover.is_some() || self.switch_requested.is_some();
+        if self.needs_reallocation()
             && row(
                 ui,
                 "重新连接并申请所选码率",
-                "暂时断开本次连接，向组织服务端重新申请所选额度。",
+                if switching {
+                    "正在切换连接方式，切换结束后可重新申请中继额度。"
+                } else {
+                    "暂时断开本次连接，向组织服务端重新申请所选额度。"
+                },
                 false,
-                true,
+                !switching,
             )
         {
             self.reallocate = true;
@@ -743,8 +1046,10 @@ impl Session {
     fn file_controls(&mut self, ui: &mut Ui, backend: &mut dyn Backend) {
         let Some(handle) = &self.handle else { return };
         let busy = handle.transferring();
-        let enabled = !busy && !self.view_only;
-        let unavailable = if self.view_only {
+        let enabled = !busy && !self.view_only && self.handover.is_none();
+        let unavailable = if self.handover.is_some() {
+            Some("线路切换完成后可传输文件。")
+        } else if self.view_only {
             Some("退出「仅观看」后可以传输文件。")
         } else if busy {
             Some("等待当前传输完成，或先取消当前传输。")
@@ -1004,7 +1309,7 @@ impl PresentationStats {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::app::NoBackend;
     use super::*;
     use egui::{Event, FullOutput, Pos2, RawInput, Rect};
@@ -1037,6 +1342,375 @@ mod tests {
             button: egui::PointerButton::Primary,
             pressed,
             modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn advanced_controls_explain_code_sessions_and_can_cancel_a_managed_switch() {
+        let ctx = Context::default();
+        theme::load_fonts(&ctx);
+        let mut session = Session::new(4, "pc".into());
+        session.route = Some(TransportKind::Direct);
+        let draw = |s: &mut Session, time, events| {
+            frame(&ctx, time, events, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| s.route_controls(ui));
+            })
+        };
+        let click = |s: &mut Session, time, pos| {
+            draw(s, time, vec![Event::PointerMoved(pos), pointer(pos, true)]);
+            draw(s, time + 0.01, vec![pointer(pos, false)]);
+        };
+        let initial = draw(&mut session, 0.0, vec![]);
+        assert!(visible_text(&initial, "当前线路 · 直连").is_some());
+        assert!(visible_text(&initial, "目标方式 · 自动").is_some());
+        assert!(visible_text(&initial, "连接码会话使用自动选路，无法手动切换。").is_some());
+        click(
+            &mut session,
+            0.1,
+            visible_text(&initial, "中继").unwrap().center(),
+        );
+        assert!(session.switch_requested.is_none());
+        let mut hub = crate::hub::Agent::isolated();
+        hub.state.online = true;
+        session.set_route_id("active".into());
+        session.update_switch_availability(&hub);
+        let managed = draw(&mut session, 0.3, vec![]);
+        click(
+            &mut session,
+            0.4,
+            visible_text(&managed, "中继").unwrap().center(),
+        );
+        session.update_handover(&hub, "pc");
+        let pending = draw(&mut session, 0.5, vec![]);
+        assert!(visible_text(&pending, "目标方式 · 中继").is_some());
+        assert!(visible_text(&pending, "正在由组织服务选择中继节点").is_some());
+        click(
+            &mut session,
+            0.6,
+            visible_text(&pending, "取消切换").unwrap().center(),
+        );
+        session.update_handover(&hub, "pc");
+        let cancelled = draw(&mut session, 0.7, vec![]);
+        assert!(visible_text(&cancelled, "已取消切换").is_some());
+        assert!(visible_text(&cancelled, "当前线路 · 直连").is_some());
+    }
+
+    #[test]
+    fn route_switch_cancel_and_late_failures_leave_current_session_unchanged() {
+        let mut session = Session::new(17, "pc".into());
+        session.route = Some(TransportKind::Direct);
+        session.opened = true;
+        assert_eq!(session.method(), ConnectionMethod::Auto);
+        assert!(session.begin_switch(ConnectionMethod::Relay).is_none());
+        session.route_id = Some("live".into());
+        let mut hub = crate::hub::Agent::isolated();
+        hub.state.online = true;
+        hub.supports_route_switch = false;
+        session.update_switch_availability(&hub);
+        assert!(session.begin_switch(ConnectionMethod::Relay).is_none());
+        hub.supports_route_switch = true;
+        session.update_switch_availability(&hub);
+        let first = session.begin_switch(ConnectionMethod::Relay).unwrap();
+        assert!(session.begin_switch(ConnectionMethod::Direct).is_none());
+        session.cancel_switch(&hub);
+        assert!(session.handover.is_none() && session.status.contains("取消"));
+        let second = session.begin_switch(ConnectionMethod::Relay).unwrap();
+        session.switch_failed(&first, "迟到".into());
+        assert_eq!(session.handover.as_ref().unwrap().switch, second);
+        session.switch_failed(&second, "没有可用节点".into());
+        assert!(session.status.contains("中继") && session.status.contains("没有可用节点"));
+        assert!(session.connected() && session.opened());
+        assert_eq!(session.route_id.as_deref(), Some("live"));
+        assert_eq!(session.method(), ConnectionMethod::Auto);
+    }
+
+    pub(in crate::gui) fn live_relay_session() -> (Session, rcremote::net::Conn, rcremote::quic::relay::Service) {
+        use rcremote::{hub::{Dial, Path}, net::Conn};
+        let ctx = Context::default();
+        let mut session = Session::new(7, "pc".into());
+        let timeout = Duration::from_secs(5);
+        let root = rcremote::relay::random_secret();
+        let relay =
+            rcremote::quic::relay::Service::start_with_options(0, Some(root.clone()), 2, true).unwrap();
+        let address = format!("127.0.0.1:{}", relay.port());
+        let (room, registration) = rcremote::relay::reserve_room(&root, 30_000);
+        let (ready, registered) = std::sync::mpsc::channel();
+        let host = {
+            let room = room.clone();
+            let address = address.clone();
+            std::thread::spawn(move || {
+                let transport = rcremote::quic::relay::connect(
+                    &address,
+                    &room,
+                    Some(&registration),
+                    true,
+                    &Default::default(),
+                    timeout,
+                    |_| ready.send(()).unwrap(),
+                )
+                .unwrap();
+                let mut conn = Conn::new(Box::new(transport)).unwrap();
+                rcremote::session::authenticate_host(
+                    &mut conn,
+                    &std::sync::Mutex::new("old-token".into()),
+                    true,
+                )
+                .unwrap();
+                conn
+            })
+        };
+        registered.recv_timeout(timeout).unwrap();
+        let old = Dial {
+            id: "old".into(),
+            path: Path::Relay {
+                relay: rcremote::hub::RelayNode {
+                    id: "test".into(),
+                    address,
+                    region: String::new(),
+                    country: String::new(),
+                    city: String::new(),
+                },
+                room,
+            },
+            peer_key: [0; 32],
+            bitrate_kbps: 30_000,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.attach(
+            crate::client::start_organization(old, "old-token".into(), tx),
+            rx,
+            Some(30_000),
+        );
+        session.route_id = Some("old".into());
+        session.method = ConnectionMethod::Relay;
+        session.lock_after_disconnect = true;
+        let old_conn = host.join().unwrap();
+        let deadline = Instant::now() + timeout;
+        while !session.connected() {
+            session.poll(&ctx);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session.opened() && session.focus_requested);
+        assert_eq!(session.route, Some(TransportKind::Relay));
+        (session, old_conn, relay)
+    }
+
+    fn direct_candidate(session: &mut Session, switch: &crate::hub::Switch) -> (String, rcremote::net::Conn) {
+        use rcremote::{hub::{Dial, Path}, net::Conn, quic::Listener};
+        let listener = Listener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(address) = listener.local_addr().unwrap() else { unreachable!() };
+        let id = rcremote::relay::random_secret();
+        session.dial_switch(switch, Dial {
+            id: id.clone(),
+            path: Path::Direct { addresses: vec![address] },
+            peer_key: [0; 32],
+            bitrate_kbps: 0,
+        }, "test".into());
+        let (transport, _) = listener.accept(Duration::from_secs(5)).unwrap()
+            .establish(TransportKind::Direct).unwrap();
+        (id, Conn::new(Box::new(transport)).unwrap())
+    }
+
+    #[test]
+    fn connected_and_disconnected_in_one_candidate_batch_keep_old_relay_usable() {
+        use rcremote::proto::{Frame, MsgType};
+        let timeout = Duration::from_secs(5);
+        let (mut session, mut old_peer, _relay) = live_relay_session();
+        let old_session = session.handle.as_ref().unwrap().session;
+        let mut hub = crate::hub::Agent::isolated();
+        hub.state.online = true;
+        session.update_switch_availability(&hub);
+        let switch = session.begin_switch(ConnectionMethod::Direct).unwrap();
+        let (_, mut peer) = direct_candidate(&mut session, &switch);
+        rcremote::session::authenticate_host(&mut peer, &std::sync::Mutex::new("test".into()), true).unwrap();
+
+        // Stage the actual QUIC worker's events so their ordering in this UI tick is deterministic.
+        let candidate = session.handover.as_mut().unwrap().candidate.as_mut().unwrap();
+        let (tx, batch) = std::sync::mpsc::channel();
+        let network_events = std::mem::replace(&mut candidate.events, batch);
+        loop {
+            let event = network_events.recv_timeout(timeout).unwrap();
+            let authenticated = matches!(event, NetEvent::Connected(..));
+            tx.send(event).unwrap();
+            if authenticated {
+                break;
+            }
+        }
+        // Close only after the worker has announced the authenticated route, so the
+        // Disconnected event is the next one in the same UI tick.
+        peer.send(&Frame::new(MsgType::Disconnect, 0, Vec::new())).unwrap();
+        drop(peer);
+        let disconnected = network_events.recv_timeout(timeout).unwrap();
+        assert!(matches!(disconnected, NetEvent::Disconnected(_)), "candidate must close next");
+        tx.send(disconnected).unwrap();
+        session.update_handover(&hub, "pc");
+        assert!(session.handover.as_ref().unwrap().candidate.is_none());
+        assert_eq!(session.route_id.as_deref(), Some("old"));
+        assert_eq!(session.handle.as_ref().unwrap().session, old_session);
+        assert_eq!(session.method(), ConnectionMethod::Relay);
+        assert!(session.opened() && session.connected());
+        session.handle.as_ref().unwrap().select_monitor(3);
+        let deadline = Instant::now() + timeout;
+        loop {
+            let packet = old_peer.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap().unwrap();
+            assert_ne!(packet.msg_type, MsgType::Disconnect as u16);
+            if packet.msg_type == MsgType::SelectMonitor as u16 {
+                assert_eq!(packet.payload, [3]);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+        }
+        let mut info = rcremote::proto::Writer::new();
+        info.u16(1600).u16(900).u8(0).u16(3).u8(4);
+        old_peer.send(&Frame::new(MsgType::ScreenInfo, 1, info.finish())).unwrap();
+        let ctx = Context::default();
+        while session.screen_size != [1600, 900] {
+            assert!(session.poll(&ctx).is_none());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.monitor, 3);
+    }
+
+    #[test]
+    fn matching_route_updates_reconnect_policy_without_a_candidate_or_second_grant() {
+        let mut hub = crate::hub::Agent::isolated();
+        hub.state.online = true;
+        for (route, method) in [
+            (TransportKind::Relay, ConnectionMethod::Relay),
+            (TransportKind::Direct, ConnectionMethod::Direct),
+            (TransportKind::UdpPunch, ConnectionMethod::Direct),
+        ] {
+            let mut session = Session::new(1, "pc".into());
+            session.on_connected(route, PeerInfo::local(rcremote::quic::VERSION));
+            session.route_id = Some("original".into());
+            session.update_switch_availability(&hub);
+            for choice in [method, ConnectionMethod::Auto, method] {
+                session.switch_requested = Some(choice);
+                session.update_handover(&hub, "pc");
+                assert_eq!(session.method(), choice);
+                assert_eq!(session.route, Some(route));
+                assert_eq!(session.route_id.as_deref(), Some("original"));
+                assert!(session.handover.is_none());
+            }
+            session.detach();
+            assert!(session.retry());
+            assert_eq!(session.method(), method);
+        }
+    }
+
+    #[test]
+    fn bitrate_reallocation_explains_pending_switch_and_recovers_in_the_same_window() {
+        use super::super::organization::DeviceSession;
+        let ctx = Context::default();
+        theme::load_fonts(&ctx);
+        let mut hub = crate::hub::Agent::isolated();
+        hub.state.online = true;
+        let mut s = Session::new(5, "pc".into());
+        assert_eq!(DeviceSession::from_session(Some(&s)), DeviceSession::Connecting);
+        s.on_connected(TransportKind::Relay, PeerInfo::local(rcremote::quic::VERSION));
+        s.route_id = Some("old".into());
+        s.allocated_cap = Some(10_000);
+        s.update_switch_availability(&hub);
+        s.begin_switch(ConnectionMethod::Direct).unwrap();
+        let draw = |s: &mut Session, time, events| {
+            frame(&ctx, time, events, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    s.bitrate_controls(ui, Some(RelayRates {
+                        presets: &[], unlimited: false, custom_max: 30_000,
+                    }));
+                });
+            })
+        };
+        let output = draw(&mut s, 0., vec![]);
+        let pos = visible_text(&output, "重新连接并申请所选码率").unwrap().center();
+        draw(&mut s, 0.1, vec![Event::PointerMoved(pos)]);
+        let hover = draw(&mut s, 1.0, vec![]);
+        assert!(visible_text(&hover, "正在切换连接方式，切换结束后可重新申请中继额度。").is_some());
+        draw(&mut s, 1.1, vec![pointer(pos, true)]);
+        draw(&mut s, 1.2, vec![pointer(pos, false)]);
+        assert!(!s.reallocate);
+        s.cancel_switch(&hub);
+        let enabled = draw(&mut s, 1.25, vec![]);
+        let pos = visible_text(&enabled, "重新连接并申请所选码率").unwrap().center();
+        draw(&mut s, 1.3, vec![pointer(pos, true)]);
+        draw(&mut s, 1.4, vec![pointer(pos, false)]);
+        assert!(s.take_reallocation());
+        assert_eq!(DeviceSession::from_session(Some(&s)), DeviceSession::Recovering);
+        s.focus_requested = false;
+        s.focus();
+        assert!(s.focus_requested);
+    }
+
+    #[test]
+    fn authenticated_candidate_reuses_viewport_texture_and_selected_stream_settings() {
+        use rcremote::proto::{MsgType, Reader};
+        let ctx = Context::default();
+        let timeout = Duration::from_secs(5);
+        let (mut session, mut old_conn, _relay) = live_relay_session();
+        let original_window = session.id;
+        session.focus_requested = false;
+        session.goal = 60;
+        session.view_only = true;
+        session.true_color = true;
+        session.bitrate = 30_000;
+        session.overlay = true;
+        session.monitor = 2;
+        session.texture = Some(ctx.load_texture(
+            "last-frame",
+            egui::ColorImage::new([1, 1], Color32::WHITE),
+            egui::TextureOptions::NEAREST,
+        ));
+        let original_texture = session.texture.as_ref().unwrap().id();
+        let mut hub = crate::hub::Agent::isolated();
+        hub.state.online = true;
+        session.update_switch_availability(&hub);
+        let switch = session.begin_switch(ConnectionMethod::Direct).unwrap();
+        let (id, mut conn) = direct_candidate(&mut session, &switch);
+        session.update_handover(&hub, "pc");
+        assert_eq!(session.route, Some(TransportKind::Relay));
+        rcremote::session::authenticate_host(&mut conn, &std::sync::Mutex::new("test".into()), true).unwrap();
+        let deadline = Instant::now() + timeout;
+        while session.handover.is_some() {
+            session.update_handover(&hub, "pc");
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.id, original_window);
+        assert_eq!(session.texture.as_ref().unwrap().id(), original_texture);
+        assert_eq!(session.method(), ConnectionMethod::Direct);
+        assert_eq!(session.route_id, Some(id));
+        assert!(session.view_only && session.overlay && session.true_color && !session.focus_requested);
+        assert_eq!(session.requested_bitrate(), 30_000);
+        let mut lock_on_old_disconnect = true;
+        loop {
+            let packet = old_conn.recv_timeout(timeout).unwrap().unwrap();
+            if packet.msg_type == MsgType::SetQuality as u16 {
+                lock_on_old_disconnect = packet.payload[13] != 0;
+            } else if packet.msg_type == MsgType::Disconnect as u16 {
+                assert!(!lock_on_old_disconnect, "a handover must not lock the host");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+        }
+        let mut restored = false;
+        loop {
+            let packet = conn.recv_timeout(timeout).unwrap().unwrap();
+            if packet.msg_type == MsgType::SetQuality as u16 {
+                let mut r = Reader::new(&packet.payload);
+                let _quality = r.u32().unwrap();
+                assert_eq!(r.u32().unwrap(), 60);
+                assert_eq!(r.u32().unwrap(), 0);
+                assert_eq!(r.u8().unwrap(), 1);
+                assert_eq!(r.u8().unwrap(), 1); // Restore lock-on-disconnect on the new route.
+                restored = true;
+            } else if packet.msg_type == MsgType::SelectMonitor as u16 {
+                assert!(restored);
+                assert_eq!(packet.payload, [2]);
+                break;
+            }
+            assert!(Instant::now() < deadline);
         }
     }
 

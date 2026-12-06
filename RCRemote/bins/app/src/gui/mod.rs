@@ -1,8 +1,8 @@
 //! Shared entry point for all three desktop clients.
 //!
-//! One implementation of every page: the drawing layer paints from a
-//! platform-neutral snapshot, and each platform fills that snapshot in from
-//! its own services. Adding a page or changing its look is one edit here.
+//! Both desktop interfaces render the same platform-neutral state. The
+//! controller dispatches Apple main-window frames to its navigation and form
+//! views, and Endfield frames to the canvas layout and painter.
 
 pub mod app;
 pub mod layout;
@@ -32,6 +32,39 @@ fn window_icon() -> Arc<egui::IconData> {
                 .expect("bundled app icon"),
         )
     }).clone()
+}
+
+/// Draw the window artwork at the destination's physical pixel size. Keep
+/// the texture in this egui context, so it can be reused across theme changes.
+pub(super) fn paint_app_icon(painter: &egui::Painter, rect: egui::Rect) {
+    use egui::emath::GuiRounding;
+
+    let ctx = painter.ctx();
+    let rect = rect.round_to_pixels(painter.pixels_per_point());
+    let pixels = (rect.width() * painter.pixels_per_point()).round() as u32;
+    if pixels == 0 {
+        return;
+    }
+    let source = window_icon();
+    let size = pixels.min(source.width);
+    let key = egui::Id::new("rcremote-header-icon");
+    let cached = ctx.data(|data| data.get_temp::<egui::TextureHandle>(key));
+    let texture = match cached {
+        Some(texture) if texture.size()[0] == size as usize => texture,
+        _ => {
+            use eframe::icon_data::IconDataExt;
+            let image = source.to_image().expect("bundled app icon");
+            let small = image::imageops::thumbnail(&image, size, size);
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [size as usize, size as usize], small.as_raw(),
+            );
+            let texture = ctx.load_texture("RCRemote app icon", image, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|data| data.insert_temp(key, texture.clone()));
+            texture
+        }
+    };
+    let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+    painter.image(texture.id(), rect, uv, egui::Color32::WHITE);
 }
 
 pub(crate) fn wake() {
@@ -82,6 +115,37 @@ fn open_folder(path: &std::path::Path) -> std::io::Result<()> {
         .arg(path)
         .spawn()
         .map(drop)
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    #[test]
+    fn packaged_app_icons_have_visible_pixels_at_every_size() {
+        let png = window_icon();
+        assert_eq!(png.width, png.height);
+        assert!(png.width >= 256);
+        assert_eq!(png.rgba.len(), (png.width * png.height * 4) as usize);
+        assert!(png.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
+
+        let ico = include_bytes!("../../app.ico");
+        assert_eq!(&ico[..4], &[0, 0, 1, 0]);
+        let count = u16::from_le_bytes(ico[4..6].try_into().unwrap()) as usize;
+        let mut sizes = Vec::new();
+        for entry in ico[6..6 + count * 16].chunks_exact(16) {
+            let size = if entry[0] == 0 { 256 } else { u32::from(entry[0]) };
+            assert_eq!(entry[0], entry[1]);
+            let len = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+            let at = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+            let frame = image::load_from_memory(&ico[at..at + len]).unwrap().into_rgba8();
+            assert_eq!(frame.dimensions(), (size, size));
+            assert!(frame.pixels().any(|pixel| pixel[3] != 0), "empty {size}px icon");
+            sizes.push(size);
+        }
+        sizes.sort_unstable();
+        assert_eq!(sizes, [16, 20, 24, 32, 40, 48, 64, 128, 256]);
+    }
 }
 
 

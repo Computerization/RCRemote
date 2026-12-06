@@ -21,6 +21,9 @@ use std::collections::BTreeMap;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+#[path = "apple_ui.rs"]
+mod apple_ui;
+
 const OWN_CONNECTION: &str = "这是本机的连接码，请输入另一台设备的连接码。";
 
 /// The text fields, in the order the pages show them.
@@ -95,7 +98,32 @@ enum Target {
     Organization(String),
 }
 
+fn listed_devices<'a>(
+    directory: &'a [rcremote::hub::Device],
+    sessions: &'a BTreeMap<Target, Session>,
+) -> Vec<organization::ListedDevice<'a>> {
+    use organization::{DeviceSession, ListedDevice};
+    let mut rows: Vec<_> = directory.iter().map(|device| ListedDevice {
+        id: &device.id,
+        name: &device.name,
+        device: Some(device),
+        session: DeviceSession::from_session(sessions.get(&Target::Organization(device.id.clone()))),
+    }).collect();
+    // A directory refresh can briefly remove a device while its window is still open.
+    for (target, session) in sessions {
+        let Target::Organization(id) = target else { continue };
+        if session.opened() && !directory.iter().any(|device| &device.id == id) {
+            rows.push(ListedDevice {
+                id, name: session.title(), device: None,
+                session: DeviceSession::from_session(Some(session)),
+            });
+        }
+    }
+    rows
+}
+
 pub struct Controller {
+    apple_navigation: apple_ui::Navigation,
     fields: [String; 4],
     backend: Box<dyn Backend>,
     snapshot: Snapshot,
@@ -126,6 +154,7 @@ impl Controller {
         let organization = hub::Agent::new(backend.organization_host());
         let organization_page = organization::Page::default();
         let mut controller = Self {
+            apple_navigation: Default::default(),
             fields,
             backend,
             snapshot: Snapshot::default(),
@@ -324,6 +353,16 @@ impl Controller {
                         session.set_route_id(route_id);
                     }
                 }
+                hub::Event::SwitchDial(id, switch, route, token) => {
+                    if let Some(s) = self.sessions.get_mut(&Target::Organization(id)) {
+                        s.dial_switch(&switch, route, token);
+                    }
+                }
+                hub::Event::SwitchFailed(id, switch, reason) => {
+                    if let Some(s) = self.sessions.get_mut(&Target::Organization(id)) {
+                        s.switch_failed(&switch, reason);
+                    }
+                }
                 hub::Event::Stop(id, message) => {
                     if let Some(session) = self.sessions.remove(&Target::Organization(id)) {
                         if session.opened() {
@@ -454,6 +493,10 @@ impl Controller {
         let motion = &mut self.motion;
         self.sessions.retain(|target, session| {
             let managed = if let Target::Organization(id) = target { Some(id.as_str()) } else { None };
+            if let Some(id) = managed {
+                session.update_switch_availability(organization);
+                session.update_handover(organization, id);
+            }
             match session.poll(ctx) {
                 Some(Lifecycle::Connected) => {
                     if let Some(id) = managed {
@@ -473,14 +516,15 @@ impl Controller {
                 }
                 Some(Lifecycle::Disconnected) => {
                     if let Some(id) = managed {
+                        session.cancel_switch(organization);
                         session.report(organization, id, rcremote::hub::Phase::Finished);
-                        if organization.state.online && session.retry() {
-                            organization.connect(id.to_owned(), session.requested_bitrate(), session.prefer_relay());
-                            return true;
-                        }
                     }
-                    disconnected |= session.opened();
-                    return false;
+                    if let Some(id) = managed.filter(|_| organization.state.online && session.retry()) {
+                        organization.reconnect(id, session.requested_bitrate(), session.method(), session.prefer_relay());
+                    } else {
+                        disconnected |= session.opened();
+                        return false;
+                    }
                 }
                 None => {}
             }
@@ -501,7 +545,7 @@ impl Controller {
                 if let Some(id) = managed.filter(|_| organization.state.online) {
                     if session.take_reallocation() {
                         organization.cancel(id);
-                        organization.connect(id.to_owned(), session.requested_bitrate(), true);
+                        organization.reconnect(id, session.requested_bitrate(), session.method(), true);
                     }
                 }
             } else if managed.is_none() && !session.status().is_empty() && status != session.status() {
@@ -534,6 +578,12 @@ impl Controller {
     /// Runs one action. `at` is where the pointer was, so a control with
     /// several parts knows which part was pressed.
     fn run(&mut self, ctx: &Context, action: Action, at: Option<(i32, i32)>) {
+        let group = at.map_or(0, |point| self.layout.segment_of(action, point));
+        self.run_choice(ctx, action, group, at);
+    }
+
+    // Native form controls supply their choice directly; canvas controls use hit testing.
+    fn run_choice(&mut self, ctx: &Context, action: Action, group: u8, at: Option<(i32, i32)>) {
         use Action::*;
         self.motion.press(action);
         self.motion.status();
@@ -578,7 +628,6 @@ impl Controller {
                 return;
             }
             Appearance => {
-                let group = at.map_or(0, |point| self.layout.segment_of(action, point));
                 let choice = theme::Appearance::of(group);
                 match theme::save_appearance(choice) {
                     Ok(()) => {
@@ -631,7 +680,6 @@ impl Controller {
             self.cancel_code();
             return;
         }
-        let group = at.map_or(0, |point| self.layout.segment_of(action, point));
         self.backend.action(ctx, action, group, &mut self.fields);
     }
 }
@@ -716,8 +764,12 @@ impl Controller {
             ctx.input_mut(|i| i.events.clear());
         }
         self.update_code_preview();
+        if style == theme::ThemeStyle::Apple {
+            self.apple_frame(ctx, close_modal);
+            return;
+        }
         let (width, height) = Self::surface(ctx);
-        let mut layout = Layout::for_style(theme::rc(0, 0, width, height), 96, &self.snapshot, style);
+        let layout = Layout::for_style(theme::rc(0, 0, width, height), 96, &self.snapshot, style);
         let snapshot = self.snapshot.clone();
         let motion = self.motion.sample();
         // Hover is sampled before painting, so the block under the pointer
@@ -741,11 +793,7 @@ impl Controller {
                 self.account.identity.as_ref(),
                 width_to_right.clamp(106, 280) as f32,
             );
-            let account_height = if layout.style == theme::ThemeStyle::Apple {
-                44.0
-            } else {
-                37.0
-            };
+            let account_height = 37.0;
             egui::Rect::from_min_size(
                 egui::pos2(
                     width as f32 - button_width - 27.0,
@@ -755,23 +803,15 @@ impl Controller {
             )
         };
 
-        // Apple controls register real egui widgets, so a press only gives
-        // feedback and release or Enter confirms it. A modal or an open menu
-        // owns the frame and leaves the page controls inert.
         let modal_active = close_modal || self.organization_page.confirming_logout() || snapshot.update_prompt.is_some();
         account_input |= ctx.input(|i| {
             i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|pos| account_area.contains(pos))
         });
-        let apple_active = !modal_active && !account_input && self.menu.is_none();
-        let mut apple_click = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 if modal_active {
                     ui.disable();
-                }
-                if apple_active {
-                    apple_click = layout.interact_apple(ui);
                 }
                 let painter = ui.painter().clone();
                 let canvas = Canvas::for_page(painter, ctx, &layout, snapshot.organization_home);
@@ -825,11 +865,7 @@ impl Controller {
                             &snapshot,
                             &self.organization.state,
                             &mut self.fields[FIELD_CODE],
-                            |id| match self.sessions.get(&Target::Organization(id.into())) {
-                                Some(session) if session.opened() => organization::DeviceSession::Connected,
-                                Some(_) => organization::DeviceSession::Connecting,
-                                None => organization::DeviceSession::Idle,
-                            },
+                            &listed_devices(&self.organization.state.devices, &self.sessions),
                         );
                         if old_code != self.fields[FIELD_CODE] {
                             self.status.clear();
@@ -868,18 +904,9 @@ impl Controller {
                 ctx.request_repaint();
             }
         }
-        let apple = layout.style == theme::ThemeStyle::Apple;
         self.layout = layout;
-        if !account_input && !modal_active && !confirming_logout {
-            if let Some((action, point)) = apple_click {
-                self.run(ctx, action, Some(point));
-            } else if !self.local_menu(ctx) {
-                if apple {
-                    self.escape(ctx);
-                } else {
-                    self.input(ctx);
-                }
-            }
+        if !account_input && !modal_active && !confirming_logout && !self.local_menu(ctx) {
+            self.input(ctx);
         }
 
         if self.preview.pending() {
@@ -1109,12 +1136,15 @@ mod tests {
                 (Page::RelayHost, FIELD_INVITATION, Page::Home),
             ] {
                 let mut w = Window::new(page, ThemeStyle::Apple);
-                let editor = w.app.field_rect(&w.app.layout, field).unwrap().rect().center();
+                let editor = w.ctx.read_response(egui::Id::new(("connection-field", field))).unwrap().rect.center();
                 w.pointer(editor, true);
                 w.pointer(editor, false);
                 w.frame(vec![Event::Text("123".into())]);
                 assert_eq!(w.app.fields[field], "123");
-                let back = w.button(Action::Back).center();
+                let back = w.frame(vec![]).shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "返回" => Some(t.visual_bounding_rect().center()),
+                    _ => None,
+                }).unwrap();
                 w.pointer(back, true);
                 assert_eq!(w.app.page, page);
                 w.pointer(back, false);
@@ -1144,11 +1174,15 @@ mod tests {
             for style in [ThemeStyle::Apple, ThemeStyle::Endfield] {
                 let mut w = Window::new(Page::Settings, style);
                 w.open_account_menu();
-                let outside = w.button(Action::ToggleAutoUpdate).center();
+                let outside = if style == ThemeStyle::Apple {
+                    // Sidebar destination behind the open popup.
+                    egui::pos2(80.0, 100.0)
+                } else { w.button(Action::ToggleAutoUpdate).center() };
                 w.pointer(outside, true);
                 w.pointer(outside, false);
                 assert!(!organization::Page::menu_open(&w.ctx));
                 assert!(w.backend.0.borrow().is_empty());
+                assert_eq!(w.app.page, Page::Settings);
 
                 w.open_account_menu();
                 w.frame(vec![key(Key::Escape, true)]);

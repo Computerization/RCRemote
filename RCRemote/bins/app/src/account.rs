@@ -47,6 +47,18 @@ enum Update {
 }
 
 impl Account {
+    /// An account with no disk-backed identity, for tests that must not read
+    /// the user's saved GitHub profile.
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Self {
+            identity: None,
+            code: None,
+            status: String::new(),
+            flow: None,
+        }
+    }
+
     pub fn load() -> Self {
         let result = read_private(&profile_path(), 16 * 1024).and_then(|bytes| {
             bytes

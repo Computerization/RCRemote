@@ -855,16 +855,33 @@ pub(crate) fn start_organization(
     use rcremote::{quic, transport::Transport};
     start_with(events, move |events, pending| match route.path {
         Path::Relay { relay, room } => connect(
-            &format!("rcr-relay://{}/{room}", relay.address), &token, true, events, pending,
+            &format!("rcr-relay://{}/{room}", relay.address),
+            &token,
+            true,
+            events,
+            pending,
         ),
         Path::Direct { addresses } => {
-            let transport = addresses.into_iter().take(4).find_map(|address| {
-                let result = quic::QuicTransport::connect_organization(address.into(), &route.id, &token, pending);
-                if result.is_err() { pending.finish(); }
-                result.ok()
-            }).ok_or("直连暂不可用")?;
-            let conn = Conn::new(Box::new(transport) as Box<dyn Transport>).map_err(|e| e.to_string())?;
-            authenticate(conn, &token, true)
+            emit(events, NetEvent::Connecting("正在验证直连线路".into()));
+            let mut error = "直连地址不可达".to_string();
+            for address in addresses.into_iter().take(4) {
+                if pending.is_cancelled() {
+                    return Err("已取消连接".into());
+                }
+                let established =
+                    quic::QuicTransport::connect_organization(address.into(), &route.id, &token, pending)
+                        .and_then(|transport| Conn::new(Box::new(transport) as Box<dyn Transport>))
+                        .map_err(|e| e.to_string())
+                        .and_then(|conn| authenticate(conn, &token, true));
+                match established {
+                    Ok(session) => return Ok(session),
+                    Err(reason) => {
+                        error = reason;
+                        pending.finish();
+                    }
+                }
+            }
+            Err(format!("直连失败 · {error}"))
         }
     })
 }

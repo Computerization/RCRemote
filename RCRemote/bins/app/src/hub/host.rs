@@ -218,7 +218,7 @@ mod tests {
         };
         let token = peer.derive(key, &id).unwrap();
         let endpoint = std::thread::spawn(move || {
-            let admit = || {
+            let accept = || {
                 let (transport, admission) = listener
                     .accept(Duration::from_secs(3))
                     .unwrap()
@@ -227,10 +227,18 @@ mod tests {
                 let Admission::Organization { id, proof } = admission else {
                     panic!("expected a grant")
                 };
-                registry.serve_direct(transport, &id, &proof)
+                (transport, id, proof)
             };
-            admit().unwrap();
-            assert_eq!(admit().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            // Production accepts the next handshake while the old capture is
+            // shutting down. Keep the replay check independent of DXGI teardown.
+            let (first, id, proof) = accept();
+            std::thread::scope(|scope| {
+                let active = scope.spawn(|| registry.serve_direct(first, &id, &proof));
+                let (second, id, proof) = accept();
+                let replay = registry.serve_direct(second, &id, &proof);
+                assert_eq!(replay.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+                active.join().unwrap().unwrap();
+            });
         });
         let attempt = ConnectAttempt::default();
         let transport =

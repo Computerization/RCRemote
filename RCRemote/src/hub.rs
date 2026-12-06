@@ -177,6 +177,42 @@ pub struct SyncRequest {
     pub connect_many: Vec<ConnectRequest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cancel_targets: Vec<String>,
+    /// Desired parallel handovers keyed by the still-live offer ID. Withdrawing
+    /// a proposal releases only the candidate. Legacy hubs ignore this field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub route_switches: BTreeMap<String, ConnectRequest>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub direct_checks: BTreeMap<String, Vec<SocketAddrV4>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionMethod {
+    #[default]
+    Auto,
+    Direct,
+    Relay,
+}
+
+impl ConnectionMethod {
+    pub fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+
+    pub fn allows(self, path: &Path) -> bool {
+        matches!(
+            (self, path),
+            (Self::Auto, _)
+                | (Self::Direct, Path::Direct { .. })
+                | (Self::Relay, Path::Relay { .. })
+        )
+    }
+}
+
+/// Normal outgoing slots are hexadecimal device IDs. A handover has an
+/// independent reply slot until the controller authenticates its new route.
+pub fn switch_slot(current_id: &str) -> String {
+    format!("switch:{current_id}")
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -184,7 +220,10 @@ pub struct ConnectRequest {
     pub target: String,
     pub public_key: [u8; 32],
     pub bitrate_kbps: u32,
+    #[serde(default)]
     pub relay_only: bool,
+    #[serde(default, skip_serializing_if = "ConnectionMethod::is_auto")]
+    pub connection_method: ConnectionMethod,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -200,6 +239,8 @@ pub struct SyncReply {
     pub outgoing: Option<Outgoing>,
     #[serde(default)]
     pub supports_multi_session: bool,
+    #[serde(default)]
+    pub supports_route_switch: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub outgoing_many: BTreeMap<String, Outgoing>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -256,9 +297,20 @@ impl Path {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Outgoing {
     Waiting,
-    Ready { route: Dial },
-    Active { id: String },
-    Failed { message: String },
+    // Sent only to clients that explicitly requested a forced direct route.
+    CheckDirect {
+        id: String,
+        addresses: Vec<SocketAddrV4>,
+    },
+    Ready {
+        route: Dial,
+    },
+    Active {
+        id: String,
+    },
+    Failed {
+        message: String,
+    },
 }
 
 #[derive(Clone, Deserialize, Serialize)]

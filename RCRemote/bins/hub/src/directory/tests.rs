@@ -64,6 +64,7 @@ fn request(target: String, keys: &SessionKey, bitrate_kbps: u32) -> ConnectReque
         public_key: keys.public_key(),
         bitrate_kbps,
         relay_only: false,
+        connection_method: ConnectionMethod::Auto,
     }
 }
 
@@ -531,4 +532,243 @@ fn relay_presets_and_room_budget_depend_on_account_policy_and_capacity() {
         }
     }
     assert_eq!(directory.reserved("east"), (2, 86_000));
+}
+
+#[test]
+fn forced_direct_returns_only_confirmed_addresses_and_never_falls_back() {
+    let mut directory = directory(vec![], vec![]);
+    let ctl = token(&mut directory, 1);
+    let pc = token(&mut directory, 1);
+    let peer = token(&mut directory, 1);
+    let a: SocketAddrV4 = "192.168.1.10:9000".parse().unwrap();
+    let b: SocketAddrV4 = "203.0.113.10:9100".parse().unwrap();
+    let on_host = |reports| SyncRequest {
+        direct_addresses: vec![a, b],
+        ..host(false, reports)
+    };
+    sync(&mut directory, &pc, host(false, vec![]));
+    let id = sync(&mut directory, &ctl, SyncRequest::default())
+        .devices
+        .remove(0)
+        .id;
+    let connect = || SyncRequest {
+        connect_to: Some(ConnectRequest {
+            connection_method: ConnectionMethod::Direct,
+            ..request(id.clone(), &SessionKey::new(), 20_000)
+        }),
+        ..Default::default()
+    };
+    let reply = sync(&mut directory, &ctl, connect());
+    assert!(
+        matches!(reply.outgoing, Some(Outgoing::Failed { message }) if message.contains("直连地址"))
+    );
+    for reachable in [vec![], vec![b, "203.0.113.222:1234".parse().unwrap()]] {
+        sync(&mut directory, &pc, on_host(vec![]));
+        sync(&mut directory, &ctl, connect());
+        let offer = sync(&mut directory, &pc, on_host(vec![])).offers.remove(0);
+        let report = |phase| Report {
+            offer_id: offer.id.clone(),
+            phase,
+            public_key: Some(SessionKey::new().public_key()),
+        };
+        sync(&mut directory, &pc, on_host(vec![report(Phase::Ready)]));
+        let checks = || SyncRequest {
+            direct_checks: BTreeMap::from([(offer.id.clone(), reachable.clone())]),
+            ..Default::default()
+        };
+        sync(&mut directory, &peer, checks());
+        let checking = sync(&mut directory, &ctl, SyncRequest::default());
+        assert!(
+            matches!(checking.outgoing, Some(Outgoing::CheckDirect { addresses, .. }) if addresses == [a,b])
+        );
+        let reply = sync(&mut directory, &ctl, checks());
+        if !reachable.is_empty() {
+            let Some(Outgoing::Ready { route }) = reply.outgoing else {
+                panic!("expected verified dial")
+            };
+            assert!(matches!(route.path, Path::Direct {addresses} if addresses == [b]));
+            assert_eq!(route.bitrate_kbps, 0);
+            let failed = sync(
+                &mut directory,
+                &ctl,
+                SyncRequest {
+                    reports: vec![report(Phase::Failed)],
+                    ..Default::default()
+                },
+            );
+            assert!(
+                matches!(failed.outgoing, Some(Outgoing::Failed {message}) if message.contains("直连失败"))
+            );
+        } else {
+            assert!(
+                matches!(reply.outgoing, Some(Outgoing::Failed {message}) if message.contains("直连失败"))
+            );
+        }
+        assert!(directory.links.is_empty());
+    }
+}
+
+#[test]
+fn handover_reserves_best_relay_and_preserves_live_route_until_controller_commits() {
+    let east = random_secret();
+    let west = random_secret();
+    let local = Service::start_with_options(0, Some(east.clone()), 4, true).unwrap();
+    let far = Service::start_with_options(0, Some(west.clone()), 4, true).unwrap();
+    let mut dir = directory(
+        vec![
+            node("far", far.port(), west, 100),
+            node("local", local.port(), east, 100),
+        ],
+        vec![],
+    );
+    let ctl = token(&mut dir, 1);
+    let pc = token(&mut dir, 1);
+    let other = token(&mut dir, 1);
+    sync(&mut dir, &pc, host(true, vec![]));
+    let target = sync(&mut dir, &ctl, SyncRequest::default())
+        .devices
+        .remove(0)
+        .id;
+    let poll = || SyncRequest {
+        multi_session: true,
+        latency: BTreeMap::from([("local".into(), Some(5)), ("far".into(), Some(90))]),
+        ..Default::default()
+    };
+    let report = |id: &str, phase| Report {
+        offer_id: id.into(),
+        phase,
+        public_key: Some(SessionKey::new().public_key()),
+    };
+    let start = sync(
+        &mut dir,
+        &ctl,
+        SyncRequest {
+            connect_many: vec![request(target.clone(), &SessionKey::new(), 10_000)],
+            ..poll()
+        },
+    );
+    assert!(start.supports_route_switch);
+    let original = sync(&mut dir, &pc, host(true, vec![])).offers.remove(0).id;
+    sync(
+        &mut dir,
+        &pc,
+        host(true, vec![report(&original, Phase::Ready)]),
+    );
+    sync(&mut dir, &ctl, poll());
+    sync(
+        &mut dir,
+        &pc,
+        host(true, vec![report(&original, Phase::Active)]),
+    );
+    let proposal = ConnectRequest {
+        connection_method: ConnectionMethod::Relay,
+        ..request(target.clone(), &SessionKey::new(), 10_000)
+    };
+    let propose = || SyncRequest {
+        route_switches: BTreeMap::from([(original.clone(), proposal.clone())]),
+        ..poll()
+    };
+    let slot = switch_slot(&original);
+    let unauthorized = sync(&mut dir, &other, propose());
+    assert!(matches!(
+        unauthorized.outgoing_many[&slot],
+        Outgoing::Failed { .. }
+    ));
+    // Simulate allocation failure and a lost reply; neither retires the live connection.
+    let failed = || SyncRequest {
+        latency: BTreeMap::from([("local".into(), None), ("far".into(), None)]),
+        ..propose()
+    };
+    for _ in 0..2 {
+        let reply = sync(&mut dir, &ctl, failed());
+        assert!(
+            matches!(&reply.outgoing_many[&slot], Outgoing::Failed {message} if message.contains("中继"))
+        );
+        assert!(matches!(&reply.outgoing_many[&target], Outgoing::Active {id} if id == &original));
+    }
+    sync(&mut dir, &ctl, poll());
+    for cancel in [true, false] {
+        sync(&mut dir, &ctl, propose());
+        sync(&mut dir, &ctl, propose());
+        let offers = sync(&mut dir, &pc, host(true, vec![])).offers;
+        assert_eq!(offers.len(), 2);
+        let candidate = offers.iter().find(|o| o.id != original).unwrap();
+        assert_eq!(candidate.path.node_id(), "local");
+        assert!(candidate.bitrate_kbps >= 10_000);
+        assert_eq!(dir.reserved("local").0, 1);
+        sync(
+            &mut dir,
+            &pc,
+            host(true, vec![report(&candidate.id, Phase::Ready)]),
+        );
+        let reply = sync(&mut dir, &ctl, propose());
+        assert!(
+            matches!(&reply.outgoing_many[&slot], Outgoing::Ready {route} if route.id == candidate.id)
+        );
+        sync(
+            &mut dir,
+            &pc,
+            host(true, vec![report(&candidate.id, Phase::Active)]),
+        );
+        if cancel {
+            let reply = sync(&mut dir, &ctl, poll());
+            assert!(
+                matches!(&reply.outgoing_many[&target], Outgoing::Active {id} if id == &original)
+            );
+            assert_eq!(dir.reserved("local").0, 0);
+        } else {
+            for _ in 0..2 {
+                let reply = sync(
+                    &mut dir,
+                    &ctl,
+                    SyncRequest {
+                        reports: vec![report(&candidate.id, Phase::Active)],
+                        ..poll()
+                    },
+                );
+                assert_eq!(reply.outgoing_many.len(), 1);
+                assert!(
+                    matches!(&reply.outgoing_many[&target], Outgoing::Active {id} if id == &candidate.id)
+                );
+            }
+        }
+        if !cancel {
+            assert!(dir
+                .links
+                .iter()
+                .any(|l| l.offer.id == original && l.state == State::Retiring));
+            sync(
+                &mut dir,
+                &pc,
+                host(true, vec![report(&original, Phase::Finished)]),
+            );
+        }
+        assert_eq!(dir.links.len(), 1);
+    }
+}
+
+#[test]
+fn missing_method_uses_auto_and_legacy_relay_only_still_skips_direct() {
+    let mut dir = directory(vec![], vec![]);
+    let ctl = token(&mut dir, 1);
+    let pc = token(&mut dir, 1);
+    sync(&mut dir, &pc, host(true, vec![]));
+    let target = sync(&mut dir, &ctl, SyncRequest::default())
+        .devices
+        .remove(0)
+        .id;
+    let mut wire = serde_json::to_value(request(target, &SessionKey::new(), 10_000)).unwrap();
+    assert!(wire.get("connection_method").is_none());
+    wire["relay_only"] = true.into();
+    let legacy: ConnectRequest = serde_json::from_value(wire).unwrap();
+    assert_eq!(legacy.connection_method, ConnectionMethod::Auto);
+    let reply = sync(
+        &mut dir,
+        &ctl,
+        SyncRequest {
+            connect_to: Some(legacy),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(reply.outgoing, Some(Outgoing::Failed {message}) if message.contains("中继")));
 }

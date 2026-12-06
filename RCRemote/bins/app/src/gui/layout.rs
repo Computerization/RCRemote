@@ -141,6 +141,11 @@ const ROW_H: i32 = 64;
 pub const BUTTON_H: i32 = 38;
 pub const FIELD_H: i32 = 46;
 const NOTE_H: i32 = 132;
+
+pub(super) fn home_row_step(dpi: u32) -> i32 {
+    scale(52, dpi).max(TOUCH + 2)
+}
+
 impl Layout {
     pub fn new(window: RECT, dpi: u32, state: &Snapshot) -> Self {
         Self::for_style(window, dpi, state, theme_style())
@@ -170,7 +175,7 @@ impl Layout {
             });
         };
         let pad = p(32);
-        let bar_h = if apple { p(BAR_H).max(46) } else { p(BAR_H) };
+        let bar_h = if apple || page == Page::Home { p(BAR_H).max(46) } else { p(BAR_H) };
         let button_h = if apple { TOUCH } else { p(BUTTON_H) };
         let back_rect = |x| {
             let y = if apple { (bar_h - button_h) / 2 } else { bar_h + p(10) };
@@ -484,16 +489,11 @@ impl Layout {
             // Home before joining an organization.
             let gap = p(24);
             let split = left + (column - gap) * if apple { 46 } else { 54 } / 100;
-            let spare = h - bar_h - p(36) - p(336) - p(84);
-            let row_step = if apple { p(52).max(TOUCH + 2) } else { p(52) };
-            let (top, bottom) = if apple {
-                let card_h = p(116) + 4 * row_step + 6;
-                let top = bar_h + 6 + ((h - bar_h - 6 - card_h - p(126)) / 2).max(0);
-                (top, top + card_h)
-            } else {
-                let top = bar_h + p(36) + (spare / 2).max(0);
-                (top, top + p(336))
-            };
+            let button_h = button_h.max(TOUCH);
+            let row_step = home_row_step(dpi);
+            let card_h = p(116) + 4 * row_step + 6;
+            let top = bar_h + 6 + ((h - bar_h - 6 - card_h - p(126)) / 2).max(0);
+            let bottom = top + card_h;
             panels[0] = rc(left, top, split, bottom);
             panels[1] = rc(split + gap, top, right, bottom);
             let notice_top = bottom
@@ -507,7 +507,7 @@ impl Layout {
             let x = panels[0].left + p(28);
             let end = panels[0].right - p(28);
             let field_top = top + p(124);
-            let field_h = if apple { p(FIELD_H).max(TOUCH) } else { p(FIELD_H) };
+            let field_h = p(FIELD_H).max(TOUCH);
             input = rc(x, field_top, end - p(88), field_top + field_h);
             add(
                 PasteCode,
@@ -517,7 +517,7 @@ impl Layout {
                 !connecting,
                 false,
             );
-            let action_top = if apple { field_top + field_h + p(16) } else { field_top + p(FIELD_H + 16) };
+            let action_top = field_top + field_h + p(16);
             add(
                 if connecting { CancelConnect } else { Connect },
                 rc(x, action_top, x + p(132), action_top + button_h),
@@ -544,7 +544,7 @@ impl Layout {
                     hright - route_w,
                     row_top + row_step,
                     hright,
-                    row_top + if apple { row_step + button_h } else { p(52 + BUTTON_H) },
+                    row_top + row_step + button_h,
                 ),
                 if state.relay_registration.is_some() {
                     "管理中继接入"
@@ -557,9 +557,10 @@ impl Layout {
             );
             // Third route: public direct, opened on the router. Its buttons
             // sit on the row, above the bottom action row.
-            let public_top = row_top + if apple { 2 * row_step } else { p(104) + p(2) };
-            match &state.public_status {
-                PublicStatus::Open => {
+            let public_top = row_top + 2 * row_step;
+            match (state.settings_platform, &state.public_status) {
+                (SettingsPlatform::Linux | SettingsPlatform::MacOS, _) => {}
+                (_, PublicStatus::Open) => {
                     add(
                         CopyPublicCode,
                         rc(
@@ -576,7 +577,7 @@ impl Layout {
                     add(
                         PublicRoute,
                         rc(
-                            hright - route_w - p(8) - if apple { TOUCH } else { p(96) },
+                            hright - route_w - p(8) - TOUCH,
                             public_top,
                             hright - route_w - p(8),
                             public_top + button_h,
@@ -587,7 +588,7 @@ impl Layout {
                         false,
                     );
                 }
-                PublicStatus::Working => {
+                (_, PublicStatus::Working) => {
                     add(
                         PublicRoute,
                         rc(
@@ -622,9 +623,9 @@ impl Layout {
                 LocalOptions,
                 rc(
                     hright - route_w,
-                    bottom - if apple { 6 + button_h } else { p(24) + p(BUTTON_H) },
+                    bottom - 6 - button_h,
                     hright,
-                    bottom - if apple { 6 } else { p(24) },
+                    bottom - 6,
                 ),
                 "本机选项",
                 Kind::Menu,
@@ -732,7 +733,7 @@ impl Layout {
                 if !b.enabled {
                     return false;
                 }
-                if self.style == ThemeStyle::Apple {
+                if self.home() || self.style == ThemeStyle::Apple {
                     return inside(b.rect, point);
                 }
                 if b.kind == Kind::Help {
@@ -802,6 +803,46 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endfield_home_targets_fit_and_route_their_edges_at_minimum_size() {
+        for (w, h) in [(560, 400), (744, 400), (980, 610)] {
+            let window = rc(0, 0, w, h);
+            for connecting in [false, true] {
+                for public_status in [PublicStatus::Closed, PublicStatus::Working, PublicStatus::Open,
+                    PublicStatus::Unavailable("测试".into())] {
+                    let open = matches!(public_status, PublicStatus::Open);
+                    let working = matches!(public_status, PublicStatus::Working);
+                    let state = Snapshot {
+                        settings_platform: SettingsPlatform::Windows,
+                        public_status,
+                        connecting,
+                        host_code: "fixture".into(),
+                        ..Default::default()
+                    };
+                    let layout = Layout::for_style(window, 96, &state, ThemeStyle::Endfield);
+                    let field = layout.input.rect();
+                    assert!(field.height() >= TOUCH as f32 && window.rect().contains_rect(field));
+                    assert!(window.rect().contains_rect(layout.notice.rect()));
+                    assert_eq!(layout.centre_of(Action::CopyPublicCode, 0).is_some(), open);
+                    assert_eq!(layout.centre_of(Action::PublicRoute, 0).is_some(), !working);
+                    for (i, button) in layout.buttons.iter().enumerate() {
+                        let rect = button.rect;
+                        assert!(rect.width() >= TOUCH && rect.height() >= TOUCH, "{:?}", button.action);
+                        let panel = if rect.left < layout.panels[1].left { 0 } else { 1 };
+                        assert!(layout.panels[panel].rect().contains_rect(rect.rect()));
+                        assert!(!field.intersect(rect.rect()).is_positive());
+                        for other in &layout.buttons[i + 1..] {
+                            assert!(!rect.rect().intersect(other.rect.rect()).is_positive());
+                        }
+                        for xy in [(rect.left, rect.top), (rect.right - 1, rect.bottom - 1)] {
+                            assert_eq!(layout.hit(xy), button.enabled.then_some(button.action));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn apple_minimum_window_has_disjoint_full_size_targets() {

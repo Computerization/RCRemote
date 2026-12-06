@@ -58,7 +58,7 @@ pub fn chrome(
     }
 }
 
-/// The dark command bar: seal, wordmark, current page, version, page actions.
+/// The command bar: application icon, title, current page, version and actions.
 fn draw_bar(
     dc: &Canvas,
     layout: &Layout,
@@ -75,7 +75,13 @@ fn draw_bar(
 
     if layout.style == ThemeStyle::Apple {
         let back = layout.buttons.iter().find(|b| b.action == Action::Back);
-        let x = back.map_or(20, |b| b.rect.right + 8);
+        let mut x = back.map_or(20, |b| b.rect.right + 8);
+        if layout.home() {
+            let side = 28;
+            let top = (bottom - side) / 2;
+            dc.app_icon(rc(x, top, x + side, top + side));
+            x += side + 8;
+        }
         let end = account_left - 12;
         let title = if layout.home() { "RCRemote" } else { layout.crumb };
         dc.type_line(rc(x, 0, end, bottom), title, pal.bar_ink, 20, Face::Bold, Align::Left);
@@ -90,10 +96,9 @@ fn draw_bar(
         return;
     }
 
-    // Seal: an accent square with one corner cut, carrying the initial.
-    let seal = rc(p(32), p(20), p(32 + 24), p(20 + 24));
-    dc.clipped_corner(seal, p(6), pal.accent);
-    dc.type_line(seal, "R", pal.on_accent, p(16), Face::Wordmark, Align::Center);
+    let side = p(24);
+    let top = (bottom - side) / 2;
+    dc.app_icon(rc(p(32), top, p(32) + side, top + side));
 
     let mark = rc(p(66), p(18), p(66 + 160), p(46));
     dc.reveal(mark, progress(motion.scene_ms, 0, 320), p(18), |dc| {
@@ -210,12 +215,11 @@ fn draw_home(
         let phase = (motion.status_ms % 1400) as f32 / 1400.0;
         dc.segment_bar(bar, phase, pal.accent, pal.chip);
     }
-    let apple = layout.style == ThemeStyle::Apple;
     let connect_bottom = layout.buttons.iter().find(|b| matches!(b.action, Action::Connect | Action::CancelConnect))
         .map_or(guest.top, |b| b.rect.bottom);
     for (index, text) in state.preview.iter().enumerate() {
-        let top = if apple { connect_bottom + 4 + p(27) * index as i32 } else { guest.top + p(228 + 27 * index as i32) };
-        if apple && top + p(24) > guest.bottom { break; }
+        let top = connect_bottom + 4 + p(27) * index as i32;
+        if top + p(24) > guest.bottom { break; }
         draw_status_line(
             dc,
             rc(guest.left + p(28), top, guest.right - p(28), top + p(24)),
@@ -259,10 +263,8 @@ fn draw_home(
         let port = state.host_address.map(|address| address.port());
         let row_top = host.top + p(116);
         let route = |y: i32, name: &str, status: &str, live: bool| {
-            let text_right = if apple {
-                layout.buttons.iter().filter(|b| b.rect.top == y && b.rect.left >= host.left)
-                    .map(|b| b.rect.left - 4).min().unwrap_or(end)
-            } else { end - p(136) };
+            let text_right = layout.buttons.iter().filter(|b| b.rect.top == y && b.rect.left >= host.left)
+                .map(|b| b.rect.left - 4).min().unwrap_or(end);
             // State mark: filled when in effect, outlined when not. The fill
             // carries the state, so it does not rely on colour alone.
             let mark = rc(x, y + p(9), x + p(11), y + p(21));
@@ -303,31 +305,27 @@ fn draw_home(
             Some(_) => ("正在接入".to_string(), false),
             None => ("未接入".to_string(), false),
         };
-        let row_step = if apple { p(52).max(super::layout::TOUCH + 2) } else { p(52) };
+        let row_step = super::layout::home_row_step(layout.dpi);
         route(row_top + row_step, "跨网连接", &label, live);
-        let (public_label, public_live) = match &state.public_status {
-            PublicStatus::Open => {
+        let (public_label, public_live) = match (state.settings_platform, &state.public_status) {
+            (SettingsPlatform::Linux | SettingsPlatform::MacOS, _) => {
+                ("此版本仅支持主控，无法接受公网直连".to_owned(), false)
+            }
+            (_, PublicStatus::Open) => {
                 let address = state.public_address.map_or(String::new(), |address| address.to_string());
                 (format!("已开放 · {address}"), true)
             }
-            PublicStatus::Working => ("正在请路由器开放端口".to_string(), false),
-            PublicStatus::Unavailable(_) => {
+            (_, PublicStatus::Working) => ("正在请路由器开放端口".to_string(), false),
+            (_, PublicStatus::Unavailable(_)) => {
                 ("路由器不支持自动开放".to_string(), false)
             }
-            PublicStatus::Closed => ("未开启".to_string(), false),
+            (_, PublicStatus::Closed) => ("未开启".to_string(), false),
         };
-        route(row_top + if apple { 2 * row_step } else { p(104) }, "公网直连", &public_label, public_live);
+        route(row_top + 2 * row_step, "公网直连", &public_label, public_live);
 
         if let (Some(text), Some(fill_amount)) = (state.host_notice, motion.notice_fill()) {
-            let strip = if apple {
-                let menu = layout.buttons.iter().find(|b| b.action == Action::LocalOptions).unwrap().rect;
-                rc(x, menu.top, menu.left - 6, menu.bottom)
-            } else { rc(
-                x,
-                host.bottom - p(28) - p(BUTTON_H) - p(8) - p(40),
-                end,
-                host.bottom - p(28) - p(BUTTON_H) - p(8),
-            ) };
+            let menu = layout.buttons.iter().find(|b| b.action == Action::LocalOptions).unwrap().rect;
+            let strip = rc(x, menu.top, menu.left - 6, menu.bottom);
             dc.reveal(strip, fill_amount, p(18), |dc| {
                 dc.fill(strip, pal.ink);
                 dc.fill(
@@ -1168,6 +1166,67 @@ pub fn disconnect_toast(dc: &Canvas, layout: &Layout) {
 mod tests {
     use super::*;
     use eframe::egui;
+
+    #[test]
+    fn controller_only_home_explains_public_access_and_has_no_host_action() {
+        let ctx = egui::Context::default();
+        load_fonts(&ctx);
+        let screen = rc(0, 0, 560, 400);
+        for platform in [SettingsPlatform::Linux, SettingsPlatform::MacOS] {
+            let state = Snapshot { settings_platform: platform, ..Default::default() };
+            let layout = Layout::for_style(screen, 96, &state, ThemeStyle::Endfield);
+            assert!(layout.buttons.iter().all(|b| !matches!(b.action, Action::PublicRoute | Action::CopyPublicCode)));
+            let raw = egui::RawInput { screen_rect: Some(screen.rect()), ..Default::default() };
+            let out = ctx.run(raw, |ctx| {
+                let canvas = Canvas::new(ctx.layer_painter(egui::LayerId::background()), ctx, screen.width());
+                draw_home(&canvas, &layout, &state, None, None, super::super::motion::Motion::new(false).sample(), LIGHT);
+            });
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text() == "此版本仅支持主控，无法接受公网直连"
+                    && s.clip_rect.expand(1.0).contains_rect(t.visual_bounding_rect()))));
+        }
+    }
+
+    #[test]
+    fn home_header_draws_a_pixel_sized_untinted_app_icon_for_both_styles() {
+        let ctx = egui::Context::default();
+        load_fonts(&ctx);
+        let screen = rc(0, 0, 980, 610);
+        for style in [ThemeStyle::Apple, ThemeStyle::Endfield] {
+            let layout = Layout::for_style(screen, 96, &Snapshot::default(), style);
+            for dpi in [1.0, 1.5, 2.0] {
+                ctx.set_pixels_per_point(dpi);
+                let mut previous = None;
+                for pal in [LIGHT, DARK] {
+                    let raw = egui::RawInput { screen_rect: Some(screen.rect()), ..Default::default() };
+                    let output = ctx.run(raw, |ctx| {
+                        let painter = ctx.layer_painter(egui::LayerId::background());
+                        let canvas = Canvas::new(painter, ctx, screen.width());
+                        draw_bar(&canvas, &layout, None, None, super::super::motion::Motion::new(false).sample(), pal, 800);
+                    });
+                    let mut meshes = output.shapes.iter().filter_map(|s| match &s.shape {
+                        egui::Shape::Mesh(mesh) => Some(mesh),
+                        _ => None,
+                    });
+                    let mesh = meshes.next().expect("header must contain the app icon");
+                    assert!(meshes.next().is_none());
+                    let bounds = mesh.calc_bounds();
+                    assert!(layout.header.rect().contains_rect(bounds) && bounds.right() < 66.0);
+                    assert_eq!(bounds.width(), bounds.height());
+                    assert!(mesh.vertices.iter().all(|v| v.color == egui::Color32::WHITE));
+                    let pixels = (bounds.width() * output.pixels_per_point).round() as usize;
+                    let manager = ctx.tex_manager();
+                    let manager = manager.read();
+                    let texture = manager.meta(mesh.texture_id).unwrap();
+                    assert_eq!(texture.name, "RCRemote app icon");
+                    assert_eq!(texture.size, [pixels, pixels]);
+                    if let Some(id) = previous.replace(mesh.texture_id) {
+                        assert_eq!(id, mesh.texture_id, "appearance switch reallocated the icon");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn settings_help_describes_the_platform() {

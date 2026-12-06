@@ -211,6 +211,10 @@ impl PreviewTarget {
     }
 }
 
+pub(crate) fn direct_reachable(address: SocketAddrV4, attempt: &ConnectAttempt) -> bool {
+    matches!(direct_preview(&address.to_string(), attempt), Status::Detected { compatible: true, .. })
+}
+
 fn direct_preview(address: &str, attempt: &ConnectAttempt) -> Status {
     let Ok(transport) = quic::QuicTransport::connect(address, TIMEOUT, attempt) else {
         return Status::Unavailable;

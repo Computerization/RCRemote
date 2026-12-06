@@ -33,7 +33,17 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-**v1.8.0**
+### v1.8.1
+
+| 变更 / Change | 中文 | English |
+| --- | --- | --- |
+| 应用图标 / App icon | 终末地和 Apple 主页左上角均显示 RCRemote 图标。Windows 缩到托盘时显示同一图标，点击可恢复主窗口。 | Both home screens show the RCRemote icon at the top left. On Windows, click the same icon in the system tray to restore the main window. |
+| 连接方式 / Connection method | 在支持切换的组织设备会话中，打开「控制中心 → 高级 → 连接方式」，可选自动、直连或中继。组织服务端根据两端的探测和节点余量分配中继。新线路通过鉴权后才接替原连接，沿用窗口和会话设置。 | In a managed device session with a compatible organization server, open Control Center → Advanced → Connection Method and choose Auto, Direct or Relay. The server selects a relay using endpoint measurements and available capacity. The original connection stays active until the new route authenticates. The window and session settings carry over. |
+| Apple 导航 / Apple navigation | 「我的设备」「连接」「本机」在宽窗口使用左侧栏，在窄窗口使用底部标签栏。设置按外观、启动与关闭、软件更新、中继节点分组。 | My Devices, Connect and This Device appear in a sidebar in wide windows and in a bottom tab bar in narrow windows. Settings groups appearance, startup and closing, software updates, and relay nodes. |
+
+普通连接码会话继续自动选路。补丁的双机、公网 NAT、macOS 真机和完整跨版本升级验收待完成。 Standalone connection codes continue to use automatic routing. Two-device sessions, public NAT traversal, testing on Mac hardware and a full cross-version upgrade are pending for this patch.
+
+### v1.8.0 已发布 / Released
 
 | 功能 / Feature | 中文 | English |
 | --- | --- | --- |
@@ -45,7 +55,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.0**。 The table describes **v1.8.0**.
+下表对应 **v1.8.1**。 The table describes **v1.8.1**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 
