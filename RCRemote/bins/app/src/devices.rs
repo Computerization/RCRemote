@@ -108,7 +108,7 @@ pub(crate) fn save_protected(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 pub fn bookmark(devices: &mut Vec<Device>, input: &str) -> Result<(), String> {
     let input = input.trim();
-    let (addr, _) = crate::uiact::parse_target(input)?;
+    let (addr, _) = crate::connection::parse_target(input)?;
     let mut updated = devices.clone();
     let mac = updated
         .iter()

@@ -23,26 +23,8 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-mod capturer;
-use rcremote::clipboard;
 mod console;
-mod controls;
-mod devices;
-mod dxgi;
-mod hostsvc;
-mod ime;
-mod motion;
-mod preferences;
-mod push;
-mod relayui;
-mod server;
-mod theme;
-mod tray;
-mod ui;
-mod uiact;
-use rcr::{audio, capture, client, clip_sync, connection, display, frontend, paths, telemetry, transfer};
-mod updater;
-mod view;
+use rcr::{gui, paths, server};
 
 fn main() {
     // 先接上父控制台再干别的：--version / --help 这类"只打印就退出"的用法
@@ -165,7 +147,7 @@ fn main() {
             if std::env::args().count() <= 1 {
                 hide_console();
             }
-            if let Err(e) = ui::run(code, token) {
+            if let Err(e) = gui::run(code, token) {
                 cprintln!("界面启动失败: {e}");
                 std::process::exit(1);
             }

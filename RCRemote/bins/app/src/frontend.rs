@@ -1,4 +1,4 @@
-//! Presentation data shared by the Windows and egui renderers.
+//! Shared labels and formatted session statistics for the desktop UI.
 
 use rcremote::peer::PeerInfo;
 use rcremote::proto::ALL_MONITORS;

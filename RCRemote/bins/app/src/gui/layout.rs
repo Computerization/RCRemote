@@ -1,10 +1,11 @@
-//! Win32 geometry and hit testing for each page.
+//! Geometry and hit testing for each page, shared by every desktop client.
+//!
+//! The numbers are the ones the Windows interface has always used, so the
+//! portable build lays its pages out exactly like the original.
 
-use crate::preferences::{CloseBehavior as CloseChoice, Startup};
-use crate::theme::{inside, inside_cut, rc};
-use crate::ui::AppState;
-use crate::updater::UpdateStatus;
-use windows::Win32::Foundation::RECT;
+use super::state::Snapshot;
+use super::theme::{inside, inside_cut, rc, RECT};
+use super::state::{PublicStatus, Startup, UpdateStatus};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
@@ -100,11 +101,11 @@ pub enum Kind {
 pub struct Button {
     pub action: Action,
     pub rect: RECT,
-    pub(super) label: &'static str,
-    pub(super) kind: Kind,
+    pub label: &'static str,
+    pub kind: Kind,
     pub enabled: bool,
     /// For `Kind::Switch`: whether the switch is on.
-    pub(super) on: bool,
+    pub on: bool,
     /// For `Kind::Segment` and `Kind::Help`: which choice or row.
     pub group: u8,
 }
@@ -133,7 +134,7 @@ pub struct Layout {
     pub relay_note: RECT,
     /// Home: where a message for the whole screen appears.
     pub notice: RECT,
-    /// Session: the rate panel, open while `state.rate_panel` is set.
+    /// Session: the rate panel, open while the rate panel is set.
     pub rate_panel: RECT,
     /// Session: the slider track inside the rate panel.
     pub rate_track: RECT,
@@ -155,12 +156,11 @@ const COLUMN: i32 = 1120;
 const COLUMN_MIN: i32 = 620;
 const BAR_H: i32 = 64;
 const ROW_H: i32 = 64;
-pub(super) const BUTTON_H: i32 = 38;
-pub(super) const FIELD_H: i32 = 46;
+pub const BUTTON_H: i32 = 38;
+pub const FIELD_H: i32 = 46;
 const NOTE_H: i32 = 132;
-
 impl Layout {
-    pub fn new(window: RECT, dpi: u32, state: &AppState) -> Self {
+    pub fn new(window: RECT, dpi: u32, state: &Snapshot) -> Self {
         use Action::*;
         let p = |n| scale(n, dpi);
         let (w, h) = (window.right, window.bottom);
@@ -503,9 +503,9 @@ impl Layout {
             let top = row_mid(settings_rows[4]);
             let appearance_x = control_right - appearance_w * 3;
             for (index, choice) in [
-                crate::theme::Appearance::System,
-                crate::theme::Appearance::Light,
-                crate::theme::Appearance::Dark,
+                super::theme::Appearance::System,
+                super::theme::Appearance::Light,
+                super::theme::Appearance::Dark,
             ]
             .into_iter()
             .enumerate()
@@ -531,9 +531,9 @@ impl Layout {
             let top = row_mid(settings_rows[5]);
             let seg_x = control_right - seg_w * 3;
             for (index, (behavior, label)) in [
-                (CloseChoice::Ask, "每次询问"),
-                (CloseChoice::Tray, "最小化到托盘"),
-                (CloseChoice::Quit, "直接退出"),
+                (super::state::CloseChoice::Ask, "每次询问"),
+                (super::state::CloseChoice::Tray, "最小化到托盘"),
+                (super::state::CloseChoice::Quit, "直接退出"),
             ]
             .into_iter()
             .enumerate()
@@ -614,7 +614,7 @@ impl Layout {
             if node_page {
                 relay_inputs[0] = Some(field(left, left + p(150)));
                 relay_inputs[1] = Some(field(left + p(162), right));
-                if state.relay.node.is_some() {
+                if state.relay_node_running {
                     add(
                         CopyInvitation,
                         main,
@@ -629,7 +629,7 @@ impl Layout {
                 }
             } else {
                 relay_inputs[2] = Some(field(left, right));
-                if let Some(host) = &state.relay.registration {
+                if let Some(host) = &state.relay_registration {
                     add(
                         CopyRelayCode,
                         main,
@@ -639,7 +639,7 @@ impl Layout {
                             None => "复制中继连接码",
                         },
                         Kind::Primary,
-                        host.code().is_some(),
+                        host.code.is_some(),
                         false,
                     );
                     add(
@@ -660,7 +660,7 @@ impl Layout {
                         ),
                         "更换中继连接码",
                         Kind::Quiet,
-                        host.code().is_some(),
+                        host.code.is_some(),
                         false,
                     );
                 } else {
@@ -700,7 +700,7 @@ impl Layout {
             panels[0] = rc(left, top, split, bottom);
             panels[1] = rc(split + gap, top, right, bottom);
             notice = rc(left, bottom + p(18), right, bottom + p(18 + 42));
-            let connecting = state.handle.is_some();
+            let connecting = state.connecting;
             let x = panels[0].left + p(28);
             let end = panels[0].right - p(28);
             let field_top = top + p(124);
@@ -754,7 +754,7 @@ impl Layout {
                     hright,
                     row_top + p(52 + BUTTON_H),
                 ),
-                if state.relay.registration.is_some() {
+                if state.relay_registration.is_some() {
                     "管理中继接入"
                 } else {
                     "接入中继"
@@ -767,7 +767,7 @@ impl Layout {
             // sit on the row, above the bottom action row.
             let public_top = row_top + p(104) + p(2);
             match &state.public_status {
-                crate::hostsvc::PublicStatus::Open => {
+                PublicStatus::Open => {
                     add(
                         CopyPublicCode,
                         rc(
@@ -795,7 +795,7 @@ impl Layout {
                         false,
                     );
                 }
-                crate::hostsvc::PublicStatus::Working => {
+                PublicStatus::Working => {
                     add(
                         PublicRoute,
                         rc(
@@ -975,3 +975,6 @@ impl Layout {
             .map(|b| b.group)
     }
 }
+
+
+

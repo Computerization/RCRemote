@@ -7,5 +7,3 @@ description = "RCRemote graphical controller for Linux and macOS"
 [dependencies]
 rcr = { path = "../app" }
 rcremote = { path = "../.." }
-eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
-fontdb = { version = "0.23", default-features = false, features = ["fs"] }

@@ -1,70 +1,106 @@
-use crate::preferences::CloseBehavior;
+use eframe::egui::Context;
+use std::cell::Cell;
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::UI::Controls::*;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const EVENT: u32 = WM_APP + 4;
-const TRAY: i32 = 100;
-const QUIT: i32 = 101;
-const ASK: i32 = 102;
+const EVENT: u32 = WM_APP + 4;
+const SUBCLASS: usize = 1;
 
-pub fn choose(hwnd: HWND, current: CloseBehavior, settings: bool) -> Option<CloseBehavior> {
-    let buttons = [
-        TASKDIALOG_BUTTON {
-            nButtonID: TRAY,
-            pszButtonText: w!("最小化到托盘"),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: QUIT,
-            pszButtonText: w!("退出 RCRemote"),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: ASK,
-            pszButtonText: w!("每次询问"),
-        },
-    ];
-    let config = TASKDIALOGCONFIG {
-        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: hwnd,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
-        dwCommonButtons: TDCBF_CANCEL_BUTTON,
-        pszWindowTitle: w!("RCRemote"),
-        pszMainInstruction: w!("关闭窗口时"),
-        pszContent: if settings {
-            w!("选择点 × 时的动作。")
-        } else {
-            w!("缩到托盘后仍可接受远程连接。选择会记住，也可以在设置里修改。")
-        },
-        cButtons: if settings { 3 } else { 2 },
-        pButtons: buttons.as_ptr(),
-        nDefaultButton: match current {
-            CloseBehavior::Tray => TRAY,
-            CloseBehavior::Quit => QUIT,
-            CloseBehavior::Ask if settings => ASK,
-            CloseBehavior::Ask => IDCANCEL.0,
-        },
-        ..Default::default()
-    };
-    let mut result = 0;
-    if let Err(error) = unsafe { TaskDialogIndirect(&config, Some(&mut result), None, None) } {
-        rcremote::warn2!("[tray] close_dialog_failed error={error}");
+pub struct Tray {
+    hwnd: HWND,
+    state: Box<TrayState>,
+}
+
+struct TrayState {
+    ctx: Context,
+    hidden: Cell<bool>,
+    quit: Cell<bool>,
+    taskbar_created: u32,
+}
+
+impl Tray {
+    pub fn attach(hwnd: HWND, ctx: Context) -> Option<Self> {
+        let state = Box::new(TrayState {
+            ctx,
+            hidden: Cell::new(false),
+            quit: Cell::new(false),
+            taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+        });
+        let reference = &*state as *const TrayState as usize;
+        unsafe { SetWindowSubclass(hwnd, Some(window_event), SUBCLASS, reference) }
+            .as_bool()
+            .then_some(Self { hwnd, state })
+    }
+
+    pub fn hide(&self) -> bool {
         unsafe {
-            MessageBoxW(
-                hwnd,
-                w!("无法打开关窗选项。"),
-                w!("RCRemote"),
-                MB_OK | MB_ICONWARNING,
-            );
+            if !add(self.hwnd) {
+                return false;
+            }
+            self.state.hidden.set(true);
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        true
+    }
+
+    pub fn take_quit(&self) -> bool {
+        self.state.quit.replace(false)
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        unsafe {
+            if self.state.hidden.replace(false) {
+                remove(self.hwnd);
+            }
+            let _ = RemoveWindowSubclass(self.hwnd, Some(window_event), SUBCLASS);
         }
     }
-    match result {
-        TRAY => Some(CloseBehavior::Tray),
-        QUIT => Some(CloseBehavior::Quit),
-        ASK => Some(CloseBehavior::Ask),
-        _ => None,
+}
+
+unsafe extern "system" fn window_event(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    reference: usize,
+) -> LRESULT {
+    let state = &*(reference as *const TrayState);
+    if msg == WM_NCDESTROY {
+        if state.hidden.replace(false) {
+            remove(hwnd);
+        }
+        let _ = RemoveWindowSubclass(hwnd, Some(window_event), SUBCLASS);
+    } else if msg == EVENT && state.hidden.get() {
+        match lp.0 as u32 & 0xffff {
+            0x400 | 0x401 | WM_LBUTTONUP | WM_LBUTTONDBLCLK => restore(hwnd, state),
+            WM_CONTEXTMENU | WM_RBUTTONUP => match menu(hwnd) {
+                Some(MenuAction::Open) => restore(hwnd, state),
+                Some(MenuAction::Quit) => {
+                    state.quit.set(true);
+                    restore(hwnd, state);
+                }
+                None => {}
+            },
+            _ => {}
+        }
+        return LRESULT(0);
+    } else if msg != 0 && msg == state.taskbar_created && state.hidden.get() && !add(hwnd) {
+        restore(hwnd, state);
     }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+unsafe fn restore(hwnd: HWND, state: &TrayState) {
+    state.hidden.set(false);
+    remove(hwnd);
+    let _ = ShowWindow(hwnd, SW_RESTORE);
+    let _ = SetForegroundWindow(hwnd);
+    state.ctx.request_repaint();
 }
 
 fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {

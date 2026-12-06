@@ -1,5 +1,5 @@
+use crate::client::ClientHandle;
 use eframe::egui::{self, Event, ImeEvent, Key, Modifiers, MouseWheelUnit, Pos2, Rect};
-use rcr::client::ClientHandle;
 use std::collections::BTreeSet;
 
 #[derive(Default)]

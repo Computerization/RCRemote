@@ -37,6 +37,7 @@ The table describes **v1.6.2** in source. The download links point to the latest
 | --- | --- | --- | --- |
 | 被控端（被远程控制）/ Host | 有 / Yes | 无 / No | 无 / No |
 | 主控端 / Controller | 有 / Yes | 有 / Yes | 有 / Yes |
+| 统一界面（egui，三个桌面共用一套实现）/ One shared interface (egui, one implementation for all three desktops) | 有 / Yes | 有 / Yes | 有 / Yes |
 | 中继节点 / Relay node | 有 / Yes | 有 / Yes | 无 / No |
 | 码率上限 100 Mbps 预设 / 100 Mbps cap | 有 / Yes | 有 / Yes | 有 / Yes |
 | 自定义码率滑块 / Custom rate slider | 有 / Yes | 有 / Yes | 有 / Yes |
@@ -48,12 +49,10 @@ The table describes **v1.6.2** in source. The download links point to the latest
 
 - **Intel Mac** 自 v1.5.0 起停止更新，仍可下载。
   Intel Mac stopped updating at v1.5.0 and remains downloadable.
-- Linux 和 macOS 主控端使用同一套 egui 界面。Windows 使用 Win32 界面，三个平台共用连接检测、会话参数与协议。macOS Apple Silicon 持续更新。
-  Linux and macOS share the egui interface. All three platforms share connection previews, session statistics, and the protocol. The Apple Silicon build remains supported.
-- 兼容性按连接协议和加密设置判断。未提供版本信息的中继会显示兼容性未知，仍可尝试连接。
-  Compatibility is based on the connection protocol and encryption settings. Older relays without version reporting show unknown compatibility and can still be tried.
-- 被控端目前只有 Windows 版。
-  Only the Windows app can act as the host.
+- Windows、Linux 和 macOS 共用 egui 主控界面，包括连接页、会话菜单、参数浮层和外观设置。Windows 图形版还提供被控、中继节点、托盘、自启和自动更新。macOS Apple Silicon 继续提供更新。
+  Windows, Linux, and macOS share the egui controller interface, including connection setup, session menus, the statistics overlay, and appearance settings. The Windows app also provides hosting, relay setup, the system tray, sign-in startup, and automatic updates. Updates continue for Apple Silicon.
+- 兼容性按连接协议和加密设置判断。未提供版本信息的对端会显示兼容性未知，仍可尝试连接。
+  Compatibility is based on the connection protocol and encryption settings. Peers without version reporting show unknown compatibility and can still be tried.
 
 ## 使用 / Usage
 
@@ -91,3 +90,4 @@ cargo build --release --locked -p rcr
 ```sh
 cargo build --release --locked -p rcr-client
 ```
+

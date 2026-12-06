@@ -1,11 +1,15 @@
-//! Win32 session toolbar, rate controls and parameter overlay.
+//! Session toolbar, rate controls and parameter overlay.
 
-use super::*;
+use crate::gui::layout::{scale, Action, Layout};
+use crate::gui::motion::{progress, MotionFrame};
+use crate::gui::state::Snapshot;
+use crate::gui::theme::*;
+use crate::gui::view::draw_button;
 
 /// The advanced figures over the picture: a translucent black plate with light
 /// text, in the bottom right corner. It never takes a click, so the picture
 /// stays fully controllable underneath.
-pub fn draw_overlay(dc: HDC, layout: &Layout, state: &AppState) {
+pub fn draw_overlay(dc: &Canvas, layout: &Layout, state: &Snapshot) {
     let pal = palette();
     let p = |n| scale(n, layout.dpi);
     let w = layout.window.right;
@@ -41,79 +45,40 @@ pub fn draw_overlay(dc: HDC, layout: &Layout, state: &AppState) {
 
     // A translucent black plate: the picture shows through, the text stays
     // readable on any picture.
-    unsafe {
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 200,
-            AlphaFormat: 0,
-        };
-        let dc_mem = CreateCompatibleDC(dc);
-        let bitmap = CreateCompatibleBitmap(dc, plate.right - plate.left, plate.bottom - plate.top);
-        if !dc_mem.is_invalid() && !bitmap.is_invalid() {
-            let old = SelectObject(dc_mem, bitmap);
-            fill(
-                dc_mem,
-                rc(0, 0, plate.right - plate.left, plate.bottom - plate.top),
-                0,
-            );
-            let _ = AlphaBlend(
-                dc,
-                plate.left,
-                plate.top,
-                plate.right - plate.left,
-                plate.bottom - plate.top,
-                dc_mem,
-                0,
-                0,
-                plate.right - plate.left,
-                plate.bottom - plate.top,
-                blend,
-            );
-            SelectObject(dc_mem, old);
-            let _ = DeleteObject(bitmap);
-        }
-        if !dc_mem.is_invalid() {
-            let _ = DeleteDC(dc_mem);
-        }
-    }
-
-    frame(dc, plate, pal.bar_rule);
+    dc.fill_alpha(plate, 0x00_00_00, 200);
+    dc.frame(plate, pal.bar_rule);
 
     let mut y = plate.top + pad;
     for (label, value) in &rows {
-        type_line(
-            dc,
+        dc.type_line(
             rc(plate.left + pad, y, plate.left + pad + label_w, y + line_h),
             label,
             pal.bar_ink2,
             p(13),
             Face::Bold,
-            DT_LEFT,
+            Align::Left,
         );
-        type_line(
-            dc,
+        dc.type_line(
             rc(plate.left + pad + label_w, y, plate.right - pad, y + line_h),
             value,
             pal.bar_ink,
             p(14),
             Face::FieldBold,
-            DT_LEFT,
+            Align::Left,
         );
         y += line_h;
     }
     if state.limited {
         // The one figure that needs attention gets the accent.
         let cell = rc(plate.left + pad, y, plate.right - pad, y + line_h);
-        fill(dc, cell, pal.accent);
-        type_line(
-            dc,
+        dc.fill(cell, pal.accent);
+        dc.type_line(
             cell,
             crate::frontend::RATE_LIMITED,
             pal.on_accent,
             p(13),
             Face::Bold,
-            DT_CENTER,
+            Align::Center,
         );
     }
 }
@@ -129,9 +94,9 @@ pub fn preset_kbps(index: u8) -> u32 {
 /// The custom rate panel: the current limit as a figure, a slider, two step
 /// buttons and the presets. Everything in it changes the limit at once.
 fn draw_rate_panel(
-    dc: HDC,
+    dc: &Canvas,
     layout: &Layout,
-    state: &AppState,
+    state: &Snapshot,
     hover: Option<(Action, u8)>,
     focus: Option<(Action, u8)>,
     motion: MotionFrame,
@@ -140,17 +105,15 @@ fn draw_rate_panel(
     let p = |n| scale(n, layout.dpi);
     let panel = layout.rate_panel;
     let track = layout.rate_track;
-    reveal(dc, panel, progress(motion.scene_ms, 0, 200), 0, || {
-        fill(dc, panel, pal.panel);
-        frame(dc, panel, pal.ink);
-        fill(
-            dc,
+    dc.reveal(panel, progress(motion.scene_ms, 0, 200), 0, |dc| {
+        dc.fill(panel, pal.panel);
+        dc.frame(panel, pal.ink);
+        dc.fill(
             rc(panel.left, panel.top, panel.left + p(6), panel.bottom),
             pal.accent,
         );
     });
-    type_tracked(
-        dc,
+    dc.type_tracked(
         rc(
             panel.left + p(24),
             panel.top + p(16),
@@ -162,46 +125,29 @@ fn draw_rate_panel(
         p(11),
         Face::Eyebrow,
         p(2),
-        DT_LEFT,
+        Align::Left,
     );
-    // The limit as a figure, so the value is readable at a glance.
-    type_line(
-        dc,
+    dc.type_line(
         rc(
             panel.left + p(24),
             panel.top + p(36),
             panel.right - p(24),
-            panel.top + p(76),
+            panel.top + p(62),
         ),
         &rcremote::rate::preset_label(state.bitrate_kbps),
         pal.ink,
-        p(30),
-        Face::FieldBold,
-        DT_LEFT,
-    );
-    type_line(
-        dc,
-        rc(
-            panel.left + p(24),
-            panel.top + p(70),
-            panel.right - p(24),
-            panel.top + p(90),
-        ),
-        "码率上限",
-        pal.ink2,
-        p(13),
-        Face::Note,
-        DT_LEFT,
+        p(20),
+        Face::Bold,
+        Align::Left,
     );
 
-    // The slider: a track with a filled part and a square knob. The knob's
-    // position carries the value, so it does not rely on colour.
+    // The slider: a filled part and a square knob. The knob's position carries
+    // the value, so it does not rely on colour.
     let position = rcremote::rate::kbps_to_slider(state.bitrate_kbps);
     let knob = p(10);
     let span = track.right - track.left;
     let knob_x = track.left + ((span as f32) * position) as i32;
-    fill(
-        dc,
+    dc.fill(
         rc(
             track.left,
             track.top + p(8),
@@ -210,8 +156,7 @@ fn draw_rate_panel(
         ),
         pal.chip,
     );
-    frame(
-        dc,
+    dc.frame(
         rc(
             track.left,
             track.top + p(8),
@@ -220,8 +165,7 @@ fn draw_rate_panel(
         ),
         pal.ink2,
     );
-    fill(
-        dc,
+    dc.fill(
         rc(
             track.left,
             track.top + p(8),
@@ -230,8 +174,7 @@ fn draw_rate_panel(
         ),
         pal.ink,
     );
-    fill(
-        dc,
+    dc.fill(
         rc(
             knob_x - knob / 2,
             track.top + p(2),
@@ -240,8 +183,7 @@ fn draw_rate_panel(
         ),
         pal.accent,
     );
-    frame(
-        dc,
+    dc.frame(
         rc(
             knob_x - knob / 2,
             track.top + p(2),
@@ -252,8 +194,7 @@ fn draw_rate_panel(
     );
 
     // The ends of the scale, so the range is known.
-    type_line(
-        dc,
+    dc.type_line(
         rc(
             track.left,
             track.bottom + p(2),
@@ -264,10 +205,9 @@ fn draw_rate_panel(
         pal.ink2,
         p(12),
         Face::Field,
-        DT_LEFT,
+        Align::Left,
     );
-    type_line(
-        dc,
+    dc.type_line(
         rc(
             track.right - p(90),
             track.bottom + p(2),
@@ -278,7 +218,7 @@ fn draw_rate_panel(
         pal.ink2,
         p(12),
         Face::Field,
-        DT_RIGHT,
+        Align::Right,
     );
 
     for b in &layout.buttons {
@@ -291,14 +231,14 @@ fn draw_rate_panel(
             if b.action == Action::BandwidthPreset {
                 let label = rcremote::rate::preset_label(preset_kbps(b.group));
                 let base = if b.on { pal.accent } else { pal.chip };
-                clipped_corner(dc, b.rect, p(6), base);
-                type_line(dc, b.rect, &label, pal.ink, p(13), Face::Field, DT_CENTER);
+                dc.clipped_corner(b.rect, p(6), base);
+                dc.type_line(b.rect, &label, pal.ink, p(13), Face::Field, Align::Center);
                 if hover == Some((b.action, b.group)) {
-                    clipped_corner(dc, b.rect, p(6), pal.accent);
-                    type_line(dc, b.rect, &label, pal.ink, p(13), Face::Field, DT_CENTER);
+                    dc.clipped_corner(b.rect, p(6), pal.accent);
+                    dc.type_line(b.rect, &label, pal.ink, p(13), Face::Field, Align::Center);
                 }
                 if focus == Some((b.action, b.group)) {
-                    outline(dc, grow(b.rect, p(3)), p(6), pal.trace, p(2));
+                    dc.outline(grow(b.rect, p(3)), p(6), pal.trace, p(2));
                 }
             } else {
                 draw_button(dc, b, hover, focus, motion, layout.dpi, pal);
@@ -309,10 +249,10 @@ fn draw_rate_panel(
 
 /// The session bar: actions on the left, live figures on the right. Nothing
 /// important sits at the bottom edge of the window.
-pub(super) fn draw_session_bar(
-    dc: HDC,
+pub fn draw_session_bar(
+    dc: &Canvas,
     layout: &Layout,
-    state: &AppState,
+    state: &Snapshot,
     hover: Option<(Action, u8)>,
     focus: Option<(Action, u8)>,
     motion: MotionFrame,
@@ -322,11 +262,11 @@ pub(super) fn draw_session_bar(
     let w = layout.window.right;
     let bottom = layout.header.bottom;
     let t = motion.scene_ms;
-    fill(dc, rc(0, 0, w, bottom), pal.bar);
+    dc.fill(rc(0, 0, w, bottom), pal.bar);
 
     for (i, b) in layout.buttons.iter().enumerate() {
         let delay = (i as u64 % 7) * 38;
-        reveal(dc, b.rect, progress(t, delay, 220), p(13), || {
+        dc.reveal(b.rect, progress(t, delay, 220), p(13), |dc| {
             draw_button(dc, b, hover, focus, motion, layout.dpi, pal);
         });
     }
@@ -339,15 +279,13 @@ pub(super) fn draw_session_bar(
     // stay readable.
     if !state.status.is_empty() {
         let strip = rc(p(20), bottom + p(14), w - p(20), bottom + p(14 + 38));
-        reveal(dc, strip, progress(motion.status_ms, 0, 280), p(16), || {
-            fill(dc, strip, pal.bar);
-            fill(
-                dc,
+        dc.reveal(strip, progress(motion.status_ms, 0, 280), p(16), |dc| {
+            dc.fill(strip, pal.bar);
+            dc.fill(
                 rc(strip.left, strip.top, strip.left + p(6), strip.bottom),
                 pal.accent,
             );
-            type_line(
-                dc,
+            dc.type_line(
                 rc(
                     strip.left + p(18),
                     strip.top,
@@ -358,8 +296,9 @@ pub(super) fn draw_session_bar(
                 pal.bar_ink,
                 p(14),
                 Face::Bold,
-                DT_LEFT,
+                Align::Left,
             );
         });
     }
 }
+

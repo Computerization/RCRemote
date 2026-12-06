@@ -1,6 +1,6 @@
 //! Settings and background tasks shared by the three relay roles.
 
-use crate::{devices, paths, server, ui::post_redraw};
+use crate::{devices, gui, paths, server};
 use rcremote::proto::{Reader, Writer};
 pub use rcremote::relay::validate_address;
 pub(crate) use rcremote::relay::parse_invitation;
@@ -94,10 +94,6 @@ impl RelayUi {
 
 fn parse_port(value: &str) -> Option<u16> {
     value.parse().ok().filter(|&port| port != 0)
-}
-
-pub(crate) fn is_node_invitation(input: &str) -> bool {
-    input.split_whitespace().next() == Some("RCR-NODE")
 }
 
 #[derive(Clone)]
@@ -236,7 +232,7 @@ impl Registration {
             .spawn(move || {
                 let update = |next| {
                     *inner_status.lock().unwrap() = next;
-                    post_redraw();
+                    gui::wake();
                 };
                 while !inner_attempt.is_cancelled() {
                     *inner_node.lock().unwrap() = None;

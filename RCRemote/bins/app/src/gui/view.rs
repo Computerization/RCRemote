@@ -1,0 +1,950 @@
+//! Drawing for the home screen, settings, relay pages and the session chrome.
+//!
+//! Home and the session chrome are a console: a dark command bar, then paper.
+//! Settings and the relay pages are reading screens: quiet rows split by
+//! hairlines.
+//!
+//! Rules that hold everywhere: one accent, used only as a fill under ink text;
+//! a shape with one corner cut is pressable and nothing else is; hairlines
+//! split sections instead of cards; every figure on screen is a real value.
+//! Explanations are hidden behind a disclosure, never set in small grey text.
+
+use super::layout::{scale, Action, Button, Kind, Layout, Page, BUTTON_H, FIELD_H};
+use super::motion::{progress, MotionFrame};
+use super::state::{Snapshot, HOST_KIND_LISTEN};
+use super::theme::*;
+use super::state::{PublicStatus, Startup, UpdateStatus};
+
+pub mod session;
+pub use session::{draw_overlay, preset_kbps};
+use session::draw_session_bar;
+
+// ───────────────────────────── drawing ─────────────────────────────
+
+/// Draws the chrome for the current page. The remote picture itself is painted
+/// by the caller before this runs.
+pub fn chrome(
+    dc: &Canvas,
+    layout: &Layout,
+    state: &Snapshot,
+    hover: Option<(Action, u8)>,
+    focus: Option<(Action, u8)>,
+    motion: MotionFrame,
+) {
+    let pal = palette();
+    let p = |n| scale(n, layout.dpi);
+    let w = layout.window.right;
+    let h = layout.window.bottom;
+
+    if layout.remote() {
+        dc.fill(rc(0, 0, w, h), CANVAS);
+        draw_session_bar(dc, layout, state, hover, focus, motion, pal);
+        return;
+    }
+
+    dc.fill(rc(0, 0, w, h), pal.paper);
+    draw_bar(dc, layout, hover, focus, motion, pal);
+
+    // The tri-colour strip closes the command bar and sweeps in once per page.
+    // It is drawn before the page so a floating explanation is never covered
+    // by it.
+    let y = layout.header.bottom;
+    dc.reveal(
+        rc(0, y, w, y + p(STRIP_H)),
+        progress(motion.scene_ms, 0, 600),
+        0,
+        |dc| dc.strip(0, w, y, p(STRIP_H)),
+    );
+
+    match layout.page {
+        Page::Settings => draw_settings(dc, layout, state, hover, focus, motion, pal),
+        Page::RelayHost | Page::RelayNode => {
+            draw_relay(dc, layout, state, hover, focus, motion, pal)
+        }
+        _ => draw_home(dc, layout, state, hover, focus, motion, pal),
+    }
+}
+
+/// The dark command bar: seal, wordmark, current page, version, page actions.
+fn draw_bar(
+    dc: &Canvas,
+    layout: &Layout,
+    hover: Option<(Action, u8)>,
+    focus: Option<(Action, u8)>,
+    motion: MotionFrame,
+    pal: Palette,
+) {
+    let p = |n| scale(n, layout.dpi);
+    let w = layout.window.right;
+    let bottom = layout.header.bottom;
+    dc.fill(rc(0, 0, w, bottom), pal.bar);
+
+    // Seal: an accent square with one corner cut, carrying the initial.
+    let seal = rc(p(32), p(20), p(32 + 24), p(20 + 24));
+    dc.clipped_corner(seal, p(6), pal.accent);
+    dc.type_line(seal, "R", pal.on_accent, p(16), Face::Wordmark, Align::Center);
+
+    let mark = rc(p(66), p(18), p(66 + 160), p(46));
+    dc.reveal(mark, progress(motion.scene_ms, 0, 320), p(18), |dc| {
+        dc.type_tracked(
+            mark,
+            "RCREMOTE",
+            pal.bar_ink,
+            p(18),
+            Face::Wordmark,
+            p(1),
+            Align::Left,
+        );
+    });
+
+    // Current page: the only accent on the bar, and it reads the same in both
+    // themes because the bar is dark in both.
+    let crumb = rc(p(232), p(20), p(232) + layout.crumb_width, p(20 + 24));
+    dc.fill(crumb, pal.accent);
+    dc.type_line(crumb, layout.crumb, pal.on_accent, p(14), Face::Bold, Align::Center);
+
+    // The version is a fact about the app, so it lives with the other facts in
+    // the bar rather than in a bottom bar.
+    let version = format!("V{}", rcremote::VERSION_STR);
+    let reserved = if layout.home() { p(96 + 16) } else { 0 };
+    dc.type_tracked(
+        rc(w - p(32) - reserved - p(100), p(22), w - p(32) - reserved, p(44)),
+        &version,
+        pal.bar_ink2,
+        p(13),
+        Face::Field,
+        p(1),
+        Align::Right,
+    );
+
+    for b in &layout.buttons {
+        if b.rect.bottom <= bottom {
+            draw_button(dc, b, hover, focus, motion, layout.dpi, pal);
+        }
+    }
+}
+
+/// Home: two panels of equal height, then a message strip when there is
+/// something to say.
+fn draw_home(
+    dc: &Canvas,
+    layout: &Layout,
+    state: &Snapshot,
+    hover: Option<(Action, u8)>,
+    focus: Option<(Action, u8)>,
+    motion: MotionFrame,
+    pal: Palette,
+) {
+    let p = |n| scale(n, layout.dpi);
+    let t = motion.scene_ms;
+    let [guest, host] = layout.panels;
+    let connecting = state.connecting;
+
+    // The two panels are split by one hairline, not by card borders.
+    dc.vline(
+        (guest.right + host.left) / 2,
+        guest.top,
+        guest.bottom,
+        pal.rule,
+    );
+
+    // Left panel: connect to a remote device.
+    dc.reveal(guest, progress(t, 0, 360), p(24), |dc| {
+        let x = guest.left + p(28);
+        let end = guest.right - p(28);
+        dc.type_tracked(
+            rc(x, guest.top + p(26), end, guest.top + p(44)),
+            "// CONNECT",
+            pal.ink2,
+            p(11),
+            Face::Eyebrow,
+            p(2),
+            Align::Left,
+        );
+        dc.type_line(
+            rc(x, guest.top + p(46), end, guest.top + p(88)),
+            "连接远端设备",
+            pal.ink,
+            p(30),
+            Face::Bold,
+            Align::Left,
+        );
+        // The field's own label, above the field.
+        dc.type_line(
+            rc(x, guest.top + p(98), end, guest.top + p(120)),
+            "对方的连接码",
+            pal.ink,
+            p(15),
+            Face::Bold,
+            Align::Left,
+        );
+    });
+    draw_input(dc, layout.input, pal, layout.dpi);
+    for b in &layout.buttons {
+        if b.rect.left < guest.right && b.rect.top > guest.top {
+            draw_button(dc, b, hover, focus, motion, layout.dpi, pal);
+        }
+    }
+    if connecting {
+        // Work whose end is not known: a run of lit segments travels the bar.
+        let bar = rc(
+            layout.input.left,
+            layout.input.bottom + p(8),
+            layout.input.right,
+            layout.input.bottom + p(12),
+        );
+        let phase = (motion.status_ms % 1400) as f32 / 1400.0;
+        dc.segment_bar(bar, phase, pal.accent, pal.chip);
+    }
+    for (index, text) in state.preview.iter().enumerate() {
+        let top = guest.top + p(228 + 27 * index as i32);
+        draw_status_line(
+            dc,
+            rc(guest.left + p(28), top, guest.right - p(28), top + p(24)),
+            text,
+            pal,
+            p(14),
+        );
+    }
+    // A real figure that belongs to this panel: how many devices are saved.
+    let saved_label = match state.saved_devices {
+        0 => "还没有收藏设备".to_string(),
+        1 => "已收藏 1 台设备".to_string(),
+        n => format!("已收藏 {n} 台设备"),
+    };
+    dc.type_line(
+        rc(
+            guest.left + p(28),
+            guest.bottom - p(28) - p(24),
+            guest.right - p(28),
+            guest.bottom - p(28),
+        ),
+        &saved_label,
+        pal.ink2,
+        p(14),
+        Face::Note,
+        Align::Left,
+    );
+
+    // Right panel: this machine's remote access, one row per route.
+    dc.reveal(host, progress(t, 100, 360), p(24), |dc| {
+        let x = host.left + p(28);
+        let end = host.right - p(28);
+        dc.type_tracked(
+            rc(x, host.top + p(26), end, host.top + p(44)),
+            "// THIS DEVICE",
+            pal.ink2,
+            p(11),
+            Face::Eyebrow,
+            p(2),
+            Align::Left,
+        );
+
+        if let Some(status) = &state.controller {
+            draw_status_line(
+                dc,
+                rc(x, host.top + p(90), end, host.top + p(114)),
+                status,
+                pal,
+                p(14),
+            );
+        }
+        dc.type_line(
+            rc(x, host.top + p(46), end, host.top + p(88)),
+            "本机远程访问",
+            pal.ink,
+            p(30),
+            Face::Bold,
+            Align::Left,
+        );
+
+        let port = state.host_port;
+        let row_top = host.top + p(116);
+        let text_right = end - p(136);
+        let route = |y: i32, name: &str, status: &str, live: bool| {
+            // State mark: filled when in effect, outlined when not. The fill
+            // carries the state, so it does not rely on colour alone.
+            let mark = rc(x, y + p(9), x + p(11), y + p(21));
+            if live {
+                dc.fill(mark, pal.ink);
+            } else {
+                dc.frame(mark, pal.ink2);
+            }
+            let text_left = x + p(22);
+            dc.type_line(
+                rc(text_left, y, text_right, y + p(26)),
+                name,
+                pal.ink,
+                p(17),
+                Face::Bold,
+                Align::Left,
+            );
+            dc.type_mixed(
+                rc(text_left, y + p(24), text_right, y + p(46)),
+                status,
+                pal.ink2,
+                p(14),
+                Face::Field,
+                Face::Note,
+                0,
+                Align::Left,
+            );
+            dc.hline(x, end, y + p(50), pal.rule);
+        };
+        let lan_live = state.host_kind == HOST_KIND_LISTEN;
+        let lan_status = match (lan_live, port) {
+            (true, Some(port)) => format!("正在监听 TCP {port}"),
+            _ => state.host_status.clone(),
+        };
+        route(row_top, "局域网直连", &lan_status, lan_live);
+        let (label, live) = match &state.relay_registration {
+            Some(registration) if registration.code.is_some() => ("跨网已上线".to_string(), true),
+            Some(_) => ("正在接入".to_string(), false),
+            None => ("未接入".to_string(), false),
+        };
+        route(row_top + p(52), "跨网连接", &label, live);
+        let (public_label, public_live) = match &state.public_status {
+            PublicStatus::Open => {
+                let address = state
+                    .public_route
+                    .as_ref()
+                    .map_or(String::new(), |(address, port, _)| format!("{address}:{port}"));
+                (format!("已开放 · {address}"), true)
+            }
+            PublicStatus::Working => ("正在请路由器开放端口".to_string(), false),
+            PublicStatus::Unavailable(_) => {
+                ("路由器不支持自动开放".to_string(), false)
+            }
+            PublicStatus::Closed => ("未开启".to_string(), false),
+        };
+        route(row_top + p(104), "公网直连", &public_label, public_live);
+
+        if let (Some(text), Some(fill_amount)) = (state.host_notice, motion.notice_fill()) {
+            let strip = rc(
+                x,
+                host.bottom - p(28) - p(BUTTON_H) - p(8) - p(40),
+                end,
+                host.bottom - p(28) - p(BUTTON_H) - p(8),
+            );
+            dc.reveal(strip, fill_amount, p(18), |dc| {
+                dc.fill(strip, pal.ink);
+                dc.fill(
+                    rc(strip.left, strip.top, strip.left + p(6), strip.bottom),
+                    pal.accent,
+                );
+                dc.type_line(
+                    rc(strip.left + p(18), strip.top, strip.right - p(12), strip.bottom),
+                    text,
+                    on_ink(pal),
+                    p(15),
+                    Face::Bold,
+                    Align::Left,
+                );
+            });
+        }
+    });
+    for b in &layout.buttons {
+        if b.rect.left >= host.left && b.rect.top > host.top {
+            draw_button(dc, b, hover, focus, motion, layout.dpi, pal);
+        }
+    }
+
+    if let PublicStatus::Unavailable(reason) = &state.public_status {
+        // The explanation takes the whole width under both panels, where it
+        // cannot cover a route row or a button.
+        let panel = rc(
+            layout.panels[0].left,
+            layout.panels[1].bottom + p(10),
+            layout.panels[1].right,
+            layout.panels[1].bottom + p(10 + 58),
+        );
+        dc.fill(panel, pal.panel);
+        dc.frame(panel, pal.ink);
+        dc.fill(
+            rc(panel.left, panel.top, panel.left + p(6), panel.bottom),
+            pal.accent,
+        );
+        dc.type_block(
+            rc(
+                panel.left + p(18),
+                panel.top + p(8),
+                panel.right - p(14),
+                panel.bottom - p(8),
+            ),
+            &format!("路由器没有自动开放端口：{reason}。可在路由器里把公网 TCP 端口转发到本机监听端口，或改用中继。"),
+            pal.ink,
+            p(14),
+            Face::Body,
+        );
+    }
+
+    // A message for the whole screen: ink strip with an accent edge.
+    if !state.status.is_empty() {
+        let strip = layout.notice;
+        dc.reveal(strip, progress(motion.status_ms, 0, 280), p(20), |dc| {
+            dc.fill(strip, pal.ink);
+            dc.fill(
+                rc(strip.left, strip.top, strip.left + p(6), strip.bottom),
+                pal.accent,
+            );
+            dc.type_line(
+                rc(strip.left + p(18), strip.top, strip.right - p(12), strip.bottom),
+                &state.status,
+                on_ink(pal),
+                p(15),
+                Face::Bold,
+                Align::Left,
+            );
+        });
+    }
+}
+
+/// Text that sits on an ink fill: the bar's light ink in both themes.
+fn on_ink(pal: Palette) -> u32 {
+    if pal.ink == INK {
+        BAR_INK
+    } else {
+        pal.paper
+    }
+}
+
+fn draw_status_line(dc: &Canvas, rect: RECT, text: &str, pal: Palette, size: i32) {
+    let edge = (size / 3).max(2);
+    dc.fill(rect, pal.bar);
+    dc.fill(rc(rect.left, rect.top, rect.left + edge, rect.bottom), pal.accent);
+    dc.type_line(
+        rc(rect.left + edge * 3, rect.top, rect.right - edge, rect.bottom),
+        text,
+        pal.bar_ink,
+        size,
+        Face::Bold,
+        Align::Left,
+    );
+}
+
+/// Settings: rows split by hairlines. Each row has a name, a control, and a
+/// disclosure that reveals the explanation. Nothing is set in small grey text.
+fn draw_settings(
+    dc: &Canvas,
+    layout: &Layout,
+    state: &Snapshot,
+    hover: Option<(Action, u8)>,
+    focus: Option<(Action, u8)>,
+    motion: MotionFrame,
+    pal: Palette,
+) {
+    let p = |n| scale(n, layout.dpi);
+    let t = motion.scene_ms;
+    let rows = layout.settings_rows;
+
+    let version = format!("软件更新 · V{}", rcremote::VERSION_STR);
+    let labels: [&str; 6] = [
+        "开机自启",
+        "启动时检查更新",
+        &version,
+        "中继接入与节点",
+        "外观",
+        "关闭窗口时",
+    ];
+    let states: [String; 6] = [
+        match state.startup {
+            Startup::Off => "已关闭".into(),
+            Startup::ThisCopy => "已开启".into(),
+            Startup::OtherCopy => "由另一份 RCRemote 自启".into(),
+        },
+        if matches!(state.update_status, UpdateStatus::Unsupported) {
+            "此版本不支持".into()
+        } else if state.auto_update {
+            "已开启".into()
+        } else {
+            "已关闭".into()
+        },
+        match &state.update_status {
+            UpdateStatus::Idle => "尚未检查".into(),
+            UpdateStatus::Checking => "正在检查".into(),
+            UpdateStatus::Current => "已是最新版本".into(),
+            UpdateStatus::Downloading(v) => format!("正在下载 {v}"),
+            UpdateStatus::Ready(v) => format!("{v} 已就绪"),
+            UpdateStatus::Failed => "检查失败".into(),
+            UpdateStatus::Unsupported => "需要手动下载".into(),
+        },
+        match &state.relay_registration {
+            Some(registration) if registration.code.is_some() => "已上线".into(),
+            Some(_) => "正在接入".into(),
+            None => "未接入".into(),
+        },
+        state.appearance.label().into(),
+        state.close_behavior.label().into(),
+    ];
+
+    for (index, row) in rows.iter().enumerate() {
+        let delay = 38 * index as u64;
+        dc.reveal(*row, progress(t, delay, 320), p(14), |dc| {
+            // The row number is a real index into the list.
+            dc.type_tracked(
+                rc(row.left, row.top + p(22), row.left + p(44), row.top + p(44)),
+                &format!("{:02}", index + 1),
+                pal.ink2,
+                p(14),
+                Face::Field,
+                p(1),
+                Align::Left,
+            );
+            let text_left = row.left + p(52);
+            let text_right = row.right - p(20 + 420);
+            dc.type_line(
+                rc(text_left, row.top + p(12), text_right, row.top + p(36)),
+                labels[index],
+                pal.ink,
+                p(17),
+                Face::Bold,
+                Align::Left,
+            );
+            dc.type_line(
+                rc(text_left, row.top + p(34), text_right, row.bottom - p(8)),
+                &states[index],
+                pal.ink,
+                p(15),
+                Face::Bold,
+                Align::Left,
+            );
+            dc.hline(row.left, row.right, row.bottom - 1, pal.rule);
+        });
+    }
+
+    for b in &layout.buttons {
+        if b.rect.top > layout.header.bottom {
+            draw_button(dc, b, hover, focus, motion, layout.dpi, pal);
+        }
+    }
+
+    // The explanation appears as a floating panel while the pointer is on a
+    // row's help button. No click is needed.
+    if let Some((Action::ToggleNote, index)) = hover {
+        let title = labels.get(index as usize).copied().unwrap_or("说明");
+        if let Some(anchor) = layout
+            .buttons
+            .iter()
+            .find(|b| b.kind == Kind::Help && b.group == index)
+            .map(|b| b.rect)
+        {
+            draw_tooltip(dc, anchor, title, setting_note(index), pal, layout.dpi);
+        }
+    }
+}
+
+/// The explanation as a floating panel beside the block it belongs to. It
+/// opens to the left of the button so it covers the row's text, never the
+/// controls on the right. Drawn after everything else so it sits on top.
+fn draw_tooltip(dc: &Canvas, anchor: RECT, title: &str, text: &str, pal: Palette, dpi: u32) {
+    let p = |n| scale(n, dpi);
+    let surface = dc.width();
+    let width = p(340).min(surface - p(24));
+    let height = p(34) + dc.block_height(text, width - p(32), p(14), Face::Body) + p(12);
+    // Left of the button, vertically centred on it, kept on screen.
+    let left = (anchor.left - p(10) - width).max(p(12));
+    let top = (anchor.top + (anchor.bottom - anchor.top) / 2 - height / 2).max(p(8));
+    let panel = rc(left, top, left + width, top + height);
+    dc.fill(panel, pal.panel);
+    dc.frame(panel, pal.ink);
+    // The accent edge on the side that faces the button.
+    dc.fill(
+        rc(panel.right - p(5), panel.top, panel.right, panel.bottom),
+        pal.accent,
+    );
+    // The stem that points at the button.
+    dc.fill(
+        rc(
+            panel.right,
+            anchor.top + (anchor.bottom - anchor.top) / 2 - p(1),
+            anchor.left,
+            anchor.top + (anchor.bottom - anchor.top) / 2 + p(1),
+        ),
+        pal.ink,
+    );
+    dc.type_line(
+        rc(panel.left + p(16), panel.top + p(8), panel.right - p(14), panel.top + p(32)),
+        title,
+        pal.ink,
+        p(15),
+        Face::Bold,
+        Align::Left,
+    );
+    dc.type_block(
+        rc(
+            panel.left + p(16),
+            panel.top + p(34),
+            panel.right - p(14),
+            panel.bottom - p(10),
+        ),
+        text,
+        pal.ink,
+        p(14),
+        Face::Body,
+    );
+}
+
+/// The explanation shown for one settings row.
+fn setting_note(index: u8) -> &'static str {
+    match index {
+        0 => "开启后，登录 Windows 时自动打开 RCRemote。关闭后需要手动打开。",
+        1 => "开启后，启动时从 GitHub 检查新版本并下载。关闭后只在手动点击「检查更新」时下载。",
+        2 => "从 GitHub Releases 下载新版，校验后替换当前程序并重新打开。",
+        3 => "首页「本机远程访问」里的「接入中继」，可以把中继节点给出的接入信息粘贴进来，生成跨网连接码。中继节点可以在本机运行，也可以在另一台有公网地址的机器上运行。",
+        4 => "跟随系统时，外观随 Windows 的深浅色设置变化。也可以固定为浅色或深色。",
+        5 => "点 × 时：每次询问、缩到托盘继续接受连接，或者直接退出。",
+        _ => "",
+    }
+}
+
+/// Relay pages: a title, one field with its label, the actions, and a
+/// disclosure for the explanation.
+fn draw_relay(
+    dc: &Canvas,
+    layout: &Layout,
+    state: &Snapshot,
+    hover: Option<(Action, u8)>,
+    focus: Option<(Action, u8)>,
+    motion: MotionFrame,
+    pal: Palette,
+) {
+    let p = |n| scale(n, layout.dpi);
+    let t = motion.scene_ms;
+    let node_page = layout.page == Page::RelayNode;
+    let left = layout.relay_panel.left;
+    let right = layout.relay_panel.right;
+    let top = layout.relay_panel.top;
+
+    dc.reveal(rc(left, top, right, top + p(72)), progress(t, 0, 320), p(16), |dc| {
+        dc.type_tracked(
+            rc(left, top, right, top + p(18)),
+            if node_page { "// RELAY NODE" } else { "// RELAY ACCESS" },
+            pal.ink2,
+            p(11),
+            Face::Eyebrow,
+            p(2),
+            Align::Left,
+        );
+        dc.type_line(
+            rc(left, top + p(20), right, top + p(58)),
+            if node_page {
+                "在这台电脑上运行中继节点"
+            } else {
+                "让这台电脑通过中继节点跨网接入"
+            },
+            pal.ink,
+            p(26),
+            Face::Bold,
+            Align::Left,
+        );
+    });
+
+    let labels: [&str; 3] = if node_page {
+        ["监听端口", "公网地址和端口", ""]
+    } else {
+        ["", "", "节点接入信息"]
+    };
+    for (input, label) in layout.relay_inputs.iter().zip(labels) {
+        let Some(input) = *input else { continue };
+        dc.type_line(
+            rc(input.left, input.top - p(30), input.right, input.top - p(8)),
+            label,
+            pal.ink,
+            p(15),
+            Face::Bold,
+            Align::Left,
+        );
+        draw_input(dc, input, pal, layout.dpi);
+    }
+
+    let status = if node_page {
+        state.relay_node_status.clone()
+    } else if !state.relay_registration_notice.is_empty() {
+        state.relay_registration_notice.clone()
+    } else if state.relay_registration.is_some() {
+        state.relay_registration_status.clone()
+    } else {
+        String::new()
+    };
+    if !status.is_empty() {
+        let y = layout
+            .relay_inputs
+            .iter()
+            .flatten()
+            .map(|r| r.bottom)
+            .max()
+            .unwrap_or(top + p(122))
+            + p(FIELD_H + 18 + BUTTON_H + 20);
+        let strip = rc(left, y, right, y + p(40));
+        dc.reveal(strip, progress(motion.status_ms, 0, 280), p(16), |dc| {
+            dc.fill(strip, pal.ink);
+            dc.fill(
+                rc(strip.left, strip.top, strip.left + p(6), strip.bottom),
+                pal.accent,
+            );
+            dc.type_line(
+                rc(strip.left + p(18), strip.top, strip.right - p(12), strip.bottom),
+                &status,
+                on_ink(pal),
+                p(15),
+                Face::Bold,
+                Align::Left,
+            );
+        });
+    }
+    if !node_page {
+        let text = state
+            .relay_node_line
+            .clone()
+            .or_else(|| state.preview.first().cloned());
+        if let Some(text) = text {
+            let y = layout.relay_note.top + if status.is_empty() { 0 } else { p(90) };
+            draw_status_line(dc, rc(left, y, right, y + p(34)), &text, pal, p(15));
+        }
+    } else if state.relay_node_running {
+        let text = format!(
+            "本机中继 v{} / 协议 {}",
+            rcremote::VERSION_STR,
+            rcremote::relay::PRIVATE_VERSION
+        );
+        let y = layout.relay_note.top + p(90);
+        draw_status_line(dc, rc(left, y, right, y + p(34)), &text, pal, p(15));
+    }
+
+    for b in &layout.buttons {
+        if b.rect.top > layout.header.bottom {
+            draw_button(dc, b, hover, focus, motion, layout.dpi, pal);
+        }
+    }
+
+    if hover == Some((Action::ToggleNote, 9)) {
+        let text = if node_page {
+            "节点要有公网地址，主控端和被控端都连它。有公网 IP 的云服务器：在防火墙放行监听端口，公网地址填 IP 和端口。家用宽带：把公网端口转发到本机监听端口。没有公网 IP：用内网穿透把 TCP 转发到本机监听端口，公网地址填穿透分配的域名和端口。接入信息只发给信任的被控端。"
+        } else {
+            "把中继节点给出的整行接入信息粘贴到输入框，点「接入中继」。上线后复制生成的连接码，交给主控端。主控端只需要连接码。"
+        };
+        if let Some(anchor) = layout
+            .buttons
+            .iter()
+            .find(|b| b.kind == Kind::Help && b.group == 9)
+            .map(|b| b.rect)
+        {
+            draw_tooltip(dc, anchor, "说明", text, pal, layout.dpi);
+        }
+    }
+}
+
+/// A text field: panel fill inside an ink frame.
+pub fn draw_input(dc: &Canvas, input: RECT, pal: Palette, dpi: u32) {
+    let _ = dpi;
+    dc.fill(grow(input, 1), pal.ink);
+    dc.fill(input, pal.panel);
+}
+
+/// Pressable blocks. One function so every shape in the app agrees.
+fn draw_button(
+    dc: &Canvas,
+    b: &Button,
+    hover: Option<(Action, u8)>,
+    focus: Option<(Action, u8)>,
+    motion: MotionFrame,
+    dpi: u32,
+    pal: Palette,
+) {
+    let p = |n| scale(n, dpi);
+    let cut = p(8);
+    let focused = focus == Some((b.action, b.group)) && b.enabled;
+    let hovered = hover == Some((b.action, b.group)) && b.enabled;
+    let cx = (b.rect.left + b.rect.right) / 2;
+    let cy = (b.rect.top + b.rect.bottom) / 2;
+    let chevron = |color: u32, dx: i32, dy: i32| {
+        dc.polyline(
+            &[
+                (cx + dx + p(3), cy + dy - p(6)),
+                (cx + dx - p(3), cy + dy),
+                (cx + dx + p(3), cy + dy + p(6)),
+            ],
+            color,
+            p(2),
+        );
+    };
+    let label = |color: u32| {
+        dc.type_mixed(b.rect, b.label, color, p(15), Face::Ui, Face::Bold, 0, Align::Center);
+    };
+    let menu_label = |color: u32| {
+        let cell = rc(b.rect.left, b.rect.top, b.rect.right - p(26), b.rect.bottom);
+        dc.type_mixed(cell, b.label, color, p(15), Face::Ui, Face::Bold, 0, Align::Center);
+        dc.caret(b.rect.right - p(24), cy - p(2), p(4), color);
+    };
+
+    match b.kind {
+        Kind::Switch => {
+            // Square track and knob. On: accent track, ink knob. Off: chip
+            // track, panel knob. The knob position carries the state as well
+            // as the colour.
+            let track = b.rect;
+            dc.clipped_corner(track, cut, if b.on { pal.accent } else { pal.chip });
+            dc.outline(track, cut, pal.ink, 1);
+            let knob = p(20);
+            let inset = p(7);
+            let x = if b.on {
+                track.right - inset - knob
+            } else {
+                track.left + inset
+            };
+            let y = (track.top + track.bottom - knob) / 2;
+            dc.fill(rc(x, y, x + knob, y + knob), if b.on { pal.ink } else { pal.panel });
+            if focused {
+                dc.outline(grow(track, p(4)), 0, pal.trace, p(2));
+            }
+            return;
+        }
+        Kind::Segment | Kind::SegmentOn => {
+            // Segmented choice: the selected segment is ink with reversed text.
+            // No accent here; the accent belongs to navigation and main actions.
+            let on = b.kind == Kind::SegmentOn;
+            dc.fill(b.rect, if on { pal.ink } else { pal.panel });
+            // The group's frame is drawn by its last segment, so the cut corner
+            // belongs to the group rather than to each cell.
+            if b.group == 2 {
+                dc.outline(b.rect, cut, pal.ink, 1);
+            } else {
+                dc.vline(b.rect.right - 1, b.rect.top, b.rect.bottom, pal.ink);
+                dc.hline(b.rect.left, b.rect.right, b.rect.top, pal.ink);
+                dc.hline(b.rect.left, b.rect.right, b.rect.bottom - 1, pal.ink);
+                dc.vline(b.rect.left, b.rect.top, b.rect.bottom, pal.ink);
+            }
+            dc.type_mixed(
+                b.rect,
+                b.label,
+                if on { on_ink(pal) } else { pal.ink },
+                p(14),
+                Face::Ui,
+                Face::Bold,
+                0,
+                Align::Center,
+            );
+            if focused {
+                dc.outline(grow(b.rect, p(4)), 0, pal.trace, p(2));
+            }
+            return;
+        }
+        Kind::Back => {
+            dc.clipped_corner(b.rect, cut, if hovered { pal.accent } else { pal.chip });
+            chevron(if hovered { pal.on_accent } else { pal.ink }, 0, 0);
+            if focused {
+                dc.outline(grow(b.rect, p(3)), cut, pal.trace, p(2));
+            }
+            return;
+        }
+        Kind::Help => {
+            // A circle with a question mark. Filled with the accent while its
+            // note is open, so the open state is obvious.
+            let colour = if hovered { pal.accent } else { pal.panel };
+            let ring = if hovered { pal.ink } else { pal.ink2 };
+            dc.disc(b.rect, colour, ring, p(2));
+            // The question mark is drawn as a polyline so it matches the ring's
+            // weight and needs no font coverage. The hook is five segments.
+            let ink = pal.ink;
+            let hook = [
+                (cx - p(4), cy - p(4)),
+                (cx - p(4), cy - p(7)),
+                (cx - p(1), cy - p(9)),
+                (cx + p(2), cy - p(9)),
+                (cx + p(4), cy - p(6)),
+                (cx + p(3), cy - p(3)),
+                (cx, cy - p(1)),
+                (cx, cy + p(2)),
+            ];
+            dc.polyline(&hook, ink, p(2));
+            // The dot.
+            dc.fill(rc(cx - p(2), cy + p(5), cx + p(2), cy + p(9)), ink);
+            if focused {
+                dc.outline(grow(b.rect, p(5)), 0, pal.trace, p(2));
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    let (base, ink) = match b.kind {
+        Kind::Primary => (pal.accent, pal.on_accent),
+        Kind::Bar => (pal.bar_chip, pal.bar_ink),
+        _ => (pal.chip, pal.ink),
+    };
+    let wiped_ink = pal.on_accent;
+
+    dc.clipped_corner(b.rect, cut, base);
+    if !b.enabled {
+        // Disabled: hatch over the shape, under the text so it stays readable.
+        dc.hatch(b.rect, base, p(7));
+    }
+    if b.kind == Kind::Menu {
+        menu_label(ink);
+    } else {
+        label(ink);
+    }
+    if hovered && b.enabled {
+        dc.reveal(b.rect, motion.hover_fill(b.action, b.group), 0, |dc| {
+            dc.clipped_corner(b.rect, cut, pal.accent);
+            if b.kind == Kind::Menu {
+                menu_label(wiped_ink);
+            } else {
+                label(wiped_ink);
+            }
+        });
+    }
+    if let Some(amount) = motion.press_band(b.action) {
+        // The press answers with a short sweep along the bottom edge.
+        let inset = p(3);
+        let band = rc(
+            b.rect.left + inset,
+            b.rect.bottom - inset,
+            b.rect.right - inset,
+            b.rect.bottom,
+        );
+        let x = band.left + (((band.right - band.left + p(37)) as f32) * amount) as i32;
+        let right = x.min(band.right);
+        let left = (x - p(37)).max(band.left);
+        if left < right {
+            dc.fill(
+                rc(left, band.top, right, band.bottom),
+                if hovered { pal.ink } else { pal.accent },
+            );
+        }
+    }
+    if focused {
+        dc.outline(grow(b.rect, p(3)), cut, pal.trace, p(2));
+    }
+}
+
+/// Where the "disconnected" toast appears: centred under the command bar.
+pub fn disconnect_toast_bounds(layout: &Layout) -> RECT {
+    let p = |n| scale(n, layout.dpi);
+    let x = layout.window.right / 2;
+    let y = layout.header.bottom + p(STRIP_H + 20);
+    rc(x - p(72), y, x + p(72), y + p(38))
+}
+
+pub fn disconnect_toast(dc: &Canvas, layout: &Layout) {
+    let pal = palette();
+    let rect = disconnect_toast_bounds(layout);
+    dc.fill(rect, pal.ink);
+    dc.fill(
+        rc(rect.left, rect.top, rect.left + scale(6, layout.dpi), rect.bottom),
+        pal.accent,
+    );
+    dc.type_line(
+        rect,
+        "已断开",
+        on_ink(pal),
+        scale(15, layout.dpi),
+        Face::Bold,
+        Align::Center,
+    );
+}
+
+
+
+
+

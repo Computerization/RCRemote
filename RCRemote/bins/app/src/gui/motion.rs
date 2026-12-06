@@ -1,6 +1,6 @@
-//! Short, event-driven motion for the local interface.
+//! Short, event-driven motion for the interface.
 
-use crate::view::Action;
+use super::layout::Action;
 use std::time::{Duration, Instant};
 
 pub const HOME_INPUT_DELAY: u64 = 350;
@@ -73,10 +73,6 @@ impl Motion {
 
     pub fn press(&mut self, action: Action) {
         self.press = Some((action, Instant::now()));
-    }
-
-    pub fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
     }
 
     pub fn input_ready(&self) -> bool {

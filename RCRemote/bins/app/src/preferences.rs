@@ -9,31 +9,20 @@ use windows::Win32::System::Registry::*;
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("RCRemote");
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub enum Startup {
-    #[default]
-    Off,
-    ThisCopy,
-    OtherCopy,
+pub use crate::gui::state::{CloseChoice, Startup};
+pub use crate::gui::theme::Appearance;
+
+
+pub fn save_appearance(appearance: Appearance) -> io::Result<()> {
+    let value = match appearance {
+        Appearance::System => b"system".as_slice(),
+        Appearance::Light => b"light",
+        Appearance::Dark => b"dark",
+    };
+    std::fs::write(crate::paths::data_root().join("appearance"), value)
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub enum CloseBehavior {
-    #[default]
-    Ask,
-    Tray,
-    Quit,
-}
-
-impl CloseBehavior {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Ask => "每次询问",
-            Self::Tray => "最小化到托盘",
-            Self::Quit => "退出 RCRemote",
-        }
-    }
-
+impl CloseChoice {
     pub fn load() -> Self {
         match std::fs::read(crate::paths::data_root().join("close-behavior")).as_deref() {
             Ok(b"tray") => Self::Tray,
@@ -125,24 +114,6 @@ pub fn set_startup(enabled: bool) -> Result<(), String> {
     result.ok().map_err(|error| error.to_string())
 }
 
-/// The appearance choice, saved next to the other preferences.
-pub fn appearance() -> crate::theme::Appearance {
-    match std::fs::read(crate::paths::data_root().join("appearance")).as_deref() {
-        Ok(b"light") => crate::theme::Appearance::Light,
-        Ok(b"dark") => crate::theme::Appearance::Dark,
-        _ => crate::theme::Appearance::System,
-    }
-}
-
-pub fn set_appearance(appearance: crate::theme::Appearance) -> io::Result<()> {
-    let value = match appearance {
-        crate::theme::Appearance::System => b"system".as_slice(),
-        crate::theme::Appearance::Light => b"light",
-        crate::theme::Appearance::Dark => b"dark",
-    };
-    std::fs::write(crate::paths::data_root().join("appearance"), value)
-}
-
 pub fn auto_update() -> io::Result<bool> {
     Ok(!crate::paths::data_root()
         .join("manual-updates")
@@ -160,3 +131,7 @@ pub fn set_auto_update(enabled: bool) -> io::Result<()> {
         std::fs::File::create(marker).map(drop)
     }
 }
+
+
+
+

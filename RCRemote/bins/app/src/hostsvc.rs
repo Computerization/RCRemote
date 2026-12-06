@@ -1,7 +1,6 @@
 //! GUI 被控服务：持有一次绑定的监听器，换码只更新鉴权令牌。
 
 use crate::server::{self, ServerConfig};
-use crate::ui::{AppState, HOST_KIND_IDLE, HOST_KIND_LISTEN};
 use crate::{devices, paths};
 use rcremote::conncode;
 use rcremote::proto::{Reader, Writer};
@@ -9,8 +8,32 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-type SharedState = Arc<Mutex<AppState>>;
+type SharedState = Arc<Mutex<HostState>>;
 const PORTS: std::ops::RangeInclusive<u16> = 9000..=9010;
+
+pub struct HostState {
+    pub host_code: String,
+    pub host_status: String,
+    pub host_notice: Option<&'static str>,
+    pub controllers: Arc<server::ActiveControllers>,
+    pub public_status: PublicStatus,
+    pub public_route: Option<PublicRoute>,
+    session: Option<(Ipv4Addr, u16, Arc<Mutex<String>>)>,
+}
+
+impl Default for HostState {
+    fn default() -> Self {
+        Self {
+            host_code: String::new(),
+            host_status: "正在启动被控服务".into(),
+            host_notice: None,
+            controllers: Arc::default(),
+            public_status: PublicStatus::default(),
+            public_route: None,
+            session: None,
+        }
+    }
+}
 
 fn access_path() -> PathBuf {
     paths::data_root().join("lan-access.dpapi")
@@ -46,11 +69,11 @@ fn code(ip: Ipv4Addr, port: u16, token: &str) -> String {
 fn mark_failed(state: &SharedState, error: &str) {
     let mut st = state.lock().unwrap();
     st.host_code.clear();
-    st.host_kind = HOST_KIND_IDLE;
+    st.session = None;
     st.host_status = format!("监听失败: {error}");
     st.host_notice = None;
     drop(st);
-    crate::ui::post_redraw();
+    crate::gui::wake();
 }
 
 pub fn start(state: SharedState, initial_token: String) {
@@ -100,10 +123,9 @@ pub fn start(state: SharedState, initial_token: String) {
         st.host_code = code(ip, port, &token);
         st.host_status = format!("等待连接 · 端口 {port}");
         st.host_notice = notice;
-        st.host_kind = HOST_KIND_LISTEN;
-        st.host_session = Some((ip, port, cfg.token.clone()));
+        st.session = Some((ip, port, cfg.token.clone()));
     }
-    crate::ui::post_redraw();
+    crate::gui::wake();
     std::thread::spawn(move || {
         if let Err(e) = server::run_listener(cfg, listener) {
             rcremote::warn2!("被控服务退出: {e}");
@@ -114,10 +136,7 @@ pub fn start(state: SharedState, initial_token: String) {
 
 pub fn regenerate(state: &SharedState) {
     let mut st = state.lock().unwrap();
-    if st.host_kind != HOST_KIND_LISTEN {
-        return;
-    }
-    if let Some((ip, port, current)) = &st.host_session {
+    if let Some((ip, port, current)) = &st.session {
         let mut current = current.lock().unwrap();
         let token = loop {
             let token = rcremote::crypto::gen_token();
@@ -132,34 +151,19 @@ pub fn regenerate(state: &SharedState) {
             return;
         }
         let replacement = code(*ip, *port, &token);
-        *current = token;
+        *current = token.clone();
         drop(current);
         st.host_code = replacement;
+        if let Some(route) = &mut st.public_route {
+            route.code = code(route.address, route.external_port, &token);
+        }
         st.host_notice = Some("已换新码，旧码已失效");
     }
     drop(st);
-    crate::ui::post_redraw();
+    crate::gui::wake();
 }
 
-/// Where the public route stands.
-#[derive(Clone, Default)]
-pub enum PublicStatus {
-    /// Nothing has been tried yet.
-    #[default]
-    Closed,
-    /// Asking the router to open the port.
-    Working,
-    /// The router opened the port.
-    Open,
-    /// The router would not, or could not be reached.
-    Unavailable(String),
-}
-
-impl PublicStatus {
-    pub fn live(&self) -> bool {
-        matches!(self, Self::Open)
-    }
-}
+pub use crate::gui::state::PublicStatus;
 
 /// What the router told us after mapping the listening port.
 pub struct PublicRoute {
@@ -179,17 +183,15 @@ pub struct PublicRoute {
 pub fn open_public_route(state: SharedState) {
     let session = {
         let mut st = state.lock().unwrap();
-        if st.host_kind != HOST_KIND_LISTEN {
+        if st.session.is_none() {
             st.host_notice = Some("本机尚未开始监听");
             None
         } else {
-            st.host_session
-                .as_ref()
-                .map(|(_, port, token)| (*port, token.lock().unwrap().clone()))
+            st.session.as_ref().map(|(_, port, token)| (*port, token.clone()))
         }
     };
     let Some((port, token)) = session else {
-        crate::ui::post_redraw();
+        crate::gui::wake();
         return;
     };
     {
@@ -197,7 +199,7 @@ pub fn open_public_route(state: SharedState) {
         st.public_route = None;
         st.public_status = PublicStatus::Working;
     }
-    crate::ui::post_redraw();
+    crate::gui::wake();
 
     std::thread::spawn(move || {
         let outcome = rcremote::nat::try_upnp_map(port, "TCP");
@@ -208,7 +210,7 @@ pub fn open_public_route(state: SharedState) {
                 st.public_route = Some(PublicRoute {
                     address,
                     external_port,
-                    code: code(address, external_port, &token),
+                    code: code(address, external_port, &token.lock().unwrap()),
                     device: Some(device),
                 });
                 st.public_status = PublicStatus::Open;
@@ -221,7 +223,7 @@ pub fn open_public_route(state: SharedState) {
             }
         }
         drop(st);
-        crate::ui::post_redraw();
+        crate::gui::wake();
     });
 }
 
@@ -240,5 +242,6 @@ pub fn close_public_route(state: &SharedState) {
         }
     }
     state.lock().unwrap().public_status = PublicStatus::Closed;
-    crate::ui::post_redraw();
+    crate::gui::wake();
 }
+

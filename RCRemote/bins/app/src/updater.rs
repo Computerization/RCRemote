@@ -17,23 +17,7 @@ pub struct Update {
     executable: Vec<u8>,
 }
 
-#[derive(Default)]
-pub enum UpdateStatus {
-    #[default]
-    Idle,
-    Checking,
-    Current,
-    Downloading(String),
-    Ready(String),
-    Failed,
-    Unsupported,
-}
-
-impl UpdateStatus {
-    pub fn can_check(&self) -> bool {
-        matches!(self, Self::Idle | Self::Current | Self::Failed)
-    }
-}
+pub use crate::gui::state::UpdateStatus;
 
 pub enum UpdateEvent {
     Status(UpdateStatus),
@@ -58,7 +42,7 @@ pub fn check_in_background() -> Receiver<UpdateEvent> {
 
 fn emit(tx: &Sender<UpdateEvent>, event: UpdateEvent) {
     if tx.send(event).is_ok() {
-        crate::ui::post_redraw();
+        crate::gui::wake();
     }
 }
 
@@ -255,3 +239,4 @@ mod tests {
         assert!(parse_manifest(b"1.10.0\nmissing").is_err());
     }
 }
+

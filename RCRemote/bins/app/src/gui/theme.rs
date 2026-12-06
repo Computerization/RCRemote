@@ -1,0 +1,882 @@
+//! Palette, type and drawing primitives for the shared desktop interface.
+//!
+//! One accent, used only as a fill under ink text. Pressable shapes lose one
+//! corner; everything else is square. Sections are split with hairlines, not
+//! cards or shadows. Light and dark are two complete themes.
+//!
+//! This is the portable form of the original Windows theme: the same palette,
+//! the same bundled Latin faces and the same primitives, drawn through
+//! `egui`'s painter so every desktop platform renders the same picture.
+
+use eframe::egui::{self, Color32, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke, Vec2};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Arc;
+
+const fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    r | (g << 8) | (b << 16)
+}
+
+pub const INK: u32 = rgb(0x16, 0x16, 0x16);
+pub const BAR_INK: u32 = rgb(0xED, 0xED, 0xED);
+
+/// The remote picture's letterbox. Near black in both themes so the picture
+/// keeps its own black level.
+pub const CANVAS: u32 = rgb(0x08, 0x09, 0x08);
+
+/// Tri-colour strip: magenta / accent / mint. Only under the command bar.
+pub const STRIP_A: u32 = rgb(0xFF, 0x00, 0xF0);
+pub const STRIP_C: u32 = rgb(0x00, 0xFF, 0xA2);
+pub const STRIP_H: i32 = 3;
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    /// Screen background.
+    pub paper: u32,
+    /// Inputs and raised sheets.
+    pub panel: u32,
+    /// Text and every line that matters.
+    pub ink: u32,
+    /// Secondary text and field labels.
+    pub ink2: u32,
+    /// Hairlines.
+    pub rule: u32,
+    /// Quiet fills: idle buttons, switch tracks.
+    pub chip: u32,
+    /// The one accent: here, act on this, look at this. Fill only.
+    pub accent: u32,
+    pub on_accent: u32,
+    /// A line that means "here". Ink on light, accent on dark.
+    pub trace: u32,
+    /// The command bar stays dark in both themes.
+    pub bar: u32,
+    pub bar_ink: u32,
+    pub bar_ink2: u32,
+    pub bar_chip: u32,
+    pub bar_rule: u32,
+}
+
+const fn build(
+    paper: u32,
+    panel: u32,
+    ink: u32,
+    ink2: u32,
+    rule: u32,
+    chip: u32,
+    trace: u32,
+) -> Palette {
+    Palette {
+        paper,
+        panel,
+        ink,
+        ink2,
+        rule,
+        chip,
+        accent: rgb(0xFF, 0xFA, 0x00),
+        on_accent: rgb(0x16, 0x16, 0x16),
+        trace,
+        bar: rgb(0x16, 0x16, 0x16),
+        bar_ink: rgb(0xED, 0xED, 0xED),
+        bar_ink2: rgb(0xA3, 0xA3, 0xA3),
+        bar_chip: rgb(0x2E, 0x2E, 0x2E),
+        bar_rule: rgb(0x35, 0x35, 0x35),
+    }
+}
+
+pub const LIGHT: Palette = build(
+    rgb(0xF4, 0xF4, 0xF2),
+    rgb(0xFF, 0xFF, 0xFF),
+    rgb(0x16, 0x16, 0x16),
+    rgb(0x5C, 0x5C, 0x5C),
+    rgb(0xD9, 0xD9, 0xD6),
+    rgb(0xE4, 0xE4, 0xE0),
+    rgb(0x16, 0x16, 0x16),
+);
+
+pub const DARK: Palette = build(
+    rgb(0x19, 0x19, 0x19),
+    rgb(0x22, 0x22, 0x22),
+    rgb(0xED, 0xED, 0xED),
+    rgb(0xA3, 0xA3, 0xA3),
+    rgb(0x35, 0x35, 0x35),
+    rgb(0x2E, 0x2E, 0x2E),
+    rgb(0xFF, 0xFA, 0x00),
+);
+
+/// Which appearance the app uses.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Appearance {
+    /// Follow the host's appearance. The default.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Light => "浅色",
+            Self::Dark => "深色",
+        }
+    }
+
+    pub fn index(self) -> u8 {
+        match self {
+            Self::System => 0,
+            Self::Light => 1,
+            Self::Dark => 2,
+        }
+    }
+
+    pub fn of(index: u8) -> Self {
+        match index {
+            1 => Self::Light,
+            2 => Self::Dark,
+            _ => Self::System,
+        }
+    }
+}
+
+static DARK_MODE: AtomicBool = AtomicBool::new(false);
+static APPEARANCE: AtomicU8 = AtomicU8::new(0);
+
+/// Whether the host itself is in dark mode.
+fn system_is_dark() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::core::w;
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::*;
+        let mut value = 0u32;
+        let mut bytes = std::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+                w!("AppsUseLightTheme"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&mut value as *mut u32).cast()),
+                Some(&mut bytes),
+            )
+        };
+        status == ERROR_SUCCESS && value == 0
+    }
+    #[cfg(not(windows))]
+    {
+        // A desktop that says nothing about its appearance is taken as light,
+        // so the pages read the same as on a default Windows install.
+        std::env::var("GTK_THEME")
+            .ok()
+            .filter(|theme| !theme.trim().is_empty())
+            .map(|theme| theme.to_ascii_lowercase().contains("dark"))
+            .unwrap_or(false)
+    }
+}
+
+pub fn palette() -> Palette {
+    if DARK_MODE.load(Ordering::Relaxed) {
+        DARK
+    } else {
+        LIGHT
+    }
+}
+
+/// The appearance the user saved, or follow the host when none was saved.
+pub fn load_appearance() -> Appearance {
+    match std::fs::read(crate::paths::data_root().join("appearance")).as_deref() {
+        Ok(b"light") => Appearance::Light,
+        Ok(b"dark") => Appearance::Dark,
+        _ => Appearance::System,
+    }
+}
+
+pub fn appearance() -> Appearance {
+    Appearance::of(APPEARANCE.load(Ordering::Relaxed))
+}
+
+pub fn set_appearance(appearance: Appearance) {
+    APPEARANCE.store(appearance.index(), Ordering::Relaxed);
+    apply_appearance();
+}
+
+fn apply_appearance() {
+    let dark = match appearance() {
+        Appearance::Light => false,
+        Appearance::Dark => true,
+        Appearance::System => system_is_dark(),
+    };
+    DARK_MODE.store(dark, Ordering::Relaxed);
+}
+
+/// Reads the host appearance and applies the user's choice over it. Call at
+/// start-up and whenever the host broadcasts a settings change.
+pub fn refresh_system_theme() {
+    apply_appearance();
+}
+
+/// The colour of a stored `0xBBGGRR` value.
+pub fn color(value: u32) -> Color32 {
+    Color32::from_rgb(
+        (value & 0xff) as u8,
+        ((value >> 8) & 0xff) as u8,
+        ((value >> 16) & 0xff) as u8,
+    )
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
+pub enum Face {
+    /// Chinese body text, regular weight.
+    Body,
+    /// Chinese labels and headings, bold.
+    Bold,
+    /// Chinese secondary text, regular weight.
+    Note,
+    /// Wide upper-case Latin label above a Chinese title.
+    Eyebrow,
+    /// Wide extra-bold Latin wordmark.
+    Wordmark,
+    /// Latin labels inside buttons.
+    Ui,
+    /// Figures: ports, counts, frame rates, connection codes.
+    Field,
+    /// Figures that need weight.
+    FieldBold,
+}
+
+impl Face {
+    /// The registered family name. The bundled Latin faces carry their own
+    /// weight; the Chinese sans is asked for bold by name.
+    fn family(self) -> &'static str {
+        match self {
+            Self::Body => "cjk",
+            Self::Bold => "cjk-bold",
+            Self::Note => "cjk",
+            Self::Eyebrow => "saira-label",
+            Self::Wordmark => "saira-wordmark",
+            Self::Field => "saira-field",
+            Self::FieldBold => "saira-field-bold",
+            Self::Ui => "saira-ui",
+        }
+    }
+
+    fn id(self, size: i32) -> FontId {
+        FontId::new(size as f32, FontFamily::Name(self.family().into()))
+    }
+}
+
+/// Registers the bundled Latin faces and the system Chinese sans for this
+/// process. Safe to call more than once.
+pub fn load_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let bundled: [(&str, &[u8]); 5] = [
+        ("saira-label", include_bytes!("../../fonts/Saira-Label.ttf")),
+        ("saira-wordmark", include_bytes!("../../fonts/Saira-Wordmark.ttf")),
+        ("saira-field", include_bytes!("../../fonts/Saira-Field.ttf")),
+        ("saira-field-bold", include_bytes!("../../fonts/Saira-FieldBold.ttf")),
+        ("saira-ui", include_bytes!("../../fonts/Saira-Ui.ttf")),
+    ];
+    for (name, bytes) in bundled {
+        fonts
+            .font_data
+            .insert(name.into(), Arc::new(egui::FontData::from_static(bytes)));
+        fonts
+            .families
+            .insert(FontFamily::Name(name.into()), vec![name.into()]);
+    }
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    let families = [
+        fontdb::Family::Name("Microsoft YaHei UI"),
+        fontdb::Family::Name("PingFang SC"),
+        fontdb::Family::Name("Noto Sans CJK SC"),
+        fontdb::Family::Name("Noto Sans SC"),
+        fontdb::Family::Name("WenQuanYi Zen Hei"),
+        fontdb::Family::Name("Noto Serif CJK SC"),
+        fontdb::Family::Name("Source Han Sans SC"),
+        fontdb::Family::Name("Droid Sans Fallback"),
+        // Any sans that covers Chinese, for a desktop with an unusual set.
+        fontdb::Family::SansSerif,
+    ];
+    // The regular and the bold weight of the system Chinese sans, so labels
+    // and headings keep the weight the original interface used.
+    for (name, weight) in [("cjk", fontdb::Weight::NORMAL), ("cjk-bold", fontdb::Weight::BOLD)] {
+        if let Some(font) = db.query(&fontdb::Query {
+            families: &families,
+            weight,
+            ..Default::default()
+        }) {
+            if let Some(font) = db.with_face_data(font, |data, index| {
+                let mut font = egui::FontData::from_owned(data.to_vec());
+                font.index = index;
+                font
+            }) {
+                fonts.font_data.insert(name.into(), Arc::new(font));
+                fonts
+                    .families
+                    .insert(FontFamily::Name(name.into()), vec![name.into()]);
+            }
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+/// An integer rectangle in logical pixels, the same shape the original
+/// Windows layout used.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct RECT {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+pub fn rc(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+    RECT {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+impl RECT {
+    pub fn rect(self) -> Rect {
+        Rect::from_min_max(
+            Pos2::new(self.left as f32, self.top as f32),
+            Pos2::new(self.right as f32, self.bottom as f32),
+        )
+    }
+
+    pub fn width(self) -> i32 {
+        self.right - self.left
+    }
+
+    pub fn height(self) -> i32 {
+        self.bottom - self.top
+    }
+}
+
+pub fn inside(r: RECT, (x, y): (i32, i32)) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+/// The rectangle grown on every side.
+pub fn grow(r: RECT, by: i32) -> RECT {
+    rc(r.left - by, r.top - by, r.right + by, r.bottom + by)
+}
+
+/// The rectangle's outline with its bottom-right corner removed.
+pub fn cut_corner(r: RECT, cut: i32) -> [Pos2; 5] {
+    let (l, t, rt, b) = (r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
+    let cut = cut as f32;
+    // Bottom-right.
+    [
+        Pos2::new(l, t),
+        Pos2::new(rt, t),
+        Pos2::new(rt, b - cut),
+        Pos2::new(rt - cut, b),
+        Pos2::new(l, b),
+    ]
+}
+
+/// True when the point is inside the shape with its cut corner removed.
+pub fn inside_cut(r: RECT, cut: i32, (x, y): (i32, i32)) -> bool {
+    if !inside(r, (x, y)) {
+        return false;
+    }
+    // Bottom-right: the point is outside when it is within `cut` of both edges.
+    (r.right - x) + (r.bottom - y) > cut
+}
+
+/// Horizontal alignment for one line of text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// The drawing surface: an `egui` painter plus the fonts and clip state the
+/// original theme used. One struct so every primitive takes the same receiver.
+/// A clone with an offset draws a picture slid sideways, which is how the
+/// reveal animation moves its content.
+#[derive(Clone)]
+pub struct Canvas {
+    painter: Painter,
+    fonts: egui::text::Fonts,
+    surface_width: i32,
+    offset: Vec2,
+}
+
+impl Canvas {
+    pub fn new(painter: Painter, ctx: &egui::Context, surface_width: i32) -> Self {
+        Self {
+            painter,
+            fonts: ctx.fonts(|fonts| fonts.clone()),
+            surface_width,
+            offset: Vec2::ZERO,
+        }
+    }
+
+    /// The width of the drawing surface, used to keep a tooltip on screen.
+    pub fn width(&self) -> i32 {
+        self.surface_width
+    }
+
+    /// A rectangle revealed from the left as `amount` goes from 0 to 1. The
+    /// content slides the last `travel` pixels into place.
+    pub fn reveal(&self, rect: RECT, amount: f32, travel: i32, draw: impl FnOnce(&Canvas)) {
+        if amount <= 0.0 {
+            return;
+        }
+        if amount >= 1.0 {
+            draw(self);
+            return;
+        }
+        let x = rect.left + (rect.width() as f32 * amount) as i32;
+        let clip = rc(rect.left, rect.top, x, rect.bottom);
+        let shift = ((1.0 - amount) * travel as f32) as i32;
+        let mut moved = self.clone();
+        moved.painter = self.painter.with_clip_rect(clip.rect());
+        moved.offset = self.offset + Vec2::new(-shift as f32, 0.0);
+        draw(&moved);
+    }
+
+    fn point(&self, x: i32, y: i32) -> Pos2 {
+        Pos2::new(x as f32, y as f32) + self.offset
+    }
+
+    pub fn fill(&self, rect: RECT, color: u32) {
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return;
+        }
+        let rect = Rect::from_min_max(self.point(rect.left, rect.top), self.point(rect.right, rect.bottom));
+        self.painter.rect_filled(rect, 0.0, color_of(color));
+    }
+
+    /// A fill that lets the picture show through, as the parameter plate did
+    /// with an alpha blend.
+    pub fn fill_alpha(&self, rect: RECT, color: u32, alpha: u8) {
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return;
+        }
+        let rect = Rect::from_min_max(
+            self.point(rect.left, rect.top),
+            self.point(rect.right, rect.bottom),
+        );
+        let base = color_of(color);
+        let colour = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
+        self.painter.rect_filled(rect, 0.0, colour);
+    }
+
+    fn polygon(&self, points: &[Pos2], color: u32) {
+        self.painter.add(Shape::convex_polygon(
+            points.to_vec(),
+            color_of(color),
+            Stroke::NONE,
+        ));
+    }
+
+    /// Filled block with its bottom-right corner removed. Pressable things use
+    /// this shape; plain content stays square.
+    pub fn clipped_corner(&self, rect: RECT, cut: i32, color: u32) {
+        let points: Vec<Pos2> = cut_corner(rect, cut)
+            .iter()
+            .map(|p| *p + self.offset)
+            .collect();
+        self.polygon(&points, color);
+    }
+
+    /// Square outline drawn just inside `rect`, or around the cut shape.
+    pub fn outline(&self, rect: RECT, cut: i32, color: u32, width: i32) {
+        let points: Vec<Pos2> = if cut > 0 {
+            cut_corner(rect, cut).to_vec()
+        } else {
+            vec![
+                Pos2::new(rect.left as f32, rect.top as f32),
+                Pos2::new(rect.right as f32, rect.top as f32),
+                Pos2::new(rect.right as f32, rect.bottom as f32),
+                Pos2::new(rect.left as f32, rect.bottom as f32),
+            ]
+        };
+        let points: Vec<Pos2> = points.iter().map(|p| *p + self.offset).collect();
+        self.painter.add(Shape::convex_polygon(
+            points,
+            Color32::TRANSPARENT,
+            Stroke::new(width as f32, color_of(color)),
+        ));
+    }
+
+    /// One-pixel horizontal rule.
+    pub fn hline(&self, left: i32, right: i32, y: i32, color: u32) {
+        if right > left {
+            self.fill(rc(left, y, right, y + 1), color);
+        }
+    }
+
+    /// One-pixel vertical rule.
+    pub fn vline(&self, x: i32, top: i32, bottom: i32, color: u32) {
+        if bottom > top {
+            self.fill(rc(x, top, x + 1, bottom), color);
+        }
+    }
+
+    /// Square outline, one pixel inside `rect`.
+    pub fn frame(&self, rect: RECT, color: u32) {
+        self.hline(rect.left, rect.right, rect.top, color);
+        self.hline(rect.left, rect.right, rect.bottom - 1, color);
+        self.vline(rect.left, rect.top, rect.bottom, color);
+        self.vline(rect.right - 1, rect.top, rect.bottom, color);
+    }
+
+    /// 45-degree hatch rising to the right. Quiet fill for disabled and empty
+    /// states; never a shadow.
+    pub fn hatch(&self, rect: RECT, color: u32, period: i32) {
+        if rect.right <= rect.left || rect.bottom <= rect.top || period <= 1 {
+            return;
+        }
+        let clip = self.painter.clip_rect().intersect(rect.rect().translate(self.offset));
+        let painter = self.painter.with_clip_rect(clip);
+        let stroke = Stroke::new(1.0_f32, color_of(color));
+        let span = rect.height();
+        let mut x = rect.left - span;
+        while x < rect.right {
+            painter.line_segment(
+                [self.point(x, rect.bottom), self.point(x + span, rect.top)],
+                stroke,
+            );
+            x += period;
+        }
+    }
+
+    /// Tri-colour strip drawn across `width` pixels starting at `left`.
+    pub fn strip(&self, left: i32, width: i32, y: i32, height: i32) {
+        if width <= 0 {
+            return;
+        }
+        let third = width / 3;
+        self.fill(rc(left, y, left + third, y + height), STRIP_A);
+        self.fill(
+            rc(left + third, y, left + third * 2, y + height),
+            palette().accent,
+        );
+        self.fill(rc(left + third * 2, y, left + width, y + height), STRIP_C);
+    }
+
+    /// Segmented progress bar for work whose end is not known. A short run of
+    /// lit segments travels left to right and stops when the work is done.
+    pub fn segment_bar(&self, rect: RECT, phase: f32, lit: u32, unlit: u32) {
+        const SEGMENTS: i32 = 24;
+        let width = rect.width();
+        if width < SEGMENTS * 2 || rect.bottom <= rect.top {
+            return;
+        }
+        let gap = (width / SEGMENTS / 4).max(1);
+        let cell = (width - gap * (SEGMENTS - 1)) / SEGMENTS;
+        let head = (phase.clamp(0.0, 1.0) * (SEGMENTS + 4) as f32) as i32;
+        for index in 0..SEGMENTS {
+            let x = rect.left + index * (cell + gap);
+            let color = if index >= head - 4 && index < head {
+                lit
+            } else {
+                unlit
+            };
+            self.fill(rc(x, rect.top, x + cell, rect.bottom), color);
+        }
+    }
+
+    /// Small downward caret for buttons that open a menu.
+    pub fn caret(&self, x: i32, y: i32, size: i32, color: u32) {
+        self.polygon(
+            &[
+                self.point(x, y),
+                self.point(x + size * 2, y),
+                self.point(x + size, y + size),
+            ],
+            color,
+        );
+    }
+
+    /// A polyline with the pen weight the original used.
+    pub fn polyline(&self, points: &[(i32, i32)], color: u32, width: i32) {
+        let points: Vec<Pos2> = points
+            .iter()
+            .map(|(x, y)| self.point(*x, *y))
+            .collect();
+        self.painter
+            .add(Shape::line(points, Stroke::new(width as f32, color_of(color))));
+    }
+
+    /// A filled circle with a ring, as the help button used an ellipse and a
+    /// pen.
+    pub fn disc(&self, rect: RECT, fill: u32, ring: u32, ring_width: i32) {
+        let centre = rect.rect().center() + self.offset;
+        let radius = rect.width().min(rect.height()) as f32 / 2.0;
+        self.painter.circle_filled(centre, radius, color_of(fill));
+        self.painter.circle_stroke(
+            centre,
+            radius - ring_width as f32 / 2.0,
+            Stroke::new(ring_width as f32, color_of(ring)),
+        );
+    }
+
+    /// Text width in pixels for the given face and size.
+    pub fn text_width(&self, label: &str, size: i32, face: Face) -> i32 {
+        if label.is_empty() {
+            return 0;
+        }
+        self.fonts
+            .layout_no_wrap(label.to_owned(), face.id(size), Color32::WHITE)
+            .size()
+            .x
+            .round() as i32
+    }
+
+    /// One line of text, vertically centred in `rect`.
+    fn line_at(&self, rect: RECT, label: &str, color: u32, size: i32, face: Face, x: i32) {
+        let font = face.id(size);
+        let row = self.fonts.row_height(&font);
+        let pos = self.point(x, rect.top)
+            + Vec2::new(0.0, (rect.height() as f32 - row) / 2.0 + row);
+        self.painter
+            .text(pos, egui::Align2::LEFT_BOTTOM, label, font, color_of(color));
+    }
+
+    /// Single line, vertically centred, clipped with an ellipsis when too long.
+    pub fn type_line(
+        &self,
+        rect: RECT,
+        label: &str,
+        color: u32,
+        size: i32,
+        face: Face,
+        align: Align,
+    ) {
+        if label.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
+            return;
+        }
+        let clip = self
+            .painter
+            .clip_rect()
+            .intersect(rect.rect().translate(self.offset));
+        let painter = self.painter.with_clip_rect(clip);
+        let canvas = Canvas {
+            painter,
+            fonts: self.fonts.clone(),
+            surface_width: self.surface_width,
+            offset: self.offset,
+        };
+        let width = canvas.text_width(label, size, face);
+        let x = match align {
+            Align::Left => rect.left,
+            Align::Center => rect.left + (rect.width() - width).max(0) / 2,
+            Align::Right => rect.right - width,
+        };
+        canvas.line_at(rect, label, color, size, face, x);
+    }
+
+    /// Multi-line text, top aligned, wrapped at the rectangle's width.
+    pub fn type_block(&self, rect: RECT, label: &str, color: u32, size: i32, face: Face) {
+        if label.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
+            return;
+        }
+        let clip = self
+            .painter
+            .clip_rect()
+            .intersect(rect.rect().translate(self.offset));
+        let painter = self.painter.with_clip_rect(clip);
+        let job = egui::text::LayoutJob::simple(
+            label.to_owned(),
+            face.id(size),
+            color_of(color),
+            rect.width() as f32,
+        );
+        let galley = self.fonts.layout_job(job);
+        painter.galley(self.point(rect.left, rect.top), galley, color_of(color));
+    }
+
+    /// How tall a wrapped block of text will be at the given width.
+    pub fn block_height(&self, text: &str, width: i32, size: i32, face: Face) -> i32 {
+        if width <= 0 || text.is_empty() {
+            return size;
+        }
+        let job = egui::text::LayoutJob::simple(
+            text.to_owned(),
+            face.id(size),
+            Color32::WHITE,
+            width as f32,
+        );
+        self.fonts.layout_job(job).size().y.round() as i32
+    }
+
+    /// Wide-tracked label, normally upper-case Latin. Drawn one character at a
+    /// time so the tracking is exact on every platform.
+    pub fn type_tracked(
+        &self,
+        rect: RECT,
+        label: &str,
+        color: u32,
+        size: i32,
+        face: Face,
+        tracking: i32,
+        align: Align,
+    ) {
+        if label.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
+            return;
+        }
+        let chars: Vec<char> = label.chars().collect();
+        let widths: Vec<i32> = chars
+            .iter()
+            .map(|ch| self.text_width(&ch.to_string(), size, face))
+            .collect();
+        let mut total: i32 = widths.iter().sum();
+        total += tracking * chars.len().saturating_sub(1) as i32;
+        let mut x = match align {
+            Align::Center => rect.left + (rect.width() - total).max(0) / 2,
+            Align::Right => rect.right - total,
+            Align::Left => rect.left,
+        };
+        for (ch, width) in chars.iter().zip(&widths) {
+            let cell = rc(x, rect.top, x + *width + tracking, rect.bottom);
+            self.type_line(cell, &ch.to_string(), color, size, face, Align::Left);
+            x += width + tracking;
+        }
+    }
+
+    /// Splits a string into runs by script. Latin and digits take the bundled
+    /// wide face; everything else takes the system Chinese sans. Returns the
+    /// runs and their measured widths.
+    fn script_runs(&self, label: &str, size: i32, latin: Face, cjk: Face) -> Vec<(String, i32, Face)> {
+        let mut runs: Vec<(String, i32, Face)> = Vec::new();
+        let mut current = String::new();
+        let mut current_face: Option<Face> = None;
+        for ch in label.chars() {
+            let face = if ch.is_ascii() { latin } else { cjk };
+            if current_face != Some(face) && !current.is_empty() {
+                let width = self.text_width(&current, size, current_face.unwrap());
+                runs.push((std::mem::take(&mut current), width, current_face.unwrap()));
+            }
+            current_face = Some(face);
+            current.push(ch);
+        }
+        if !current.is_empty() {
+            let width = self.text_width(&current, size, current_face.unwrap());
+            runs.push((current, width, current_face.unwrap()));
+        }
+        runs
+    }
+
+    /// One line of mixed Latin and Chinese, vertically centred. Latin runs use
+    /// `latin`, Chinese runs use `cjk`, and `tracking` is added between Latin
+    /// characters. Clipped to `rect`.
+    pub fn type_mixed(
+        &self,
+        rect: RECT,
+        label: &str,
+        color: u32,
+        size: i32,
+        latin: Face,
+        cjk: Face,
+        tracking: i32,
+        align: Align,
+    ) {
+        if label.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
+            return;
+        }
+        let runs = self.script_runs(label, size, latin, cjk);
+        let total: i32 = runs.iter().map(|(_, width, _)| *width).sum();
+        let mut x = match align {
+            Align::Center => rect.left + (rect.width() - total).max(0) / 2,
+            Align::Right => rect.right - total,
+            Align::Left => rect.left,
+        };
+        let clip = self
+            .painter
+            .clip_rect()
+            .intersect(rect.rect().translate(self.offset));
+        let painter = self.painter.with_clip_rect(clip);
+        let canvas = Canvas {
+            painter,
+            fonts: self.fonts.clone(),
+            surface_width: self.surface_width,
+            offset: self.offset,
+        };
+        for (text, width, face) in &runs {
+            if *face == latin && tracking != 0 {
+                for ch in text.chars() {
+                    let advance = canvas.text_width(&ch.to_string(), size, *face);
+                    let cell = rc(x, rect.top, x + advance + tracking, rect.bottom);
+                    canvas.type_line(cell, &ch.to_string(), color, size, *face, Align::Left);
+                    x += advance + tracking;
+                }
+            } else {
+                let cell = rc(x, rect.top, x + *width + tracking, rect.bottom);
+                canvas.type_line(cell, text, color, size, *face, Align::Left);
+                x += *width + tracking;
+            }
+        }
+    }
+}
+
+fn color_of(value: u32) -> Color32 {
+    color(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cut_corner_removes_only_the_named_corner() {
+        let r = rc(10, 20, 110, 70);
+        let cut = 8;
+        assert!(inside_cut(r, cut, (100, 66)));
+        assert!(!inside_cut(r, cut, (107, 69)));
+        assert!(!inside_cut(r, cut, (9, 40)));
+    }
+
+    #[test]
+    fn grow_expands_on_every_side() {
+        assert_eq!(grow(rc(1, 2, 3, 4), 2), rc(-1, 0, 5, 6));
+    }
+
+    #[test]
+    fn accent_text_contrast_meets_the_floor() {
+        fn luminance(c: u32) -> f64 {
+            let ch = |s: u32| {
+                let v = ((c >> s) & 0xff) as f64 / 255.0;
+                if v <= 0.03928 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * ch(0) + 0.7152 * ch(8) + 0.0722 * ch(16)
+        }
+        let ratio = |a: u32, b: u32| {
+            let (x, y) = (luminance(a), luminance(b));
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        };
+        for pal in [LIGHT, DARK] {
+            assert!(ratio(pal.on_accent, pal.accent) >= 7.0);
+            assert!(ratio(pal.ink2, pal.panel) >= 4.5);
+            assert!(ratio(pal.ink2, pal.paper) >= 4.5);
+            assert!(ratio(pal.ink, pal.paper) >= 7.0);
+            assert!(ratio(pal.bar_ink2, pal.bar) >= 4.5);
+        }
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+

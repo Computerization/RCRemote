@@ -1,4 +1,4 @@
-//! Shared controller backend used by the Windows and portable graphical apps.
+//! Shared desktop UI and controller backend, with Windows host services.
 
 #[cfg(windows)]
 pub mod audio;
@@ -9,6 +9,28 @@ pub mod clip_sync;
 pub mod connection;
 pub mod display;
 pub mod frontend;
+pub mod gui;
 pub mod paths;
 pub mod telemetry;
 pub mod transfer;
+
+#[cfg(windows)]
+mod capturer;
+#[cfg(windows)]
+mod devices;
+#[cfg(windows)]
+mod dxgi;
+#[cfg(windows)]
+mod hostsvc;
+#[cfg(windows)]
+mod preferences;
+#[cfg(windows)]
+mod push;
+#[cfg(windows)]
+mod relayui;
+#[cfg(windows)]
+pub mod server;
+#[cfg(windows)]
+mod tray;
+#[cfg(windows)]
+mod updater;

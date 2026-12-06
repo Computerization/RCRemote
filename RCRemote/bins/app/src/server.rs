@@ -75,7 +75,7 @@ impl ActiveControllers {
 
     fn connected(&self, session: u64, peer: PeerInfo) -> ActiveController<'_> {
         self.0.lock().unwrap().push((session, peer));
-        crate::ui::post_redraw();
+        crate::gui::wake();
         ActiveController { controllers: self, session }
     }
 }
@@ -88,7 +88,7 @@ struct ActiveController<'a> {
 impl Drop for ActiveController<'_> {
     fn drop(&mut self) {
         self.controllers.0.lock().unwrap().retain(|(session, _)| *session != self.session);
-        crate::ui::post_redraw();
+        crate::gui::wake();
     }
 }
 
@@ -624,11 +624,11 @@ fn handle_control(
         MsgType::ClipboardSync => {
             let mut r = Reader::new(&f.payload);
             if let Ok(text) = r.str() {
-                crate::clipboard::set_synchronized_text(&text, crate::clipboard::sequence_number());
+                rcremote::clipboard::set_synchronized_text(&text, rcremote::clipboard::sequence_number());
             }
         }
         MsgType::ClipboardRequest => {
-            let Some(text) = crate::clipboard::get_text() else {
+            let Some(text) = rcremote::clipboard::get_text() else {
                 return Ok(());
             };
             let mut w = Writer::new();
