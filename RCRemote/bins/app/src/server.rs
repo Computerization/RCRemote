@@ -9,6 +9,7 @@ use crate::transfer::{self, Reply, DOWNLOAD_FLAG};
 use rcremote::codec;
 use rcremote::input::{vk_to_scancode, InputInjector, KeyMsg, MouseMsg};
 use rcremote::net::{Conn, ConnWriter};
+use rcremote::peer::PeerInfo;
 use rcremote::proto::*;
 use rcremote::transport::{DirectTransport, Transport};
 use rcremote::util;
@@ -37,6 +38,7 @@ pub struct ServerConfig {
     pub relay_addr: Option<String>,
     /// 中继房间号
     pub relay_room: Option<String>,
+    pub controllers: Option<Arc<ActiveControllers>>,
 }
 
 impl Default for ServerConfig {
@@ -55,7 +57,38 @@ impl Default for ServerConfig {
             force_gdi: false,
             relay_addr: None,
             relay_room: None,
+            controllers: None,
         }
+    }
+}
+
+#[derive(Default)]
+pub struct ActiveControllers(Mutex<Vec<(u64, PeerInfo)>>);
+
+impl ActiveControllers {
+    pub fn status(&self) -> Option<String> {
+        let peers = self.0.lock().unwrap();
+        let (_, latest) = peers.last()?;
+        let label = crate::connection::peer_line("主控端", latest, true);
+        Some(if peers.len() == 1 { label } else { format!("{label} / {} 台在线", peers.len()) })
+    }
+
+    fn connected(&self, session: u64, peer: PeerInfo) -> ActiveController<'_> {
+        self.0.lock().unwrap().push((session, peer));
+        crate::ui::post_redraw();
+        ActiveController { controllers: self, session }
+    }
+}
+
+struct ActiveController<'a> {
+    controllers: &'a ActiveControllers,
+    session: u64,
+}
+
+impl Drop for ActiveController<'_> {
+    fn drop(&mut self) {
+        self.controllers.0.lock().unwrap().retain(|(session, _)| *session != self.session);
+        crate::ui::post_redraw();
     }
 }
 
@@ -113,7 +146,7 @@ pub fn run(cfg: Arc<ServerConfig>) -> Result<(), String> {
             ) {
                 Ok(t) => {
                     info!("已在中继登记，等待主控端接入…");
-                    return handle_client(Box::new(t), "<relay>", cfg, || {});
+                    return handle_client(Box::new(t), "<relay>", cfg, |_| {});
                 }
                 Err(e) => {
                     attempt += 1;
@@ -162,7 +195,7 @@ pub fn run_listener(cfg: Arc<ServerConfig>, listener: TcpListener) -> Result<(),
                             .map(|d| Box::new(d) as Box<dyn Transport>)
                             .map_err(|e| e.to_string());
                     match t {
-                        Ok(t) => match handle_client(t, &peer.to_string(), cfg2, || {}) {
+                        Ok(t) => match handle_client(t, &peer.to_string(), cfg2, |_| {}) {
                             Ok(()) => info!("会话 {} 正常结束", peer),
                             Err(e) => warn2!("会话 {} 结束: {}", peer, e),
                         },
@@ -184,15 +217,20 @@ pub(crate) fn handle_client(
     transport: Box<dyn Transport>,
     peer_desc: &str,
     cfg: Arc<ServerConfig>,
-    on_authenticated: impl FnOnce(),
+    on_authenticated: impl FnOnce(&PeerInfo),
 ) -> Result<(), String> {
     let mut conn = Conn::new(transport).map_err(|e| e.to_string())?;
     let _ = peer_desc;
 
     let started = Instant::now();
-    rcremote::session::authenticate_host(&mut conn, &cfg.token, cfg.encrypt)?;
-    on_authenticated();
+    let Some(peer) = rcremote::session::authenticate_host(&mut conn, &cfg.token, cfg.encrypt)? else {
+        return Ok(());
+    };
+    on_authenticated(&peer);
     let session = conn.session_id;
+    let peer_version = peer.version.as_deref().unwrap_or("unknown");
+    info!("[host:{session:016x}] controller_version={peer_version} protocol={}", peer.protocol);
+    let _controller = cfg.controllers.as_ref().map(|controllers| controllers.connected(session, peer));
     conn.send(&Frame::new(
         MsgType::DisplaySettingsAvailable,
         0,

@@ -1,6 +1,8 @@
 //! 主控的输入发送与接收解码独立运行，绘制只取最新的完整画布。
 
 use crate::clip_sync::ClipboardSync;
+use crate::connection::build_endpoints;
+pub use crate::connection::parse_target;
 use crate::telemetry::Timing;
 use crate::transfer::{self, DOWNLOAD_FLAG};
 use rcremote::assembler::{FrameAssembler, MAX_FRAME_BYTES};
@@ -32,7 +34,7 @@ pub struct FrameInfo {
 pub type LatestFrame = Arc<Mutex<Option<Arc<FrameInfo>>>>;
 
 pub enum NetEvent {
-    Connected(rcremote::transport::TransportKind),
+    Connected(rcremote::transport::TransportKind, rcremote::peer::PeerInfo),
     Connecting(String),
     DisplayModes(crate::display::DisplayModes),
     ConnectionFailed(String),
@@ -498,8 +500,8 @@ pub fn start(addr: String, token: String, encrypt: bool, events: Sender<NetEvent
             return;
         }
         let event = match connection {
-            Ok(conn) => {
-                emit(&events, NetEvent::Connected(conn.kind));
+            Ok((conn, peer)) => {
+                emit(&events, NetEvent::Connected(conn.kind, peer));
                 NetEvent::Disconnected(receive(
                     conn,
                     session,
@@ -539,7 +541,7 @@ fn connect(
     encrypt: bool,
     events: &Sender<NetEvent>,
     pending: &ConnectAttempt,
-) -> Result<Conn, String> {
+) -> Result<(Conn, rcremote::peer::PeerInfo), String> {
     let start = Instant::now();
     let endpoints = build_endpoints(addr)?;
     let mut attempts = 0;
@@ -592,14 +594,9 @@ fn connect(
                 return Err(error);
             }
         };
-    let version = version
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || ".-".contains(*c))
-        .take(24)
-        .collect::<String>();
     rcremote::info!("[client:{:016x}] connected transport={:?} host_version={version} encrypted={encrypt} attempts={attempts} transport_ms={transport_ms} auth_ms={}",
         conn.session_id, conn.kind, auth.elapsed().as_millis());
-    Ok(conn)
+    Ok((conn, rcremote::peer::PeerInfo::new(version, rcremote::PROTO_VERSION)))
 }
 
 #[derive(Default)]
@@ -1016,83 +1013,6 @@ fn download_frame(
 }
 
 /// 解析中继和直连地址；格式有误时不悄悄退成另一个目标。
-/// 中继或手工地址需要在地址后明确提供令牌；两者分开传给网络层。
-pub fn parse_target(input: &str) -> Result<(String, String), String> {
-    let raw = input.trim();
-    if raw.starts_with("rcr-relay://") || raw.starts_with("relay://") || raw.starts_with("auto://")
-    {
-        let mut words = raw.split_whitespace();
-        let addr = words.next().unwrap();
-        let token = words.next().ok_or("在中继地址后输入空格和连接令牌")?;
-        if words.next().is_some() {
-            return Err("连接令牌不能含空格".into());
-        }
-        build_endpoints(addr)?;
-        if addr.starts_with("rcr-relay://") && !rcremote::relay::valid_secret(token) {
-            return Err("中继连接码不完整，请重新复制".into());
-        }
-        return Ok((addr.into(), token.into()));
-    }
-    if let Some((addr, token)) = raw.split_once(char::is_whitespace) {
-        let dst = rcremote::conncode::decode(addr)?;
-        let token = token.trim();
-        if !dst.plain_addr || token.is_empty() || token.contains(char::is_whitespace) {
-            return Err("请输入连接码，或输入 地址:端口 令牌".into());
-        }
-        return Ok((format!("{}:{}", dst.host, dst.port), token.into()));
-    }
-    let info = rcremote::conncode::decode(raw)?;
-    if info.plain_addr {
-        return Err("仅输入地址不能鉴权；请在地址后加空格和令牌".into());
-    }
-    let addr = if info.host.is_empty() {
-        "127.0.0.1:9000".into()
-    } else {
-        format!("{}:{}", info.host, info.port)
-    };
-    Ok((addr, info.token))
-}
-
-pub(crate) fn build_endpoints(addr: &str) -> Result<Vec<rcremote::transport::Endpoint>, String> {
-    use rcremote::transport::Endpoint;
-    let relay = |a: &str, room: &str| {
-        if a.is_empty() || room.is_empty() || room.len() > 63 || room.contains('/') {
-            return Err("中继格式：relay://地址:端口/房间 令牌".to_string());
-        }
-        Ok(Endpoint::Relay {
-            addr: a.into(),
-            room: room.into(),
-        })
-    };
-    if let Some(rest) = addr.strip_prefix("rcr-relay://") {
-        let (address, room) = rest.split_once('/').ok_or("中继连接码不完整")?;
-        rcremote::relay::validate_address(address)?;
-        if !rcremote::relay::valid_secret(room) {
-            return Err("中继连接码不完整，请重新复制".into());
-        }
-        return Ok(vec![Endpoint::PrivateRelay {
-            addr: address.into(),
-            room: room.into(),
-        }]);
-    }
-    if let Some(rest) = addr.strip_prefix("relay://") {
-        if let Some((a, room)) = rest.split_once('/') {
-            return Ok(vec![relay(a, room)?]);
-        }
-        return Err("中继格式：relay://地址:端口/房间 令牌".into());
-    }
-    if let Some(rest) = addr.strip_prefix("auto://") {
-        let parts: Vec<_> = rest.split('/').collect();
-        if let [a, room, direct] = parts.as_slice() {
-            if !direct.is_empty() {
-                return Ok(vec![Endpoint::Direct((*direct).into()), relay(a, room)?]);
-            }
-        }
-        return Err("自动格式：auto://中继地址:端口/房间/直连地址:端口 令牌".into());
-    }
-    Ok(vec![Endpoint::Direct(addr.into())])
-}
-
 #[cfg(test)]
 mod tests {
     use super::{start, Conn, Duration, Instant, MsgType, Mutex, NetEvent, Ordering};
@@ -1119,7 +1039,7 @@ mod tests {
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap()
             {
-                NetEvent::Connected(_) => break,
+                NetEvent::Connected(..) => break,
                 NetEvent::Connecting(_) => {}
                 _ => panic!("expected connection to finish"),
             }
@@ -1207,7 +1127,7 @@ mod tests {
         authenticate_host(&mut host, &Mutex::new(token.into()), true).unwrap();
         let timeout = Duration::from_secs(5);
         wait_event(&events_rx, timeout, |event| {
-            matches!(event, NetEvent::Connected(_))
+            matches!(event, NetEvent::Connected(..))
         });
 
         let root = std::env::temp_dir().join(format!("rcr-{}", rcremote::crypto::gen_token()));

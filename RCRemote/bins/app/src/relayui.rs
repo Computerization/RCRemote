@@ -3,6 +3,7 @@
 use crate::{devices, paths, server, ui::post_redraw};
 use rcremote::proto::{Reader, Writer};
 pub use rcremote::relay::validate_address;
+pub(crate) use rcremote::relay::parse_invitation;
 use rcremote::relay::{random_secret, valid_secret, Service};
 use rcremote::transport::{ConnectAttempt, RelayTransport};
 use std::sync::{Arc, Mutex};
@@ -54,14 +55,7 @@ impl RelayUi {
             .clone();
         profile.save()?;
         // A node on this machine is reachable without hairpinning through its public endpoint.
-        let endpoint = self
-            .node
-            .as_ref()
-            .filter(|_| address == self.profile.address && key == self.profile.key)
-            .map_or_else(
-                || address.to_owned(),
-                |node| format!("127.0.0.1:{}", node.port()),
-            );
+        let endpoint = self.local_node(address, key).unwrap_or_else(|| address.to_owned());
         self.profile = profile;
         self.registration = Some(Registration::start(
             address,
@@ -70,6 +64,12 @@ impl RelayUi {
             connection,
         )?);
         Ok(())
+    }
+
+    pub fn local_node(&self, address: &str, key: &str) -> Option<String> {
+        self.node.as_ref()
+            .filter(|_| address == self.profile.address && key == self.profile.key)
+            .map(|node| format!("127.0.0.1:{}", node.port()))
     }
 
     pub fn renew_registration_code(&mut self) -> Result<(), String> {
@@ -98,19 +98,6 @@ fn parse_port(value: &str) -> Option<u16> {
 
 pub(crate) fn is_node_invitation(input: &str) -> bool {
     input.split_whitespace().next() == Some("RCR-NODE")
-}
-
-pub(crate) fn parse_invitation(input: &str) -> Result<(&str, &str), String> {
-    let mut words = input.split_whitespace();
-    if let (Some("RCR-NODE"), Some(address), Some(key), None) =
-        (words.next(), words.next(), words.next(), words.next())
-    {
-        if valid_secret(key) {
-            validate_address(address)?;
-            return Ok((address, key));
-        }
-    }
-    Err("请粘贴节点复制的完整接入信息".into())
 }
 
 #[derive(Clone)]
@@ -211,7 +198,7 @@ enum RegistrationStatus {
     Connecting,
     Waiting,
     Authenticating,
-    Connected,
+    Connected(rcremote::peer::PeerInfo),
     Retry(String),
 }
 
@@ -221,6 +208,7 @@ pub struct Registration {
     pub copy_result: Option<bool>,
     attempt: Arc<ConnectAttempt>,
     status: Arc<Mutex<RegistrationStatus>>,
+    node_status: Arc<Mutex<Option<String>>>,
     wake: thread::Thread,
 }
 
@@ -242,6 +230,8 @@ impl Registration {
         let status = Arc::new(Mutex::new(RegistrationStatus::Connecting));
         let inner_attempt = attempt.clone();
         let inner_status = status.clone();
+        let node_status = Arc::new(Mutex::new(None));
+        let inner_node = node_status.clone();
         let worker = thread::Builder::new()
             .spawn(move || {
                 let update = |next| {
@@ -249,13 +239,17 @@ impl Registration {
                     post_redraw();
                 };
                 while !inner_attempt.is_cancelled() {
+                    *inner_node.lock().unwrap() = None;
                     update(RegistrationStatus::Connecting);
-                    let transport = RelayTransport::connect_private(
+                    let transport = RelayTransport::connect_private_reporting(
                         &endpoint,
                         &room,
                         Some(&key),
                         &inner_attempt,
-                        || update(RegistrationStatus::Waiting),
+                        |inspection| {
+                            *inner_node.lock().unwrap() = Some(crate::connection::registered_node_line(inspection));
+                            update(RegistrationStatus::Waiting);
+                        },
                     );
                     match transport {
                         Ok(transport) if !inner_attempt.is_cancelled() => {
@@ -264,7 +258,7 @@ impl Registration {
                                 Box::new(transport),
                                 "<relay>",
                                 cfg.clone(),
-                                || update(RegistrationStatus::Connected),
+                                |peer| update(RegistrationStatus::Connected(peer.clone())),
                             );
                             inner_attempt.finish();
                         }
@@ -287,6 +281,7 @@ impl Registration {
             copy_result: None,
             attempt,
             status,
+            node_status,
             wake: worker.thread().clone(),
         })
     }
@@ -296,9 +291,13 @@ impl Registration {
             RegistrationStatus::Connecting => "正在连接节点".into(),
             RegistrationStatus::Waiting => "已上线 · 等待主控连接".into(),
             RegistrationStatus::Authenticating => "正在验证主控".into(),
-            RegistrationStatus::Connected => "主控已连接".into(),
+            RegistrationStatus::Connected(peer) => crate::connection::peer_line("主控端", peer, true),
             RegistrationStatus::Retry(error) => format!("{error}，正在重试"),
         }
+    }
+
+    pub fn node_status(&self) -> Option<String> {
+        self.node_status.lock().unwrap().clone()
     }
 
     pub fn code(&self) -> Option<&str> {
@@ -306,7 +305,7 @@ impl Registration {
             *self.status.lock().unwrap(),
             RegistrationStatus::Waiting
                 | RegistrationStatus::Authenticating
-                | RegistrationStatus::Connected
+                | RegistrationStatus::Connected(_)
         )
         .then_some(self.code.as_str())
     }

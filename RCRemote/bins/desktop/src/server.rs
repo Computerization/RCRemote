@@ -153,7 +153,10 @@ fn handle_client(
     let mut conn = Conn::new(transport).map_err(|e| e.to_string())?;
     let peer = peer_desc.to_string();
 
-    rcremote::session::authenticate_host(&mut conn, &cfg.token, cfg.encrypt)?;
+    let Some(controller) = rcremote::session::authenticate_host(&mut conn, &cfg.token, cfg.encrypt)? else {
+        return Ok(());
+    };
+    rcremote::info!("主控端版本 {}", controller.version.as_deref().unwrap_or("未知"));
     info!("{} 鉴权通过，开始会话", peer);
 
     // ---- 会话状态 ----

@@ -47,7 +47,7 @@ impl ConnectAttempt {
         self.socket.lock().unwrap().take();
     }
 
-    fn attach(&self, stream: &TcpStream) -> io::Result<()> {
+    pub(crate) fn attach(&self, stream: &TcpStream) -> io::Result<()> {
         let mut socket = self.socket.lock().unwrap();
         if self.is_cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
@@ -56,7 +56,7 @@ impl ConnectAttempt {
         Ok(())
     }
 
-    fn read_relay_reply(
+    pub(crate) fn read_relay_reply(
         &self,
         stream: &mut TcpStream,
         reply: &mut [u8],
@@ -136,7 +136,7 @@ impl DirectTransport {
         Self::connect_with_attempt(addr, timeout, None)
     }
 
-    fn connect_with_attempt(
+    pub fn connect_with_attempt(
         addr: &str,
         timeout: Duration,
         attempt: Option<&ConnectAttempt>,
@@ -220,6 +220,24 @@ impl RelayTransport {
         attempt: &ConnectAttempt,
         registered: impl FnOnce(),
     ) -> Result<Self, String> {
+        Self::connect_private_reporting(addr, room, key, attempt, |_| registered())
+    }
+
+    pub fn connect_private_reporting(
+        addr: &str,
+        room: &str,
+        key: Option<&str>,
+        attempt: &ConnectAttempt,
+        registered: impl FnOnce(Option<crate::relay::RelayInspection>),
+    ) -> Result<Self, String> {
+        let inspection = key.and_then(|_| {
+            crate::relay::inspect(addr, None, Duration::from_secs(2), attempt).ok()
+        });
+        let announce = matches!(
+            &inspection,
+            Some(crate::relay::RelayInspection::Detected { node, .. })
+                if node.compatible_with(u16::from(crate::relay::PRIVATE_VERSION))
+        );
         use std::net::ToSocketAddrs;
 
         if !crate::relay::valid_secret(room) {
@@ -252,7 +270,7 @@ impl RelayTransport {
         packet.extend_from_slice(RELAY_HEADER);
         packet.extend_from_slice(&[
             crate::relay::PRIVATE_VERSION,
-            u8::from(key.is_none()),
+            if announce { crate::relay::ANNOUNCE_HOST } else { u8::from(key.is_none()) },
             room.len() as u8,
         ]);
         packet.extend_from_slice(room.as_bytes());
@@ -278,11 +296,15 @@ impl RelayTransport {
             stream
                 .write_all(&proof)
                 .map_err(|_| "无法发送中继登记凭据")?;
+            if announce {
+                crate::relay::write_announcement(&mut stream, &crate::peer::PeerInfo::local(crate::PROTO_VERSION))
+                    .map_err(|_| "无法发送被控端版本")?;
+            }
             read_reply(&mut stream, &mut reply, timeout)?;
             if &reply != b"RD" {
                 return Err("中继拒绝登记，请检查接入信息或节点容量".into());
             }
-            registered();
+            registered(inspection);
             loop {
                 read_reply(&mut stream, &mut reply, Duration::from_secs(20))?;
                 if &reply != b"HI" {
@@ -318,6 +340,12 @@ impl RelayTransport {
         attempt: Option<&ConnectAttempt>,
     ) -> Result<Self, String> {
         use std::net::ToSocketAddrs;
+        let local = ConnectAttempt::default();
+        let announce = role == 0 && matches!(
+            crate::relay::inspect(relay_addr, None, Duration::from_secs(2), attempt.unwrap_or(&local)),
+            Ok(crate::relay::RelayInspection::Detected { node, .. })
+                if node.compatible_with(u16::from(crate::relay::PUBLIC_VERSION))
+        );
         let sa = relay_addr
             .to_socket_addrs()
             .map_err(|e| format!("解析中继地址失败: {e}"))?
@@ -347,13 +375,17 @@ impl RelayTransport {
         }
         let mut pkt = Vec::with_capacity(7 + room_bytes.len());
         pkt.extend_from_slice(RELAY_HEADER);
-        pkt.push(1);
-        pkt.push(role);
+        pkt.push(crate::relay::PUBLIC_VERSION);
+        pkt.push(if announce { crate::relay::ANNOUNCE_HOST } else { role });
         pkt.push(room_bytes.len() as u8);
         pkt.extend_from_slice(room_bytes);
         stream
             .write_all(&pkt)
             .map_err(|e| format!("发送中继握手失败: {e}"))?;
+        if announce {
+            crate::relay::write_announcement(&mut stream, &crate::peer::PeerInfo::local(crate::PROTO_VERSION))
+                .map_err(|e| format!("发送被控端版本失败: {e}"))?;
+        }
 
         // 两端均须等待 OK。被控端等待时间应覆盖中继的登记窗口。
         let mut resp = [0u8; 2];
@@ -409,7 +441,7 @@ impl Transport for RelayTransport {
 // ───────────────────────── 连接策略 ─────────────────────────
 
 /// 一个可尝试的连接目标
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Endpoint {
     /// 直接地址（局域网 IP、公网 IP、域名皆可）
     Direct(String),

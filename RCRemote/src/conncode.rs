@@ -162,8 +162,8 @@ fn decode_compact(s: &str) -> Option<Result<CodeInfo, String>> {
         .filter(|c| *c != '-' && !c.is_whitespace())
         .collect::<String>()
         .to_ascii_uppercase();
-    let body = body.strip_prefix("RCR")?.to_string();
-    if body.len() != 24 {
+    let body = body.strip_prefix("RCR")?;
+    if body.len() != 24 || !body.is_ascii() {
         return None;
     }
     let (payload, cs_got) = body.split_at(22);
@@ -253,7 +253,7 @@ pub fn decode(code: &str) -> Result<CodeInfo, String> {
     } else if looks_like_code_attempt && upper.len() >= 10 {
         return Err(format!(
             "这不是有效的连接码：应以 RCR 开头（你输入的是 {}…）",
-            &s[..3.min(s.len())]
+            s.chars().take(3).collect::<String>()
         ));
     }
 
@@ -295,6 +295,9 @@ pub fn decode(code: &str) -> Result<CodeInfo, String> {
         .unwrap_or(&body)
         .to_string();
 
+    if !body.is_ascii() {
+        return Err("连接码含非法字符".into());
+    }
     if body.len() < 4 {
         return Err("连接码太短".into());
     }

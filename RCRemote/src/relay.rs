@@ -1,6 +1,7 @@
 //! Room pairing and transparent TCP forwarding for the CLI and private GUI relay.
 
 use hmac::{Hmac, Mac};
+use crate::peer::PeerInfo;
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -11,11 +12,30 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+mod inspection;
+pub use inspection::{inspect, RelayInspection, WaitingHost};
+pub(crate) use inspection::write_announcement;
+
 pub const HEADER: &[u8; 4] = b"RCRR";
+pub const PUBLIC_VERSION: u8 = 1;
 pub(crate) const WAIT_TIMEOUT: Duration = Duration::from_secs(180);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT: Duration = Duration::from_secs(8);
-pub(crate) const PRIVATE_VERSION: u8 = 2;
+pub const PRIVATE_VERSION: u8 = 2;
+pub(crate) const ANNOUNCE_HOST: u8 = 2;
+
+pub fn parse_invitation(input: &str) -> Result<(&str, &str), String> {
+    let mut words = input.split_whitespace();
+    if let (Some("RCR-NODE"), Some(address), Some(key), None) =
+        (words.next(), words.next(), words.next(), words.next())
+    {
+        if valid_secret(key) {
+            validate_address(address)?;
+            return Ok((address, key));
+        }
+    }
+    Err("请粘贴节点复制的完整接入信息".into())
+}
 
 pub fn random_secret() -> String {
     crate::crypto::rand_salt()
@@ -63,6 +83,7 @@ struct Room {
     id: u64,
     deliver: Sender<Guest>,
     socket: TcpStream,
+    peer: Option<PeerInfo>,
 }
 
 struct Node {
@@ -134,10 +155,13 @@ impl Node {
         let mut header = [0; 7];
         stream.read_exact(&mut header)?;
         let private = self.key.is_some();
-        let version = if private { PRIVATE_VERSION } else { 1 };
+        let version = if private { PRIVATE_VERSION } else { PUBLIC_VERSION };
+        if &header[..6] == inspection::REQUEST {
+            return self.inspect(stream, header[6], version);
+        }
         if &header[..4] != HEADER
             || header[4] != version
-            || header[5] > 1
+            || header[5] > ANNOUNCE_HOST
             || !(1..=63).contains(&header[6])
         {
             return stream.write_all(b"NO");
@@ -169,7 +193,12 @@ impl Node {
                 return stream.write_all(b"NO");
             }
         }
-        self.register(room, id, stream)
+        let peer = if header[5] == ANNOUNCE_HOST {
+            Some(inspection::read_announcement(&mut stream)?)
+        } else {
+            None
+        };
+        self.register(room, id, stream, peer)
     }
 
     fn join(&self, room: &str, mut stream: TcpStream) -> io::Result<()> {
@@ -186,7 +215,7 @@ impl Node {
         }
     }
 
-    fn register(&self, room: String, id: u64, mut stream: TcpStream) -> io::Result<()> {
+    fn register(&self, room: String, id: u64, mut stream: TcpStream, peer: Option<PeerInfo>) -> io::Result<()> {
         let (deliver, next) = mpsc::channel();
         let socket = stream.try_clone()?;
         {
@@ -204,6 +233,7 @@ impl Node {
                     id,
                     deliver,
                     socket,
+                    peer,
                 },
             ) {
                 let _ = old.socket.shutdown(Shutdown::Both);

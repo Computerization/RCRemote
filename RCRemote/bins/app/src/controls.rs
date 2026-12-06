@@ -172,7 +172,7 @@ pub fn session_menu(action: Action, state: &AppState) -> Option<Menu> {
             );
             menu.item("刷新画面", false, true, Command::Action(Refresh));
             menu.separator();
-            for fps in [24, 30, 45, 60, 90, 120, 144] {
+            for &fps in crate::frontend::FRAME_RATES {
                 menu.item(
                     &format!("{fps} FPS"),
                     state.target_fps == fps,

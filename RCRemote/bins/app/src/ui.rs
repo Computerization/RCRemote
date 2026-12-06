@@ -1,6 +1,7 @@
 //! Win32 window lifecycle, local controls and remote input.
 
 use crate::client::{ClientHandle, FrameInfo, NetEvent};
+use crate::connection::{Preview, PreviewTarget, POLL_INTERVAL};
 use crate::controls::{self, Command};
 use crate::devices::{self, Device};
 use crate::motion::Motion;
@@ -36,6 +37,7 @@ pub struct AppState {
     pub host_status: String,
     pub host_notice: Option<&'static str>,
     pub host_kind: u8,
+    pub controllers: Arc<crate::server::ActiveControllers>,
     pub host_session: Option<(std::net::Ipv4Addr, u16, Arc<Mutex<String>>)>,
     /// The public route the router opened for us, if any.
     pub public_route: Option<crate::hostsvc::PublicRoute>,
@@ -43,6 +45,8 @@ pub struct AppState {
     pub handle: Option<ClientHandle>,
     pub events: Option<Receiver<NetEvent>>,
     pub status: String,
+    pub preview: Preview,
+    pub peer: Option<rcremote::peer::PeerInfo>,
     pub page: Page,
     pub relay: crate::relayui::RelayUi,
     pub route: rcremote::transport::TransportKind,
@@ -101,12 +105,15 @@ impl Default for AppState {
             host_status: "正在启动被控服务".into(),
             host_notice: None,
             host_kind: HOST_KIND_IDLE,
+            controllers: Arc::default(),
             host_session: None,
             public_route: None,
             public_status: crate::hostsvc::PublicStatus::Closed,
             handle: None,
             events: None,
             status: String::new(),
+            preview: Preview::default(),
+            peer: None,
             page: Page::Home,
             relay: crate::relayui::RelayUi::default(),
             route: rcremote::transport::TransportKind::Direct,
@@ -118,7 +125,7 @@ impl Default for AppState {
             note_row: None,
             rate_panel: false,
             session_bar: false,
-            overlay: true,
+            overlay: false,
             appearance: theme::Appearance::System,
             update_status: UpdateStatus::default(),
             shared_files: None,
@@ -263,11 +270,13 @@ const EM_SETREADONLY: u32 = 0x00CF;
 const EM_SETCUEBANNER: u32 = 0x1501;
 const MOTION_TIMER: usize = 2;
 const DISCONNECT_TOAST_TIMER: usize = 3;
+const PREVIEW_TIMER: usize = 4;
 const DISCONNECT_TOAST_MS: u32 = 3000;
 const WAKE: u32 = WM_APP + 1;
 const CONNECT: u32 = WM_APP + 2;
 const TAB_FROM_EDIT: u32 = WM_APP + 3;
 const QUIT_FOR_UPDATE: u32 = WM_APP + 5;
+const REFRESH_PREVIEW: u32 = WM_APP + 6;
 static HWND_TARGET: AtomicUsize = AtomicUsize::new(0);
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static mut APP: *mut App = std::ptr::null_mut();
@@ -678,6 +687,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         TAB_FROM_EDIT if !(*APP).layout.remote() => step_focus(&mut *APP),
+        WM_COMMAND if (wp.0 >> 16) as u32 == EN_CHANGE => {
+            let app = &*APP;
+            let edit = HWND(lp.0 as *mut _);
+            if edit == app.input || edit == app.relay_edits[2] {
+                let _ = PostMessageW(hwnd, REFRESH_PREVIEW, WPARAM(0), LPARAM(0));
+            }
+        }
+        REFRESH_PREVIEW => refresh_preview(&mut *APP),
         WM_PAINT => paint(&mut *APP),
         WM_DROPFILES => start_transfer(hwnd, controls::dropped_files(HDROP(wp.0 as *mut _))),
         WM_ERASEBKGND => return LRESULT(1),
@@ -738,6 +755,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = KillTimer(hwnd, DISCONNECT_TOAST_TIMER);
                 let rect = view::disconnect_toast_bounds(&a.layout);
                 let _ = InvalidateRect(hwnd, Some(&rect), false);
+            }
+        }
+        WM_TIMER if wp.0 == PREVIEW_TIMER => {
+            let app = &*APP;
+            let (changed, pending) = {
+                let mut state = app.shared.lock().unwrap();
+                (state.preview.poll(), state.preview.pending())
+            };
+            if changed {
+                invalidate_chrome(app);
+            }
+            if !pending {
+                let _ = KillTimer(hwnd, PREVIEW_TIMER);
             }
         }
         WM_TIMER => (*APP).metrics.report(),
@@ -1226,6 +1256,32 @@ unsafe fn layout_window(hwnd: HWND) {
         };
         SetFocus(focus).ok();
     }
+    if page_changed {
+        let _ = PostMessageW(hwnd, REFRESH_PREVIEW, WPARAM(0), LPARAM(0));
+    }
+}
+
+unsafe fn refresh_preview(app: &mut App) {
+    let (changed, pending) = {
+        let mut state = app.shared.lock().unwrap();
+        let target = match app.layout.page {
+            Page::Home => PreviewTarget::from_input(&edit_text(app.input)),
+            Page::RelayHost => {
+                let input = edit_text(app.relay_edits[2]);
+                let local = crate::relayui::parse_invitation(&input).ok()
+                    .and_then(|(address, key)| state.relay.local_node(address, key));
+                PreviewTarget::invitation(&input, local)
+            }
+            _ => None,
+        };
+        (state.preview.set_target(target), state.preview.pending())
+    };
+    if changed {
+        invalidate_chrome(app);
+    }
+    if pending {
+        SetTimer(app.hwnd, PREVIEW_TIMER, POLL_INTERVAL.as_millis() as u32, None);
+    }
 }
 
 unsafe fn position_edit(edit: HWND, rect: RECT, dpi: u32) {
@@ -1396,8 +1452,9 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                     state.switching_display = false;
                     state.status = status;
                 }
-                NetEvent::Connected(route) => {
+                NetEvent::Connected(route, peer) => {
                     state.route = route;
+                    state.peer = Some(peer);
                     state.connected = true;
                     state.page = Page::Home;
                     a.disconnected_until = None;
@@ -1462,6 +1519,7 @@ fn drain_events(a: &mut App) -> (bool, bool, bool) {
                         state.status = reason;
                     }
                     state.connected = false;
+                    state.peer = None;
                     state.rate_panel = false;
                     state.session_bar = false;
                     state.display_modes = None;

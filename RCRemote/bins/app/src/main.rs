@@ -40,7 +40,7 @@ mod theme;
 mod tray;
 mod ui;
 mod uiact;
-use rcr::{audio, capture, client, clip_sync, display, paths, telemetry, transfer};
+use rcr::{audio, capture, client, clip_sync, connection, display, frontend, paths, telemetry, transfer};
 mod updater;
 mod view;
 

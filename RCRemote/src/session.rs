@@ -2,11 +2,13 @@
 
 use crate::crypto;
 use crate::net::Conn;
+use crate::peer::PeerInfo;
 use crate::proto::{Frame, MsgType, Reader, Writer};
 use std::sync::Mutex;
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+const PREVIEW: u8 = 1;
 
 fn recv(conn: &mut Conn, expected: MsgType) -> Result<Frame, String> {
     let frame = conn
@@ -24,6 +26,54 @@ fn send(conn: &mut Conn, kind: MsgType, payload: Writer) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+fn hello(client_name: &str, encrypt: bool) -> Writer {
+    let mut hello = Writer::new();
+    hello
+        .str(crate::VERSION_STR)
+        .str(client_name)
+        .u8(u8::from(encrypt));
+    hello
+}
+
+fn read_ack(ack: Frame) -> Result<(PeerInfo, [u8; 16], bool), String> {
+    if ack.msg_type != MsgType::HelloAck as u16 {
+        return Err("协议错误：期望 HelloAck".into());
+    }
+    let mut reader = Reader::new(&ack.payload);
+    let version = reader.str()?;
+    let mut salt = [0; 16];
+    salt.copy_from_slice(reader.take(16)?);
+    let encrypt = match reader.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err("对端加密设置无效".into()),
+    };
+    let protocol = if reader.remaining() == 2 {
+        reader.u16()?
+    } else {
+        crate::PROTO_VERSION
+    };
+    Ok((PeerInfo::new(version, protocol), salt, encrypt))
+}
+
+/// Reads the greeting only. Released hosts ignore the optional final byte and
+/// still send HelloAck. No connection token is sent and no session is started.
+pub fn preview_host(
+    conn: &mut Conn,
+    encrypt: bool,
+    timeout: Duration,
+) -> Result<(PeerInfo, bool), String> {
+    let mut hello = hello("RCRemote", encrypt);
+    hello.u8(PREVIEW);
+    send(conn, MsgType::Hello, hello)?;
+    let ack = conn
+        .recv_timeout(timeout)
+        .map_err(|e| e.to_string())?
+        .ok_or("被控端没有响应")?;
+    let (peer, _, remote_encrypt) = read_ack(ack)?;
+    Ok((peer, remote_encrypt == encrypt))
+}
+
 pub fn authenticate_client(
     conn: &mut Conn,
     client_name: &str,
@@ -33,19 +83,9 @@ pub fn authenticate_client(
     if token.is_empty() {
         return Err("缺少连接令牌".into());
     }
-    let mut hello = Writer::new();
-    hello
-        .str(crate::VERSION_STR)
-        .str(client_name)
-        .u8(u8::from(encrypt));
-    send(conn, MsgType::Hello, hello)?;
-
-    let ack = recv(conn, MsgType::HelloAck)?;
-    let mut r = Reader::new(&ack.payload);
-    let version = r.str()?;
-    let mut salt = [0; 16];
-    salt.copy_from_slice(r.take(16)?);
-    if r.u8()? != u8::from(encrypt) {
+    send(conn, MsgType::Hello, hello(client_name, encrypt))?;
+    let (peer, salt, remote_encrypt) = read_ack(recv(conn, MsgType::HelloAck)?)?;
+    if remote_encrypt != encrypt {
         return Err("双方加密设置不一致，未发送令牌".into());
     }
     if encrypt {
@@ -63,19 +103,21 @@ pub fn authenticate_client(
         return Err(format!("鉴权失败：{message}"));
     }
     conn.session_id = u64::from_le_bytes(salt[..8].try_into().unwrap());
-    Ok(version)
+    Ok(peer.version.unwrap_or_default())
 }
 
 pub fn authenticate_host(
     conn: &mut Conn,
     token: &Mutex<String>,
     encrypt: bool,
-) -> Result<(), String> {
+) -> Result<Option<PeerInfo>, String> {
     let hello = recv(conn, MsgType::Hello)?;
     let mut r = Reader::new(&hello.payload);
-    let _client_version = r.str()?;
+    let client = PeerInfo::new(r.str()?, crate::PROTO_VERSION);
     let _client_name = r.str()?;
-    if r.u8()? != u8::from(encrypt) {
+    let requested_encrypt = r.u8()?;
+    let preview = r.remaining() == 1 && r.u8()? == PREVIEW;
+    if !preview && requested_encrypt != u8::from(encrypt) {
         return Err("双方加密设置不一致".into());
     }
     let snapshot = token.lock().unwrap().clone();
@@ -87,7 +129,13 @@ pub fn authenticate_host(
     ack.str(crate::VERSION_STR)
         .bytes(&salt)
         .u8(u8::from(encrypt));
+    if preview {
+        ack.u16(crate::PROTO_VERSION);
+    }
     send(conn, MsgType::HelloAck, ack)?;
+    if preview {
+        return Ok(None);
+    }
     if encrypt {
         let (rx, tx) = crypto::make_pair(&snapshot, &salt, true);
         conn.set_cipher_pair(rx, tx);
@@ -108,5 +156,5 @@ pub fn authenticate_host(
         return Err("鉴权失败".into());
     }
     conn.session_id = u64::from_le_bytes(salt[..8].try_into().unwrap());
-    Ok(())
+    Ok(Some(client))
 }

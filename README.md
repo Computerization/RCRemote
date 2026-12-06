@@ -29,27 +29,29 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-当前版本 **v1.6.1**。下表是各平台实际支持的功能。
+下表记录 **v1.6.2** 的源码支持状态。下载区指向最新的 GitHub Release，当前为 **v1.6.1**。
+
+The table describes **v1.6.2** in source. The download links point to the latest GitHub Release, currently **v1.6.1**.
 
 | 功能 / Feature | Windows x64 | Linux x64 | macOS Apple Silicon |
 | --- | --- | --- | --- |
 | 被控端（被远程控制）/ Host | 有 / Yes | 无 / No | 无 / No |
-| 主控端（控制别人）/ Controller | 有 / Yes | 有 / Yes | 有 / Yes |
+| 主控端 / Controller | 有 / Yes | 有 / Yes | 有 / Yes |
 | 中继节点 / Relay node | 有 / Yes | 有 / Yes | 无 / No |
 | 码率上限 100 Mbps 预设 / 100 Mbps cap | 有 / Yes | 有 / Yes | 有 / Yes |
-| 自定义码率滑块 / Custom rate slider | 有 / Yes | 无 / No | 无 / No |
-| 参数浮层 / Stats overlay | 有 / Yes | 无 / No | 无 / No |
+| 自定义码率滑块 / Custom rate slider | 有 / Yes | 有 / Yes | 有 / Yes |
+| 参数浮层 / Stats overlay | 有 / Yes | 有 / Yes | 有 / Yes |
+| 连接前查看被控端和中继的版本、兼容性 / Host and relay compatibility preview | 有 / Yes | 有 / Yes | 有 / Yes |
 | 公网直连（UPnP）/ Public direct access | 有 / Yes | 无 / No | 无 / No |
 | 开机自启 / Start at sign-in | 有 / Yes | 无 / No | 无 / No |
 | 自动更新 / Automatic updates | 有 / Yes | 无 / No | 无 / No |
 
 - **Intel Mac** 自 v1.5.0 起停止更新，仍可下载。
   Intel Mac stopped updating at v1.5.0 and remains downloadable.
-- Linux 和 macOS 主控端使用同一套协议和核心库，界面为独立实现，
-  暂不含 Windows 版的新界面、码率滑块和参数浮层。
-  Linux and macOS controllers share the protocol and core library but have
-  their own interface, which does not yet include the new Windows layout,
-  the rate slider or the stats overlay.
+- Linux 和 macOS 主控端使用同一套 egui 界面。Windows 使用 Win32 界面，三个平台共用连接检测、会话参数与协议。macOS Apple Silicon 持续更新。
+  Linux and macOS share the egui interface. All three platforms share connection previews, session statistics, and the protocol. The Apple Silicon build remains supported.
+- 兼容性按连接协议和加密设置判断。未提供版本信息的中继会显示兼容性未知，仍可尝试连接。
+  Compatibility is based on the connection protocol and encryption settings. Older relays without version reporting show unknown compatibility and can still be tried.
 - 被控端目前只有 Windows 版。
   Only the Windows app can act as the host.
 
@@ -64,9 +66,9 @@ Open Settings from the home screen to start RCRemote at Windows sign-in, change 
 
 Windows 首次点 × 时可选择缩到托盘或退出，之后可在「设置 → 关闭窗口时」更改。缩到托盘后仍可接收连接。
 
-跨网络连接时，在 Windows 被控端的「设置」使用中继，再从首页「本机远程访问」进入「接入中继」。被控端接入后，把中继连接码发给主控端，主控端在首页使用同一个连接框。[Windows 独立中继](RCRemote/README.md#windows-独立中继) · [Linux 与树莓派中继](RCRemote/README.md#linux-与树莓派中继)
+跨网络连接时，从 Windows 被控端首页的「本机远程访问」进入「接入中继」。被控端接入后，把中继连接码发给主控端，主控端在首页使用同一个连接框。[Windows 独立中继](RCRemote/README.md#windows-独立中继) · [Linux 与树莓派中继](RCRemote/README.md#linux-与树莓派中继)
 
-For internet connections, enable relay access in Settings on the Windows host, then open it from the section for receiving connections. Paste the node invitation and share the resulting code with the controller. The controller accepts direct and relay codes in the same field. [Windows relay setup](RCRemote/README.md#windows-独立中继) · [Linux and Raspberry Pi setup](RCRemote/README.md#linux-与树莓派中继)
+For internet connections, open relay access from the Windows host’s home page. Paste the node invitation and share the resulting code with the controller. The controller accepts direct and relay codes in the same field. [Windows relay setup](RCRemote/README.md#windows-独立中继) · [Linux and Raspberry Pi setup](RCRemote/README.md#linux-与树莓派中继)
 
 Linux 和 macOS 主控端在首页使用被控端生成的直连或中继连接码。Linux x64 解压后运行 `./rcr-client`，需要桌面环境和 OpenGL。macOS 12 或更新版本解压后打开 `RCRemote.app`。macOS 包使用临时签名，尚未经过 Apple 公证。[跨平台使用说明](RCRemote/README.md#linux-和-macos-主控端)
 

@@ -92,6 +92,7 @@ pub fn start(state: SharedState, initial_token: String) {
     let cfg = Arc::new(ServerConfig {
         port,
         token: Arc::new(Mutex::new(token.clone())),
+        controllers: Some(state.lock().unwrap().controllers.clone()),
         ..Default::default()
     });
     {

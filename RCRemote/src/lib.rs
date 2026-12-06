@@ -18,6 +18,7 @@ pub mod conncode;
 pub mod crypto;
 pub mod nat;
 pub mod net;
+pub mod peer;
 pub mod proto;
 pub mod rate;
 pub mod session;
