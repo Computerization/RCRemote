@@ -331,6 +331,9 @@ pub fn load_fonts(ctx: &egui::Context) {
             }
         }
     }
+    if fonts.font_data.contains_key("cjk") {
+        fonts.families.entry(FontFamily::Proportional).or_default().push("cjk".into());
+    }
     ctx.set_fonts(fonts);
 }
 

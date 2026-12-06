@@ -52,13 +52,15 @@ rcrrelay --managed --port 9100 --public-address relay.example.org:9100 \
 
 调度先尝试被控端公布的局域网地址和已有公网映射的地址。直连不可用时，筛掉不健康、任一端探测不可达或带宽与会话数不足的节点。剩余节点按两端探测耗时和占用率排序。缺少测量时优先同地区，其次同国家。公网直连需要被控端具备可达公网地址或端口映射。
 
-中继按分配码率和余量预留资源。例如 20 Mbps 会话默认占用 24 Mbps 预算。80 Mbps 节点可同时预留三条这样的会话，剩余 8 Mbps 预算默认还能接入一条较低码率的会话。服务端签发限时、房间专用的登记凭据。中继限速按单会话双向总流量计算。建立会话失败时继续尝试其他节点。已连接会话意外中断时，客户端尝试重连一次。
+直连不限码率。中继按会话预留额度，包含视频以外的流量余量。节点余量充足时，普通会话默认可在 30 Mbps 额度内即时调节，初始目标仍取主控请求值。节点负载变化会影响后续分配。服务端签发限时、房间专用的登记凭据。建立会话失败时继续尝试其他节点。已连接会话意外中断时，客户端尝试重连一次。
 
 ## 带宽与画质策略
 
-在 `hub.json` 的 `relay_policy.scheduling` 中配置预留余量 `headroom_percent`、负载评分权重 `load_weight_ms` 和无探测数据时的地区延迟估计。默认开启 `allow_reduced_bitrate`。节点余量不足时，低于 `min_session_kbps` 的降配候选会被排除。`max_session_mbps` 仍是单个组织会话的上限。修改后重启组织服务。
+普通成员默认可选 30、20、10 Mbps 或自定义。管理员通过 `relay_policy.accounts.presets_kbps` 配置预设，通过 `vip_github_users` 填写 VIP 的 GitHub 数字 ID。`max_session_mbps` 是普通成员的自定义上限。VIP 可选不限，实际传输仍占用中继会话额度。超过当前额度时，可在客户端申请所选码率并重连。
 
-会话工具栏的「画面」菜单提供均衡、省流、清晰优先。发送端结合有效码率、等额度的时间和写入耗时调整画质。静止画面沿用差分检测。未发送的旧帧在采到更新画面后可以被替换，差分以最后发出的完整画面为基准。分辨率调整只作用于视频流，保留被控屏幕的实际像素坐标。
+在 `relay_policy.scheduling` 中配置预留余量 `headroom_percent`、默认预留媒体额度 `live_bitrate_floor_kbps`、VIP 不限档默认申请的节点带宽占比 `unlimited_share_percent`、负载权重 `load_weight_ms` 以及缺少实测时的估计延迟。默认开启 `allow_reduced_bitrate`。节点余量不足时，低于 `min_session_kbps` 的降配候选会被排除。修改后重启服务。
+
+「控制中心 → 画质」提供均衡、省流和清晰优先。发送端按带宽、排队和发送耗时调整更新频率、色彩和压缩。静止画面沿用差分检测。拥塞时保留当前分辨率，未发送的旧帧可被更新帧替换。主控可在「屏幕与分辨率」手动切换被控屏幕的分辨率。
 
 管理员可通过 `relay_policy.media` 为组织中继会话下发画质策略。Windows 被控端也可在数据目录放置 `media-policy.json`，供没有收到组织画质策略的新会话读取。两处使用相同字段，省略字段沿用默认值。
 
@@ -69,7 +71,7 @@ rcrrelay --managed --port 9100 --public-address relay.example.org:9100 \
 | `max_frame_age_ms` | 待发画面更新间隔及普通画面流的基准截止时间，单位毫秒。QUIC 会根据 RTT 调整。 |
 | `keyframe_deadline_ms` | 关键帧允许的发送时间，同时限制普通画面流的最长等待。默认 4000 ms。 |
 | `dense_tiles_percent` | 变化块占比超过此阈值时使用整帧编码。 |
-| `balanced`、`data_saver`、`sharp` | 档位数组。每档包含码率门槛 `min_kbps`、画面长边上限 `max_edge`、帧率上限 `max_fps`、16 位色开关 `standard_color`，以及可选的 `tile_zlib_level` 和 `full_zlib_level`。长边或帧率为 0 时使用原有目标，压缩级别为 0 时使用原有选择。码率门槛从高到低排列，最后一档为 0。 |
+| `balanced`、`data_saver`、`sharp` | 档位数组。每档包含码率门槛 `min_kbps`、帧率上限 `max_fps`、16 位色开关 `standard_color`，以及可选的 `tile_zlib_level` 和 `full_zlib_level`。帧率或压缩级别为 0 时沿用当前目标。码率门槛从高到低排列，最后一档为 0。旧配置中的 `max_edge` 可继续读取，v1.7.0 开始保留采集分辨率。 |
 
 运行 `rcrhub --config hub.json --check` 可验证策略和节点配置。[示例配置](hub.example.json)
 

@@ -117,11 +117,6 @@ impl Page {
                     }
                     ui.separator();
                 }
-                if identity.is_none() && state.signed_in
-                    && button(ui, "登录个人 GitHub 账号", menu_width, false, true)
-                {
-                    action = Some(Action::Login);
-                }
                 let label = if state.signed_in {
                     "组织服务"
                 } else {
@@ -206,10 +201,6 @@ impl Page {
 
     pub fn confirming_logout(&self) -> bool {
         self.sign_out.is_some()
-    }
-
-    pub fn cancel_confirmation(&mut self) {
-        self.sign_out = None;
     }
 
     pub fn draw(&mut self, ui: &mut Ui, agent: &mut Agent) -> Option<Action> {
@@ -323,11 +314,19 @@ impl Page {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum DeviceSession {
+    Idle,
+    Connecting,
+    Connected,
+}
+
 pub fn dashboard(
     ui: &mut Ui,
     snapshot: &Snapshot,
     state: &State,
     code: &mut String,
+    session_for: impl Fn(&str) -> DeviceSession,
 ) -> Option<Action> {
     configure(ui);
     let mut action = None;
@@ -359,8 +358,9 @@ pub fn dashboard(
         for device in &state.devices {
             let compatible = device.protocol == rcremote::quic::VERSION;
             let detail = device_details(device, compatible);
-            let can_connect = device.can_host && compatible && !snapshot.connecting;
-            if device_row(ui, &device.name, &detail, can_connect) {
+            let session = session_for(&device.id);
+            let can_connect = device.can_host && compatible;
+            if device_row(ui, &device.name, &detail, session, can_connect) {
                 action = Some(Action::OpenDevice(device.id.clone()));
             }
         }
@@ -460,7 +460,7 @@ fn column(ui: &mut Ui, rect: egui::Rect, id: &'static str, draw: impl FnOnce(&mu
     });
 }
 
-fn device_row(ui: &mut Ui, name: &str, detail: &str, can_connect: bool) -> bool {
+fn device_row(ui: &mut Ui, name: &str, detail: &str, session: DeviceSession, can_connect: bool) -> bool {
     let pal = theme::palette();
     egui::Frame::NONE
         .fill(theme::color(pal.panel))
@@ -472,7 +472,17 @@ fn device_row(ui: &mut Ui, name: &str, detail: &str, can_connect: bool) -> bool 
                 .on_hover_text(name);
             ui.add(egui::Label::new(text(detail, 15, false)).truncate())
                 .on_hover_text(detail);
-            button(ui, "连接", 84.0, false, can_connect)
+            match session {
+                DeviceSession::Idle => button(ui, "连接", 84.0, false, can_connect),
+                DeviceSession::Connecting => {
+                    status(ui, "正在建立远程连接", true);
+                    false
+                }
+                DeviceSession::Connected => {
+                    status(ui, "已建立远程连接", false);
+                    button(ui, "打开会话", 96.0, false, true)
+                }
+            }
         })
         .inner
 }
@@ -541,6 +551,78 @@ mod tests {
         assert!(output.shapes.iter().any(|shape| {
             matches!(&shape.shape, egui::Shape::Text(text) if text.galley.elided)
         }));
+    }
+
+    #[test]
+    fn account_menu_offers_sign_in_only_without_a_github_identity() {
+        let mut state = State {
+            settings: Settings {
+                url: String::new(),
+                name: String::new(),
+                region: String::new(),
+                can_host: false,
+                allow_cross_account: false,
+            },
+            signed_in: false,
+            account: "org-user".into(),
+            display_name: "Organization User".into(),
+            github_id: 0,
+            service_version: String::new(),
+            online: false,
+            busy: false,
+            connecting: false,
+            challenge: None,
+            devices: Vec::new(),
+            relay_presets: None,
+            multi_session: false,
+            status: String::new(),
+        };
+        let personal = Identity {
+            id: 0,
+            login: "personal-user".into(),
+            name: None,
+        };
+
+        for (joined, identity) in [
+            (false, None),
+            (true, None),
+            (false, Some(&personal)),
+            (true, Some(&personal)),
+        ] {
+            state.signed_in = joined;
+            let signed_in = joined || identity.is_some();
+            let ctx = egui::Context::default();
+            theme::load_fonts(&ctx);
+            let mut page = Page::default();
+            let mut render = |seconds| {
+                let input = egui::RawInput {
+                    time: Some(seconds),
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if signed_in {
+                            let popup = ui.next_auto_id().with("account-menu");
+                            ui.memory_mut(|memory| memory.open_popup(popup));
+                        }
+                        assert!(page.account(ui, &state, identity, 220.0).is_none());
+                    });
+                })
+            };
+            let _ = render(0.0);
+            let output = render(1.0);
+            let shows = |label: &str| {
+                output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
+                })
+            };
+            assert_eq!(shows("登录"), !signed_in);
+            assert!(!shows("登录个人 GitHub 账号"));
+            assert_eq!(shows("退出登录"), signed_in);
+            if signed_in {
+                assert!(shows(if joined { "组织服务" } else { "接入组织服务" }));
+            }
+        }
     }
 
     #[test]

@@ -1,22 +1,23 @@
 # RCRemote
 
-RCRemote 用连接码远程控制 Windows 电脑。Windows 便携版可作主控、被控或中继，Linux 和 macOS 提供图形主控端。
+RCRemote 用连接码远程控制 Windows 电脑。Windows 安装版和便携版均可作主控、被控或中继，Linux 和 macOS 提供图形主控端。
 
-RCRemote lets you control a Windows computer using a connection code. The portable Windows app can act as a controller, host, or relay. Graphical controllers are also available for Linux and macOS.
+RCRemote lets you control a Windows computer using a connection code. Both Windows editions can act as a controller, host, or relay. Graphical controllers are also available for Linux and macOS.
 
 ## 亮点 / Highlights
 
-- **开箱即用 / Ready to run** — Windows 被控端打开即可复制连接码。 Open the portable Windows host to copy a connection code.
+- **开箱即用 / Ready to run** — Windows 被控端打开即可复制连接码。 Open the Windows host to copy a connection code.
 - **连接灵活 / Flexible connections** — 同一局域网可加密直连，不同网络可走自建中继。 Connect securely over a LAN or use your own relay across networks.
 - **画面随手调 / Adjustable viewing** — 在会话中切换全屏、单屏或全部屏幕，按需开启真彩，查看实时帧率和延迟。 Switch between fullscreen, individual displays, and all displays, enable true color, and check live frame rate and latency.
-- **一端复制，另一端粘贴 / Shared clipboard** — 双向自动同步文本，复制后可直接在另一端粘贴。 Copy text on either PC and paste it on the other.
+- **多设备独立窗口 / Separate session windows** — 每个连接打开独立窗口，首页保留设备列表。关闭会话窗口即断开。 Each connection opens its own window while the device list stays available. Close a session window to disconnect.
+- **一端复制，另一端粘贴 / Shared clipboard** — 两端均升级后，可双向同步文本和截图。 Copy and paste text or screenshots between updated endpoints.
 - **文件和声音 / Files and audio** — 拖入文件即可发送，从远端共享文件夹下载文件。Windows 主控端可播放远端声音。 Drop files into the session to upload and download from the host’s shared folder. The Windows controller can play remote audio.
 - **可选 GitHub 登录 / Optional GitHub sign-in** — 从右上角登录，程序会复制验证码并打开 GitHub 授权页。连接码也可匿名使用。 Sign in from the top right. RCRemote copies the device code and opens GitHub for authorization. Connection codes also work without an account.
 - **组织自部署 / Self-hosted organization access** — 从右上角菜单输入组织接入码，按组织要求完成授权。在首页「我的设备」查看在线设备，连接时自动选择可用的直连线路或组织中继。 Enter an organization code from the account menu and authorize access. Find online devices under My Devices and connect over an available direct route or a managed relay. [部署指南 / Deployment guide](RCRemote/bins/hub/README.md)
 
 ## 下载 / Download
 
-[下载 Windows x64 便携版 / Download for Windows x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64.exe)
+[Windows x64 安装版 / Setup](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64-setup.exe) · [Windows x64 便携版 / Portable](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64.exe)
 
 图形主控端 / Graphical controller: [Linux x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-client-linux-x64.tar.gz) · [macOS Apple Silicon](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-client-macos-arm64.zip)
 
@@ -32,7 +33,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-下表对应 **v1.6.7**。 The table describes **v1.6.7**.
+下表对应 **v1.7.0**。 The table describes **v1.7.0**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 
@@ -45,8 +46,10 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 | UDP + QUIC 远控 / UDP + QUIC sessions | 主控、被控、中继 / Controller, host, relay | 主控、中继 / Controller, relay | 主控，待真机验证 / Controller, device testing pending |
 | 统一界面（egui，三个桌面共用一套实现）/ One shared interface (egui, one implementation for all three desktops) | 有 / Yes | 有 / Yes | 有 / Yes |
 | 中继节点 / Relay node | 有 / Yes | 有 / Yes | 无 / No |
-| 码率上限 100 Mbps 预设 / 100 Mbps cap | 有 / Yes | 有 / Yes | 有 / Yes |
-| 自定义码率滑块 / Custom rate slider | 有 / Yes | 有 / Yes | 有 / Yes |
+| 独立会话窗口 / Separate session windows | 有 / Yes | 有 / Yes | 待真机验证 / Device testing pending |
+| 自定义帧率 / Frame rate selection | 有 / Yes | 有 / Yes | 待真机验证 / Device testing pending |
+| 中继码率档位与自定义 / Relay presets and custom bitrate | 有 / Yes | 有 / Yes | 待真机验证 / Device testing pending |
+| 截图剪贴板 / Screenshot clipboard sync | 有 / Yes | X11 已验证 / X11 verified | 待真机验证 / Device testing pending |
 | 自适应画质与省流档 / Adaptive quality and data saver | 主控与被控 / Both | 主控 / Controller | 主控，待真机验证 / Controller, device testing pending |
 | 参数浮层 / Stats overlay | 有 / Yes | 有 / Yes | 有 / Yes |
 | 连接前查看被控端和中继的版本、兼容性 / Host and relay compatibility preview | 有 / Yes | 有 / Yes | 有 / Yes |
@@ -58,6 +61,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
   Intel Mac stopped updating at v1.5.0 and remains downloadable.
 - Windows、Linux 和 macOS 共用 egui 主控界面，包括连接页、会话菜单、参数浮层和外观设置。Windows 图形版还提供被控、中继节点、托盘、自启和自动更新。macOS Apple Silicon 继续提供更新。
   Windows, Linux, and macOS share the egui controller interface, including connection setup, session menus, the statistics overlay, and appearance settings. The Windows app also provides hosting, relay setup, the system tray, sign-in startup, and automatic updates. Updates continue for Apple Silicon.
+- 直连会话不限码率。组织中继按节点负载和带宽分配额度，由组织提供码率档位。 Direct sessions have no bitrate cap. For managed relays, the organization supplies presets and allocates bandwidth per session.
 - Windows 图形版重新打开时会恢复已启用的中继节点和接入，沿用原连接码。
   On launch, the Windows app restores enabled relay nodes and registrations and reuses their access codes.
 - 兼容性按连接协议和加密设置判断。收到 UDP 响应后才会显示可识别的对端版本或兼容性。v1.6.1 及更早的 TCP 版本需要与会话另一端和中继一起升级。

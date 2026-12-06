@@ -1,7 +1,7 @@
 use crate::store::{token_hash, Store};
 use rcremote::hub::{
     ConnectRequest, Device, Dial, HostOffer, Outgoing, Path, Phase, RelayNode, Report, SyncReply,
-    SyncRequest,
+    SyncRequest, MAX_OUTGOING_SESSIONS, MAX_SYNC_REPORTS,
 };
 use rcremote::relay::{random_secret, reserve_room};
 use serde::{Deserialize, Serialize};
@@ -84,6 +84,42 @@ struct Link {
     reserved_kbps: u32,
 }
 
+impl Link {
+    fn outgoing(&mut self) -> Option<Outgoing> {
+        match self.state {
+            State::Offering => Some(Outgoing::Waiting),
+            State::Ready | State::Dialing => {
+                self.state = State::Dialing;
+                self.host_key.map(|peer_key| Outgoing::Ready {
+                    route: Dial {
+                        id: self.offer.id.clone(),
+                        path: self.offer.path.clone(),
+                        bitrate_kbps: self.offer.bitrate_kbps,
+                        peer_key,
+                    },
+                })
+            }
+            State::Active => Some(Outgoing::Active {
+                id: self.offer.id.clone(),
+            }),
+        }
+    }
+}
+
+struct Notice {
+    request_key: [u8; 32],
+    message: String,
+    expires: Instant,
+}
+
+impl Notice {
+    fn outgoing(&self) -> Outgoing {
+        Outgoing::Failed {
+            message: self.message.clone(),
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct NodeStatus<'a> {
     #[serde(flatten)]
@@ -107,7 +143,7 @@ pub struct Directory {
     pub store: Store,
     sessions: HashMap<String, Session>,
     links: Vec<Link>,
-    notices: HashMap<String, String>,
+    notices: HashMap<String, BTreeMap<String, Notice>>,
     rules: Vec<AccessRule>,
     same_account: bool,
     max_session_kbps: u32,
@@ -240,18 +276,37 @@ impl Directory {
         );
 
         self.tick(now);
-        if request.cancel {
-            if let Some(index) = self.links.iter().position(|link| link.controller == id) {
-                self.remove_link(index, "connection_cancelled");
+        if request.multi_session {
+            for target in request.cancel_targets.iter().take(MAX_OUTGOING_SESSIONS) {
+                let replacement = request
+                    .connect_many
+                    .iter()
+                    .take(MAX_OUTGOING_SESSIONS)
+                    .find(|connect| &connect.target == target);
+                if replacement.is_none_or(|connect| !self.has_request(&id, connect)) {
+                    self.cancel_target(&id, target);
+                }
+            }
+        } else if request.cancel {
+            while let Some(i) = self.links.iter().position(|link| link.controller == id) {
+                self.remove_link(i, "connection_cancelled");
             }
             self.notices.remove(&id);
         }
-        for report in request.reports.iter().take(16) {
+        for report in request.reports.iter().take(MAX_SYNC_REPORTS) {
             self.report(&id, report, now);
         }
-        if let Some(mut connect) = request.connect_to {
+        if request.multi_session {
+            for connect in request.connect_many.into_iter().take(MAX_OUTGOING_SESSIONS) {
+                if self.has_request(&id, &connect) {
+                    continue;
+                }
+                self.cancel_target(&id, &connect.target);
+                self.allocate(&id, connect, Vec::new(), now);
+            }
+        } else if let Some(connect) = request.connect_to {
             if !self.links.iter().any(|link| link.controller == id) {
-                connect.bitrate_kbps = connect.bitrate_kbps.clamp(500, self.max_session_kbps);
+                self.notices.remove(&id);
                 self.allocate(&id, connect, Vec::new(), now);
             }
         }
@@ -270,30 +325,24 @@ impl Directory {
             .filter(|link| link.host == id)
             .map(|link| link.offer.clone())
             .collect();
-        let outgoing = if let Some(link) = self.links.iter_mut().find(|link| link.controller == id)
-        {
-            match link.state {
-                State::Offering => Some(Outgoing::Waiting),
-                State::Ready | State::Dialing => {
-                    link.state = State::Dialing;
-                    link.host_key.map(|peer_key| Outgoing::Ready {
-                        route: Dial {
-                            id: link.offer.id.clone(),
-                            path: link.offer.path.clone(),
-                            bitrate_kbps: link.offer.bitrate_kbps,
-                            peer_key,
-                        },
-                    })
+        let mut outgoing_many = BTreeMap::new();
+        let mut links = self.links.iter_mut().filter(|link| link.controller == id);
+        let notices = self.notices.get(&id).into_iter().flatten();
+        let outgoing = if request.multi_session {
+            outgoing_many
+                .extend(notices.map(|(target, notice)| (target.clone(), notice.outgoing())));
+            for link in links {
+                if let Some(outgoing) = link.outgoing() {
+                    outgoing_many.insert(link.host.clone(), outgoing);
                 }
-                State::Active => Some(Outgoing::Active {
-                    id: link.offer.id.clone(),
-                }),
             }
+            None
         } else {
-            self.notices
-                .get(&id)
-                .cloned()
-                .map(|message| Outgoing::Failed { message })
+            links.next().and_then(Link::outgoing).or_else(|| {
+                notices
+                    .max_by_key(|(_, notice)| notice.expires)
+                    .map(|(_, notice)| notice.outgoing())
+            })
         };
         let relays = self
             .nodes
@@ -309,6 +358,13 @@ impl Directory {
             relays,
             offers,
             outgoing,
+            supports_multi_session: true,
+            outgoing_many,
+            relay_presets: Some(
+                self.relay_policy
+                    .accounts
+                    .presets(user.account, self.max_session_kbps),
+            ),
         }))
     }
 
@@ -368,15 +424,22 @@ impl Directory {
     pub fn tick(&mut self, now: Instant) {
         self.sessions
             .retain(|_, session| now.saturating_duration_since(session.updated) < OFFLINE_AFTER);
-        self.notices.retain(|id, _| self.sessions.contains_key(id));
+        self.notices.retain(|id, notices| {
+            notices.retain(|_, notice| now < notice.expires);
+            self.sessions.contains_key(id) && !notices.is_empty()
+        });
         let mut index = 0;
         while index < self.links.len() {
             let link = &self.links[index];
             if self.authorized_pair(&link.controller, &link.host).is_none() {
                 let removed = self.remove_link(index, "connection_lease_ended");
                 if self.sessions.contains_key(&removed.controller) {
-                    self.notices
-                        .insert(removed.controller, "设备离线或访问权限已撤销".into());
+                    self.notice(
+                        &removed.controller,
+                        &removed.request,
+                        "设备离线或访问权限已撤销",
+                        now,
+                    );
                 }
             } else if link.state != State::Active && now >= link.deadline {
                 self.fail_link(index, now);
@@ -407,11 +470,59 @@ impl Directory {
         link
     }
 
+    fn cancel_target(&mut self, controller: &str, target: &str) {
+        if let Some(index) = self
+            .links
+            .iter()
+            .position(|link| link.controller == controller && link.host == target)
+        {
+            self.remove_link(index, "connection_cancelled");
+        }
+        if let Some(notices) = self.notices.get_mut(controller) {
+            notices.remove(target);
+        }
+    }
+
+    fn has_request(&self, controller: &str, request: &ConnectRequest) -> bool {
+        self.links.iter().any(|link| {
+            link.controller == controller
+                && link.host == request.target
+                && link.request.public_key == request.public_key
+        }) || self
+            .notices
+            .get(controller)
+            .and_then(|notices| notices.get(&request.target))
+            .is_some_and(|notice| notice.request_key == request.public_key)
+    }
+
+    fn notice(&mut self, controller: &str, request: &ConnectRequest, message: &str, now: Instant) {
+        let notices = self.notices.entry(controller.into()).or_default();
+        if notices.len() >= MAX_OUTGOING_SESSIONS && !notices.contains_key(&request.target) {
+            if let Some(target) = notices
+                .iter()
+                .min_by_key(|(_, notice)| notice.expires)
+                .map(|(target, _)| target.clone())
+            {
+                notices.remove(&target);
+            }
+        }
+        notices.insert(
+            request.target.clone(),
+            Notice {
+                request_key: request.public_key,
+                message: message.into(),
+                expires: now + DIAL_TIMEOUT,
+            },
+        );
+    }
+
     fn fail_link(&mut self, index: usize, now: Instant) {
         let mut link = self.remove_link(index, "connection_route_failed");
         if link.state != State::Active {
             link.request.relay_only |= matches!(link.offer.path, Path::Direct { .. });
             self.allocate(&link.controller, link.request, link.tried, now);
+        } else {
+            self.notice(&link.controller, &link.request, "远程会话已断开", now);
         }
     }
 
@@ -458,15 +569,36 @@ impl Directory {
         now: Instant,
     ) {
         let Some((from, to)) = self.authorized_pair(controller, &request.target) else {
-            self.notices.insert(
-                controller.into(),
-                "目标设备离线、协议不兼容或未授权远程访问".into(),
+            self.notice(
+                controller,
+                &request,
+                "目标设备离线、协议不兼容或未授权远程访问",
+                now,
             );
             return;
         };
+        // Block both startup and active overlaps. Both directions are authorized and
+        // allocated under the same directory lock before either host gets its offer.
+        if self
+            .links
+            .iter()
+            .any(|link| link.controller == request.target && link.host == controller)
+        {
+            self.notice(controller, &request, "正在接受该设备的远程控制", now);
+            return;
+        }
+        if self
+            .links
+            .iter()
+            .filter(|link| link.controller == controller)
+            .count()
+            >= MAX_OUTGOING_SESSIONS
+        {
+            self.notice(controller, &request, "远程会话数已达到上限", now);
+            return;
+        }
         if self.links.iter().any(|link| link.host == request.target) {
-            self.notices
-                .insert(controller.into(), "目标设备正在处理另一条连接".into());
+            self.notice(controller, &request, "目标设备正在处理另一条连接", now);
             return;
         }
         if !request.relay_only && !to.direct_addresses.is_empty() {
@@ -476,6 +608,23 @@ impl Directory {
             self.offer(controller, request, tried, path, None, None, now);
             return;
         }
+        let rate_policy = self
+            .relay_policy
+            .accounts
+            .presets(from.owner, self.max_session_kbps);
+        let max_kbps = rate_policy.custom_max_kbps.unwrap_or(u32::MAX);
+        let requested = match request.bitrate_kbps {
+            0 if rate_policy.allow_unlimited => None,
+            0 => Some(
+                rate_policy
+                    .presets_kbps
+                    .first()
+                    .copied()
+                    .unwrap_or(max_kbps),
+            ),
+            rate => Some(rate),
+        }
+        .map(|rate| rate.clamp(self.relay_policy.scheduling.min_session_kbps, max_kbps));
         let scheduling = &self.relay_policy.scheduling;
         let selected = self
             .nodes
@@ -491,8 +640,7 @@ impl Directory {
                 if !node.config.enabled || occupied >= capacity || tried.contains(&relay.id) {
                     return None;
                 }
-                let (granted, reserved) =
-                    scheduling.grant(request.bitrate_kbps, budget.saturating_sub(used))?;
+                let allocation = scheduling.grant(requested, max_kbps, budget, used)?;
                 let latency = |session: &Session| match session.latency.get(&relay.id) {
                     Some(sample) => *sample,
                     None if relay.region.eq_ignore_ascii_case(&session.region) => {
@@ -508,25 +656,27 @@ impl Directory {
                 let load = (occupied as u64 * weight / capacity as u64).max(used * weight / budget);
                 let score = u64::from(delay) + load;
                 let rank = (
-                    granted < request.bitrate_kbps,
+                    requested.is_some_and(|rate| allocation.initial < rate),
                     score,
-                    Reverse(granted),
+                    Reverse(allocation.initial),
                     node.config.priority,
                     &relay.id,
                 );
-                Some((rank, granted, reserved, node))
+                Some((rank, allocation, node))
             })
             .min_by(|a, b| a.0.cmp(&b.0));
-        let Some((_, granted_kbps, reserved_kbps, node)) = selected else {
-            self.notices.insert(
-                controller.into(),
-                "没有双方可达且有带宽与会话余量的中继节点".into(),
+        let Some((_, allocation, node)) = selected else {
+            self.notice(
+                controller,
+                &request,
+                "没有双方可达且有带宽与会话余量的中继节点",
+                now,
             );
             self.store
                 .audit("connection_no_capacity", controller, &request.target, "");
             return;
         };
-        let (room, registration_key) = reserve_room(&node.root_key, reserved_kbps);
+        let (room, registration_key) = reserve_room(&node.root_key, allocation.reserved);
         let relay = node.config.public.clone();
         tried.push(relay.id.clone());
         self.offer(
@@ -535,7 +685,7 @@ impl Directory {
             tried,
             Path::Relay { relay, room },
             Some(registration_key),
-            Some((granted_kbps, reserved_kbps)),
+            Some(allocation),
             now,
         );
     }
@@ -547,18 +697,27 @@ impl Directory {
         tried: Vec<String>,
         path: Path,
         registration_key: Option<String>,
-        relay_limits: Option<(u32, u32)>,
+        relay_limits: Option<policy::Allocation>,
         now: Instant,
     ) {
-        self.notices.remove(controller);
+        if let Some(notices) = self.notices.get_mut(controller) {
+            notices.remove(&request.target);
+        }
         self.store.audit(
             "connection_allocated",
             controller,
             &request.target,
             path.node_id(),
         );
-        let media_policy = relay_limits.and(self.relay_policy.media.as_ref()).cloned();
-        let (bitrate_kbps, reserved_kbps) = relay_limits.unwrap_or((request.bitrate_kbps, 0));
+        let media_policy = relay_limits
+            .as_ref()
+            .and(self.relay_policy.media.as_ref())
+            .cloned();
+        let bitrate_kbps = relay_limits
+            .as_ref()
+            .map_or(0, |allocation| allocation.ceiling);
+        let initial_bitrate_kbps = relay_limits.as_ref().map(|allocation| allocation.initial);
+        let reserved_kbps = relay_limits.map_or(0, |allocation| allocation.reserved);
         self.links.push(Link {
             controller: controller.into(),
             host: request.target.clone(),
@@ -570,6 +729,7 @@ impl Directory {
                 path,
                 peer_key: request.public_key,
                 bitrate_kbps,
+                initial_bitrate_kbps,
                 registration_key,
                 media_policy,
             },

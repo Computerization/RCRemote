@@ -21,6 +21,18 @@ use crate::{MAX_PAYLOAD, MAGIC, PROTO_VERSION};
 pub const HEADER_LEN: usize = 16;
 pub const ALL_MONITORS: u8 = u8::MAX;
 
+pub const CLIPBOARD_IMAGE_WIRE_MAX: usize = 8 * 1024 * 1024;
+pub const CLIPBOARD_IMAGE_MAX_SIDE: u32 = 8192;
+const CLIPBOARD_IMAGE_MAX_PIXELS: u32 = 4096 * 2160;
+
+pub fn clipboard_rgba_len(width: u32, height: u32) -> Option<usize> {
+    let pixels = width.checked_mul(height)?;
+    (width <= CLIPBOARD_IMAGE_MAX_SIDE
+        && height <= CLIPBOARD_IMAGE_MAX_SIDE
+        && (1..=CLIPBOARD_IMAGE_MAX_PIXELS).contains(&pixels))
+    .then_some(pixels as usize * 4)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum MsgType {
@@ -48,6 +60,8 @@ pub enum MsgType {
     ClipboardSync = 24,
     ClipboardRequest = 25,
     ClipboardMode = 26,
+    ClipboardImageCapability = 27,
+    ClipboardImage = 28,
 
     FileOffer = 30,
     FileAccept = 31,
@@ -70,6 +84,9 @@ pub enum MsgType {
     DisplaySettingsAvailable = 49,
     DisplayModes = 50,
     SetDisplayMode = 51,
+    /// Controller requests tracking with [0] or [1]. The host echoes the request
+    /// sequence and sends a DesktopCaret payload or an empty payload to clear it.
+    ImeCaret = 52,
 }
 
 impl MsgType {
@@ -98,6 +115,8 @@ impl MsgType {
             24 => ClipboardSync,
             25 => ClipboardRequest,
             26 => ClipboardMode,
+            27 => ClipboardImageCapability,
+            28 => ClipboardImage,
             30 => FileOffer,
             31 => FileAccept,
             32 => FileChunk,
@@ -118,8 +137,43 @@ impl MsgType {
             49 => DisplaySettingsAvailable,
             50 => DisplayModes,
             51 => SetDisplayMode,
+            52 => ImeCaret,
             _ => return None,
         })
+    }
+}
+
+/// Text caret bounds in physical virtual-desktop pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopCaret {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl DesktopCaret {
+    pub fn encode(self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.i32(self.left).i32(self.top).i32(self.right).i32(self.bottom);
+        w.finish()
+    }
+
+    pub fn decode(payload: &[u8]) -> Result<Option<Self>, String> {
+        if payload.is_empty() {
+            return Ok(None);
+        }
+        let mut r = Reader::new(payload);
+        let caret = Self {
+            left: r.i32()?,
+            top: r.i32()?,
+            right: r.i32()?,
+            bottom: r.i32()?,
+        };
+        if r.remaining() != 0 || caret.right < caret.left || caret.bottom <= caret.top {
+            return Err("invalid desktop caret bounds".into());
+        }
+        Ok(Some(caret))
     }
 }
 

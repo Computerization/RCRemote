@@ -20,6 +20,7 @@ pub struct SessionStats<'a> {
     pub target_fps: u32,
     pub bitrate_cap: u32,
     pub allocated_bitrate_cap: Option<u32>,
+    pub effective_bitrate_cap: Option<u32>,
     pub monitor: u8,
     pub monitors: usize,
     pub true_color: bool,
@@ -72,12 +73,8 @@ impl SessionStats<'_> {
                     .map_or_else(|| "—".into(), |rtt| format!("{rtt} ms")),
             ),
             (
-                "目标",
-                format!(
-                    "{} FPS / {}",
-                    self.target_fps,
-                    preset_label(self.bitrate_cap)
-                ),
+                "目标帧率",
+                format!("{} FPS", self.target_fps),
             ),
             ("画面", format!("{screen} / {color}")),
             ("操作", operation.into()),
@@ -86,12 +83,56 @@ impl SessionStats<'_> {
         if screen_w > 0 && screen_h > 0 && self.screen_size != self.size {
             rows.insert(2, ("远端屏幕", format!("{screen_w} × {screen_h}")));
         }
-        if let Some(cap) = self.allocated_bitrate_cap.filter(|&cap| self.bitrate_cap == 0 || cap < self.bitrate_cap) {
-            rows.push(("分配上限", preset_label(cap)));
+        if self.route == TransportKind::Relay {
+            rows.push(("已选码率", preset_label(self.bitrate_cap)));
+            if let Some(cap) = self.allocated_bitrate_cap.filter(|&cap| cap > 0) {
+                rows.push(("中继额度", preset_label(cap)));
+            }
+            if let Some(cap) = self.effective_bitrate_cap {
+                rows.push(("生效上限", preset_label(cap)));
+            }
         }
         if let Some(peer) = self.peer {
             rows.push(("被控端", crate::connection::peer_line("", peer, true)));
         }
         rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_allocated_and_effective_limits_only_on_relay_routes() {
+        let mut stats = SessionStats {
+            route: TransportKind::Direct,
+            peer: None,
+            size: (1920, 1080),
+            screen_size: (1920, 1080),
+            fps: 37,
+            kbps: 9_000,
+            rtt: Some(28),
+            target_fps: 60,
+            bitrate_cap: 20_000,
+            allocated_bitrate_cap: Some(30_000),
+            effective_bitrate_cap: Some(10_000),
+            monitor: 0,
+            monitors: 1,
+            true_color: false,
+            view_only: false,
+            clipboard: true,
+        };
+        for route in [TransportKind::Direct, TransportKind::UdpPunch] {
+            stats.route = route;
+            let rows = stats.rows();
+            assert!(rows.contains(&("目标帧率", "60 FPS".into())));
+            assert!(!rows.iter().any(|(label, _)| matches!(*label, "已选码率" | "中继额度" | "生效上限")));
+        }
+        stats.route = TransportKind::Relay;
+        let rows = stats.rows();
+        assert!(rows.contains(&("已选码率", "20 Mbps".into())));
+        assert!(rows.contains(&("中继额度", "30 Mbps".into())));
+        assert!(rows.contains(&("生效上限", "10 Mbps".into())));
     }
 }

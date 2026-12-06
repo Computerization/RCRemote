@@ -1,8 +1,9 @@
 //! 主控的输入发送与接收解码独立运行，绘制只取最新的完整画布。
 
-use crate::clip_sync::ClipboardSync;
+use crate::clip_sync::{ClipboardSync, ControllerClipboard};
 use crate::connection::build_endpoints;
 pub use crate::connection::parse_target;
+use crate::device::{self, Direction, SessionLease};
 use crate::telemetry::Timing;
 use crate::transfer::{self, DOWNLOAD_FLAG};
 use rcremote::assembler::FrameAssembler;
@@ -19,6 +20,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+mod caret;
 
 pub struct FrameInfo {
     pub width: u32,
@@ -71,6 +74,7 @@ pub enum NetEvent {
         kbps: u32,
         limited: bool,
         dropped: u64,
+        bitrate_cap: Option<u32>,
     },
 }
 
@@ -232,6 +236,7 @@ impl Drop for Playback {
 
 pub struct ClientHandle {
     out: Arc<Outbox>,
+    caret: Arc<Mutex<caret::State>>,
     pending: Arc<ConnectAttempt>,
     disconnecting: Arc<AtomicBool>,
     clipboard: Arc<Mutex<ClipboardSync>>,
@@ -243,9 +248,23 @@ pub struct ClientHandle {
     pub session: u64,
 }
 
+static CLIPBOARD_FOCUS: std::sync::LazyLock<Mutex<ControllerClipboard>> =
+    std::sync::LazyLock::new(Mutex::default);
+
 impl ClientHandle {
     fn send(&self, kind: MsgType, payload: Vec<u8>) {
         self.out.send(kind, payload);
+    }
+
+    pub(crate) fn set_ime_tracking(&self, enabled: bool) {
+        let mut caret = self.caret.lock().unwrap();
+        if let Some(seq) = caret.set_tracking(enabled) {
+            self.out.send_tagged(MsgType::ImeCaret, seq, vec![u8::from(enabled)]);
+        }
+    }
+
+    pub(crate) fn remote_caret(&self, screen_size: [u32; 2]) -> Option<[f32; 4]> {
+        self.caret.lock().unwrap().normalized(screen_size)
     }
 
     pub fn send_mouse_move(&self, x: i32, y: i32) {
@@ -267,9 +286,6 @@ impl ClientHandle {
     }
 
     pub fn send_key(&self, vk: u16, down: bool) {
-        if down && matches!(vk, 0x56 | 0x2D) {
-            flush_clipboard(&self.out, &self.clipboard, true);
-        }
         let mut w = Writer::new();
         w.u8(0).u16(vk).u8(u8::from(down));
         self.send(MsgType::KeyEvent, w.finish());
@@ -326,6 +342,17 @@ impl ClientHandle {
         let mut clipboard = self.clipboard.lock().unwrap();
         clipboard.set_enabled(enabled);
         self.send(MsgType::ClipboardMode, vec![u8::from(enabled)]);
+        if let Some(capability) = clipboard.image_capability() {
+            self.send(MsgType::ClipboardImageCapability, capability.to_vec());
+        }
+    }
+
+    pub(crate) fn set_clipboard_active(&self, active: bool) {
+        CLIPBOARD_FOCUS.lock().unwrap().set_active(self.session, active);
+    }
+
+    pub(crate) fn flush_clipboard_for_paste(&self) {
+        flush_clipboard(&self.out, &self.clipboard, self.session, true);
     }
 
     #[cfg(windows)]
@@ -502,17 +529,32 @@ pub(crate) fn start_organization(
                 if result.is_err() { pending.finish(); }
                 result.ok()
             }).ok_or("直连暂不可用")?;
-            let mut conn = Conn::new(Box::new(transport) as Box<dyn Transport>).map_err(|e| e.to_string())?;
-            let version = rcremote::session::authenticate_client_with_viewport(&mut conn, "RCRemote", &token, true)?;
-            Ok((conn, rcremote::peer::PeerInfo::new(version, quic::VERSION)))
+            let conn = Conn::new(Box::new(transport) as Box<dyn Transport>).map_err(|e| e.to_string())?;
+            authenticate(conn, &token, true)
         }
     })
 }
 
+type Established = (Conn, rcremote::peer::PeerInfo, Option<SessionLease>);
+
+fn authenticate(mut conn: Conn, token: &str, encrypt: bool) -> Result<Established, String> {
+    let (version, lease) = rcremote::session::authenticate_client_with_identity(
+        &mut conn,
+        "RCRemote",
+        token,
+        encrypt,
+        device::key,
+        |peer| device::register(peer, Direction::Outbound),
+    )?;
+    let peer = rcremote::peer::PeerInfo::new(version, conn.wire_protocol());
+    Ok((conn, peer, lease))
+}
+
 fn start_with(
     events: Sender<NetEvent>,
-    establish: impl FnOnce(&Sender<NetEvent>, &ConnectAttempt) -> Result<(Conn, rcremote::peer::PeerInfo), String>
-        + Send + 'static,
+    establish: impl FnOnce(&Sender<NetEvent>, &ConnectAttempt) -> Result<Established, String>
+        + Send
+        + 'static,
 ) -> ClientHandle {
     static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
     let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
@@ -520,6 +562,8 @@ fn start_with(
     let transfers = Arc::new(Transfers::default());
     let worker_transfers = transfers.clone();
     let out = Arc::new(Outbox::default());
+    let caret = Arc::new(Mutex::new(caret::State::default()));
+    let worker_caret = caret.clone();
     let pending = Arc::new(ConnectAttempt::default());
     let disconnecting = Arc::new(AtomicBool::new(false));
     let clipboard = Arc::new(Mutex::new(ClipboardSync::new(false)));
@@ -536,7 +580,7 @@ fn start_with(
             return;
         }
         let event = match connection {
-            Ok((conn, peer)) => {
+            Ok((conn, peer, _lease)) => {
                 emit(&events, NetEvent::Connected(conn.kind, peer));
                 NetEvent::Disconnected(receive(
                     conn,
@@ -544,6 +588,7 @@ fn start_with(
                     worker_out,
                     &worker_disconnect,
                     &events,
+                    &worker_caret,
                     &worker_clipboard,
                     &worker_transfers,
                     &worker_audio,
@@ -559,6 +604,7 @@ fn start_with(
     });
     ClientHandle {
         out,
+        caret,
         pending,
         disconnecting,
         clipboard,
@@ -577,7 +623,7 @@ fn connect(
     encrypt: bool,
     events: &Sender<NetEvent>,
     pending: &ConnectAttempt,
-) -> Result<(Conn, rcremote::peer::PeerInfo), String> {
+) -> Result<Established, String> {
     let start = Instant::now();
     let endpoints = build_endpoints(addr)?;
     let mut attempts = 0;
@@ -617,22 +663,18 @@ fn connect(
     let transport =
         transport.ok_or_else(|| last_error.unwrap_or_else(|| "无可用连接方式".into()))?;
     let transport_ms = start.elapsed().as_millis();
-    let mut conn = Conn::new(transport).map_err(|e| e.to_string())?;
+    let conn = Conn::new(transport).map_err(|e| e.to_string())?;
     let auth = Instant::now();
-    let version =
-        match rcremote::session::authenticate_client_with_viewport(&mut conn, "RCRemote", token, encrypt) {
-            Ok(version) => version,
-            Err(error) => {
-                rcremote::warn2!(
-                    "[client] authentication_failed elapsed_ms={}",
-                    auth.elapsed().as_millis()
-                );
-                return Err(error);
-            }
-        };
+    let (conn, peer, lease) = authenticate(conn, token, encrypt).inspect_err(|_| {
+        rcremote::warn2!(
+            "[client] authentication_failed elapsed_ms={}",
+            auth.elapsed().as_millis()
+        );
+    })?;
+    let version = peer.version.as_deref().unwrap_or("unknown");
     rcremote::info!("[client:{:016x}] connected transport={:?} host_version={version} encrypted={encrypt} attempts={attempts} transport_ms={transport_ms} auth_ms={}",
         conn.session_id, conn.kind, auth.elapsed().as_millis());
-    Ok((conn, rcremote::peer::PeerInfo::new(version, rcremote::quic::VERSION)))
+    Ok((conn, peer, lease))
 }
 
 #[derive(Default)]
@@ -660,10 +702,11 @@ fn take_video(
     None
 }
 
-fn flush_clipboard(out: &Outbox, clipboard: &Mutex<ClipboardSync>, flush: bool) {
+fn flush_clipboard(out: &Outbox, clipboard: &Mutex<ClipboardSync>, session: u64, paste: bool) {
     let mut clipboard = clipboard.lock().unwrap();
-    if let Some(data) = clipboard.poll(flush) {
-        out.send(MsgType::ClipboardSync, data);
+    let mut focus = CLIPBOARD_FOCUS.lock().unwrap();
+    if let Some((kind, data)) = focus.poll(session, &mut clipboard, paste) {
+        out.send(kind, data);
     }
 }
 
@@ -673,6 +716,7 @@ fn receive(
     out: Arc<Outbox>,
     disconnecting: &AtomicBool,
     events: &Sender<NetEvent>,
+    caret: &Mutex<caret::State>,
     clipboard: &Mutex<ClipboardSync>,
     transfers: &Transfers,
     audio: &Mutex<Option<Playback>>,
@@ -708,7 +752,7 @@ fn receive(
             ping = Some((ping_seq, last_ping));
             out.send(MsgType::Ping, u64::from(ping_seq).to_le_bytes().to_vec());
         }
-        flush_clipboard(&out, clipboard, false);
+        flush_clipboard(&out, clipboard, event_session, false);
         {
             let mut download = transfers.download.lock().unwrap();
             if download
@@ -824,6 +868,7 @@ fn receive(
                     latest = LatestFrame::default();
                     assembler = FrameAssembler::new();
                     let monitors = r.u8().unwrap_or(1) as usize;
+                    caret.lock().unwrap().set_viewport([w.into(), h.into()], monitors, r);
                     rcremote::info!("[client:{session:016x}] screen monitor={monitor} count={monitors} size={w}x{h}");
                     emit(
                         events,
@@ -834,6 +879,14 @@ fn receive(
                             monitors,
                         },
                     );
+                }
+            }
+            Some(MsgType::ImeCaret) => {
+                let updated = caret.lock().unwrap().update(f.seq, &f.payload);
+                if updated {
+                    if let Some(wake) = WAKE.get() {
+                        wake();
+                    }
                 }
             }
             Some(MsgType::Pong) => {
@@ -897,7 +950,12 @@ fn receive(
                     }
                 }
             }
-            Some(MsgType::ClipboardSync) => clipboard.lock().unwrap().receive(&f.payload),
+            Some(MsgType::ClipboardImageCapability) => {
+                clipboard.lock().unwrap().accept_image_capability(&f.payload);
+            }
+            Some(kind @ (MsgType::ClipboardSync | MsgType::ClipboardImage)) => {
+                clipboard.lock().unwrap().receive(kind, &f.payload);
+            }
             Some(MsgType::Stat) => {
                 let mut r = Reader::new(&f.payload);
                 if let (Ok(_), Ok(_), Ok(fps), Ok(kbps)) = (r.u64(), r.u64(), r.u32(), r.u32()) {
@@ -910,6 +968,7 @@ fn receive(
                             kbps,
                             limited,
                             dropped,
+                            bitrate_cap: r.u32().ok(),
                         },
                     );
                 }
@@ -1080,6 +1139,54 @@ mod tests {
             }
         }
         assert!(handle.out.closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn caret_metadata_is_opt_in_and_mapped_over_quic() {
+        use super::{DesktopCaret, Frame, Writer};
+
+        let listener = Listener::bind("127.0.0.1:0").unwrap();
+        let token = "LOCAL-TEST-TOKEN";
+        let timeout = Duration::from_secs(5);
+        let (events_tx, events_rx) = mpsc::channel();
+        let handle = start(listener.local_addr().unwrap().to_string(), token.into(), true, events_tx);
+        let (transport, _) = listener.accept(timeout).unwrap().establish(TransportKind::Direct).unwrap();
+        let mut host = Conn::new(Box::new(transport)).unwrap();
+        authenticate_host(&mut host, &Mutex::new(token.into()), true).unwrap();
+        wait_event(&events_rx, timeout, |event| matches!(event, NetEvent::Connected(..)));
+
+        let mut screen = Writer::new();
+        screen.u16(800).u16(400).u8(0).u16(0).u8(0).i32(-800).i32(0);
+        let screen = Frame::new(MsgType::ScreenInfo, 1, screen.finish());
+        host.send(&screen).unwrap();
+        wait_event(&events_rx, timeout, |event| matches!(event, NetEvent::ScreenInfo { .. }));
+        let size = [800, 400];
+        assert!(handle.remote_caret(size).is_none());
+
+        let request = |host: &mut Conn| loop {
+            let frame = host.recv_timeout(timeout).unwrap().unwrap();
+            if frame.msg_type != MsgType::Ping as u16 {
+                return frame;
+            }
+        };
+        handle.set_ime_tracking(true);
+        let enable = request(&mut host);
+        assert_eq!(enable.msg_type, MsgType::ImeCaret as u16);
+        assert_eq!(enable.payload, [1]);
+        let caret = DesktopCaret { left: -600, top: 100, right: -596, bottom: 120 };
+        host.send(&Frame::new(MsgType::ImeCaret, enable.seq, caret.encode())).unwrap();
+        host.send(&screen).unwrap();
+        wait_event(&events_rx, timeout, |event| matches!(event, NetEvent::ScreenInfo { .. }));
+        assert_eq!(handle.remote_caret(size), Some([0.25, 0.25, 0.255, 0.30]));
+
+        handle.set_ime_tracking(false);
+        let disable = request(&mut host);
+        assert_eq!(disable.msg_type, MsgType::ImeCaret as u16);
+        assert_eq!(disable.payload, [0]);
+        assert_ne!(disable.seq, enable.seq);
+        assert!(handle.remote_caret(size).is_none());
+        handle.disconnect();
+        wait_event(&events_rx, timeout, |event| matches!(event, NetEvent::Disconnected(..)));
     }
 
     #[test]

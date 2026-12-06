@@ -22,7 +22,12 @@ struct Grant {
 }
 
 impl DirectGrants {
-    pub(crate) fn serve_direct(&self, transport: QuicTransport, id: &str, proof: &[u8; 32]) -> io::Result<()> {
+    pub(crate) fn serve_direct(
+        &self,
+        transport: QuicTransport,
+        id: &str,
+        proof: &[u8; 32],
+    ) -> io::Result<()> {
         let grant = self
             .0
             .lock()
@@ -82,10 +87,13 @@ impl Hosting {
             self.completed.insert(offer.id);
             return;
         };
+        let relay_limit = matches!(offer.path, Path::Relay { .. }).then_some(offer.bitrate_kbps);
         let config = Arc::new(ServerConfig {
             token: Arc::new(Mutex::new(token)),
-            bitrate_kbps: offer.bitrate_kbps,
-            max_bitrate_kbps: Some(offer.bitrate_kbps),
+            bitrate_kbps: relay_limit.map_or(0, |limit| {
+                offer.initial_bitrate_kbps.unwrap_or(limit).min(limit)
+            }),
+            max_bitrate_kbps: relay_limit,
             media_policy: offer.media_policy.clone(),
             controllers: Some(self.host.controllers.clone()),
             ..Default::default()
@@ -171,9 +179,9 @@ fn send(sender: &Sender<Command>, id: &str, phase: Phase, public_key: Option<[u8
 mod tests {
     use super::*;
     use rcremote::net::Conn;
-    use std::net::Ipv4Addr;
     use rcremote::quic::Admission;
     use rcremote::transport::TransportKind;
+    use std::net::Ipv4Addr;
     use std::sync::mpsc;
 
     #[test]
@@ -195,6 +203,7 @@ mod tests {
                 },
                 peer_key: peer.public_key(),
                 bitrate_kbps: 20_000,
+                initial_bitrate_kbps: None,
                 registration_key: None,
             }],
             &sender,
@@ -210,15 +219,18 @@ mod tests {
         let token = peer.derive(key, &id).unwrap();
         let endpoint = std::thread::spawn(move || {
             let admit = || {
-                let (transport, admission) = listener.accept(Duration::from_secs(3)).unwrap().establish(TransportKind::Direct).unwrap();
-                let Admission::Organization { id, proof } = admission else { panic!("expected a grant") };
+                let (transport, admission) = listener
+                    .accept(Duration::from_secs(3))
+                    .unwrap()
+                    .establish(TransportKind::Direct)
+                    .unwrap();
+                let Admission::Organization { id, proof } = admission else {
+                    panic!("expected a grant")
+                };
                 registry.serve_direct(transport, &id, &proof)
             };
             admit().unwrap();
-            assert_eq!(
-                admit().unwrap_err().kind(),
-                io::ErrorKind::PermissionDenied
-            );
+            assert_eq!(admit().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         });
         let attempt = ConnectAttempt::default();
         let transport =

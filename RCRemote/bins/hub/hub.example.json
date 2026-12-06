@@ -9,6 +9,10 @@
   "same_account_connections": true,
   "max_session_mbps": 100,
   "relay_policy": {
+    "accounts": {
+      "presets_kbps": [30000, 20000, 10000],
+      "vip_github_users": []
+    },
     "scheduling": {
       "headroom_percent": 20,
       "load_weight_ms": 100,

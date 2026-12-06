@@ -117,6 +117,8 @@ fn direct_then_ranked_relay_then_alternate_node_with_encrypted_session() {
     let direct = sync(&mut directory, &controlled, on_host).offers.remove(0);
     assert!(matches!(direct.path, Path::Direct { .. }));
     assert!(direct.registration_key.is_none());
+    assert_eq!(direct.bitrate_kbps, 0);
+    assert_eq!(direct.initial_bitrate_kbps, None);
 
     let failed = |offer: &HostOffer| Report {
         offer_id: offer.id.clone(),
@@ -320,4 +322,213 @@ fn relay_can_offer_a_smaller_cap_and_applies_configured_headroom_and_media() {
     assert_eq!(offer.media_policy.unwrap().max_frame_age_ms, 150);
     assert_eq!(directory.reserved("east"), (1, 5_000));
     assert_eq!(directory.links[0].request.bitrate_kbps, 20_000);
+}
+
+#[test]
+fn managed_targets_keep_independent_routes_and_refuse_the_reverse_from_startup() {
+    let mut directory = directory(Vec::new(), Vec::new());
+    let a = token(&mut directory, 42);
+    let b = token(&mut directory, 42);
+    let c = token(&mut directory, 42);
+    let d = token(&mut directory, 42);
+    let id = |directory: &Directory, token: &str| {
+        directory
+            .store
+            .user(&token_hash(token))
+            .unwrap()
+            .unwrap()
+            .id
+    };
+    let (a_id, b_id, c_id, d_id) = (
+        id(&directory, &a),
+        id(&directory, &b),
+        id(&directory, &c),
+        id(&directory, &d),
+    );
+    for device in [&a, &b, &c, &d] {
+        sync(&mut directory, device, host(true, Vec::new()));
+    }
+    let key_b = SessionKey::new();
+    let key_c = SessionKey::new();
+    let connect_b = request(b_id.clone(), &key_b, 150_000);
+    let connect_c = request(c_id.clone(), &key_c, 10_000);
+    let multi = |connect_many| SyncRequest {
+        multi_session: true,
+        connect_many,
+        ..host(true, Vec::new())
+    };
+    let reply = sync(
+        &mut directory,
+        &a,
+        multi(vec![connect_b.clone(), connect_c.clone()]),
+    );
+    assert!(reply.supports_multi_session);
+    assert!(reply.outgoing.is_none());
+    for target in [&b_id, &c_id] {
+        assert!(matches!(reply.outgoing_many[target], Outgoing::Waiting));
+    }
+    let key_other = SessionKey::new();
+    let b_reversed = sync(
+        &mut directory,
+        &b,
+        multi(vec![
+            request(a_id.clone(), &SessionKey::new(), 10_000),
+            request(d_id.clone(), &key_other, 20_000),
+        ]),
+    );
+    assert!(matches!(
+        b_reversed.outgoing_many[&a_id],
+        Outgoing::Failed { .. }
+    ));
+    assert!(matches!(b_reversed.outgoing_many[&d_id], Outgoing::Waiting));
+    let offer_b = &b_reversed.offers[0];
+    let offer_c = sync(&mut directory, &c, host(true, Vec::new()))
+        .offers
+        .remove(0);
+    let report = |offer: &HostOffer, phase| Report {
+        offer_id: offer.id.clone(),
+        phase,
+        public_key: (phase == Phase::Ready).then(|| SessionKey::new().public_key()),
+    };
+    for (device, offer) in [(&b, offer_b), (&c, &offer_c)] {
+        sync(
+            &mut directory,
+            device,
+            host(true, vec![report(offer, Phase::Ready)]),
+        );
+    }
+    let ready = sync(&mut directory, &a, multi(vec![connect_b, connect_c]));
+    for (target, offer) in [(&b_id, offer_b), (&c_id, &offer_c)] {
+        let Outgoing::Ready { route } = &ready.outgoing_many[target] else {
+            panic!("target route was not ready");
+        };
+        assert_eq!(route.id, offer.id);
+        assert_eq!(route.bitrate_kbps, 0);
+    }
+    for (device, offer) in [(&b, offer_b), (&c, &offer_c)] {
+        sync(
+            &mut directory,
+            device,
+            host(true, vec![report(offer, Phase::Active)]),
+        );
+    }
+    let active_reverse = sync(
+        &mut directory,
+        &b,
+        multi(vec![request(a_id.clone(), &SessionKey::new(), 10_000)]),
+    );
+    assert!(matches!(
+        active_reverse.outgoing_many[&a_id],
+        Outgoing::Failed { .. }
+    ));
+    assert!(matches!(
+        active_reverse.outgoing_many[&d_id],
+        Outgoing::Waiting
+    ));
+    let remaining = sync(
+        &mut directory,
+        &a,
+        SyncRequest {
+            cancel_targets: vec![b_id.clone()],
+            ..multi(Vec::new())
+        },
+    );
+    assert!(!remaining.outgoing_many.contains_key(&b_id));
+    assert!(
+        matches!(&remaining.outgoing_many[&c_id], Outgoing::Active { id } if id == &offer_c.id)
+    );
+    assert!(sync(&mut directory, &b, host(true, Vec::new()))
+        .offers
+        .is_empty());
+    let finished = sync(
+        &mut directory,
+        &a,
+        SyncRequest {
+            reports: vec![report(&offer_c, Phase::Finished)],
+            ..multi(Vec::new())
+        },
+    );
+    assert!(finished.outgoing_many.is_empty());
+    assert!(directory
+        .links
+        .iter()
+        .any(|link| link.controller == b_id && link.host == d_id));
+}
+
+#[test]
+fn a_retried_target_replacement_keeps_the_same_session_after_a_lost_response() {
+    let mut directory = directory(Vec::new(), Vec::new());
+    let a = token(&mut directory, 42);
+    let b = token(&mut directory, 42);
+    sync(&mut directory, &b, host(true, Vec::new()));
+    let target = sync(&mut directory, &a, SyncRequest::default())
+        .devices
+        .remove(0)
+        .id;
+    let connect = |connect, cancel| SyncRequest {
+        multi_session: true,
+        connect_many: vec![connect],
+        cancel_targets: if cancel {
+            vec![target.clone()]
+        } else {
+            Vec::new()
+        },
+        ..SyncRequest::default()
+    };
+    let first = request(target.clone(), &SessionKey::new(), 10_000);
+    sync(&mut directory, &a, connect(first, false));
+    let before = directory.links[0].offer.id.clone();
+    let replacement = request(target.clone(), &SessionKey::new(), 20_000);
+    sync(&mut directory, &a, connect(replacement.clone(), true));
+    let after = directory.links[0].offer.id.clone();
+    assert_ne!(before, after);
+    sync(&mut directory, &a, connect(replacement, true));
+    assert_eq!(directory.links.len(), 1);
+    assert_eq!(directory.links[0].offer.id, after);
+}
+
+#[test]
+fn relay_presets_and_room_budget_depend_on_account_policy_and_capacity() {
+    let key = random_secret();
+    let relay = Service::start_with_options(0, Some(key.clone()), 4, true).unwrap();
+    let mut directory = directory(vec![node("east", relay.port(), key, 100)], Vec::new());
+    directory.max_session_kbps = 30_000;
+    directory.relay_policy.accounts.vip_github_users.insert(7);
+    let default = token(&mut directory, 42);
+    let default_host = token(&mut directory, 42);
+    let vip = token(&mut directory, 7);
+    let vip_host = token(&mut directory, 7);
+    for (controller, controlled, vip) in [(&default, &default_host, false), (&vip, &vip_host, true)]
+    {
+        sync(&mut directory, controlled, host(false, Vec::new()));
+        let reply = sync(&mut directory, controller, SyncRequest::default());
+        let rates = reply.relay_presets.unwrap();
+        assert_eq!(rates.presets_kbps, vec![30_000, 20_000, 10_000]);
+        assert_eq!(rates.allow_unlimited, vip);
+        assert_eq!(rates.custom_max_kbps, (!vip).then_some(30_000));
+        let desired = if vip { 0 } else { 10_000 };
+        sync(
+            &mut directory,
+            controller,
+            SyncRequest {
+                connect_to: Some(request(
+                    reply.devices[0].id.clone(),
+                    &SessionKey::new(),
+                    desired,
+                )),
+                ..SyncRequest::default()
+            },
+        );
+        let offer = sync(&mut directory, controlled, host(false, Vec::new()))
+            .offers
+            .remove(0);
+        if vip {
+            assert_eq!(offer.bitrate_kbps, 41_666);
+            assert_eq!(offer.initial_bitrate_kbps, Some(41_666));
+        } else {
+            assert_eq!(offer.bitrate_kbps, 30_000);
+            assert_eq!(offer.initial_bitrate_kbps, Some(10_000));
+        }
+    }
+    assert_eq!(directory.reserved("east"), (2, 86_000));
 }

@@ -12,6 +12,8 @@ pub const API: &str = "/api/v1";
 pub const JOIN_PREFIX: &str = "RCR-ORG-";
 pub const JOIN_HEADER: &str = "x-rcr-join";
 pub const DIRECT_MARKER: [u8; 4] = [0xe7, b'R', b'C', b'D'];
+pub const MAX_OUTGOING_SESSIONS: usize = 8;
+pub const MAX_SYNC_REPORTS: usize = 16;
 
 pub fn service_url(input: &str) -> Result<String, String> {
     let input = input.trim();
@@ -169,6 +171,12 @@ pub struct SyncRequest {
     pub reports: Vec<Report>,
     pub connect_to: Option<ConnectRequest>,
     pub cancel: bool,
+    #[serde(default)]
+    pub multi_session: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connect_many: Vec<ConnectRequest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cancel_targets: Vec<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -190,6 +198,20 @@ pub struct SyncReply {
     pub relays: Vec<RelayNode>,
     pub offers: Vec<HostOffer>,
     pub outgoing: Option<Outgoing>,
+    #[serde(default)]
+    pub supports_multi_session: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outgoing_many: BTreeMap<String, Outgoing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_presets: Option<RelayPresets>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct RelayPresets {
+    pub presets_kbps: Vec<u32>,
+    /// An absent value means the account has no custom bitrate cap.
+    pub custom_max_kbps: Option<u32>,
+    pub allow_unlimited: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -198,6 +220,8 @@ pub struct HostOffer {
     pub path: Path,
     pub peer_key: [u8; 32],
     pub bitrate_kbps: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_bitrate_kbps: Option<u32>,
     pub registration_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_policy: Option<crate::rate::adaptive::Policy>,
@@ -208,6 +232,7 @@ pub struct Dial {
     pub id: String,
     pub path: Path,
     pub peer_key: [u8; 32],
+    /// Zero for direct transport. For a relay this is the room's media ceiling.
     pub bitrate_kbps: u32,
 }
 

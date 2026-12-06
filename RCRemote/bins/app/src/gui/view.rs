@@ -1,4 +1,4 @@
-//! Drawing for the home screen, settings, relay pages and the session chrome.
+//! Drawing for the home screen, settings, and relay pages.
 //!
 //! Home and the session chrome are a console: a dark command bar, then paper.
 //! Settings and the relay pages are reading screens: quiet rows split by
@@ -15,12 +15,6 @@ use super::state::{Snapshot, HOST_KIND_LISTEN};
 use super::theme::*;
 use super::state::{PublicStatus, Startup, UpdateStatus};
 
-pub mod session;
-pub use session::{draw_overlay, preset_kbps};
-use session::draw_session_bar;
-
-// ───────────────────────────── drawing ─────────────────────────────
-
 /// Draws the chrome for the current page. The remote picture itself is painted
 /// by the caller before this runs.
 pub fn chrome(
@@ -35,11 +29,6 @@ pub fn chrome(
     let pal = palette();
     let p = |n| scale(n, layout.dpi);
     let w = layout.window.right;
-
-    if layout.remote() {
-        draw_session_bar(dc, layout, state, hover, focus, motion, pal);
-        return;
-    }
 
     let h = layout.window.bottom;
     dc.fill(rc(0, 0, w, h), pal.paper);
@@ -854,7 +843,6 @@ fn draw_button(
 
     let (base, ink) = match b.kind {
         Kind::Primary => (pal.accent, pal.on_accent),
-        Kind::Bar => (pal.bar_chip, pal.bar_ink),
         _ => (pal.chip, pal.ink),
     };
     let wiped_ink = pal.on_accent;

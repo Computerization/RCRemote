@@ -138,7 +138,12 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             std::mem::take(&mut window).report(&ctx, elapsed, cap.backend_name(), last_fps);
             last_report = Instant::now();
         }
-        let stage = adaptive.stage(&policy);
+        // Preserve the selected display's pixels, including with older hub
+        // configurations whose congestion stages asked us to scale them.
+        let stage = Stage {
+            max_edge: 0,
+            ..adaptive.stage(&policy)
+        };
         let fps = if stage.max_fps == 0 {
             target_fps
         } else {

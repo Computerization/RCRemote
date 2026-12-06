@@ -4,60 +4,24 @@
 //! hands the drawing layer a snapshot each frame. Platform services (the host,
 //! the relay, the tray, updates) live behind [`Backend`].
 
-use super::input;
 use super::layout::{scale, Action, Layout, Page};
 use super::motion::Motion;
 use super::organization;
+use super::session::{Lifecycle, RelayRates, Session};
 use super::state::Snapshot;
-use super::theme::{self, Align, Canvas, Face, RECT};
+use super::theme::{self, Canvas, RECT};
 use super::view;
 use crate::account::Account;
-use crate::client::{self, ClientHandle, FrameInfo, NetEvent};
+use crate::client;
 use crate::connection::{self, Preview, PreviewTarget, POLL_INTERVAL};
-use crate::display::{DisplayModes, Resolution};
 use crate::hub;
-use crate::telemetry::Timing;
-use eframe::egui::{self, Color32, Context, TextureHandle};
-use rcremote::peer::PeerInfo;
-use rcremote::transport::{Endpoint, TransportKind};
-use std::sync::mpsc::{self, Receiver};
+use eframe::egui::{self, Context};
+use rcremote::transport::Endpoint;
+use std::collections::BTreeMap;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const OWN_CONNECTION: &str = "这是本机的连接码，请输入另一台设备的连接码。";
-
-/// What a menu entry does when it is chosen.
-#[derive(Clone)]
-pub enum Command {
-    Action(Action),
-    Monitor(u8),
-    Resolution(u8, Resolution),
-    Fps(u32),
-    StreamProfile(rcremote::rate::adaptive::Profile),
-    Bandwidth(u32),
-    Download(usize),
-    /// Opens one of this machine's folders: 0 received, 1 shared.
-    OpenFolder(usize),
-}
-
-/// One entry of an open menu.
-#[derive(Clone)]
-pub struct MenuItem {
-    pub label: String,
-    pub selected: bool,
-    pub enabled: bool,
-    pub command: Command,
-}
-
-impl MenuItem {
-    pub fn new(label: impl Into<String>, selected: bool, enabled: bool, command: Command) -> Self {
-        Self {
-            label: label.into(),
-            selected,
-            enabled,
-            command,
-        }
-    }
-}
 
 /// The text fields, in the order the pages show them.
 pub const FIELD_CODE: usize = 0;
@@ -123,12 +87,10 @@ impl Backend for NoBackend {
     fn finish(&mut self, _: &Context) {}
 }
 
-/// An open menu, with where it opened.
-struct Menu {
-    items: Vec<MenuItem>,
-    anchor: RECT,
-    /// The vertical position of the entry under the pointer.
-    hover: Option<usize>,
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Target {
+    Code(String),
+    Organization(String),
 }
 
 pub struct Controller {
@@ -138,18 +100,10 @@ pub struct Controller {
     layout: Layout,
     motion: Motion,
     hover: Option<(Action, u8)>,
-    menu: Option<Menu>,
-    page_before_session: Page,
+    menu: Option<RECT>,
     toast_until: Option<Instant>,
-    dragging_rate: bool,
-    /// Page state the controller owns, so rebuilding the snapshot from the
-    /// platform never resets it.
     page: Page,
     note_row: Option<u8>,
-    session_bar: bool,
-    overlay: bool,
-    rate_panel: bool,
-    /// The message the session itself has to show.
     status: String,
     account: Account,
     account_from: Page,
@@ -157,46 +111,9 @@ pub struct Controller {
     organization_page: organization::Page,
     organization_from: Page,
     logout_account_after_organization: bool,
-    managed: Option<ManagedSession>,
-
-    handle: Option<ClientHandle>,
-    events: Option<Receiver<NetEvent>>,
+    sessions: BTreeMap<Target, Session>,
+    next_session: u64,
     preview: Preview,
-    texture: Option<TextureHandle>,
-    presentation: PresentationStats,
-    input: input::RemoteInput,
-
-    route: Option<TransportKind>,
-    peer: Option<PeerInfo>,
-    size: [u32; 2],
-    screen_size: [u32; 2],
-    monitor: u8,
-    monitors: usize,
-    modes: Option<DisplayModes>,
-    files: Option<Vec<(String, u64)>>,
-    fps: u32,
-    kbps: u32,
-    rtt: Option<u32>,
-    limited: bool,
-    goal: u32,
-    quality: u32,
-    bitrate: u32,
-    stream_profile: rcremote::rate::adaptive::Profile,
-    true_color: bool,
-    actual_true_color: bool,
-    clipboard: bool,
-    view_only: bool,
-    lock_after_disconnect: bool,
-    /// Whether remote audio is on. Windows only.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    audio: bool,
-}
-
-struct ManagedSession {
-    target: String,
-    can_retry: bool,
-    direct: bool,
-    bitrate_ceiling: Option<u32>,
 }
 
 impl Controller {
@@ -213,14 +130,9 @@ impl Controller {
             motion: Motion::new(true),
             hover: None,
             menu: None,
-            page_before_session: Page::Home,
             toast_until: None,
-            dragging_rate: false,
             page: Page::Home,
             note_row: None,
-            session_bar: false,
-            overlay: false,
-            rate_panel: false,
             status: String::new(),
             account: Account::load(),
             account_from: Page::Home,
@@ -228,35 +140,9 @@ impl Controller {
             organization_page,
             organization_from: Page::Home,
             logout_account_after_organization: false,
-            managed: None,
-            handle: None,
-            events: None,
+            sessions: BTreeMap::new(),
+            next_session: 0,
             preview: Preview::default(),
-            texture: None,
-            presentation: PresentationStats::default(),
-            input: input::RemoteInput::default(),
-            route: None,
-            peer: None,
-            size: [0, 0],
-            screen_size: [0, 0],
-            monitor: 0,
-            monitors: 0,
-            modes: None,
-            files: None,
-            fps: 0,
-            kbps: 0,
-            rtt: None,
-            limited: false,
-            goal: 30,
-            quality: 78,
-            bitrate: 20_000,
-            stream_profile: Default::default(),
-            true_color: false,
-            actual_true_color: false,
-            clipboard: true,
-            view_only: false,
-            lock_after_disconnect: false,
-            audio: false,
         };
         let mut fields = std::mem::take(&mut controller.fields);
         controller.backend.seed_fields(&mut fields);
@@ -276,30 +162,10 @@ impl Controller {
         snapshot.organization_home = self.organization.state.signed_in && self.page == Page::Home;
         snapshot.appearance = theme::appearance();
         snapshot.note_row = self.note_row;
-        snapshot.session_bar = self.session_bar;
-        snapshot.overlay = self.overlay;
-        snapshot.rate_panel = self.rate_panel;
-        snapshot.connecting = (self.handle.is_some() || self.managed.is_some()) && self.route.is_none();
-        if !self.status.is_empty() || self.route.is_some() {
-            snapshot.status = self.status.clone();
+        snapshot.connecting = self.code_pending();
+        if !self.status.is_empty() {
+            snapshot.status.clone_from(&self.status);
         }
-        snapshot.connected = self.route.is_some();
-        snapshot.route = self.route.unwrap_or(TransportKind::Direct);
-        snapshot.peer = self.peer.clone();
-        snapshot.remote_size = (self.size[0], self.size[1]);
-        snapshot.screen_size = (self.screen_size[0], self.screen_size[1]);
-        snapshot.fps = self.fps;
-        snapshot.kbps = self.kbps;
-        snapshot.rtt = self.rtt;
-        snapshot.target_fps = self.goal;
-        snapshot.bitrate_kbps = self.bitrate;
-        snapshot.allocated_bitrate_kbps = self.managed.as_ref().and_then(|session| session.bitrate_ceiling);
-        snapshot.monitor = self.monitor;
-        snapshot.monitors = self.monitors;
-        snapshot.actual_true_color = self.actual_true_color;
-        snapshot.view_only = self.view_only;
-        snapshot.clipboard_sync = self.clipboard;
-        snapshot.limited = self.limited;
         #[cfg(windows)]
         {
             let mut addresses = Vec::new();
@@ -321,9 +187,6 @@ impl Controller {
 impl Controller {
 
     fn connect(&mut self) {
-        if self.handle.is_some() || self.managed.is_some() {
-            return;
-        }
         let code = self.fields[FIELD_CODE].trim().to_owned();
         if code.starts_with(rcremote::hub::JOIN_PREFIX) {
             match rcremote::hub::parse_join_code(&code) {
@@ -379,21 +242,48 @@ impl Controller {
             self.motion.status();
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        self.events = Some(rx);
-        self.status = "正在连接".into();
-        self.motion.status();
-        self.handle = Some(client::start(address, token, true, tx));
-    }
-
-    fn connect_organization(&mut self, target: String) {
-        if self.handle.is_some() || self.managed.is_some() || !self.organization.state.online {
+        let target = Target::Code(code);
+        if let Some(session) = self.sessions.get_mut(&target) {
+            session.focus();
             return;
         }
-        self.organization.connect(target.clone(), self.bitrate, false);
-        self.managed = Some(ManagedSession { target, can_retry: true, direct: false, bitrate_ceiling: None });
-        self.status = "正在连接设备".into();
+        let (tx, rx) = mpsc::channel();
+        let mut session = self.new_session(format!("远程会话 {}", self.next_session + 1));
+        session.attach(client::start(address, token, true, tx), rx, None);
+        self.sessions.insert(target, session);
+        self.status = "正在连接".into();
         self.motion.status();
+    }
+
+    fn new_session(&mut self, title: String) -> Session {
+        self.next_session += 1;
+        Session::new(self.next_session, title)
+    }
+
+    fn connect_organization(&mut self, id: String) {
+        let target = Target::Organization(id.clone());
+        if let Some(session) = self.sessions.get_mut(&target) {
+            session.focus();
+            return;
+        }
+        if !self.organization.state.online {
+            return;
+        }
+        let Some(device) = self.organization.state.devices.iter().find(|device| device.id == id) else {
+            return;
+        };
+        let session = self.new_session(device.name.clone());
+        self.organization.connect(id, session.requested_bitrate(), false);
+        self.sessions.insert(target, session);
+    }
+
+    fn code_pending(&self) -> bool {
+        self.sessions.iter().any(|(target, session)| matches!(target, Target::Code(_)) && !session.opened())
+    }
+
+    fn cancel_code(&mut self) {
+        self.sessions.retain(|target, session| !matches!(target, Target::Code(_)) || session.opened());
+        self.status.clear();
     }
 
     fn update_organization(&mut self, ctx: &Context) {
@@ -420,27 +310,26 @@ impl Controller {
                         }
                     }
                 }
-                hub::Event::Dial(route, token) if self.managed.is_some() => {
-                    if let Some(previous) = self.handle.take() {
-                        previous.cancel_connection();
+                hub::Event::Dial(id, route, token) => {
+                    if let Some(session) = self.sessions.get_mut(&Target::Organization(id)) {
+                        let (tx, rx) = mpsc::channel();
+                        let cap = matches!(route.path, rcremote::hub::Path::Relay { .. })
+                            .then_some(route.bitrate_kbps);
+                        let route_id = route.id.clone();
+                        session.attach(client::start_organization(route, token, tx), rx, cap);
+                        session.set_route_id(route_id);
                     }
-                    if let Some(managed) = &mut self.managed {
-                        managed.direct = matches!(route.path, rcremote::hub::Path::Direct { .. });
-                        managed.bitrate_ceiling = Some(route.bitrate_kbps);
+                }
+                hub::Event::Stop(id, message) => {
+                    if let Some(session) = self.sessions.remove(&Target::Organization(id)) {
+                        if session.opened() {
+                            self.start_disconnect_notice();
+                        } else {
+                            self.status = message;
+                            self.motion.status();
+                        }
                     }
-                    let (tx, rx) = mpsc::channel();
-                    self.events = Some(rx);
-                    self.handle = Some(client::start_organization(route, token, tx));
                 }
-                hub::Event::Stop(message) if self.managed.is_some() => {
-                    let connected = self.route.is_some();
-                    self.managed = None;
-                    self.stop();
-                    if connected { self.start_disconnect_notice(ctx); }
-                    self.status = message;
-                    self.motion.status();
-                }
-                _ => {}
             }
         }
     }
@@ -518,7 +407,7 @@ impl Controller {
     }
 
     fn update_code_preview(&mut self) {
-        let mut target = if self.page == Page::Home && self.handle.is_none() && self.managed.is_none() {
+        let mut target = if self.page == Page::Home && !self.code_pending() {
             PreviewTarget::from_input(&self.fields[FIELD_CODE])
         } else {
             None
@@ -530,63 +419,6 @@ impl Controller {
         self.preview.set_target(target);
         self.preview.poll();
         self.snapshot.preview = self.preview.lines();
-    }
-
-    fn tune(&self) {
-        if let Some(handle) = &self.handle {
-            handle.set_quality(
-                self.quality,
-                self.goal,
-                self.bitrate,
-                self.true_color,
-                self.lock_after_disconnect,
-                self.stream_profile,
-            );
-        }
-    }
-
-    fn stop(&mut self) {
-        if self.managed.take().is_some() {
-            self.organization.cancel();
-        }
-        if let Some(handle) = self.handle.take() {
-            self.input.release(&handle);
-            if self.route.is_some() {
-                handle.disconnect();
-            } else {
-                handle.cancel_connection();
-            }
-        }
-        self.clear_session();
-    }
-
-    fn clear_session(&mut self) {
-        self.handle = None;
-        self.events = None;
-        self.route = None;
-        self.peer = None;
-        self.texture = None;
-        self.presentation = PresentationStats::default();
-        self.input = input::RemoteInput::default();
-        self.size = [0, 0];
-        self.screen_size = [0, 0];
-        self.monitor = 0;
-        self.monitors = 0;
-        self.modes = None;
-        self.files = None;
-        self.fps = 0;
-        self.kbps = 0;
-        self.rtt = None;
-        self.limited = false;
-        self.actual_true_color = false;
-        self.audio = false;
-        self.lock_after_disconnect = false;
-        self.session_bar = false;
-        self.rate_panel = false;
-        self.overlay = false;
-        self.menu = None;
-        self.hover = None;
-        self.dragging_rate = false;
     }
 
     fn set_page(&mut self, page: Page) {
@@ -606,148 +438,77 @@ impl Controller {
         }
     }
 
-    fn start_disconnect_notice(&mut self, ctx: &Context) {
-        self.set_page(self.page_before_session);
-        self.status.clear();
+    fn start_disconnect_notice(&mut self) {
         self.toast_until = Some(Instant::now() + Duration::from_secs(3));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
     }
 
-    fn update_session(&mut self, ctx: &Context) {
-        let mut frame = None;
-        while let Some(event) = self.events.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            match event {
-                NetEvent::Connected(route, peer) => {
-                    if self.managed.is_some() {
-                        self.organization.report(rcremote::hub::Phase::Active);
-                    }
-                    self.page_before_session = self.page;
-                    self.organization_page.cancel_confirmation();
-                    self.route = Some(route);
-                    self.peer = Some(peer);
-                    self.preview.set_target(None);
-                    self.status.clear();
-                    self.motion.enter();
-                    self.tune();
-                    if let Some(handle) = &self.handle {
-                        handle.set_clipboard_sync(self.clipboard && !self.view_only);
-                        if !self.view_only {
-                            handle.query_shared_files();
-                        }
-                    }
-                }
-                NetEvent::Connecting(message) | NetEvent::Error(message) => {
-                    if self.managed.is_none() || self.route.is_some() {
-                        self.status = message;
-                        self.motion.status();
-                    }
-                }
-                NetEvent::ConnectionFailed(message) => {
-                    self.clear_session();
-                    if self.managed.is_some() {
-                        self.organization.report(rcremote::hub::Phase::Failed);
+    fn update_sessions(&mut self, ctx: &Context) {
+        let mut disconnected = false;
+        let organization = &mut self.organization;
+        let backend = self.backend.as_mut();
+        let status = &mut self.status;
+        let motion = &mut self.motion;
+        self.sessions.retain(|target, session| {
+            let managed = if let Target::Organization(id) = target { Some(id.as_str()) } else { None };
+            match session.poll(ctx) {
+                Some(Lifecycle::Connected) => {
+                    if let Some(id) = managed {
+                        session.report(organization, id, rcremote::hub::Phase::Active);
                     } else {
-                        self.status = message;
+                        status.clear();
                     }
-                    self.motion.status();
                 }
-                NetEvent::Disconnected(_) => {
-                    self.clear_session();
-                    if let Some(managed) = &mut self.managed {
-                        self.organization.report(rcremote::hub::Phase::Finished);
-                        if managed.can_retry && self.organization.state.online {
-                            managed.can_retry = false;
-                            self.organization.connect(managed.target.clone(), self.bitrate, managed.direct);
-                            self.status = "连接中断，正在恢复".into();
-                            self.motion.status();
-                            continue;
+                Some(Lifecycle::Failed(message)) => {
+                    if let Some(id) = managed {
+                        session.report(organization, id, rcremote::hub::Phase::Failed);
+                    } else {
+                        *status = message;
+                        motion.status();
+                        return false;
+                    }
+                }
+                Some(Lifecycle::Disconnected) => {
+                    if let Some(id) = managed {
+                        session.report(organization, id, rcremote::hub::Phase::Finished);
+                        if organization.state.online && session.retry() {
+                            organization.connect(id.to_owned(), session.requested_bitrate(), session.prefer_relay());
+                            return true;
                         }
-                        self.managed = None;
                     }
-                    self.start_disconnect_notice(ctx);
+                    disconnected |= session.opened();
+                    return false;
                 }
-                NetEvent::DisplayModes(modes) => self.modes = Some(modes),
-                NetEvent::ScreenInfo {
-                    w,
-                    h,
-                    monitor,
-                    monitors,
-                } => {
-                    if [w, h] != self.screen_size || monitor != self.monitor {
-                        self.texture = None;
-                        self.size = [0, 0];
-                    }
-                    self.screen_size = [w, h];
-                    self.monitor = monitor;
-                    self.monitors = monitors;
-                    frame = None;
-                    if let Some(handle) = &self.handle {
-                        self.input.release(handle);
-                    }
-                }
-                NetEvent::Frame(latest) => {
-                    if let Some(latest) = latest.lock().unwrap().take() {
-                        frame = Some(latest);
-                    }
-                }
-                NetEvent::Stat { fps, kbps, rtt } => {
-                    self.fps = fps;
-                    self.kbps = kbps;
-                    self.rtt = rtt;
-                }
-                NetEvent::ServerStat { limited, .. } => self.limited = limited,
-                NetEvent::FileStatus { message, .. } => self.status = message,
-                NetEvent::SharedFiles { files, .. } => self.files = Some(files),
-                NetEvent::AudioFailed { id, message, .. } => {
-                    // Remote audio is a Windows feature; elsewhere the event
-                    // only carries a message.
-                    #[cfg(windows)]
-                    if self
-                        .handle
-                        .as_ref()
-                        .is_some_and(|handle| handle.audio_failed(id))
-                    {
-                        self.audio = false;
-                        self.status = message.into();
-                    }
-                    #[cfg(not(windows))]
-                    let _ = (id, message);
-                }
+                None => {}
             }
-        }
-        if self.route.is_some() {
-            if let Some(frame) = frame {
-                self.present(ctx, &frame);
-            }
-        }
-    }
 
-    fn present(&mut self, ctx: &Context, frame: &FrameInfo) {
-        let start = Instant::now();
-        self.size = [frame.width, frame.height];
-        self.monitor = frame.monitor;
-        self.actual_true_color = frame.true_color;
-        let width = frame.width as usize;
-        let height = frame.height as usize;
-        let mut pixels = Vec::with_capacity(width * height);
-        for row in frame.data.chunks_exact(frame.stride).take(height) {
-            pixels.extend(
-                row[..width * 4]
-                    .chunks_exact(4)
-                    .map(|p| Color32::from_rgb(p[2], p[1], p[0])),
-            );
+            if session.opened() {
+                let policy = managed.and(organization.state.relay_presets.as_ref()).map(|policy| RelayRates {
+                    presets: &policy.presets_kbps,
+                    unlimited: policy.allow_unlimited,
+                    custom_max: policy.custom_max_kbps.unwrap_or(rcremote::rate::BITRATE_MAX_KBPS),
+                });
+                if session.show(ctx, policy, backend) {
+                    if let Some(id) = managed {
+                        organization.cancel(id);
+                    }
+                    disconnected = true;
+                    return false;
+                }
+                if let Some(id) = managed.filter(|_| organization.state.online) {
+                    if session.take_reallocation() {
+                        organization.cancel(id);
+                        organization.connect(id.to_owned(), session.requested_bitrate(), true);
+                    }
+                }
+            } else if managed.is_none() && !session.status().is_empty() && status != session.status() {
+                *status = session.status().into();
+                motion.status();
+            }
+            true
+        });
+        if disconnected {
+            self.start_disconnect_notice();
         }
-        let image = egui::ColorImage {
-            size: [width, height],
-            pixels,
-        };
-        let options = egui::TextureOptions::LINEAR;
-        if let Some(texture) = &mut self.texture {
-            texture.set(image, options);
-        } else {
-            self.texture = Some(ctx.load_texture("remote-screen", image, options));
-        }
-        self.presentation.record(frame, start);
     }
 }
 
@@ -763,180 +524,6 @@ impl Controller {
         (pos.x.round() as i32, pos.y.round() as i32)
     }
 
-    /// Builds the menu for an action, from the session and the platform.
-    fn open_menu(&mut self, action: Action, anchor: RECT) {
-        use Action::*;
-        let mut items: Vec<MenuItem> = Vec::new();
-        match action {
-            Monitor => {
-                if self.monitors > 1 {
-                    let all = rcremote::proto::ALL_MONITORS;
-                    items.push(MenuItem::new(
-                        "全部屏幕",
-                        self.monitor == all,
-                        true,
-                        Command::Monitor(all),
-                    ));
-                }
-                for i in 0..self.monitors {
-                    items.push(MenuItem::new(
-                        format!("显示器 {}", i + 1),
-                        i == self.monitor as usize,
-                        true,
-                        Command::Monitor(i as u8),
-                    ));
-                }
-            }
-            Resolution => {
-                if let Some(display) = self.modes.as_ref().filter(|m| !m.modes.is_empty()) {
-                    for &mode in &display.modes {
-                        let current = self.screen_size == [u32::from(mode.0), u32::from(mode.1)];
-                        items.push(MenuItem::new(
-                            format!("{} × {}", mode.0, mode.1),
-                            current,
-                            !current && !self.view_only && !self.switching(),
-                            Command::Resolution(display.monitor, mode),
-                        ));
-                    }
-                } else {
-                    let label = if self.monitor == rcremote::proto::ALL_MONITORS {
-                        "请先选择单个屏幕"
-                    } else if self.modes.is_some() {
-                        "没有可切换的分辨率"
-                    } else {
-                        "正在读取远端分辨率"
-                    };
-                    items.push(MenuItem::new(label, false, false, Command::Action(Refresh)));
-                }
-            }
-            Picture => {
-                items.push(MenuItem::new(
-                    "刷新画面",
-                    false,
-                    true,
-                    Command::Action(Refresh),
-                ));
-                use rcremote::rate::adaptive::Profile;
-                for (label, profile) in [
-                    ("均衡", Profile::Balanced),
-                    ("省流", Profile::DataSaver),
-                    ("清晰优先", Profile::Sharp),
-                ] {
-                    items.push(MenuItem::new(
-                        format!("画质 / {label}"),
-                        self.stream_profile == profile,
-                        true,
-                        Command::StreamProfile(profile),
-                    ));
-                }
-                for &fps in crate::frontend::FRAME_RATES {
-                    items.push(MenuItem::new(
-                        format!("{fps} FPS"),
-                        self.goal == fps,
-                        true,
-                        Command::Fps(fps),
-                    ));
-                }
-            }
-            Operations => {
-                items.push(MenuItem::new(
-                    "自动同步文本剪贴板",
-                    self.clipboard,
-                    !self.view_only,
-                    Command::Action(ClipboardSync),
-                ));
-                items.push(MenuItem::new(
-                    "播放远端声音",
-                    self.audio,
-                    true,
-                    Command::Action(Audio),
-                ));
-                items.push(MenuItem::new(
-                    "仅观看",
-                    self.view_only,
-                    true,
-                    Command::Action(ViewOnly),
-                ));
-                items.push(MenuItem::new(
-                    "断开时锁定被控端",
-                    self.lock_after_disconnect,
-                    true,
-                    Command::Action(LockAfterDisconnect),
-                ));
-            }
-            Files => {
-                let busy = self
-                    .handle
-                    .as_ref()
-                    .is_some_and(|handle| handle.transferring());
-                items.push(MenuItem::new(
-                    "选择文件发送到远端…",
-                    false,
-                    !busy && !self.view_only,
-                    Command::Action(SendFiles),
-                ));
-                if let Some(files) = &self.files {
-                    for (i, (name, size)) in files.iter().enumerate() {
-                        let mut label: String = name.chars().take(48).collect();
-                        if name.chars().count() > 48 {
-                            label.push('…');
-                        }
-                        items.push(MenuItem::new(
-                            format!("下载 {label}  /  {size} B"),
-                            false,
-                            !busy && !self.view_only,
-                            Command::Download(i),
-                        ));
-                    }
-                }
-                items.push(MenuItem::new(
-                    "刷新远端共享文件",
-                    false,
-                    !self.view_only && self.files.is_some(),
-                    Command::Action(RefreshFiles),
-                ));
-                items.push(MenuItem::new(
-                    "取消当前传输",
-                    false,
-                    busy,
-                    Command::Action(CancelFiles),
-                ));
-                items.push(MenuItem::new(
-                    "打开本机接收文件夹",
-                    false,
-                    true,
-                    Command::OpenFolder(0),
-                ));
-            }
-            LocalOptions => {
-                items.push(MenuItem::new(
-                    "打开接收目录",
-                    false,
-                    true,
-                    Command::OpenFolder(0),
-                ));
-                items.push(MenuItem::new(
-                    "打开共享目录",
-                    false,
-                    true,
-                    Command::OpenFolder(1),
-                ));
-            }
-            _ => return,
-        }
-        if items.is_empty() {
-            return;
-        }
-        self.menu = Some(Menu {
-            items,
-            anchor,
-            hover: None,
-        });
-    }
-
-    fn switching(&self) -> bool {
-        false
-    }
 }
 
 impl Controller {
@@ -947,61 +534,6 @@ impl Controller {
         self.motion.press(action);
         self.motion.status();
 
-        if action == Overlay {
-            self.overlay = !self.overlay;
-            return;
-        }
-        if action == SessionBar {
-            self.session_bar = !self.session_bar;
-            if !self.session_bar {
-                self.rate_panel = false;
-            }
-            self.motion.enter();
-            return;
-        }
-        if matches!(
-            action,
-            BandwidthPanel | BandwidthUp | BandwidthDown | BandwidthSlider | BandwidthPreset
-        ) {
-            match action {
-                BandwidthPanel => self.rate_panel = !self.rate_panel,
-                BandwidthUp => {
-                    self.bitrate = if self.bitrate == 0 {
-                        rcremote::rate::BITRATE_MAX_KBPS
-                    } else {
-                        rcremote::rate::snap_kbps(self.bitrate + 1_000)
-                    };
-                    self.tune();
-                }
-                BandwidthDown => {
-                    self.bitrate = if self.bitrate == 0 {
-                        rcremote::rate::BITRATE_MAX_KBPS
-                    } else {
-                        rcremote::rate::snap_kbps(self.bitrate.saturating_sub(1_000))
-                    }
-                    .max(rcremote::rate::BITRATE_MIN_KBPS);
-                    self.tune();
-                }
-                BandwidthSlider => {
-                    if let Some(point) = at {
-                        let track = self.layout.rate_track;
-                        let span = (track.right - track.left).max(1);
-                        let position = ((point.0 - track.left) as f32 / span as f32).clamp(0.0, 1.0);
-                        self.bitrate = rcremote::rate::slider_to_kbps(position);
-                        self.tune();
-                    }
-                }
-                BandwidthPreset => {
-                    if let Some(point) = at {
-                        let index = self.layout.preset_at(point);
-                        self.bitrate = view::preset_kbps(index);
-                        self.tune();
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
         // Navigation belongs to the shared controller, so every platform has
         // the same pages.
         match action {
@@ -1022,7 +554,7 @@ impl Controller {
                 return;
             }
             Organization => {
-                if self.page != Page::Organization && self.route.is_none() {
+                if self.page != Page::Organization {
                     self.organization_from = match self.page {
                         Page::Account if self.account_from == Page::Organization => self.organization_from,
                         Page::Account => self.account_from,
@@ -1064,24 +596,10 @@ impl Controller {
             };
             return;
         }
-        if matches!(action, Monitor | Resolution | Picture | Operations | Files) {
-            if let Some(button) = self.layout.buttons.iter().find(|b| b.action == action) {
-                let anchor = button.rect;
-                self.open_menu(action, anchor);
-            }
-            return;
-        }
         if action == LocalOptions {
             if let Some(button) = self.layout.buttons.iter().find(|b| b.action == action) {
-                let anchor = button.rect;
-                self.open_menu(action, anchor);
+                self.menu = if self.menu.is_some() { None } else { Some(button.rect) };
             }
-            return;
-        }
-        if action == Fullscreen {
-            let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
-            self.snapshot.fullscreen = !fullscreen;
             return;
         }
         if action == PasteCode {
@@ -1106,143 +624,13 @@ impl Controller {
             return;
         }
         if action == CancelConnect {
-            if self.route.is_none() {
-                self.stop();
-                self.status.clear();
-            }
+            self.cancel_code();
             return;
         }
-        if action == Disconnect {
-            self.stop();
-            self.start_disconnect_notice(ctx);
-            return;
-        }
-        if action == SendFiles {
-            let paths = self.backend.pick_files();
-            if !paths.is_empty() {
-                if let Some(handle) = &self.handle {
-                    handle.send_files(paths);
-                }
-            }
-            return;
-        }
-        if matches!(action, ReceivedFolder | SharedFolder) {
-            self.command(ctx, Command::OpenFolder(usize::from(action == SharedFolder)));
-            return;
-        }
-
-        // Everything else belongs to the session or to the platform.
-        let mut session = false;
-        {
-            if action == ClipboardSync {
-                self.clipboard = !self.clipboard;
-                session = true;
-            }
-            if action == Audio {
-                self.audio = !self.audio;
-                session = true;
-            }
-            if action == ViewOnly {
-                self.view_only = !self.view_only;
-                session = true;
-            }
-            if action == RefreshFiles {
-                self.status = "正在刷新远端共享文件".into();
-                session = true;
-            }
-            match action {
-                QualityUp => {
-                    self.quality = (self.quality + 6).min(100);
-                    session = true;
-                }
-                QualityDown => {
-                    self.quality = self.quality.saturating_sub(6).max(20);
-                    session = true;
-                }
-                TrueColor => {
-                    self.true_color = !self.true_color;
-                    session = true;
-                }
-                LockAfterDisconnect => {
-                    self.lock_after_disconnect = !self.lock_after_disconnect;
-                    session = true;
-                }
-                _ => {}
-            }
-            if session {
-                self.tune();
-            }
-        }
-        if let Some(handle) = &self.handle {
-            match action {
-                Refresh => handle.request_keyframe(),
-                ClipboardSync | ViewOnly => {
-                    handle.set_clipboard_sync(self.clipboard && !self.view_only);
-                    if self.view_only {
-                        handle.cancel_files();
-                    } else if action == ViewOnly {
-                        handle.query_shared_files();
-                    }
-                }
-                RefreshFiles => handle.query_shared_files(),
-                #[cfg(windows)]
-                Audio => handle.set_audio(self.audio),
-                CancelFiles => handle.cancel_files(),
-                _ => {}
-            }
-        }
-        let fields = &mut self.fields;
         let group = at.map_or(0, |point| self.layout.segment_of(action, point));
-        self.backend.action(ctx, action, group, fields);
-    }
-
-    /// Runs one menu command.
-    fn command(&mut self, ctx: &Context, command: Command) {
-        match command {
-            Command::Action(action) => self.run(ctx, action, None),
-            Command::Monitor(index) => {
-                if let Some(handle) = &self.handle {
-                    handle.select_monitor(index);
-                }
-            }
-            Command::Resolution(monitor, mode) => {
-                if let Some(handle) = &self.handle {
-                    handle.set_display_mode(monitor, mode);
-                }
-            }
-            Command::Fps(fps) => {
-                self.goal = fps;
-                self.tune();
-            }
-            Command::StreamProfile(profile) => {
-                self.stream_profile = profile;
-                self.tune();
-            }
-            Command::Bandwidth(kbps) => {
-                self.bitrate = kbps;
-                self.tune();
-            }
-            Command::Download(index) => {
-                if let (Some(handle), Some(files)) = (&self.handle, &self.files) {
-                    if let Some((name, _)) = files.get(index) {
-                        handle.download_file(name.clone());
-                    }
-                }
-            }
-            Command::OpenFolder(which) => {
-                let path = if which == 0 {
-                    crate::paths::received_dir()
-                } else {
-                    crate::paths::shared_dir()
-                };
-                if let Err(error) = super::open_folder(&path) {
-                    self.status = format!("无法打开目录 / {error}");
-                }
-            }
-        }
+        self.backend.action(ctx, action, group, &mut self.fields);
     }
 }
-
 
 impl Controller {
     /// The rectangle of a text field, if the page shows one.
@@ -1314,32 +702,6 @@ impl Controller {
 }
 
 impl Controller {
-    /// The picture the remote machine is sending, scaled into the canvas.
-    fn picture(&mut self, ui: &mut egui::Ui, canvas: RECT) {
-        let Some(texture) = self.texture.clone() else {
-            return;
-        };
-        let available = canvas.rect();
-        let [width, height] = self.size.map(|value| value.max(1));
-        let scale = (available.width() / width as f32).min(available.height() / height as f32);
-        let area = egui::Rect::from_center_size(
-            available.center(),
-            egui::vec2(width as f32, height as f32) * scale,
-        );
-        let response = ui.allocate_rect(area, egui::Sense::click_and_drag());
-        ui.painter().image(
-            texture.id(),
-            area,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
-        let input_size = if self.screen_size.contains(&0) { self.size } else { self.screen_size };
-        if let Some(handle) = self.handle.as_ref() {
-            self.input
-                .forward(ui, &response, handle, input_size, self.view_only);
-        }
-    }
-
     /// One frame: rebuild the snapshot, paint the page, then take input.
     fn frame(&mut self, ctx: &Context) {
         theme::refresh_system_theme(ctx.system_theme());
@@ -1360,7 +722,7 @@ impl Controller {
             self.motion.hover(hover);
         }
         let focus = None;
-        let account_area = (!layout.remote()).then(|| {
+        let account_area = {
             let width_to_right = width - 27 - scale(312, layout.dpi) - layout.crumb_width;
             let button_width = organization::Page::account_width(
                 ctx,
@@ -1372,31 +734,24 @@ impl Controller {
                 egui::pos2(width as f32 - button_width - 27.0, (layout.header.bottom as f32 - 36.0) / 2.0),
                 egui::vec2(button_width, 37.0),
             )
-        });
+        };
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
                 let painter = ui.painter().clone();
-                if layout.remote() {
-                    painter.rect_filled(layout.canvas.rect(), 0.0, theme::color(theme::CANVAS));
-                    self.picture(ui, layout.canvas);
-                }
                 let canvas = Canvas::new(painter, ctx, width);
-                let account_left = account_area.map_or(width, |area| area.left() as i32);
-                view::chrome(&canvas, &layout, &snapshot, hover, focus, motion, account_left);
-                if let Some(area) = account_area {
-                    let action = ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
-                        self.organization_page.account(
-                            ui,
-                            &self.organization.state,
-                            self.account.identity.as_ref(),
-                            area.width(),
-                        )
-                    }).inner;
-                    if let Some(action) = action {
-                        self.organization_action(ctx, action);
-                    }
+                view::chrome(&canvas, &layout, &snapshot, hover, focus, motion, account_area.left() as i32);
+                let action = ui.scope_builder(egui::UiBuilder::new().max_rect(account_area), |ui| {
+                    self.organization_page.account(
+                        ui,
+                        &self.organization.state,
+                        self.account.identity.as_ref(),
+                        account_area.width(),
+                    )
+                }).inner;
+                if let Some(action) = action {
+                    self.organization_action(ctx, action);
                 }
                 if matches!(layout.page, Page::Organization | Page::Account) {
                     let side = ((width - 760) / 2).max(28);
@@ -1423,6 +778,11 @@ impl Controller {
                             &snapshot,
                             &self.organization.state,
                             &mut self.fields[FIELD_CODE],
+                            |id| match self.sessions.get(&Target::Organization(id.into())) {
+                                Some(session) if session.opened() => organization::DeviceSession::Connected,
+                                Some(_) => organization::DeviceSession::Connecting,
+                                None => organization::DeviceSession::Idle,
+                            },
                         );
                         if old_code != self.fields[FIELD_CODE] {
                             self.status.clear();
@@ -1431,9 +791,6 @@ impl Controller {
                             self.organization_action(ctx, action);
                         }
                     });
-                }
-                if snapshot.overlay && layout.remote() {
-                    view::draw_overlay(&canvas, &layout, &snapshot);
                 }
             });
 
@@ -1456,18 +813,14 @@ impl Controller {
                 }
             });
 
-        if let Some(menu) = self.menu.take() {
-            self.draw_menu(ctx, &menu);
-            self.menu = Some(menu);
-        }
-        let confirming = !layout.remote() && self.organization_page.confirming_logout();
+        let confirming = self.organization_page.confirming_logout();
         if confirming {
             if let Some(action) = self.organization_page.confirm_logout(ctx, self.organization.state.signed_in) {
                 self.organization_action(ctx, action);
             }
         }
         self.layout = layout;
-        if !confirming {
+        if !confirming && !self.local_menu(ctx) {
             self.input(ctx);
         }
         self.backend.finish(ctx);
@@ -1487,18 +840,6 @@ impl Controller {
         } else {
             self.toast_until = None;
         }
-        let paths = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .filter_map(|f| f.path.clone())
-                .collect::<Vec<_>>()
-        });
-        if !paths.is_empty() && !self.view_only {
-            if let Some(handle) = &self.handle {
-                handle.send_files(paths);
-            }
-        }
     }
 
     fn draw_toast(&self, ctx: &Context, width: i32, height: i32) {
@@ -1516,203 +857,48 @@ impl Controller {
 
 /// The geometry of an open menu: a panel under its button with one row per
 /// entry, the same cut-corner shape the buttons use.
-fn menu_bounds(layout: &Layout, menu: &Menu) -> RECT {
-    let p = |n| scale(n, layout.dpi);
-    let row_h = p(34);
-    let width = p(230);
-    let height = row_h * menu.items.len() as i32 + p(12);
-    let left = menu
-        .anchor
-        .left
-        .clamp(p(8), (layout.window.right - width - p(8)).max(p(8)));
-    let top = if menu.anchor.bottom + p(6) + height > layout.window.bottom {
-        (menu.anchor.top - p(6) - height).max(p(8))
-    } else {
-        menu.anchor.bottom + p(6)
-    };
-    theme::rc(left, top, left + width, top + height)
-}
-
 impl Controller {
-    fn draw_menu(&mut self, ctx: &Context, menu: &Menu) {
-        let layout = &self.layout;
-        let bounds = menu_bounds(layout, menu);
-        let p = |n| scale(n, layout.dpi);
-        let pal = theme::palette();
-        egui::Area::new(egui::Id::new("menu"))
+    fn local_menu(&mut self, ctx: &Context) -> bool {
+        let Some(anchor) = self.menu else { return false };
+        let response = egui::Area::new(egui::Id::new("local-folders"))
             .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(0.0, 0.0))
+            .fixed_pos(egui::pos2(anchor.left as f32, anchor.bottom as f32 + 4.0))
             .show(ctx, |ui| {
-                let painter = ui.painter().clone();
-                let canvas = Canvas::new(painter, ctx, layout.window.right);
-                canvas.fill(bounds, pal.panel);
-                canvas.frame(bounds, pal.ink);
-                let row_h = p(34);
-                let mut y = bounds.top + p(6);
-                for (index, item) in menu.items.iter().enumerate() {
-                    let row = theme::rc(
-                        bounds.left + p(6),
-                        y,
-                        bounds.right - p(6),
-                        y + row_h,
-                    );
-                    if menu.hover == Some(index) && item.enabled {
-                        canvas.clipped_corner(row, p(6), pal.accent);
-                    }
-                    let text = if item.selected {
-                        format!("✓ {}", item.label)
-                    } else {
-                        item.label.clone()
-                    };
-                    canvas.type_mixed(
-                        theme::rc(row.left + p(10), row.top, row.right - p(8), row.bottom),
-                        &text,
-                        if item.enabled { pal.ink } else { pal.ink2 },
-                        p(14),
-                        Face::Ui,
-                        Face::Bold,
-                        0,
-                        Align::Left,
-                    );
-                    y += row_h;
-                }
-            });
-    }
-
-    /// The entry of the open menu under a point.
-    fn menu_entry_at(&self, point: (i32, i32)) -> Option<usize> {
-        let menu = self.menu.as_ref()?;
-        let bounds = menu_bounds(&self.layout, menu);
-        let row_h = scale(34, self.layout.dpi);
-        if point.0 < bounds.left || point.0 >= bounds.right {
-            return None;
-        }
-        let top = bounds.top + scale(6, self.layout.dpi);
-        if point.1 < top {
-            return None;
-        }
-        let index = ((point.1 - top) / row_h) as usize;
-        (index < menu.items.len()).then_some(index)
-    }
-
-    /// Pointer and keyboard input for this frame.
-    fn input(&mut self, ctx: &Context) {
-        let pointer = ctx.input(|i| i.pointer.clone());
-        // latest_pos keeps the last place the pointer was, even while the
-        // window is not focused; hover_pos is empty then.
-        let position = pointer.latest_pos().map(|pos| Self::point(ctx, pos));
-        let _ = position;
-        let pressed = pointer.any_pressed();
-        let released = pointer.any_released();
-        let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-        self.snapshot.fullscreen = fullscreen;
-
-        if self.menu.is_some() {
-            let mut chosen = None;
-            let mut close = false;
-            if let Some(point) = position {
-                let entry = self.menu_entry_at(point);
-                if let Some(menu) = &mut self.menu {
-                    menu.hover = entry;
-                }
-                if pressed && entry.is_none() && !self.layout.block_at(point).is_some() {
-                    close = true;
-                }
-                if released {
-                    if let Some(index) = entry {
-                        if let Some(menu) = &self.menu {
-                            if let Some(item) = menu.items.get(index) {
-                                if item.enabled {
-                                    chosen = Some(item.command.clone());
-                                }
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    for (label, path) in [
+                        ("打开接收目录", crate::paths::received_dir()),
+                        ("打开共享目录", crate::paths::shared_dir()),
+                    ] {
+                        if ui.button(label).clicked() {
+                            if let Err(error) = super::open_folder(&path) {
+                                self.status = format!("无法打开目录 / {error}");
                             }
+                            self.menu = None;
                         }
                     }
-                }
-            }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                close = true;
-            }
-            if close || chosen.is_some() {
-                self.menu = None;
-            }
-            if let Some(command) = chosen {
-                self.command(ctx, command);
-            }
+                });
+            }).response;
+        let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if response.clicked_elsewhere() || escape {
+            self.menu = None;
+        }
+        true
+    }
+
+    fn input(&mut self, ctx: &Context) {
+        let point = ctx.input(|i| {
+            i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten()
+        }).map(|pos| Self::point(ctx, pos));
+        if let Some((point, action)) = point.and_then(|point| self.layout.hit(point).map(|action| (point, action))) {
+            self.run(ctx, action, Some(point));
             return;
         }
-
-        // Hover: only the block under the pointer lights up.
-        let target = position.and_then(|point| self.layout.block_at(point));
-        if target != self.hover {
-            rcremote::info!("[gui] hover position={:?} target={:?} surface={:?}", position, target, (self.layout.window.right, self.layout.window.bottom));
-        }
-        if target != self.hover {
-            self.hover = target;
-            self.motion.hover(target);
-        }
-
-        if self.dragging_rate {
-            if let Some(point) = position {
-                self.run(ctx, Action::BandwidthSlider, Some(point));
-            }
-            if !pointer.any_down() {
-                self.dragging_rate = false;
-            }
-            return;
-        }
-
-        if pressed {
-            if let Some(point) = position {
-                if let Some((action, _)) = self.layout.block_at(point) {
-                    if action == Action::BandwidthSlider {
-                        self.dragging_rate = true;
-                    }
-                    self.run(ctx, action, Some(point));
-                    return;
-                }
-            }
-        }
-
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F3)) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
-        } else if fullscreen
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-        } else if !self.snapshot.connected
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            if self.handle.is_some() || self.managed.is_some() {
-                self.run(ctx, Action::CancelConnect, None);
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if self.code_pending() {
+                self.cancel_code();
             } else if self.page != Page::Home {
                 self.run(ctx, Action::Back, None);
             }
-        }
-    }
-}
-
-#[derive(Default)]
-struct PresentationStats {
-    since: Option<Instant>,
-    wait: Timing,
-    prepare: Timing,
-}
-
-impl PresentationStats {
-    fn record(&mut self, frame: &FrameInfo, start: Instant) {
-        let since = *self.since.get_or_insert(start);
-        self.wait
-            .record(start.saturating_duration_since(frame.ready_at));
-        self.prepare.record(start.elapsed());
-        let elapsed = since.elapsed();
-        if elapsed >= Duration::from_secs(2) {
-            let fps = self.prepare.count() as f64 / elapsed.as_secs_f64();
-            rcremote::info!(
-                "[client:{:016x}] render window_ms={} frame={} submitted={} fps={fps:.1} ready_to_prepare_ms={} texture_prepare_ms={}",
-                frame.session, elapsed.as_millis(), frame.frame_id, self.prepare.count(), self.wait, self.prepare,
-            );
-            *self = Self::default();
         }
     }
 }
@@ -1721,14 +907,8 @@ impl eframe::App for Controller {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.update_account(ctx);
         self.update_organization(ctx);
-        self.update_session(ctx);
+        self.update_sessions(ctx);
         self.frame(ctx);
-    }
-}
-
-impl Drop for Controller {
-    fn drop(&mut self) {
-        self.stop();
     }
 }
 
@@ -1743,77 +923,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn session_paints_the_remote_texture_without_the_organization_home() {
-        let ctx = Context::default();
-        theme::load_fonts(&ctx);
-        let mut controller = Controller::new(String::new(), Box::new(NoBackend));
-        controller.organization.state.signed_in = true;
-        controller.organization.state.online = true;
-        let has_organization_home = |output: &egui::FullOutput| {
-            output.shapes.iter().any(|shape| {
-                matches!(&shape.shape, egui::Shape::Text(text)
-                    if matches!(text.galley.text(), "我的设备" | "通过连接码连接"))
-            })
-        };
-
-        let home = ctx.run(input(), |ctx| controller.frame(ctx));
-        assert!(has_organization_home(&home));
-
-        let (send, receive) = mpsc::channel();
-        controller.events = Some(receive);
-        send.send(NetEvent::Connected(
-            TransportKind::Direct,
-            PeerInfo::local(rcremote::quic::VERSION),
-        ))
-        .unwrap();
-        controller.size = [2, 2];
-        let texture = ctx.load_texture(
-            "test-screen",
-            egui::ColorImage::new([2, 2], Color32::WHITE),
-            egui::TextureOptions::LINEAR,
-        );
-        let texture_id = texture.id();
-        controller.texture = Some(texture);
-
-        let output = ctx.run(input(), |ctx| {
-            controller.update_session(ctx);
-            controller.frame(ctx);
-        });
-        assert!(controller.layout.remote());
-        assert!(
-            !has_organization_home(&output),
-            "organization controls covered the remote screen"
-        );
-        let (index, picture) = output
-            .shapes
-            .iter()
-            .enumerate()
-            .find_map(|(index, shape)| match &shape.shape {
-                egui::Shape::Mesh(mesh) if mesh.texture_id == texture_id => Some((index, mesh.calc_bounds())),
-                _ => None,
-            })
-            .expect("remote texture was drawn");
-        let canvas = controller.layout.canvas.rect();
-        assert_eq!(picture.center(), canvas.center());
-        assert_eq!(picture.size(), egui::Vec2::splat(canvas.height()));
-        assert!(output.shapes[..index].iter().any(|shape| {
-            matches!(&shape.shape, egui::Shape::Rect(rect) if rect.rect == canvas && rect.fill == theme::color(theme::CANVAS))
-        }));
-        assert!(!output.shapes[index + 1..].iter().any(|shape| {
-            matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill.a() == 255 && rect.rect.contains(picture.center()))
-        }));
-
-        send.send(NetEvent::Disconnected(String::new())).unwrap();
-        let returned = ctx.run(input(), |ctx| {
-            controller.update_session(ctx);
-            controller.frame(ctx);
-        });
-        assert!(controller.layout.home());
-        assert!(has_organization_home(&returned));
-    }
-
-    #[cfg(windows)]
     #[test]
     fn connection_code_caret_is_centered_in_the_field() {
         let ctx = Context::default();

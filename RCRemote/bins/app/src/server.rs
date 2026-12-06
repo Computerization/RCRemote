@@ -5,6 +5,7 @@
 //!   会话鉴权后拆分读写端，控制接收与画面推送并行。
 
 use crate::clip_sync::ClipboardSync;
+use crate::device::{self, Direction};
 use crate::transfer::{self, Reply, DOWNLOAD_FLAG};
 use rcremote::codec;
 use rcremote::input::{vk_to_scancode, InputInjector, KeyMsg, MouseMsg};
@@ -21,6 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod caret;
 
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -222,11 +225,18 @@ pub(crate) fn handle_client(
     let _ = peer_desc;
 
     let started = Instant::now();
-    let Some(peer) = rcremote::session::authenticate_host(&mut conn, &cfg.token, cfg.encrypt)? else {
+    let Some((peer, _lease)) = rcremote::session::authenticate_host_with_identity(
+        &mut conn,
+        &cfg.token,
+        cfg.encrypt,
+        device::key,
+        |peer| device::register(peer, Direction::Inbound),
+    )? else {
         return Ok(());
     };
     on_authenticated(&peer);
     let session = conn.session_id;
+    let relay = conn.kind == rcremote::transport::TransportKind::Relay;
     let peer_version = peer.version.as_deref().unwrap_or("unknown");
     info!("[host:{session:016x}] controller_version={peer_version} protocol={}", peer.protocol);
     let _controller = cfg.controllers.as_ref().map(|controllers| controllers.connected(session, peer));
@@ -246,8 +256,8 @@ pub(crate) fn handle_client(
     let state = Arc::new(Mutex::new(SessionState {
         quality: cfg.quality,
         fps: cfg.fps,
-        bitrate_kbps: cfg.bitrate_kbps,
-        max_bitrate_kbps: cfg.max_bitrate_kbps,
+        bitrate_kbps: if relay { cfg.bitrate_kbps } else { 0 },
+        max_bitrate_kbps: if relay { cfg.max_bitrate_kbps } else { Some(0) },
         monitor: 0,
         display_request: None,
         true_color: false,
@@ -287,6 +297,7 @@ pub(crate) fn handle_client(
     let mut last_rx = Instant::now();
     let mut last_stat = Instant::now();
     let mut controls = 0;
+    let mut caret = caret::Tracker::default();
     let mut clipboard = ClipboardSync::new(false);
     let mut clipboard_mode = None;
     let download = Arc::new(Mutex::new(None::<Download>));
@@ -299,12 +310,15 @@ pub(crate) fn handle_client(
         if !alive.load(Ordering::Acquire) {
             break "采集结束".to_string();
         }
-        if let Some(payload) = clipboard.poll(false) {
+        if let Err(error) = caret.poll(&writer) {
+            break error.to_string();
+        }
+        if let Some((kind, payload)) = clipboard.poll(false) {
             if let Err(error) =
                 writer
                     .lock()
                     .unwrap()
-                    .send(&Frame::new(MsgType::ClipboardSync, 0, payload))
+                    .send(&Frame::new(kind, 0, payload))
             {
                 break error.to_string();
             }
@@ -323,6 +337,10 @@ pub(crate) fn handle_client(
                 );
                 let started = Instant::now();
                 match MsgType::from_u16(frame.msg_type) {
+                    Some(MsgType::ImeCaret) => {
+                        caret.subscribe(&frame);
+                        continue;
+                    }
                     Some(MsgType::ClipboardMode) => {
                         if let [mode @ 0..=1] = frame.payload.as_slice() {
                             let enabled = *mode == 1;
@@ -331,11 +349,26 @@ pub(crate) fn handle_client(
                         }
                         continue;
                     }
-                    Some(MsgType::ClipboardSync) if clipboard_mode.is_some() => {
-                        clipboard.receive(&frame.payload);
+                    Some(MsgType::ClipboardImageCapability) => {
+                        if clipboard.accept_image_capability(&frame.payload) {
+                            if let Err(error) = writer.lock().unwrap().send(&frame) {
+                                break error.to_string();
+                            }
+                        }
+                        continue;
+                    }
+                    Some(kind @ (MsgType::ClipboardSync | MsgType::ClipboardImage))
+                        if clipboard_mode.is_some() =>
+                    {
+                        clipboard.receive(kind, &frame.payload);
                         continue;
                     }
                     Some(MsgType::ClipboardRequest) if clipboard_mode.is_some() => continue,
+                    Some(MsgType::KeyEvent)
+                        if matches!(frame.payload.as_slice(), [0, 0x56 | 0x2D, 0, 1]) =>
+                    {
+                        clipboard.apply();
+                    }
                     Some(MsgType::AudioMode) => {
                         if let [mode @ 0..=1] = frame.payload.as_slice() {
                             if let Some(previous) = audio.take() {
@@ -405,6 +438,7 @@ pub(crate) fn handle_client(
                 w.u32(stats.real_kbps.load(Ordering::Relaxed) as u32);
                 w.u8(stats.limited.load(Ordering::Relaxed) as u8);
                 w.u64(0); // The legacy deferred-tile counter is always zero.
+                w.u32(state.lock().unwrap().bitrate_kbps);
                 let _ = tx.send(&Frame::new(MsgType::Stat, 0, w.finish()));
             }
         }
@@ -627,8 +661,7 @@ fn handle_control(
             return Err("主控端主动断开".into());
         }
         MsgType::ClipboardSync => {
-            let mut r = Reader::new(&f.payload);
-            if let Ok(text) = r.str() {
+            if let Some(text) = crate::clip_sync::decode_text(&f.payload) {
                 rcremote::clipboard::set_synchronized_text(&text, rcremote::clipboard::sequence_number());
             }
         }

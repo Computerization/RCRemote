@@ -15,17 +15,28 @@ pub mod view;
 mod file_picker;
 mod input;
 mod organization;
+mod session;
 #[cfg(windows)]
 mod windows;
 
 use eframe::egui::{self, Context};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 static CONTEXT: OnceLock<Context> = OnceLock::new();
 
+fn window_icon() -> Arc<egui::IconData> {
+    static ICON: OnceLock<Arc<egui::IconData>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(
+            eframe::icon_data::from_png_bytes(include_bytes!("../../../portable/app.png"))
+                .expect("bundled app icon"),
+        )
+    }).clone()
+}
+
 pub(crate) fn wake() {
     if let Some(ctx) = CONTEXT.get() {
-        ctx.request_repaint();
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 }
 
@@ -35,10 +46,7 @@ pub fn run(code: String, token: String) -> Result<(), String> {
     let _ = token;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_icon(
-                eframe::icon_data::from_png_bytes(include_bytes!("../../../portable/app.png"))
-                    .expect("bundled app icon"),
-            )
+            .with_icon(window_icon())
             .with_inner_size([980.0, 610.0])
             .with_min_inner_size([560.0, 400.0]),
         ..Default::default()

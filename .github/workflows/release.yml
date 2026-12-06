@@ -41,12 +41,47 @@ jobs:
           cargo build --release --locked -p rcrhub --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE) { throw 'RCRemote Hub build failed.' }
           Copy-Item -LiteralPath target/x86_64-pc-windows-msvc/release/rcrhub.exe -Destination rcrhub-windows-x64.exe
+      - name: Build Windows Setup from the portable executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $compilerSetup = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $compilerSetup -MaximumRetryCount 2 -RetryIntervalSec 3
+          $compilerHash = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
+          if ((Get-FileHash -LiteralPath $compilerSetup -Algorithm SHA256).Hash -ne $compilerHash) {
+            throw 'Inno Setup download checksum did not match.'
+          }
+          $compilerDir = Join-Path $env:RUNNER_TEMP 'Inno Setup'
+          $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-')
+          $process = Start-Process -FilePath $compilerSetup -ArgumentList ($silent + '/CURRENTUSER' + ('/DIR="{0}"' -f $compilerDir)) -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode) { throw "Inno Setup installation failed ($($process.ExitCode))." }
+          $version = Get-Content -LiteralPath rcr-windows-x64.manifest -TotalCount 1
+          $portable = (Resolve-Path -LiteralPath rcr-windows-x64.exe).Path
+          & (Join-Path $compilerDir 'ISCC.exe') "/DAppVersion=$version" "/DAppExe=$portable" "/O$($PWD.Path)" 'RCRemote/installer/windows.iss'
+          if ($LASTEXITCODE) { throw 'RCRemote Setup build failed.' }
+      - name: Verify the per-user Windows installation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = (Resolve-Path -LiteralPath rcr-windows-x64-setup.exe).Path
+          $process = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-' -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode) { throw "RCRemote Setup failed ($($process.ExitCode))." }
+          $installed = Join-Path $env:LOCALAPPDATA 'Programs/RCRemote/rcr.exe'
+          $manifestHash = (Get-Content -LiteralPath rcr-windows-x64.manifest)[1]
+          if ((Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash -ne $manifestHash) {
+            throw 'Setup did not install the executable used by the updater.'
+          }
+          $launcher = Join-Path ([Environment]::GetFolderPath('Programs')) 'RCRemote/RCRemote.lnk'
+          if (!(Test-Path -LiteralPath $launcher -PathType Leaf)) { throw 'Start menu shortcut is missing.' }
+          $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($launcher)
+          if ($shortcut.TargetPath -ne $installed) { throw 'Start menu shortcut points to a different executable.' }
       - uses: actions/upload-artifact@v4
         with:
           name: rcr-windows
           path: |
             rcr-windows-x64.exe
             rcr-windows-x64.manifest
+            rcr-windows-x64-setup.exe
             rcrhub-windows-x64.exe
           if-no-files-found: error
 
@@ -162,7 +197,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgl1-mesa-dri libegl1 libxkbcommon-x11-0 libwayland-client0 libxrandr2 libxcursor1 libxi6 xvfb xauth xdotool fonts-noto-cjk
+          sudo apt-get install -y --no-install-recommends libgl1 libgl1-mesa-dri libglx-mesa0 libegl1 libxkbcommon-x11-0 libwayland-client0 libxrandr2 libxcursor1 libxi6 xvfb xauth xdotool fonts-noto-cjk
       - name: Build and verify controller
         run: |
           rustup target add "$TARGET"
@@ -170,26 +205,46 @@ jobs:
           cargo build --locked --release -p rcr-client --target "$TARGET"
           binary="target/$TARGET/release/rcr-client"
           test "$("$binary" --version)" = "RCRemote ${RELEASE_TAG#v}"
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            export BINARY="$PWD/$binary"
-            xvfb-run -a bash -euc '
-              "$BINARY" &
-              pid=$!
-              trap "kill $pid 2>/dev/null || true" EXIT
-              for attempt in {1..30}; do
-                if ! kill -0 "$pid" 2>/dev/null; then
-                  wait "$pid" || exit $?
-                  exit 1
-                fi
-                if xdotool search --all --onlyvisible --pid "$pid" --name "^RCRemote$"; then
-                  exit 0
-                fi
-                sleep 1
-              done
-              echo "RCRemote did not show its window within 30 seconds" >&2
+      - name: Verify Linux controller window
+        if: runner.os == 'Linux'
+        timeout-minutes: 2
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          smoke_dir=$(mktemp -d "$RUNNER_TEMP/rcr-xvfb.XXXXXX")
+          export XDG_RUNTIME_DIR="$smoke_dir/runtime" XDG_DATA_HOME="$smoke_dir/data"
+          mkdir -m 700 "$XDG_RUNTIME_DIR" "$XDG_DATA_HOME"
+          unset WAYLAND_DISPLAY WAYLAND_SOCKET
+          xvfb-run -a -e /dev/stderr -s '-screen 0 1280x800x24' bash -euc '
+            for attempt in {1..20}; do
+              if xdotool getdisplaygeometry >/dev/null 2>&1; then break; fi
+              sleep 0.25
+            done
+            if ! xdotool getdisplaygeometry >/dev/null; then
+              echo "Cannot open Xvfb display $DISPLAY" >&2
               exit 1
-            '
-          fi
+            fi
+            "$1" &
+            pid=$!
+            cleanup() {
+              kill "$pid" 2>/dev/null || true
+              wait "$pid" 2>/dev/null || true
+            }
+            trap cleanup EXIT
+            for attempt in {1..45}; do
+              if ! kill -0 "$pid" 2>/dev/null; then
+                echo "RCRemote exited before opening its window" >&2
+                wait "$pid" || exit $?
+                exit 1
+              fi
+              if xdotool search --all --onlyvisible --pid "$pid" --name "^RCRemote$"; then
+                exit 0
+              fi
+              sleep 1
+            done
+            echo "RCRemote did not show its window within 45 seconds" >&2
+            exit 1
+          ' bash "$PWD/target/$TARGET/release/rcr-client"
       - name: Package Linux controller
         if: runner.os == 'Linux'
         run: |
@@ -206,6 +261,22 @@ jobs:
             double=$((size * 2))
             sips -z "$double" "$double" RCRemote/bins/portable/app.png --out "RCRemote.iconset/icon_${size}x${size}@2x.png"
           done
+          # Reuse the dedicated small variants when the ICO embeds them as PNGs.
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+
+          ico = Path('RCRemote/bins/app/app.ico').read_bytes()
+          count, = struct.unpack_from('<H', ico, 4)
+          slots = {16: ('icon_16x16.png',), 32: ('icon_32x32.png', 'icon_16x16@2x.png')}
+          for index in range(count):
+              width, height, _, _, _, _, length, offset = struct.unpack_from('<BBBBHHII', ico, 6 + 16 * index)
+              if width == height and width in slots:
+                  png = ico[offset:offset + length]
+                  if len(png) == length and png.startswith(b'\x89PNG\r\n\x1a\n'):
+                      for slot in slots[width]:
+                          (Path('RCRemote.iconset') / slot).write_bytes(png)
+          PY
           iconutil -c icns RCRemote.iconset -o RCRemote.app/Contents/Resources/RCRemote.icns
           version="${RELEASE_TAG#v}"
           cat > RCRemote.app/Contents/Info.plist <<EOF
@@ -252,7 +323,7 @@ jobs:
           merge-multiple: true
       - name: Publish GitHub Release
         run: |
-          gh release create "$RELEASE_TAG" rcr-windows-x64.exe rcr-windows-x64.manifest \
+          gh release create "$RELEASE_TAG" rcr-windows-x64.exe rcr-windows-x64.manifest rcr-windows-x64-setup.exe \
             rcrhub-windows-x64.exe rcrhub-linux-x64 \
             rcrrelay-windows-x64.exe rcrrelay-linux-armv7 rcrrelay-linux-arm64 rcrrelay-linux-x64 \
             rcr-client-linux-x64.tar.gz rcr-client-macos-arm64.zip \

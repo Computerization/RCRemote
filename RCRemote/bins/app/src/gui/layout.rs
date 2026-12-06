@@ -34,33 +34,6 @@ pub enum Action {
     CopyInvitation,
     RegistrationToggle,
     CopyRelayCode,
-    Fullscreen,
-    SessionBar,
-    Overlay,
-    BandwidthPanel,
-    BandwidthUp,
-    BandwidthDown,
-    BandwidthSlider,
-    BandwidthPreset,
-    Monitor,
-    Resolution,
-    Refresh,
-    Picture,
-    Operations,
-    Files,
-    SendFiles,
-    CancelFiles,
-    ReceivedFolder,
-    SharedFolder,
-    RefreshFiles,
-    ViewOnly,
-    TrueColor,
-    LockAfterDisconnect,
-    QualityUp,
-    QualityDown,
-    ClipboardSync,
-    Audio,
-    Disconnect,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,7 +44,6 @@ pub enum Page {
     Organization,
     RelayHost,
     RelayNode,
-    Remote,
 }
 
 /// How a pressable block is drawn.
@@ -83,8 +55,6 @@ pub enum Kind {
     Primary,
     /// Action that opens a menu; carries a caret.
     Menu,
-    /// On the dark bar: chip fill, light text.
-    Bar,
     /// Two-state switch: square track and knob.
     Switch,
     /// One segment of a segmented choice.
@@ -96,8 +66,6 @@ pub enum Kind {
     /// Shows or hides the explanation for one row: a circle with a question
     /// mark.
     Help,
-    /// The track of the custom rate slider. Pressable along its length.
-    Slider,
 }
 
 pub struct Button {
@@ -114,7 +82,6 @@ pub struct Button {
 
 pub struct Layout {
     pub window: RECT,
-    pub canvas: RECT,
     pub input: RECT,
     pub buttons: Vec<Button>,
     pub dpi: u32,
@@ -136,10 +103,6 @@ pub struct Layout {
     pub relay_note: RECT,
     /// Home: where a message for the whole screen appears.
     pub notice: RECT,
-    /// Session: the rate panel, open while the rate panel is set.
-    pub rate_panel: RECT,
-    /// Session: the slider track inside the rate panel.
-    pub rate_track: RECT,
     pub footer: RECT,
 }
 
@@ -165,14 +128,8 @@ impl Layout {
     pub fn new(window: RECT, dpi: u32, state: &Snapshot) -> Self {
         use Action::*;
         let (w, h) = (window.right, window.bottom);
-        let page = if state.connected {
-            Page::Remote
-        } else {
-            state.page
-        };
-        // Keep the fixed-size home and settings grids in view as the window
-        // shrinks. The session and organization pages lay themselves out.
-        let dpi = if matches!(page, Page::Remote | Page::Organization | Page::Account) {
+        let page = state.page;
+        let dpi = if matches!(page, Page::Organization | Page::Account) {
             dpi
         } else {
             dpi.min((w * 96 / 880).min(h * 96 / 600).max(1) as u32)
@@ -192,9 +149,8 @@ impl Layout {
         };
         let pad = p(32);
         let bar_h = p(BAR_H);
-        let mut header = rc(0, 0, w, bar_h);
+        let header = rc(0, 0, w, bar_h);
         let footer = rc(0, h, w, h);
-        let mut canvas = RECT::default();
         let mut input = RECT::default();
         let mut panels = [RECT::default(); 2];
         let mut settings_rows = [RECT::default(); 6];
@@ -203,8 +159,6 @@ impl Layout {
         let mut relay_inputs = [None; 3];
         let mut relay_note = RECT::default();
         let mut notice = RECT::default();
-        let mut rate_panel = RECT::default();
-        let mut rate_track = RECT::default();
         let mut crumb = "首页";
         let mut crumb_width = p(56);
 
@@ -212,200 +166,7 @@ impl Layout {
         let left = (w - column) / 2;
         let right = left + column;
 
-        if page == Page::Remote {
-            // Actions for the current view live in the bar; the picture is the
-            // content. Figures sit in the bar's right side, not a bottom bar.
-            // The picture is the content, so the bar stays a thin strip with
-            // the figures. The entries appear only while the bar is open.
-            let open = state.session_bar;
-            // The collapsed strip is 32 tall and its button 24, so the picture
-            // keeps almost the whole window.
-            let bar_h_now = if open { p(BAR_H) } else { p(32) };
-            let bar_button_h = if open { p(BUTTON_H) } else { p(24) };
-            header.bottom = bar_h_now;
-            let top = (bar_h_now - bar_button_h) / 2;
-            if !open {
-                // Collapsed: one button to open the entries, the figures, and
-                // nothing else over the picture.
-                add(
-                    SessionBar,
-                    rc(p(12), top, p(12 + 64), top + bar_button_h),
-                    "菜单",
-                    Kind::Bar,
-                    true,
-                    false,
-                );
-                canvas = rc(0, bar_h_now, w, h);
-                crumb = "远程会话";
-                crumb_width = p(76);
-                return Self {
-                    window,
-                    header,
-                    panels,
-                    settings_rows,
-                    note,
-                    relay_panel,
-                    relay_inputs,
-                    relay_note,
-                    canvas,
-                    input,
-                    notice,
-                    rate_panel,
-                    rate_track,
-                    buttons,
-                    footer,
-                    dpi,
-                    page,
-                    crumb,
-                    crumb_width,
-                };
-            }
-            let disconnect = rc(w - p(120), top, w - p(20), top + p(BUTTON_H));
-            let available = disconnect.left - p(20) - p(6);
-            let options = [
-                (
-                    Fullscreen,
-                    if state.fullscreen {
-                        "退出全屏"
-                    } else {
-                        "全屏"
-                    },
-                    96,
-                    true,
-                ),
-                (Monitor, "屏幕", 84, state.monitors > 0),
-                (Resolution, "分辨率", 100, state.monitors > 0),
-                (BandwidthPanel, "码率", 84, true),
-                (Operations, "操作", 84, true),
-                (Files, "文件", 84, true),
-                (Overlay, crate::frontend::STATS_LABEL, 84, true),
-            ];
-            let wanted: i32 = options
-                .iter()
-                .map(|(_, _, width, _)| p(*width))
-                .sum::<i32>()
-                + p(6) * (options.len() as i32 - 1);
-            // Shrink the buttons evenly rather than let them overlap.
-            let each = if wanted > available {
-                ((available - p(6) * (options.len() as i32 - 1)) / options.len() as i32).max(p(48))
-            } else {
-                0
-            };
-            // The close button is placed first so it always has room.
-            let close_w = p(60);
-            let entries_room = available - close_w - p(6);
-            let mut x = p(20);
-            let mut rate_button_left = p(20);
-            for (action, label, width, enabled) in options {
-                let width = if each > 0 { each } else { p(width) };
-                if x + width > p(20) + entries_room {
-                    // No room for this entry beside the figures. It stays
-                    // reachable from the fullscreen and session menus.
-                    continue;
-                }
-                let rect = rc(x, top, x + width, top + p(BUTTON_H));
-                if action == BandwidthPanel {
-                    rate_button_left = rect.left;
-                }
-                add(action, rect, label, Kind::Bar, enabled, false);
-                x = rect.right + p(6);
-            }
-            add(
-                SessionBar,
-                rc(x, top, x + close_w, top + p(BUTTON_H)),
-                "收起",
-                Kind::Bar,
-                true,
-                false,
-            );
-            add(Disconnect, disconnect, "断开连接", Kind::Bar, true, false);
-
-            // The rate panel hangs under its button, kept inside the window.
-            // Its geometry is settled before its controls are placed.
-            let panel_w = p(380).min(w - p(40));
-            let panel_h = p(246);
-            // The panel opens under the rate button. Its left edge is found
-            // from the same layout the buttons used, so no read of the button
-            // list is needed while it is being built.
-            let panel_left = (rate_button_left).clamp(p(20), (w - panel_w - p(20)).max(p(20)));
-            rate_panel = rc(
-                panel_left,
-                bar_h_now + p(10),
-                panel_left + panel_w,
-                bar_h_now + p(10) + panel_h,
-            );
-            let step = p(34);
-            rate_track = rc(
-                rate_panel.left + p(24) + step + p(12),
-                rate_panel.top + p(96),
-                rate_panel.right - p(24) - step - p(12),
-                rate_panel.top + p(96 + 22),
-            );
-
-            // Inside the panel: the slider, a step button on each side, and
-            // the presets under them.
-            if state.rate_panel {
-                let step_top = (rate_track.top + rate_track.bottom) / 2 - step / 2;
-                add(
-                    BandwidthDown,
-                    rc(
-                        rate_panel.left + p(24),
-                        step_top,
-                        rate_panel.left + p(24) + step,
-                        step_top + step,
-                    ),
-                    "-",
-                    Kind::Quiet,
-                    true,
-                    false,
-                );
-                add(
-                    BandwidthUp,
-                    rc(
-                        rate_panel.right - p(24) - step,
-                        step_top,
-                        rate_panel.right - p(24),
-                        step_top + step,
-                    ),
-                    "+",
-                    Kind::Quiet,
-                    true,
-                    false,
-                );
-                buttons.push(Button {
-                    action: BandwidthSlider,
-                    rect: rate_track,
-                    label: "",
-                    kind: Kind::Slider,
-                    enabled: true,
-                    on: false,
-                    group: 0,
-                });
-                let chip_w = (rate_panel.right - rate_panel.left - p(48) - p(6) * 3) / 4;
-                let chip_top = rate_track.bottom + p(40);
-                for (index, &kbps) in [2_000u32, 5_000, 10_000, 20_000, 50_000, 100_000, 0]
-                    .iter()
-                    .enumerate()
-                {
-                    let row = index / 4;
-                    let column = index % 4;
-                    let x = rate_panel.left + p(24) + (chip_w + p(6)) * column as i32;
-                    let y = chip_top + (p(32) + p(6)) * row as i32;
-                    buttons.push(Button {
-                        action: BandwidthPreset,
-                        rect: rc(x, y, x + chip_w, y + p(32)),
-                        label: "",
-                        kind: Kind::Quiet,
-                        enabled: true,
-                        on: state.bitrate_kbps == kbps,
-                        group: index as u8,
-                    });
-                }
-            }
-            canvas = rc(0, bar_h_now, w, h);
-            crumb = "远程会话";
-            crumb_width = p(76);
-        } else if matches!(page, Page::Organization | Page::Account) {
+        if matches!(page, Page::Organization | Page::Account) {
             crumb = if page == Page::Account { "账号登录" } else { "组织接入" };
             crumb_width = p(76);
         } else if page == Page::Settings {
@@ -855,11 +616,8 @@ impl Layout {
             relay_panel,
             relay_inputs,
             relay_note,
-            canvas,
             input,
             notice,
-            rate_panel,
-            rate_track,
             buttons,
             footer,
             dpi,
@@ -881,10 +639,6 @@ impl Layout {
         matches!(self.page, Page::RelayHost | Page::RelayNode)
     }
 
-    pub fn remote(&self) -> bool {
-        self.page == Page::Remote
-    }
-
     /// Which pressable block, if any, is under the point.
     pub fn hit(&self, point: (i32, i32)) -> Option<Action> {
         self.block_at(point).map(|(action, _)| action)
@@ -898,9 +652,6 @@ impl Layout {
             .find(|b| {
                 if !b.enabled {
                     return false;
-                }
-                if b.kind == Kind::Slider {
-                    return inside(b.rect, point);
                 }
                 if b.kind == Kind::Help {
                     let dx = point.0 - (b.rect.left + b.rect.right) / 2;
@@ -942,16 +693,6 @@ impl Layout {
                 b.action == action
                     && matches!(b.kind, Kind::Segment | Kind::SegmentOn)
                     && inside(b.rect, point)
-            })
-            .map_or(0, |b| b.group)
-    }
-
-    /// The preset index under the point, for a click on a preset chip.
-    pub fn preset_at(&self, point: (i32, i32)) -> u8 {
-        self.buttons
-            .iter()
-            .find(|b| {
-                b.action == Action::BandwidthPreset && inside_cut(b.rect, scale(6, self.dpi), point)
             })
             .map_or(0, |b| b.group)
     }

@@ -1,6 +1,6 @@
 [package]
 name = "rcremote"
-version = "1.6.7"
+version = "1.7.0"
 edition = "2021"
 description = "RCRemote - 低延迟自建远程控制软件"
 authors = ["RCRemote"]
@@ -11,6 +11,7 @@ udp-relay = []
 quic = ["udp-relay", "dep:quinn", "dep:rustls", "dep:rcgen", "dep:tokio"]
 
 [dependencies]
+ring = "0.17"
 base64 = { version = "0.22", optional = true }
 url = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
@@ -27,6 +28,7 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
+image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
 windows = { version = "0.58", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",

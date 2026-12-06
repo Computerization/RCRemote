@@ -1,0 +1,105 @@
+use rcremote::net::ConnWriter;
+use rcremote::proto::{DesktopCaret, Frame, MsgType};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::POINT;
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::UI::HiDpi::{
+    GetWindowDpiAwarenessContext, LogicalToPhysicalPointForPerMonitorDPI,
+    SetThreadDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetGUIThreadInfo, IsWindowVisible, GUITHREADINFO, GUI_INMENUMODE, GUI_INMOVESIZE,
+};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Default)]
+pub(super) struct Tracker {
+    subscription: Option<u32>,
+    last_poll: Option<Instant>,
+    last_sent: Option<DesktopCaret>,
+}
+
+impl Tracker {
+    pub(super) fn subscribe(&mut self, frame: &Frame) {
+        self.subscription = match frame.payload.as_slice() {
+            [0] => None,
+            [1] => Some(frame.seq),
+            _ => return,
+        };
+        self.last_sent = None;
+        self.last_poll = None;
+    }
+
+    pub(super) fn poll(&mut self, writer: &Mutex<ConnWriter>) -> std::io::Result<()> {
+        let Some(seq) = self.subscription else {
+            return Ok(());
+        };
+        if self
+            .last_poll
+            .is_some_and(|at| at.elapsed() < POLL_INTERVAL)
+        {
+            return Ok(());
+        }
+        self.last_poll = Some(Instant::now());
+        let current = foreground_caret();
+        if current != self.last_sent {
+            if let Ok(mut tx) = writer.try_lock() {
+                let payload = current.map_or_else(Vec::new, DesktopCaret::encode);
+                tx.send(&Frame::new(MsgType::ImeCaret, seq, payload))?;
+                self.last_sent = current;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn foreground_caret() -> Option<DesktopCaret> {
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        GetGUIThreadInfo(0, &mut info).ok()?;
+        let hwnd = info.hwndCaret;
+        if hwnd.is_invalid()
+            || info.hwndFocus.is_invalid()
+            || info.flags.0 & (GUI_INMENUMODE.0 | GUI_INMOVESIZE.0) != 0
+            || !IsWindowVisible(hwnd).as_bool()
+        {
+            return None;
+        }
+        let rect = info.rcCaret;
+        let mut start = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+        let mut end = POINT {
+            x: rect.right,
+            y: rect.bottom,
+        };
+        // rcCaret uses the caret window's logical client coordinates. Translate
+        // in that window's DPI context, then convert the screen points to pixels.
+        let previous = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd));
+        if previous.is_invalid() {
+            return None;
+        }
+        let mapped =
+            ClientToScreen(hwnd, &mut start).as_bool() && ClientToScreen(hwnd, &mut end).as_bool();
+        let _ = SetThreadDpiAwarenessContext(previous);
+        if !mapped
+            || !LogicalToPhysicalPointForPerMonitorDPI(hwnd, &mut start).as_bool()
+            || !LogicalToPhysicalPointForPerMonitorDPI(hwnd, &mut end).as_bool()
+            || end.y <= start.y
+        {
+            return None;
+        }
+        Some(DesktopCaret {
+            left: start.x.min(end.x),
+            top: start.y,
+            right: start.x.max(end.x),
+            bottom: end.y,
+        })
+    }
+}

@@ -8,6 +8,7 @@ pub mod capture;
 pub mod client;
 pub mod clip_sync;
 pub mod connection;
+mod device;
 pub mod display;
 pub mod frontend;
 pub mod gui;

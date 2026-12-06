@@ -1,6 +1,6 @@
 [package]
 name = "rcrhub"
-version = "1.6.7"
+version = "1.7.0"
 edition = "2021"
 description = "RCRemote 账号、设备发现与中继调度服务"
 
