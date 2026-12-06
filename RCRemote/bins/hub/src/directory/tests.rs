@@ -2,9 +2,9 @@ use super::*;
 use rcremote::hub::SessionKey;
 use rcremote::net::Conn;
 use rcremote::proto::{Frame, MsgType};
-use rcremote::relay::{probe_managed, Service};
+use rcremote::quic::relay::{connect, probe_managed, Service};
 use rcremote::session::{authenticate_client, authenticate_host};
-use rcremote::transport::{ConnectAttempt, RelayTransport};
+use rcremote::transport::ConnectAttempt;
 use std::sync::{mpsc, Mutex};
 
 fn node(id: &str, port: u16, key: String, egress_mbps: u32) -> Node {
@@ -44,7 +44,7 @@ fn directory(nodes: Vec<Node>, rules: Vec<AccessRule>) -> Directory {
 }
 
 fn sync(directory: &mut Directory, token: &str, mut request: SyncRequest) -> SyncReply {
-    request.protocol = rcremote::PROTO_VERSION;
+    request.protocol = rcremote::quic::VERSION;
     request.version = rcremote::VERSION_STR.into();
     directory
         .sync(token, request, Instant::now(), |_| true)
@@ -84,8 +84,8 @@ fn host(direct: bool, reports: Vec<Report>) -> SyncRequest {
 fn direct_then_ranked_relay_then_alternate_node_with_encrypted_session() {
     let east_key = random_secret();
     let north_key = random_secret();
-    let east = Service::start_managed(0, east_key.clone(), 4, false).unwrap();
-    let north = Service::start_managed(0, north_key.clone(), 4, false).unwrap();
+    let east = Service::start_with_options(0, Some(east_key.clone()), 4, true).unwrap();
+    let north = Service::start_with_options(0, Some(north_key.clone()), 4, true).unwrap();
     let mut directory = directory(
         vec![
             node("north", north.port(), north_key, 100),
@@ -149,12 +149,14 @@ fn direct_then_ranked_relay_then_alternate_node_with_encrypted_session() {
     let key = second.registration_key.unwrap();
     let (ready_tx, ready_rx) = mpsc::channel();
     let host_thread = std::thread::spawn(move || {
-        let transport = RelayTransport::connect_private(
+        let transport = connect(
             &relay.address,
             &room,
             Some(&key),
+            true,
             &ConnectAttempt::default(),
-            || ready_tx.send(()).unwrap(),
+            Duration::from_secs(5),
+            |_| ready_tx.send(()).unwrap(),
         )
         .unwrap();
         let mut conn = Conn::new(Box::new(transport)).unwrap();
@@ -192,12 +194,14 @@ fn direct_then_ranked_relay_then_alternate_node_with_encrypted_session() {
         panic!("expected relay");
     };
     let secret = keys.derive(route.peer_key, &route.id).unwrap();
-    let transport = RelayTransport::connect_private(
+    let transport = connect(
         &relay.address,
         &room,
         None,
+        false,
         &ConnectAttempt::default(),
-        || {},
+        Duration::from_secs(5),
+        |_| {},
     )
     .unwrap();
     let mut conn = Conn::new(Box::new(transport)).unwrap();
@@ -214,7 +218,7 @@ fn direct_then_ranked_relay_then_alternate_node_with_encrypted_session() {
 #[test]
 fn capacity_reachability_cross_account_and_revocation() {
     let key = random_secret();
-    let relay = Service::start_managed(0, key.clone(), 4, false).unwrap();
+    let relay = Service::start_with_options(0, Some(key.clone()), 4, true).unwrap();
     let mut directory = directory(
         vec![node("east", relay.port(), key, 25)],
         vec![AccessRule {
@@ -288,7 +292,7 @@ fn capacity_reachability_cross_account_and_revocation() {
 #[test]
 fn relay_can_offer_a_smaller_cap_and_applies_configured_headroom_and_media() {
     let key = random_secret();
-    let relay = Service::start_managed(0, key.clone(), 4, false).unwrap();
+    let relay = Service::start_with_options(0, Some(key.clone()), 4, true).unwrap();
     let mut directory = directory(vec![node("east", relay.port(), key, 5)], Vec::new());
     directory.relay_policy.scheduling.headroom_percent = 25;
     directory.relay_policy.media = Some(rcremote::rate::adaptive::Policy {

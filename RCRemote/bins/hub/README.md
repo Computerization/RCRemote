@@ -6,7 +6,7 @@
 
 1. 在 GitHub 创建自己的 OAuth App，开启 **Device Flow**，记录 Client ID。服务端请求设备授权码，并读取 GitHub 数字用户 ID 和用户名。每个组织共用一个 OAuth App。[GitHub OAuth 应用设置](https://github.com/settings/developers)
 2. 在 Linux x64 或 Windows x64 构建 `cargo build --release --locked -p rcrhub -p rcrrelay`。复制示例为 `hub.json`，替换域名、OAuth Client ID 和 GitHub 数字用户 ID。创建配置中的数据库父目录和密钥目录。限制这些目录的读写权限。[示例配置](hub.example.json)
-3. 在各机房启动托管中继。首次启动会生成该节点的密钥文件。通过管理通道把同一份密钥复制到组织服务对应的 `key_file`。开放中继 TCP 端口，保持节点与组织服务的时钟同步。
+3. 在各机房启动托管中继。首次启动会生成该节点的密钥文件。通过管理通道把同一份密钥复制到组织服务对应的 `key_file`。开放中继 UDP 端口，保持节点与组织服务的时钟同步。
 
    ```sh
    rcrrelay --managed --port 9100 --public-address shanghai-relay.example.org:9100 \
@@ -29,7 +29,7 @@
 | 字段 | 管理员填写的值 |
 | --- | --- |
 | `id` | 唯一节点 ID，使用字母、数字和连字符。 |
-| `address` | 两端实际连入的 DNS 名称或 IP 与 TCP 端口。 |
+| `address` | 两端实际连入的 DNS 名称或 IP 与 UDP 端口。 |
 | `country`、`region`、`city` | ISO 两字母国家代码、组织定义的地区代码、实际机房城市。例如 `CN`、`CN-EAST`、上海。客户端地区使用同一套地区代码。 |
 | `ingress_mbps`、`egress_mbps` | 节点可用于本服务的持续入站和出站带宽，单位 Mbps。填写扣除其他业务后的可持续值。 |
 | `capacity` | 节点等待与活跃会话的总上限。调度使用此值与节点实际 `--max-rooms` 中的较小值。 |
@@ -53,7 +53,8 @@
 | --- | --- |
 | `enabled` | 开关自适应画质。 |
 | `sample_ms`、`downgrade_percent`、`recover_percent`、`recover_windows` | 采样窗口、降档和恢复阈值、连续满足恢复条件的窗口数。 |
-| `max_frame_age_ms` | 待发送画面超过该时间后尝试重新采集。 |
+| `max_frame_age_ms` | 待发画面更新间隔及普通画面流的基准截止时间，单位毫秒。QUIC 会根据 RTT 调整。 |
+| `keyframe_deadline_ms` | 关键帧允许的发送时间，同时限制普通画面流的最长等待。默认 4000 ms。 |
 | `dense_tiles_percent` | 变化块占比超过此阈值时使用整帧编码。 |
 | `balanced`、`data_saver`、`sharp` | 档位数组。每档包含码率门槛 `min_kbps`、画面长边上限 `max_edge`、帧率上限 `max_fps`、16 位色开关 `standard_color`，以及可选的 `tile_zlib_level` 和 `full_zlib_level`。长边或帧率为 0 时使用原有目标，压缩级别为 0 时使用原有选择。码率门槛从高到低排列，最后一档为 0。 |
 
@@ -69,6 +70,6 @@
 
 ## 传输路线
 
-现有组织连接使用 TCP。两端使用临时 X25519 公钥协商每次会话密钥。组织服务负责绑定公钥和设备身份，企业须信任自己部署的组织服务。画面在被控端压缩后加密，托管中继只转发密文。
+组织服务的登录与设备目录使用 HTTPS。远控会话走 UDP + QUIC，优先尝试局域网或已开放的公网 UDP 地址，连不上时改用可达的组织中继。两端使用临时 X25519 公钥协商单次会话密钥，以此校验当前 TLS 会话。画面在被控端压缩后加密，托管中继只转发 UDP 密文。
 
-计划在同一入口加入 UDP 候选地址探测、P2P 打洞和 UDP 中继。画面使用带有效期的数据报，丢帧通过后续关键帧恢复。按键、剪贴板和文件使用可靠流。UDP 不可用时回退到现有 TCP 路线。会话内迁移需验证备用路径、输入去重和文件续传。
+每次画面更新使用独立 QUIC 流，超期后停止重传，通过关键帧恢复。按键、剪贴板和文件通过可靠的控制流传输。需要网络允许 UDP 才能建立会话。双向 NAT 打洞和会话内迁移尚待实现。

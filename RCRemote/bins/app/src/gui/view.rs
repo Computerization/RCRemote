@@ -298,7 +298,7 @@ fn draw_home(
         };
         let lan_live = state.host_kind == HOST_KIND_LISTEN;
         let lan_status = match (lan_live, port) {
-            (true, Some(port)) => format!("正在监听 TCP {port}"),
+            (true, Some(port)) => format!("正在监听 UDP {port}"),
             _ => state.host_status.clone(),
         };
         route(row_top, "局域网直连", &lan_status, lan_live);
@@ -373,7 +373,7 @@ fn draw_home(
                 panel.right - p(14),
                 panel.bottom - p(8),
             ),
-            &format!("路由器没有自动开放端口：{reason}。可在路由器里把公网 TCP 端口转发到本机监听端口，或改用中继。"),
+            &format!("路由器没有自动开放端口：{reason}。可在路由器里把公网 UDP 端口转发到本机监听端口，或改用中继。"),
             pal.ink,
             p(14),
             Face::Body,
@@ -707,7 +707,7 @@ fn draw_relay(
         let text = format!(
             "本机中继 v{} / 协议 {}",
             rcremote::VERSION_STR,
-            rcremote::relay::PRIVATE_VERSION
+            rcremote::quic::relay::VERSION
         );
         let y = layout.relay_note.top + p(90);
         draw_status_line(dc, rc(left, y, right, y + p(34)), &text, pal, p(15));
@@ -721,7 +721,7 @@ fn draw_relay(
 
     if hover == Some((Action::ToggleNote, 9)) {
         let text = if node_page {
-            "节点要有公网地址，主控端和被控端都连它。有公网 IP 的云服务器：在防火墙放行监听端口，公网地址填 IP 和端口。家用宽带：把公网端口转发到本机监听端口。没有公网 IP：用内网穿透把 TCP 转发到本机监听端口，公网地址填穿透分配的域名和端口。接入信息只发给信任的被控端。"
+            "在云服务器上放行中继的 UDP 端口。家用宽带可用路由器端口转发，也可选支持 UDP 的内网穿透服务。公网地址填实际可达的 IP 或域名和端口。"
         } else {
             "把中继节点给出的整行接入信息粘贴到输入框，点「接入中继」。上线后复制生成的连接码，交给主控端。主控端只需要连接码。"
         };

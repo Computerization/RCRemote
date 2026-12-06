@@ -34,11 +34,14 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 The table describes **v1.6.2** in source. The download links point to the latest GitHub Release, currently **v1.6.1**.
 
+**v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
+
 | 功能 / Feature | Windows x64 | Linux x64 | macOS Apple Silicon |
 | --- | --- | --- | --- |
 | 被控端（被远程控制）/ Host | 有 / Yes | 无 / No | 无 / No |
 | 主控端 / Controller | 有 / Yes | 有 / Yes | 有 / Yes |
 | 组织接入与设备发现（开发版）/ Organization access and discovery (development) | 主控与被控 / Both | 主控 / Controller | 主控，待真机验证 / Controller, device testing pending |
+| UDP + QUIC 远控（开发版）/ UDP + QUIC sessions (development) | 主控、被控、中继 / Controller, host, relay | 主控、中继 / Controller, relay | 主控，待真机验证 / Controller, device testing pending |
 | 统一界面（egui，三个桌面共用一套实现）/ One shared interface (egui, one implementation for all three desktops) | 有 / Yes | 有 / Yes | 有 / Yes |
 | 中继节点 / Relay node | 有 / Yes | 有 / Yes | 无 / No |
 | 码率上限 100 Mbps 预设 / 100 Mbps cap | 有 / Yes | 有 / Yes | 有 / Yes |

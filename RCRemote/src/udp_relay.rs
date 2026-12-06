@@ -1,0 +1,561 @@
+//! Authenticated room admission and end-to-end forwarding of QUIC UDP packets.
+
+use crate::peer::PeerInfo;
+use crate::proto::{Reader, Writer};
+use crate::rate::RateLimiter;
+use crate::relay::{self, ManagedHealth, RelayInspection, WaitingHost};
+use crate::transport::ConnectAttempt;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use std::collections::HashMap;
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAGIC: &[u8; 6] = b"\0RCRU\x02";
+const HOST: u8 = 1;
+const GUEST: u8 = 2;
+const REGISTER: u8 = 3;
+const JOIN: u8 = 4;
+const INSPECT: u8 = 5;
+const HEALTH: u8 = 6;
+const KEEPALIVE: u8 = 7;
+const LEAVE: u8 = 8;
+const CHALLENGE: u8 = 10;
+const WAITING: u8 = 11;
+const PAIRED: u8 = 12;
+const DENIED: u8 = 13;
+const STATUS: u8 = 14;
+const ROOM_BYTES: usize = 64;
+const HEADER: usize = MAGIC.len() + 1 + 16;
+const CLAIM_END: usize = HEADER + ROOM_BYTES + 1 + 36;
+const REQUEST: usize = CLAIM_END + 64;
+const ROOM_IDLE: Duration = Duration::from_secs(24);
+const CONTROL_RETRY: Duration = Duration::from_millis(350);
+pub const VERSION: u16 = 3;
+
+#[cfg(feature = "quic")]
+mod connect;
+#[cfg(feature = "quic")]
+pub use connect::connect;
+#[cfg(feature = "quic")]
+pub(crate) use connect::Lease;
+
+fn client_socket(peer: SocketAddr) -> io::Result<UdpSocket> {
+    UdpSocket::bind(if peer.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    })
+}
+
+fn tag(key: &str, values: &[&[u8]]) -> [u8; 32] {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("HMAC key");
+    mac.update(b"RCRemote UDP relay v2\0");
+    for value in values {
+        mac.update(value);
+    }
+    mac.finalize().into_bytes().into()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Peer {
+    addr: SocketAddr,
+    nonce: [u8; 16],
+}
+
+struct Room {
+    host: Peer,
+    announcement: PeerInfo,
+    guest: Option<Peer>,
+    last: Instant,
+    limiter: Option<RateLimiter>,
+}
+
+struct Node {
+    key: Option<String>,
+    managed: bool,
+    cookie_key: String,
+    capacity: usize,
+    rooms: HashMap<String, Room>,
+    peers: HashMap<SocketAddr, String>,
+}
+
+impl Node {
+    fn cookie(&self, source: SocketAddr, role: u8, data: &[u8], time_bucket: u64) -> [u8; 32] {
+        tag(
+            &self.cookie_key,
+            &[
+                source.to_string().as_bytes(),
+                &[role],
+                data,
+                &time_bucket.to_be_bytes(),
+            ],
+        )
+    }
+
+    fn remove(&mut self, id: &str) {
+        if let Some(room) = self.rooms.remove(id) {
+            self.peers.remove(&room.host.addr);
+            if let Some(guest) = room.guest {
+                self.peers.remove(&guest.addr);
+            }
+        }
+    }
+
+    fn prune(&mut self) {
+        let expired: Vec<_> = self
+            .rooms
+            .iter()
+            .filter(|(_, room)| room.last.elapsed() >= ROOM_IDLE)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            self.remove(&id);
+        }
+    }
+
+    fn forward(&mut self, socket: &UdpSocket, source: SocketAddr, data: &[u8]) {
+        let Some(room) = self
+            .peers
+            .get(&source)
+            .and_then(|id| self.rooms.get_mut(id))
+        else {
+            return;
+        };
+        let Some(guest) = room.guest else { return };
+        let target = if source == room.host.addr {
+            guest.addr
+        } else {
+            room.host.addr
+        };
+        if let Some(limiter) = &mut room.limiter {
+            if limiter.allowance() < data.len() {
+                return;
+            }
+            limiter.consume(data.len());
+        }
+        room.last = Instant::now();
+        let _ = socket.send_to(data, target);
+    }
+
+    fn control(&mut self, peer: SocketAddr, packet: &[u8]) -> Option<Vec<u8>> {
+        if packet.len() != REQUEST {
+            return None;
+        }
+        let command = packet[MAGIC.len()];
+        let nonce = &packet[MAGIC.len() + 1..HEADER];
+        let source = Peer {
+            addr: peer,
+            nonce: nonce.try_into().ok()?,
+        };
+        let room_end = HEADER + ROOM_BYTES;
+        let room = std::str::from_utf8(&packet[HEADER..room_end])
+            .ok()?
+            .trim_end_matches('\0');
+        let mut reply = response(STATUS, nonce);
+        if command == INSPECT {
+            let entry = self.rooms.get(room);
+            let waiting = entry.filter(|room| room.guest.is_none());
+            let mut status = Writer::new();
+            status.u8(if waiting.is_some() {
+                1
+            } else if entry.is_some() {
+                2
+            } else {
+                0
+            });
+            for info in std::iter::once(PeerInfo::local(VERSION))
+                .chain(waiting.map(|room| room.announcement.clone()))
+            {
+                status
+                    .u16(info.protocol)
+                    .str(info.version.as_deref().unwrap_or(""));
+            }
+            reply.extend(status.finish());
+            return Some(reply);
+        }
+        if command == HEALTH {
+            let key = self.key.as_deref().filter(|_| self.managed)?;
+            if !crate::crypto::ct_eq(
+                &tag(key, &[b"health check", nonce]),
+                &packet[CLAIM_END..CLAIM_END + 32],
+            ) {
+                return None;
+            }
+            let active = self
+                .rooms
+                .values()
+                .filter(|room| room.guest.is_some())
+                .count();
+            for number in [
+                self.capacity,
+                active,
+                self.rooms.len().saturating_sub(active),
+            ] {
+                reply.extend_from_slice(&(number as u32).to_be_bytes());
+            }
+            reply.extend_from_slice(crate::VERSION_STR.as_bytes());
+            reply.extend_from_slice(&tag(key, &[b"health result", &reply]));
+            return Some(reply);
+        }
+        let room_ok = !room.is_empty()
+            && room
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte));
+        if !room_ok || (self.key.is_some() && !relay::valid_secret(room)) {
+            return None;
+        }
+        if matches!(command, KEEPALIVE | LEAVE) {
+            let entry = self.rooms.get_mut(room)?;
+            if entry.host == source {
+                if command == LEAVE {
+                    self.remove(room);
+                } else {
+                    entry.last = Instant::now();
+                }
+            } else if command == LEAVE && entry.guest == Some(source) {
+                entry.guest = None;
+                self.peers.remove(&source.addr);
+            }
+            return None;
+        }
+        let epoch = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() / 30;
+        let claim = &packet[MAGIC.len() + 1..CLAIM_END];
+        let (status, body) = match command {
+            HOST | GUEST => (CHALLENGE, self.cookie(peer, command, claim, epoch).to_vec()),
+            REGISTER | JOIN => {
+                let cookie = &packet[CLAIM_END..CLAIM_END + 32];
+                if ![epoch, epoch.saturating_sub(1)].into_iter().any(|epoch| {
+                    crate::crypto::ct_eq(&self.cookie(peer, command - 2, claim, epoch), cookie)
+                }) {
+                    return None;
+                }
+                let proof = &packet[CLAIM_END + 32..];
+                let status = if command == REGISTER {
+                    let size = usize::from(packet[room_end]);
+                    let info =
+                        PeerInfo::decode(packet.get(room_end + 1..room_end + 1 + size)?).ok()?;
+                    if size > 36 {
+                        return None;
+                    }
+                    self.register(room, source, info, cookie, proof)
+                } else {
+                    self.join(room, source)
+                };
+                (status, Vec::new())
+            }
+            _ => return None,
+        };
+        let mut reply = response(status, nonce);
+        reply.extend_from_slice(&body);
+        Some(reply)
+    }
+
+    fn register(
+        &mut self,
+        id: &str,
+        peer: Peer,
+        announcement: PeerInfo,
+        cookie: &[u8],
+        proof: &[u8],
+    ) -> u8 {
+        let cap = if self.managed {
+            let Some(cap) = relay::reservation_rate(id).filter(|_| relay::reservation_is_live(id))
+            else {
+                return DENIED;
+            };
+            let key = relay::reservation_key(self.key.as_deref().unwrap(), id);
+            if !crate::crypto::ct_eq(&tag(&key, &[b"register", cookie, id.as_bytes()]), proof) {
+                return DENIED;
+            }
+            Some(cap)
+        } else {
+            if let Some(key) = &self.key {
+                if !crate::crypto::ct_eq(&tag(key, &[b"register", cookie, id.as_bytes()]), proof) {
+                    return DENIED;
+                }
+            }
+            None
+        };
+        if let Some(room) = self.rooms.get_mut(id).filter(|room| room.host == peer) {
+            room.last = Instant::now();
+            return if room.guest.is_some() {
+                PAIRED
+            } else {
+                WAITING
+            };
+        }
+        if self.peers.get(&peer.addr).is_some_and(|room| room != id)
+            || (!self.rooms.contains_key(id) && self.rooms.len() >= self.capacity)
+        {
+            return DENIED;
+        }
+        self.remove(id);
+        self.peers.insert(peer.addr, id.into());
+        self.rooms.insert(
+            id.into(),
+            Room {
+                host: peer,
+                announcement,
+                guest: None,
+                last: Instant::now(),
+                limiter: cap.map(RateLimiter::new),
+            },
+        );
+        WAITING
+    }
+
+    fn join(&mut self, id: &str, peer: Peer) -> u8 {
+        let Some(room) = self.rooms.get_mut(id) else {
+            return DENIED;
+        };
+        if room.guest == Some(peer) {
+            return PAIRED;
+        }
+        if room.guest.is_some() || self.peers.contains_key(&peer.addr) {
+            return DENIED;
+        }
+        room.guest = Some(peer);
+        room.last = Instant::now();
+        self.peers.insert(peer.addr, id.into());
+        PAIRED
+    }
+}
+
+fn response(command: u8, nonce: &[u8]) -> Vec<u8> {
+    [MAGIC.as_slice(), &[command], nonce].concat()
+}
+
+pub struct Service {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Service {
+    pub fn start(port: u16, key: String) -> Result<Self, String> {
+        Self::start_with_options(port, Some(key), 64, false)
+    }
+
+    pub fn start_with_options(
+        port: u16,
+        key: Option<String>,
+        capacity: usize,
+        managed: bool,
+    ) -> Result<Self, String> {
+        if key.as_ref().is_some_and(|key| !relay::valid_secret(key))
+            || managed && key.is_none()
+            || capacity == 0
+        {
+            return Err("UDP 中继密钥或容量无效".into());
+        }
+        let socket = UdpSocket::bind(("0.0.0.0", port)).map_err(|error| error.to_string())?;
+        let port = socket
+            .local_addr()
+            .map_err(|error| error.to_string())?
+            .port();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .map_err(|error| error.to_string())?;
+        socket
+            .set_write_timeout(Some(Duration::from_millis(5)))
+            .map_err(|error| error.to_string())?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutdown = stop.clone();
+        let worker = thread::Builder::new()
+            .name("rcr-udp-relay".into())
+            .spawn(move || {
+                let mut node = Node {
+                    key,
+                    managed,
+                    cookie_key: relay::random_secret(),
+                    capacity,
+                    rooms: HashMap::new(),
+                    peers: HashMap::new(),
+                };
+                let mut last_prune = Instant::now();
+                let mut data = [0; 65_536];
+                while !shutdown.load(Ordering::Acquire) && !crate::util::is_shutdown() {
+                    if last_prune.elapsed() >= Duration::from_secs(1) {
+                        node.prune();
+                        last_prune = Instant::now();
+                    }
+                    match socket.recv_from(&mut data) {
+                        Ok((count, peer)) if data[..count].starts_with(MAGIC) => {
+                            if let Some(reply) = node.control(peer, &data[..count]) {
+                                let _ = socket.send_to(&reply, peer);
+                            }
+                        }
+                        Ok((count, peer)) => node.forward(&socket, peer, &data[..count]),
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::TimedOut
+                                    | io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::Interrupted
+                                    | io::ErrorKind::ConnectionReset
+                            ) => {}
+                        Err(error) => {
+                            crate::warn2!("UDP 中继接收失败：{error}");
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            port,
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn wait(mut self) -> Result<(), String> {
+        self.worker
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| "UDP 中继线程异常结束".into())
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn request(command: u8, nonce: &[u8; 16], room: &str) -> io::Result<Vec<u8>> {
+    if room.len() >= ROOM_BYTES {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut packet = response(command, nonce);
+    packet.extend_from_slice(room.as_bytes());
+    packet.resize(REQUEST, 0);
+    Ok(packet)
+}
+
+fn exchange(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    packet: &[u8],
+    deadline: Instant,
+    attempt: &ConnectAttempt,
+) -> io::Result<Vec<u8>> {
+    let mut buffer = [0; 65_536];
+    loop {
+        if attempt.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        socket.set_read_timeout(Some(remaining.min(CONTROL_RETRY)))?;
+        socket.send_to(packet, peer)?;
+        match socket.recv_from(&mut buffer) {
+            Ok((n, source))
+                if source == peer
+                    && n >= HEADER
+                    && buffer[..MAGIC.len()] == *MAGIC
+                    && buffer[MAGIC.len() + 1..HEADER] == packet[MAGIC.len() + 1..HEADER] =>
+            {
+                return Ok(buffer[..n].to_vec())
+            }
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::ConnectionReset
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn probe(
+    address: &str,
+    packet: &[u8],
+    timeout: Duration,
+    attempt: &ConnectAttempt,
+) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    for peer in address.to_socket_addrs()? {
+        let until = (Instant::now() + Duration::from_millis(450)).min(deadline);
+        if let Ok(data) = exchange(&client_socket(peer)?, peer, packet, until, attempt) {
+            if data[MAGIC.len()] == STATUS {
+                return Ok(data);
+            }
+        }
+    }
+    Err(io::ErrorKind::TimedOut.into())
+}
+
+pub fn inspect(
+    address: &str,
+    room: Option<&str>,
+    timeout: Duration,
+    attempt: &ConnectAttempt,
+) -> io::Result<RelayInspection> {
+    let packet = request(INSPECT, &crate::crypto::rand_salt(), room.unwrap_or(""))?;
+    let data = probe(address, &packet, timeout, attempt)?;
+    let mut data = Reader::new(&data[HEADER..]);
+    let waiting = data.u8().map_err(io::Error::other)? == 1;
+    let mut read_peer = || -> io::Result<PeerInfo> {
+        let protocol = data.u16().map_err(io::Error::other)?;
+        let version = data.str().map_err(io::Error::other)?;
+        Ok(PeerInfo::new(version, protocol))
+    };
+    let node = read_peer()?;
+    let host = if waiting {
+        WaitingHost::Present(Some(read_peer()?))
+    } else {
+        WaitingHost::Absent
+    };
+    Ok(RelayInspection::Detected { node, host })
+}
+
+pub fn probe_managed(address: &str, key: &str, timeout: Duration) -> io::Result<ManagedHealth> {
+    let nonce = crate::crypto::rand_salt();
+    let mut packet = request(HEALTH, &nonce, "")?;
+    let proof = tag(key, &[b"health check", &nonce]);
+    packet[CLAIM_END..CLAIM_END + 32].copy_from_slice(&proof);
+    let reply = probe(address, &packet, timeout, &ConnectAttempt::default())?;
+    let end = reply
+        .len()
+        .checked_sub(32)
+        .filter(|&end| end > HEADER + 12)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    if !crate::crypto::ct_eq(&tag(key, &[b"health result", &reply[..end]]), &reply[end..]) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let number = |offset| {
+        u32::from_be_bytes(
+            reply[HEADER + offset..HEADER + offset + 4]
+                .try_into()
+                .unwrap(),
+        ) as usize
+    };
+    let version = std::str::from_utf8(&reply[HEADER + 12..end])
+        .map_err(io::Error::other)?
+        .to_owned();
+    Ok(ManagedHealth {
+        capacity: number(0),
+        active: number(4),
+        waiting: number(8),
+        version,
+    })
+}

@@ -345,7 +345,7 @@ fn start_relay_checks(app: &App) {
             loop {
                 let (address, key) = relay.clone();
                 let mut probe = tokio::task::spawn_blocking(move || {
-                    relay::probe_managed(&address, &key, Duration::from_secs(2)).ok()
+                    rcremote::quic::relay::probe_managed(&address, &key, Duration::from_secs(2)).ok()
                 });
                 match tokio::time::timeout(Duration::from_secs(3), &mut probe).await {
                     Ok(health) => set_relay_health(&directory, index, health.unwrap_or(None)),

@@ -1,10 +1,10 @@
 use super::{Command, PlatformHost};
 use crate::server::{self, ServerConfig};
-use rcremote::hub::{direct_proof, HostOffer, Path, Phase, Report, SessionKey, DIRECT_MARKER};
-use rcremote::transport::{ConnectAttempt, DirectTransport, RelayTransport};
+use rcremote::hub::{direct_proof, HostOffer, Path, Phase, Report, SessionKey};
+use rcremote::quic::{self, QuicTransport};
+use rcremote::transport::ConnectAttempt;
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc::Sender, Arc, Mutex};
 use std::time::Duration;
@@ -22,24 +22,7 @@ struct Grant {
 }
 
 impl DirectGrants {
-    /// Returns false when the socket belongs to the normal connection-code listener.
-    pub(crate) fn serve_if_managed(&self, socket: &mut TcpStream) -> io::Result<bool> {
-        let wait = Duration::from_secs(3);
-        socket.set_read_timeout(Some(wait))?;
-        let mut first = [0];
-        if socket.peek(&mut first)? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        if first[0] != DIRECT_MARKER[0] {
-            return Ok(false);
-        }
-        socket.set_write_timeout(Some(wait))?;
-        let mut header = [0; 36];
-        socket.read_exact(&mut header)?;
-        let id = std::str::from_utf8(&header[4..]).map_err(|_| io::ErrorKind::InvalidData)?;
-        if header[..4] != DIRECT_MARKER {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
+    pub(crate) fn serve_direct(&self, transport: QuicTransport, id: &str, proof: &[u8; 32]) -> io::Result<()> {
         let grant = self
             .0
             .lock()
@@ -47,19 +30,15 @@ impl DirectGrants {
             .get(id)
             .cloned()
             .ok_or(io::ErrorKind::PermissionDenied)?;
-        let nonce = rcremote::crypto::rand_salt();
-        socket.write_all(&nonce)?;
-        let mut proof = [0; 32];
-        socket.read_exact(&mut proof)?;
+        let nonce = transport.binding()?[..16].try_into().unwrap();
         let expected = direct_proof(&grant.config.token.lock().unwrap(), &nonce, id);
-        if !rcremote::crypto::ct_eq(&expected, &proof) || grant.claimed.swap(true, Ordering::AcqRel)
+        if !rcremote::crypto::ct_eq(&expected, proof) || grant.claimed.swap(true, Ordering::AcqRel)
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        grant.attempt.attach(socket)?;
-        let transport = DirectTransport::from_stream(socket.try_clone()?, socket.peer_addr()?)?;
+        transport.bind_attempt(&grant.attempt)?;
         serve(grant, transport, "direct");
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -137,12 +116,14 @@ impl Hosting {
                         send(&grant.sender, &grant.offer.id, Phase::Failed, None);
                         return;
                     };
-                    let result = RelayTransport::connect_private(
+                    let result = quic::relay::connect(
                         &relay.address,
                         &room,
                         Some(registration_key),
+                        true,
                         &grant.attempt,
-                        || send(&grant.sender, &grant.offer.id, Phase::Ready, public_key),
+                        Duration::from_secs(5),
+                        |_| send(&grant.sender, &grant.offer.id, Phase::Ready, public_key),
                     );
                     match result {
                         Ok(transport) if !grant.attempt.is_cancelled() => {
@@ -190,12 +171,14 @@ fn send(sender: &Sender<Command>, id: &str, phase: Phase, public_key: Option<[u8
 mod tests {
     use super::*;
     use rcremote::net::Conn;
-    use std::net::{Ipv4Addr, TcpListener};
+    use std::net::Ipv4Addr;
+    use rcremote::quic::Admission;
+    use rcremote::transport::TransportKind;
     use std::sync::mpsc;
 
     #[test]
     fn direct_grant_authenticates_with_a_single_use_session_secret() {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listener = quic::Listener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let id = rcremote::relay::random_secret();
         let peer = SessionKey::new();
@@ -226,17 +209,20 @@ mod tests {
         };
         let token = peer.derive(key, &id).unwrap();
         let endpoint = std::thread::spawn(move || {
-            let (mut first, _) = listener.accept().unwrap();
-            assert!(registry.serve_if_managed(&mut first).unwrap());
-            let (mut second, _) = listener.accept().unwrap();
+            let admit = || {
+                let (transport, admission) = listener.accept(Duration::from_secs(3)).unwrap().establish(TransportKind::Direct).unwrap();
+                let Admission::Organization { id, proof } = admission else { panic!("expected a grant") };
+                registry.serve_direct(transport, &id, &proof)
+            };
+            admit().unwrap();
             assert_eq!(
-                registry.serve_if_managed(&mut second).unwrap_err().kind(),
+                admit().unwrap_err().kind(),
                 io::ErrorKind::PermissionDenied
             );
         });
         let attempt = ConnectAttempt::default();
         let transport =
-            DirectTransport::connect_organization(address, &id, &token, &attempt).unwrap();
+            QuicTransport::connect_organization(address, &id, &token, &attempt).unwrap();
         let mut conn = Conn::new(Box::new(transport)).unwrap();
         rcremote::session::authenticate_client(&mut conn, "test", &token, true).unwrap();
         assert!(matches!(
@@ -249,7 +235,7 @@ mod tests {
         conn.shutdown();
         attempt.finish();
         let transport =
-            DirectTransport::connect_organization(address, &id, &token, &attempt).unwrap();
+            QuicTransport::connect_organization(address, &id, &token, &attempt).unwrap();
         let mut conn = Conn::new(Box::new(transport)).unwrap();
         assert!(rcremote::session::authenticate_client(&mut conn, "test", &token, true).is_err());
         endpoint.join().unwrap();

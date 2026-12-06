@@ -4,7 +4,8 @@ use crate::server::{self, ServerConfig};
 use crate::{devices, paths};
 use rcremote::conncode;
 use rcremote::proto::{Reader, Writer};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+use std::net::{Ipv4Addr, SocketAddrV4};
+use rcremote::quic::Listener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -96,9 +97,9 @@ pub fn start(state: SharedState, initial_token: String) {
     let listener = preferred
         .into_iter()
         .chain(PORTS.filter(|port| Some(*port) != preferred))
-        .find_map(|port| TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).ok());
+        .find_map(|port| Listener::bind((Ipv4Addr::UNSPECIFIED, port)).ok());
     let Some(listener) = listener else {
-        mark_failed(&state, "无法绑定 9000–9010 端口");
+        mark_failed(&state, "无法绑定 UDP 9000–9010 端口");
         return;
     };
     let port = match listener.local_addr() {
@@ -215,7 +216,7 @@ pub fn open_public_route(state: SharedState) {
     crate::gui::wake();
 
     std::thread::spawn(move || {
-        let outcome = rcremote::nat::try_upnp_map(port, "TCP");
+        let outcome = rcremote::nat::try_upnp_map(port, "UDP");
         let mut st = state.lock().unwrap();
         match outcome {
             Ok((address, device)) => {
@@ -247,7 +248,7 @@ pub fn close_public_route(state: &SharedState) {
         if let Some(device) = route.device {
             std::thread::spawn(move || {
                 if let Err(error) =
-                    rcremote::nat::delete_port_mapping(&device, route.external_port, "TCP")
+                    rcremote::nat::delete_port_mapping(&device, route.external_port, "UDP")
                 {
                     rcremote::warn2!("[host] upnp_unmap_failed error={error}");
                 }

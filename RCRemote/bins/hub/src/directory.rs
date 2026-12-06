@@ -201,7 +201,7 @@ impl Directory {
         if name != user.name {
             self.store.rename(&id, &name);
         }
-        let can_host = request.can_host && request.protocol == rcremote::PROTO_VERSION;
+        let can_host = request.can_host && request.protocol == rcremote::quic::VERSION;
         self.sessions.insert(
             id.clone(),
             Session {

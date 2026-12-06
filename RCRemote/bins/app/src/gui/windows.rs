@@ -350,7 +350,7 @@ impl Backend for WindowsBackend {
             CopyInvitation => {
                 if self.relay.node.is_some() {
                     self.relay.node_status = if rcremote::clipboard::set_text(&self.relay.invitation()) {
-                        format!("已复制接入信息 · TCP {}", self.relay.profile.port)
+                        format!("已复制接入信息 · UDP {}", self.relay.profile.port)
                     } else {
                         "无法访问剪贴板".into()
                     };

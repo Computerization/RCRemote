@@ -11,13 +11,8 @@
 //! 这里把"一条可靠、有序、双向的字节流"抽象成 `Transport`，
 //! 上层协议（握手 / 鉴权 / 帧 / 输入）完全不感知底层是直连、打洞还是中继。
 //!
-//! 当前实现：
-//!   * `DirectTransport`  —— TCP 直连（局域网首选，也是所有回退链的终点）
-//!   * `RelayTransport`   —— 经中继节点转发（跨 NAT 兜底）
-//!
-//! 后续可加（接口已留好）：
-//!   * `UdpPunchTransport` —— UDP 打洞 + KCP 可靠层
-//!   * `QuicTransport`     —— QUIC 多路复用
+//! 应用入口使用 `crate::quic`。本模块的 `DirectTransport` 和
+//! `RelayTransport` 保留旧 TCP 协议及回归测试。
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -29,6 +24,8 @@ use std::time::{Duration, Instant};
 pub struct ConnectAttempt {
     cancelled: AtomicBool,
     socket: Mutex<Option<TcpStream>>,
+    #[cfg(feature = "quic")]
+    quic: Mutex<Option<quinn::Connection>>,
 }
 
 impl ConnectAttempt {
@@ -41,10 +38,26 @@ impl ConnectAttempt {
         if let Some(socket) = self.socket.lock().unwrap().take() {
             let _ = socket.shutdown(Shutdown::Both);
         }
+        #[cfg(feature = "quic")]
+        if let Some(connection) = self.quic.lock().unwrap().take() {
+            connection.close(0u32.into(), b"cancelled");
+        }
     }
 
     pub fn finish(&self) {
         self.socket.lock().unwrap().take();
+        #[cfg(feature = "quic")]
+        self.quic.lock().unwrap().take();
+    }
+
+    #[cfg(feature = "quic")]
+    pub(crate) fn attach_quic(&self, connection: &quinn::Connection) -> io::Result<()> {
+        let mut active = self.quic.lock().unwrap();
+        if self.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        *active = Some(connection.clone());
+        Ok(())
     }
 
     pub fn attach(&self, stream: &TcpStream) -> io::Result<()> {
@@ -91,7 +104,7 @@ impl ConnectAttempt {
 /// 连接方式，用于日志与界面提示
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
-    /// 局域网/公网 TCP 直连
+    /// 局域网或公网直连
     Direct,
     /// 经中继节点转发
     Relay,
@@ -114,11 +127,17 @@ pub trait Transport: Send {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()>;
     fn flush(&mut self) -> std::io::Result<()>;
+    fn finish_write(&mut self) {}
     fn set_read_timeout(&mut self, t: Option<Duration>) -> std::io::Result<()>;
     fn peer(&self) -> Option<SocketAddr>;
     fn local(&self) -> Option<SocketAddr>;
     fn shutdown(&self);
     fn kind(&self) -> TransportKind;
+
+    #[cfg(feature = "quic")]
+    fn quic_connection(&self) -> Option<&quinn::Connection> {
+        None
+    }
 
     /// 克隆出独立的写端（用于读写分离，避免阻塞读拖慢发送）
     fn try_clone_write(&self) -> std::io::Result<Box<dyn Transport>>;

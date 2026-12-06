@@ -1,5 +1,7 @@
 use rcremote::relay::{random_secret, valid_secret};
-use rcremote::transport::{ConnectAttempt, RelayTransport, Transport};
+use rcremote::quic::relay::{connect, inspect, VERSION};
+use rcremote::relay::{RelayInspection, WaitingHost};
+use rcremote::transport::{ConnectAttempt, Transport};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -77,24 +79,29 @@ fn private_cli_registers_forwards_and_keeps_the_node_key() {
         );
     }
     let room = random_secret();
-    assert!(RelayTransport::connect_private(
+    assert!(connect(
         &address,
         &room,
         Some(&random_secret()),
+        true,
         &ConnectAttempt::default(),
-        || panic!("wrong key was accepted"),
+        WAIT,
+        |_| panic!("wrong key was accepted"),
     )
     .is_err());
 
     let (registered, ready) = channel();
+    let (read_back, acknowledged) = channel();
     let (host_addr, host_room, host_key) = (address.clone(), room.clone(), key.clone());
     let host = thread::spawn(move || {
-        let mut peer = RelayTransport::connect_private(
+        let mut peer = connect(
             &host_addr,
             &host_room,
             Some(&host_key),
+            true,
             &ConnectAttempt::default(),
-            || registered.send(()).unwrap(),
+            WAIT,
+            |_| registered.send(()).unwrap(),
         )
         .unwrap();
         peer.set_read_timeout(Some(WAIT)).unwrap();
@@ -102,14 +109,20 @@ fn private_cli_registers_forwards_and_keeps_the_node_key() {
         assert_eq!(peer.read(&mut byte).unwrap(), 1);
         assert_eq!(byte, [11]);
         peer.write_all(&[22]).unwrap();
+        acknowledged.recv_timeout(WAIT).unwrap();
     });
     ready.recv_timeout(WAIT).unwrap();
-    let mut peer = RelayTransport::connect_private(
+    let inspection = inspect(&address, Some(&room), WAIT, &ConnectAttempt::default()).unwrap();
+    assert!(matches!(inspection, RelayInspection::Detected { node, host: WaitingHost::Present(Some(host)) }
+        if node.compatible_with(VERSION) && host.compatible_with(rcremote::quic::VERSION)));
+    let mut peer = connect(
         &address,
         &room,
         None,
+        false,
         &ConnectAttempt::default(),
-        || unreachable!(),
+        WAIT,
+        |_| unreachable!(),
     )
     .unwrap();
     peer.set_read_timeout(Some(WAIT)).unwrap();
@@ -117,7 +130,11 @@ fn private_cli_registers_forwards_and_keeps_the_node_key() {
     let mut byte = [0];
     assert_eq!(peer.read(&mut byte).unwrap(), 1);
     assert_eq!(byte, [22]);
+    read_back.send(()).unwrap();
     host.join().unwrap();
+    drop(peer);
+    assert!(matches!(inspect(&address, Some(&room), WAIT, &ConnectAttempt::default()).unwrap(),
+        RelayInspection::Detected { host: WaitingHost::Absent, .. }));
     drop(node);
 
     let (restarted, _, retained_key) = start_node(&directory);

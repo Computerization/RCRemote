@@ -177,7 +177,7 @@ impl Page {
                             for device in &agent.state.devices {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(RichText::new(device_label(device)).strong());
-                                    let compatible = device.protocol == rcremote::PROTO_VERSION;
+                                    let compatible = device.protocol == rcremote::quic::VERSION;
                                     ui.label(format!(
                                         "@{}  /  v{}  /  {}",
                                         device.account,

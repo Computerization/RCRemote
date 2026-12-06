@@ -79,10 +79,12 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         .map(|n| (n.get() / 2).clamp(1, 8))
         .unwrap_or(2);
     let mut frame_id = 1u32;
+    let mut epoch = 0u32;
     let policy = load_policy(ctx.cfg.media_policy.as_ref());
     let max_frame_age = Duration::from_millis(policy.max_frame_age_ms);
+    let keyframe_deadline = Duration::from_millis(policy.keyframe_deadline_ms);
     let report_interval = Duration::from_millis(policy.sample_ms);
-    let message_overhead = ctx.writer.lock().unwrap().framing_bytes();
+    let video = ctx.writer.lock().unwrap().video_sender().ok_or("画面需要 QUIC 会话")?;
     let mut adaptive = Adaptation::default();
     let mut previous = None::<(Picture, Arc<Vec<u8>>)>;
     let mut latest = None::<Arc<Vec<u8>>>;
@@ -143,13 +145,15 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             target_fps.min(stage.max_fps)
         };
         let next_encoding = (true_color, quality, stage);
-        if keyframe || encoding != Some(next_encoding) {
+        let expired_video = video.needs_keyframe();
+        window.rate_waits += u64::from(expired_video);
+        if keyframe || expired_video || encoding != Some(next_encoding) {
             if let Some(frame) = pending.take() {
                 recycle(&mut cap, frame.data);
             }
             encoding = Some(next_encoding);
         }
-        need_keyframe |= keyframe;
+        need_keyframe |= keyframe || expired_video;
         limiter.set_kbps(bitrate);
         cap.set_target_fps(fps);
         if last_fps != fps {
@@ -246,7 +250,8 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                     state.origin = cap.origin;
                     state.size = (cap.width, cap.height);
                 }
-                send_screen_info(&ctx.writer, &cap)?;
+                epoch = epoch.wrapping_add(1).max(1);
+                send_screen_info(&ctx.writer, &cap, epoch)?;
                 rcremote::info!(
                     "[host:{:016x}] screen backend={} monitor={} size={}x{}",
                     ctx.session,
@@ -324,7 +329,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         let Some(prepared) = pending.as_ref() else {
             continue;
         };
-        let bytes = prepared.wire_bytes(message_overhead);
+        let bytes = rcremote::quic::video::wire_bytes(prepared.tiles.len(), prepared.payload.len());
         if previous.is_some() && !limiter.can_send_frame(bytes) {
             window.rate_waits += 1;
             continue;
@@ -340,12 +345,27 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             picture,
         } = pending.take().unwrap();
         let sent = Instant::now();
-        if let Err(error) = send_frame(&ctx.writer, &begin, &tiles, &payload, ctx.cfg.chunk_size) {
+        let deadline = if need_keyframe {
+            keyframe_deadline
+        } else {
+            max_frame_age.max(video.rtt().saturating_mul(3)).min(keyframe_deadline)
+        };
+        let delivery = video
+            .send(epoch, &begin, &tiles, &payload, deadline, need_keyframe)
+            .map_err(|error| error.to_string());
+        if let Err(error) = delivery {
             if !ctx.state.lock().unwrap().alive.load(Ordering::Acquire) || util::is_shutdown() {
                 break;
             }
             window.report(&ctx, last_report.elapsed(), cap.backend_name(), last_fps);
             return Err(error);
+        }
+        if delivery == Ok(false) {
+            window.rate_waits += 1;
+            need_keyframe = true;
+            frame_id = frame_id.wrapping_add(1);
+            recycle(&mut cap, data);
+            continue;
         }
         if let Some((change, _)) = display_change.take() {
             change.confirm();
@@ -368,14 +388,6 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         window.report(&ctx, last_report.elapsed(), cap.backend_name(), last_fps);
     }
     Ok(())
-}
-
-impl PreparedFrame {
-    fn wire_bytes(&self, framing: usize) -> usize {
-        let (chunks, tiles) = (usize::from(self.begin.chunks), self.tiles.len());
-        // Begin, tile descriptors, chunk headers and End.
-        self.payload.len() + 34 + tiles * 16 + chunks * 6 + (tiles + chunks + 2) * framing
-    }
 }
 
 fn recycle(cap: &mut Capturer, pixels: Arc<Vec<u8>>) {
@@ -555,33 +567,7 @@ fn encode_tiles(
     (tiles, payload)
 }
 
-fn send_frame(
-    writer: &Mutex<ConnWriter>,
-    begin: &FrameBegin,
-    tiles: &[TileDesc],
-    payload: &[u8],
-    chunk_size: usize,
-) -> Result<(), String> {
-    let send = |kind, payload| {
-        writer
-            .lock()
-            .unwrap()
-            .send(&Frame::new(kind, begin.frame_id, payload))
-            .map_err(|e| format!("发送 {kind:?} 失败: {e}"))
-    };
-    send(MsgType::FrameBegin, begin.encode())?;
-    for tile in tiles {
-        send(MsgType::TileDesc, tile.encode())?;
-    }
-    for (idx, chunk) in payload.chunks(chunk_size).enumerate() {
-        let mut w = Writer::new();
-        w.u32(begin.frame_id).u16(idx as u16).bytes(chunk);
-        send(MsgType::FrameChunk, w.finish())?;
-    }
-    send(MsgType::FrameEnd, Vec::new())
-}
-
-fn send_screen_info(writer: &Mutex<ConnWriter>, cap: &Capturer) -> Result<(), String> {
+fn send_screen_info(writer: &Mutex<ConnWriter>, cap: &Capturer, epoch: u32) -> Result<(), String> {
     let mut w = Writer::new();
     let monitors = crate::capture::enumerate_monitor_infos();
     w.u16(cap.width as u16)
@@ -600,7 +586,7 @@ fn send_screen_info(writer: &Mutex<ConnWriter>, cap: &Capturer) -> Result<(), St
     w.i32(cap.origin.0).i32(cap.origin.1);
     let modes = DisplayModes::enumerate(cap.monitor_index as u8, &monitors);
     let mut tx = writer.lock().unwrap();
-    tx.send(&Frame::new(MsgType::ScreenInfo, 0, w.finish()))
+    tx.send(&Frame::new(MsgType::ScreenInfo, epoch, w.finish()))
         .and_then(|_| tx.send(&Frame::new(MsgType::DisplayModes, 0, modes.encode())))
         .map_err(|e| e.to_string())
 }

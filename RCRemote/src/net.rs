@@ -88,6 +88,21 @@ impl Conn {
         &self.peer_desc
     }
 
+    pub fn wire_protocol(&self) -> u16 {
+        #[cfg(feature = "quic")]
+        if self.reader.transport.quic_connection().is_some() {
+            return crate::quic::VERSION;
+        }
+        crate::PROTO_VERSION
+    }
+
+    pub fn channel_binding(&self) -> std::io::Result<Option<[u8; 32]>> {
+        #[cfg(feature = "quic")]
+        return self.reader.transport.quic_connection().map(crate::quic::export).transpose();
+        #[cfg(not(feature = "quic"))]
+        Ok(None)
+    }
+
     pub fn send(&mut self, f: &Frame) -> std::io::Result<()> {
         self.writer.send(f)
     }
@@ -108,9 +123,22 @@ impl Conn {
         self.reader.shutdown();
         self.writer.transport.shutdown();
     }
+
+    pub fn finish_write(&mut self) {
+        self.writer.finish_write();
+    }
 }
 
 impl ConnWriter {
+    pub fn finish_write(&mut self) {
+        self.transport.finish_write();
+    }
+
+    #[cfg(feature = "quic")]
+    pub fn video_sender(&self) -> Option<crate::quic::video::Sender> {
+        self.transport.quic_connection().map(crate::quic::video::Sender::new)
+    }
+
     pub fn framing_bytes(&self) -> usize {
         4 + crate::proto::HEADER_LEN
             + if self.cipher.enabled { 4 + crate::crypto::TAG_LEN } else { 0 }
@@ -138,6 +166,11 @@ impl ConnWriter {
 }
 
 impl ConnReader {
+    #[cfg(feature = "quic")]
+    pub fn video_receiver(&self) -> Option<crate::quic::video::Receiver> {
+        self.transport.quic_connection().map(crate::quic::video::Receiver::new)
+    }
+
     /// 读取一条消息，等待超时且消息尚未收全时返回 `Ok(None)`。
     pub fn recv(&mut self) -> std::io::Result<Option<Frame>> {
         if let Some(f) = self.try_parse()? {

@@ -51,6 +51,7 @@ pub struct Policy {
     pub recover_percent: u32,
     pub recover_windows: u32,
     pub max_frame_age_ms: u64,
+    pub keyframe_deadline_ms: u64,
     pub dense_tiles_percent: u32,
     pub balanced: Vec<Stage>,
     pub data_saver: Vec<Stage>,
@@ -75,6 +76,7 @@ impl Default for Policy {
             recover_percent: 8,
             recover_windows: 5,
             max_frame_age_ms: 180,
+            keyframe_deadline_ms: 4_000,
             dense_tiles_percent: 50,
             balanced: vec![
                 stage(8_000, 0, 0, false),
@@ -120,6 +122,7 @@ impl Policy {
             || self.recover_percent >= self.downgrade_percent
             || !(1..=60).contains(&self.recover_windows)
             || !(30..=5_000).contains(&self.max_frame_age_ms)
+            || !(self.max_frame_age_ms..=15_000).contains(&self.keyframe_deadline_ms)
             || !(1..=100).contains(&self.dense_tiles_percent)
         {
             return Err("invalid media sample, pressure, freshness or tile threshold");

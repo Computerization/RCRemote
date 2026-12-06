@@ -1,4 +1,4 @@
-//! 被控端服务：TCP 监听、握手鉴权、会话管理、输入/剪贴板/文件传输
+//! 被控端服务：QUIC 监听、握手鉴权、会话管理、输入/剪贴板/文件传输
 //!
 //! 线程模型：
 //!   accept 线程 → 每会话 2 线程（采集推送 push / 控制接收）
@@ -12,11 +12,11 @@ use rcremote::net::{Conn, ConnWriter};
 use rcremote::peer::PeerInfo;
 use rcremote::proto::*;
 use rcremote::rate::adaptive::{Policy as MediaPolicy, Profile};
-use rcremote::transport::{DirectTransport, Transport};
+use rcremote::quic::{self, Admission};
+use rcremote::transport::{ConnectAttempt, Transport, TransportKind};
 use rcremote::util;
 use rcremote::{info, warn2};
 use std::collections::BTreeSet;
-use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -147,11 +147,14 @@ pub fn run(cfg: Arc<ServerConfig>) -> Result<(), String> {
         info!("中继模式：连接 {relay_addr}");
         let mut attempt = 0u32;
         loop {
-            match rcremote::transport::RelayTransport::connect(
+            match quic::relay::connect(
                 relay_addr,
                 room,
-                0,
+                None,
+                true,
+                &ConnectAttempt::default(),
                 Duration::from_secs(15),
+                |_| {},
             ) {
                 Ok(t) => {
                     info!("已在中继登记，等待主控端接入…");
@@ -169,61 +172,42 @@ pub fn run(cfg: Arc<ServerConfig>) -> Result<(), String> {
         }
     }
 
-    let listener = TcpListener::bind(("0.0.0.0", cfg.port))
+    let listener = quic::Listener::bind(("0.0.0.0", cfg.port))
         .map_err(|e| format!("监听 0.0.0.0:{} 失败: {e}", cfg.port))?;
     run_listener(cfg, listener)
 }
 
-pub fn run_listener(cfg: Arc<ServerConfig>, listener: TcpListener) -> Result<(), String> {
-    let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    info!("正在监听 {addr}");
-
+pub fn run_listener(cfg: Arc<ServerConfig>, listener: quic::Listener) -> Result<(), String> {
+    let addr = listener.local_addr().map_err(|error| error.to_string())?;
+    info!("正在监听 UDP / QUIC {addr}");
     let active = Arc::new(AtomicU64::new(0));
-    for stream in listener.incoming() {
-        if util::is_shutdown() {
-            break;
+    while !util::is_shutdown() {
+        let Some(incoming) = listener.accept(Duration::from_millis(150)) else { continue };
+        if active.load(Ordering::Acquire) as usize >= cfg.max_clients {
+            incoming.refuse();
+            continue;
         }
-        match stream {
-            Ok(mut s) => {
-                if active.load(Ordering::SeqCst) as usize >= cfg.max_clients {
-                    warn2!("拒绝连接：已达最大会话数 {}", cfg.max_clients);
-                    let _ = s.shutdown(std::net::Shutdown::Both);
-                    continue;
-                }
-                let peer = match s.peer_addr() {
-                    Ok(p) => p,
-                    Err(_) => continue,
-                };
-                info!("收到来自 {} 的连接", peer);
-                let cfg2 = cfg.clone();
-                let active2 = active.clone();
-                active2.fetch_add(1, Ordering::SeqCst);
-                std::thread::spawn(move || {
-                    if let Some(grants) = &cfg2.organization_grants {
-                        if !matches!(grants.serve_if_managed(&mut s), Ok(false)) {
-                            active2.fetch_sub(1, Ordering::SeqCst);
-                            return;
+        let config = cfg.clone();
+        let active = active.clone();
+        active.fetch_add(1, Ordering::AcqRel);
+        std::thread::spawn(move || {
+            if let Ok((transport, admission)) = incoming.establish(TransportKind::Direct) {
+                match admission {
+                    Admission::Code => {
+                        let peer = transport.peer().map(|address| address.to_string()).unwrap_or_default();
+                        if let Err(error) = handle_client(Box::new(transport), &peer, config, |_| {}) {
+                            warn2!("QUIC 会话 {peer} 结束：{error}");
                         }
                     }
-                    let t: Result<Box<dyn Transport>, String> =
-                        DirectTransport::from_stream(s, peer)
-                            .map(|d| Box::new(d) as Box<dyn Transport>)
-                            .map_err(|e| e.to_string());
-                    match t {
-                        Ok(t) => match handle_client(t, &peer.to_string(), cfg2, |_| {}) {
-                            Ok(()) => info!("会话 {} 正常结束", peer),
-                            Err(e) => warn2!("会话 {} 结束: {}", peer, e),
-                        },
-                        Err(e) => warn2!("建立传输失败: {e}"),
+                    Admission::Organization { id, proof } => {
+                        if let Some(grants) = &config.organization_grants {
+                            let _ = grants.serve_direct(transport, &id, &proof);
+                        }
                     }
-                    active2.fetch_sub(1, Ordering::SeqCst);
-                });
+                }
             }
-            Err(e) => {
-                warn2!("accept 失败: {e}");
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
+            active.fetch_sub(1, Ordering::AcqRel);
+        });
     }
     Ok(())
 }

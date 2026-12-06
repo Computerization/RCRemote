@@ -18,10 +18,12 @@ RCRemote 用于控制 Windows 电脑。Windows 便携版打开后会监听入站
 
 ## 公网直连
 
+以下端口配置适用于 v1.6.2 开发版。主控、被控和中继需使用支持 QUIC 的版本。连接码和节点接入信息的填写方式相同。
+
 被控端有公网地址时，不需要中继也能直连，两条路都可用：
 
 1. **路由器支持 UPnP**：首页「本机远程访问 → 公网直连」点「开启公网直连」。程序请路由器把监听端口映射到公网，成功后点「复制公网连接码」发给主控端。不再需要时点「关闭」撤回映射。
-2. **手动转发**：在路由器把公网 TCP 端口转发到本机监听端口，再把 `公网IP:端口 令牌` 发给主控端。格式与局域网相同，只是地址换成公网地址。
+2. **手动转发**：在路由器把公网 UDP 端口转发到本机监听端口，再把 `公网IP:端口 令牌` 发给主控端。格式与局域网相同，只是地址换成公网地址。
 
 路由器不支持 UPnP 时，界面会说明原因和替代做法。公网直连把监听端口暴露在公网上，只发给信任的人；需要长期稳定或没有公网地址时用中继。
 
@@ -43,9 +45,9 @@ RCRemote 用于控制 Windows 电脑。Windows 便携版打开后会监听入站
 
 | 部署位置 | 配置 |
 | --- | --- |
-| 有公网 IPv4 的云主机 | 在云安全组和系统防火墙放行节点监听的 TCP 端口。公网地址填写实例的公网 IP 或域名和端口。 |
-| 有公网 IPv4 的家用网络 | 在路由器把公网 TCP 端口转发到节点电脑的监听端口。公网地址填写路由器的公网 IP 或域名和外部端口。 |
-| 没有公网 IPv4，例如运营商 CGNAT | 可以把节点直接放在有公网 IP 的云主机，也可以用 frp 等工具把公网的原始 TCP 端口转发到节点的本地监听端口。公网地址填写穿透服务分配的域名和端口。 |
+| 有公网 IPv4 的云主机 | 在云安全组和系统防火墙放行节点监听的 UDP 端口。公网地址填写实例的公网 IP 或域名和端口。 |
+| 有公网 IPv4 的家用网络 | 在路由器把公网 UDP 端口转发到节点电脑的监听端口。公网地址填写路由器的公网 IP 或域名和外部端口。 |
+| 没有公网 IPv4，例如运营商 CGNAT | 可以把节点放在有公网 IP 的云主机，或用支持 UDP 的穿透服务转发到节点。公网地址填写穿透服务分配的域名和 UDP 端口。 |
 
 在另一条网络验证节点地址和端口是否可达。主控和被控均主动连接节点，两端一般无需做入站端口映射。中继延迟主要取决于两端到节点的路径，跨网部署时可用会话状态栏的 RTT 比较不同节点的位置。
 
@@ -59,9 +61,9 @@ RCRemote 用于控制 Windows 电脑。Windows 便携版打开后会监听入站
 .\rcrrelay-windows-x64.exe --port 9100 --public-address relay.example.net:9100
 ```
 
-在云安全组和 Windows 防火墙放行入站 TCP 9100。把终端输出的整行 `RCR-NODE …` 粘贴到被控端的「本机远程访问 → 接入中继」，再点「接入中继」，再把生成的连接码交给主控端。保留当前目录的 `rcrrelay.key`，重启后可以沿用节点接入信息。
+在云安全组和 Windows 防火墙放行入站 UDP 9100。把终端输出的整行 `RCR-NODE …` 粘贴到被控端的「本机远程访问 → 接入中继」，再点「接入中继」，再把生成的连接码交给主控端。保留当前目录的 `rcrrelay.key`，重启后可以沿用节点接入信息。
 
-If the desktop app reports a missing DPI entry point on an older Windows Server, use the standalone Windows relay. Run the command above with the server's public host and port, allow inbound TCP on the listening port, and paste the printed `RCR-NODE` invitation into the relay access screen on the controlled host.
+If the desktop app reports a missing DPI entry point on an older Windows Server, use the standalone Windows relay. Run the command above with the server's public host and port, allow inbound UDP on the listening port, and paste the printed `RCR-NODE` invitation into the relay access screen on the controlled host.
 
 ## Linux 与树莓派中继
 
@@ -73,9 +75,9 @@ If the desktop app reports a missing DPI entry point on an older Windows Server,
 | 树莓派 64 位系统或其他 ARM64 Linux | `rcrrelay-linux-arm64` |
 | x86-64 Linux | `rcrrelay-linux-x64` |
 
-以 32 位树莓派和 SakuraFrp 为例：
+以 32 位树莓派和 UDP 隧道为例：
 
-1. 在树莓派上把 SakuraFrp 的 TCP 隧道指向 `127.0.0.1:9100`。记下 SakuraFrp 分配的域名和公网端口。
+1. 在树莓派上把 UDP 隧道指向 `127.0.0.1:9100`。记下穿透服务分配的域名和公网端口。
 2. 在下载目录运行下面的命令，把 `relay.example.net:31000` 换成实际入口。若通过公网 IP 或路由器转发接入，填相应的公网地址和端口。
 
    ```sh
@@ -87,11 +89,11 @@ If the desktop app reports a missing DPI entry point on an older Windows Server,
 
 程序默认在当前目录生成 `rcrrelay.key`，也可用 `--key-file` 指定路径。保留该文件并使用同一公网入口，重启后可以继续使用原来的节点接入信息。请仅把接入信息发给你授权的被控端。
 
-On Raspberry Pi OS, run `getconf LONG_BIT` and select ARMv7 for 32-bit or ARM64 for 64-bit. For a TCP tunnel on the same Pi, point it at `127.0.0.1:9100` and pass the tunnel’s public host and port to `--public-address`. Use the printed `RCR-NODE` invitation in the relay access screen on the Windows host. Keep `rcrrelay.key` to reuse the invitation after restart.
+On Raspberry Pi OS, run `getconf LONG_BIT` and select ARMv7 for 32-bit or ARM64 for 64-bit. For a UDP tunnel on the same Pi, point it at `127.0.0.1:9100` and pass the tunnel’s public host and port to `--public-address`. Use the printed `RCR-NODE` invitation in the relay access screen on the Windows host. Keep `rcrrelay.key` to reuse the invitation after restart.
 
-## 旧版命令行中继
+## 命令行临时中继
 
-旧版命令行模式使用独立协议，适用于可信网络。将中继放在主控端、被控端都能访问的主机上。在中继主机运行：
+临时模式通过 UDP 转发 QUIC 会话，适用于可信网络。将中继放在主控端、被控端都能访问的主机上。在中继主机运行：
 
 ```powershell
 .\rcr-windows-x64.exe --relay-server --port 9100
@@ -103,7 +105,7 @@ On Raspberry Pi OS, run `getconf LONG_BIT` and select ARMv7 for 32-bit or ARM64 
 .\rcr-windows-x64.exe --headless --relay relay.example.net:9100 --room MY-ROOM --token EXAMPLE-REPLACE-ME
 ```
 
-主控连接框输入 **`relay://relay.example.net:9100/MY-ROOM EXAMPLE-REPLACE-ME`**。也支持 `auto://中继:端口/房间/直连地址:端口 令牌`，先尝试建立直连传输，直连传输不可用时再尝试中继；它不会在鉴权失败后悄悄退到其他目标。中继房间不是鉴权凭证；单次配对会被消费，用完后需重新运行中继模式被控端。不要将中继或被控监听无条件开放给公网。
+主控连接框输入 **`relay://relay.example.net:9100/MY-ROOM EXAMPLE-REPLACE-ME`**。也支持 `auto://中继:端口/房间/直连地址:端口 令牌`，优先尝试 QUIC 直连，直连传输不可用时尝试 UDP 中继。需要在公网部署时使用带节点密钥的独立中继。
 
 ## 连接后怎么用
 

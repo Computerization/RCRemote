@@ -95,19 +95,19 @@ pub fn reserve_room(root_key: &str, kbps: u32) -> (String, String) {
     (room, key)
 }
 
-fn reservation_rate(room: &str) -> Option<u32> {
+pub(crate) fn reservation_rate(room: &str) -> Option<u32> {
     let rate = u32::from_str_radix(room.get(8..11)?, 16).ok()? * 100;
     (rate != 0).then_some(rate)
 }
 
-fn reservation_key(root_key: &str, room: &str) -> String {
+pub(crate) fn reservation_key(root_key: &str, room: &str) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(root_key.as_bytes()).expect("HMAC key");
     mac.update(b"RCRemote managed relay room v1\0");
     mac.update(room.as_bytes());
     mac.finalize().into_bytes()[..16].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn reservation_is_live(room: &str) -> bool {
+pub(crate) fn reservation_is_live(room: &str) -> bool {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     room.get(..8).and_then(|prefix| u64::from_str_radix(prefix, 16).ok()).is_some_and(|expires| {
         expires > now && expires <= now + RESERVATION_LIFETIME.as_secs() + 15

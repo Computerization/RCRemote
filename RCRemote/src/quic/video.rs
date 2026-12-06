@@ -1,0 +1,259 @@
+//! A QUIC stream per video update. A stalled update expires without delaying the
+//! next stream or holding the reliable control stream's writer.
+
+use super::{block, bounded, runtime, VIDEO_STREAMS};
+use crate::assembler::MAX_FRAME_BYTES;
+use crate::codec::{FrameBegin, TileDesc};
+use std::io;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+
+const FRAME_HEADER: usize = 34;
+const TILE_HEADER: usize = 16;
+const MAX_TILES: usize = 16_384;
+const MAX_WIRE_SIZE: usize = 4 + FRAME_HEADER + MAX_TILES * TILE_HEADER + MAX_FRAME_BYTES;
+const EXPIRED: u32 = 1;
+
+pub fn wire_bytes(tiles: usize, payload: usize) -> usize {
+    4 + FRAME_HEADER + tiles * TILE_HEADER + payload
+}
+
+pub struct Packet {
+    pub epoch: u32,
+    pub begin: FrameBegin,
+    pub tiles: Vec<TileDesc>,
+    pub assembled_in: Duration,
+    bytes: Vec<u8>,
+    payload_offset: usize,
+}
+
+impl Packet {
+    fn decode(bytes: Vec<u8>, assembled_in: Duration) -> Result<Self, String> {
+        let (header, _) = bytes
+            .split_at_checked(4 + FRAME_HEADER)
+            .ok_or("画面头不完整")?;
+        let epoch = u32::from_le_bytes(header[..4].try_into().unwrap());
+        let begin = FrameBegin::decode(&header[4..])?;
+        let count = usize::from(begin.tile_count);
+        let payload_offset = header.len() + count * TILE_HEADER;
+        if count > MAX_TILES
+            || bytes.len() <= payload_offset
+            || bytes.len() - payload_offset > MAX_FRAME_BYTES
+        {
+            return Err("画面负载超限".into());
+        }
+        let tiles = bytes[header.len()..payload_offset]
+            .chunks_exact(TILE_HEADER)
+            .map(TileDesc::decode)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            epoch,
+            begin,
+            tiles,
+            assembled_in,
+            bytes,
+            payload_offset,
+        })
+    }
+
+    pub fn payload(&self) -> &[u8] {
+        &self.bytes[self.payload_offset..]
+    }
+}
+
+pub struct Sender {
+    connection: quinn::Connection,
+    refresh: Arc<AtomicBool>,
+}
+
+impl Sender {
+    pub(crate) fn new(connection: &quinn::Connection) -> Self {
+        Self {
+            connection: connection.clone(),
+            refresh: Arc::default(),
+        }
+    }
+
+    pub fn needs_keyframe(&self) -> bool {
+        self.refresh.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn rtt(&self) -> Duration {
+        self.connection.rtt()
+    }
+
+    pub fn send(
+        &self,
+        epoch: u32,
+        begin: &FrameBegin,
+        tiles: &[TileDesc],
+        payload: &[u8],
+        budget: Duration,
+        confirm: bool,
+    ) -> io::Result<bool> {
+        let mut header = Vec::with_capacity(4 + FRAME_HEADER + TILE_HEADER * tiles.len());
+        header.extend_from_slice(&epoch.to_le_bytes());
+        header.extend_from_slice(&begin.encode());
+        for tile in tiles {
+            header.extend_from_slice(&tile.encode());
+        }
+        let start = Instant::now();
+        let mut stream = match block(bounded(self.connection.open_uni(), budget)) {
+            Ok(stream) => stream,
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let queued = block(bounded(
+            async {
+                stream.write_all(&header).await?;
+                stream.write_all(payload).await?;
+                Ok::<_, quinn::WriteError>(())
+            },
+            budget.saturating_sub(start.elapsed()),
+        ));
+        if queued.is_err() {
+            let _ = stream.reset(EXPIRED.into());
+            return if self.connection.close_reason().is_none() {
+                Ok(false)
+            } else {
+                queued.map(|_| false)
+            };
+        }
+        stream.finish().map_err(io::Error::other)?;
+        let left = budget.saturating_sub(start.elapsed());
+        if confirm {
+            // New deltas depend on this image. Control uses its own stream.
+            return Ok(block(complete(stream, left)));
+        }
+        let refresh = self.refresh.clone();
+        runtime().spawn(async move {
+            if !complete(stream, left).await {
+                refresh.store(true, Ordering::Release);
+            }
+        });
+        Ok(true)
+    }
+}
+
+async fn complete(mut stream: quinn::SendStream, budget: Duration) -> bool {
+    if matches!(
+        tokio::time::timeout(budget, stream.stopped()).await,
+        Ok(Ok(None))
+    ) {
+        return true;
+    }
+    let _ = stream.reset(EXPIRED.into());
+    false
+}
+
+pub struct Receiver(mpsc::Receiver<Packet>);
+
+impl Receiver {
+    pub(crate) fn new(connection: &quinn::Connection) -> Self {
+        let connection = connection.clone();
+        let (send, receive) = mpsc::channel(2);
+        runtime().spawn(async move {
+            let mut reading = JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = send.closed() => break,
+                    result = connection.accept_uni(), if reading.len() < VIDEO_STREAMS as usize => {
+                        let Ok(mut stream) = result else { break };
+                        reading.spawn(async move {
+                            let started = Instant::now();
+                            let bytes = tokio::time::timeout(
+                                Duration::from_secs(15), stream.read_to_end(MAX_WIRE_SIZE),
+                            ).await.ok()?.ok()?;
+                            Packet::decode(bytes, started.elapsed()).ok()
+                        });
+                    }
+                    result = reading.join_next(), if !reading.is_empty() => {
+                        if let Some(Ok(Some(packet))) = result {
+                            if send.send(packet).await.is_err() { break; }
+                        }
+                    }
+                }
+            }
+        });
+        Self(receive)
+    }
+
+    pub fn try_recv(&mut self) -> Option<Packet> {
+        self.0.try_recv().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quic::{Listener, QuicTransport};
+    use crate::transport::{ConnectAttempt, Transport, TransportKind};
+    use std::sync::mpsc;
+
+    #[test]
+    fn an_incomplete_update_does_not_block_control_or_a_new_frame() {
+        let listener = Listener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let timeout = Duration::from_secs(3);
+        let (done, received) = mpsc::channel();
+        let host = std::thread::spawn(move || {
+            let (mut transport, _) = listener
+                .accept(timeout)
+                .unwrap()
+                .establish(TransportKind::Direct)
+                .unwrap();
+            let connection = transport.quic_connection().unwrap();
+            let mut stalled = block(async {
+                let mut stream = connection.open_uni().await.unwrap();
+                stream.write_all(&[0; 64]).await.unwrap();
+                stream
+            });
+            let video = Sender::new(connection);
+            let begin = FrameBegin {
+                frame_id: 2,
+                width: 1,
+                height: 1,
+                stride: 4,
+                fmt: 0,
+                chunks: 0,
+                comp: 0,
+                crc: 0,
+                monitor: 0,
+                ts_ms: 0,
+                mode: 0,
+                tile: 64,
+                tile_count: 0,
+            };
+            transport.write_all(b"ping").unwrap();
+            assert!(video
+                .send(1, &begin, &[], &[1, 2, 3, 4], timeout, true)
+                .unwrap());
+            received.recv_timeout(timeout).unwrap();
+            stalled.reset(EXPIRED.into()).unwrap();
+        });
+        let mut endpoint =
+            QuicTransport::connect(&address, timeout, &ConnectAttempt::default()).unwrap();
+        endpoint.set_read_timeout(Some(timeout)).unwrap();
+        let mut reader = Receiver::new(endpoint.quic_connection().unwrap());
+        let mut ping = [0; 4];
+        let mut count = 0;
+        while count < ping.len() {
+            let n = endpoint.read(&mut ping[count..]).unwrap();
+            assert!(n > 0);
+            count += n;
+        }
+        assert_eq!(&ping, b"ping");
+        let packet = block(async { tokio::time::timeout(timeout, reader.0.recv()).await })
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet.begin.frame_id, 2);
+        assert_eq!(packet.payload(), [1, 2, 3, 4]);
+        done.send(()).unwrap();
+        host.join().unwrap();
+    }
+}

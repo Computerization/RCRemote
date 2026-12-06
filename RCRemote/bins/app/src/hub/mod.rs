@@ -583,7 +583,7 @@ impl Worker {
             can_host,
             allow_cross_account: can_host && self.profile.allow_cross_account,
             version: rcremote::VERSION_STR.into(),
-            protocol: rcremote::PROTO_VERSION,
+            protocol: rcremote::quic::VERSION,
             direct_addresses: if can_host {
                 self.addresses.clone()
             } else {
@@ -687,7 +687,8 @@ impl Worker {
         self.probes = Some(receiver);
         self.next_probe = Instant::now() + PROBE_INTERVAL;
         std::thread::spawn(move || {
-            use rcremote::relay::{inspect, RelayInspection, PRIVATE_VERSION};
+            use rcremote::quic::relay::{inspect, VERSION};
+            use rcremote::relay::RelayInspection;
             use rcremote::transport::ConnectAttempt;
             let mut samples = BTreeMap::new();
             for chunk in relays.chunks(8) {
@@ -705,7 +706,7 @@ impl Worker {
                                 );
                                 let elapsed =
                                     matches!(result, Ok(RelayInspection::Detected { node, .. })
-                            if node.compatible_with(u16::from(PRIVATE_VERSION)))
+                            if node.compatible_with(VERSION))
                                     .then(|| start.elapsed().as_millis() as u32);
                                 (node.id.clone(), elapsed)
                             })

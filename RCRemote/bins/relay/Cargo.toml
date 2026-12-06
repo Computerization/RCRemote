@@ -9,4 +9,7 @@ name = "rcrrelay"
 path = "src/main.rs"
 
 [dependencies]
-rcremote = { path = "../.." }
+rcremote = { path = "../..", features = ["udp-relay"] }
+
+[dev-dependencies]
+rcremote = { path = "../..", features = ["quic"] }

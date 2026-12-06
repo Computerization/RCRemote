@@ -4,9 +4,13 @@ version = "1.0.0"
 edition = "2021"
 description = "RCRemote 主控端"
 
+[features]
+legacy-tcp = []
+
 [[bin]]
 name = "rcrc"
 path = "src/main.rs"
+required-features = ["legacy-tcp"]
 
 [dependencies]
 rcremote = { path = "../.." }

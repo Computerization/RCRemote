@@ -125,8 +125,8 @@ fn main() {
     match mode.as_str() {
         "relay" => {
             cprintln!("RCRemote 中继服务器 v{}", rcremote::VERSION_STR);
-            cprintln!("监听 0.0.0.0:{relay_port}");
-            if let Err(e) = rcremote::relay::serve(relay_port, 256, true) {
+            cprintln!("监听 UDP 0.0.0.0:{relay_port}");
+            if let Err(e) = rcremote::quic::relay::Service::start_with_options(relay_port, None, 256, false).and_then(|node| node.wait()) {
                 cprintln!("{e}");
                 std::process::exit(1);
             }

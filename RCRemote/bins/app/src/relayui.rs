@@ -4,8 +4,9 @@ use crate::{devices, gui, paths, server};
 use rcremote::proto::{Reader, Writer};
 pub(crate) use rcremote::relay::parse_invitation;
 pub use rcremote::relay::validate_address;
-use rcremote::relay::{random_secret, valid_secret, Service};
-use rcremote::transport::{ConnectAttempt, RelayTransport};
+use rcremote::quic::relay::{self as udp_relay, Service};
+use rcremote::relay::{random_secret, valid_secret};
+use rcremote::transport::ConnectAttempt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -66,7 +67,7 @@ impl RelayUi {
     }
 
     fn set_node(&mut self, node: Service) {
-        self.node_status = format!("正在监听 TCP {}", node.port());
+        self.node_status = format!("正在监听 UDP {}", node.port());
         self.node = Some(node);
     }
 
@@ -340,11 +341,13 @@ impl Registration {
                 while !inner_attempt.is_cancelled() {
                     *inner_node.lock().unwrap() = None;
                     update(RegistrationStatus::Connecting);
-                    let transport = RelayTransport::connect_private_reporting(
+                    let transport = udp_relay::connect(
                         &endpoint,
                         &room,
                         Some(&key),
+                        true,
                         &inner_attempt,
+                        Duration::from_secs(5),
                         |inspection| {
                             *inner_node.lock().unwrap() =
                                 Some(crate::connection::registered_node_line(inspection));
@@ -423,7 +426,7 @@ impl Registration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::net::UdpSocket;
     use std::time::Instant;
 
     #[test]
@@ -479,7 +482,7 @@ mod tests {
 
     #[test]
     fn reopens_node_and_registers_the_original_room_over_loopback() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let address = "127.0.0.1:1".to_string();
         let connection = ConnectionCode::new();

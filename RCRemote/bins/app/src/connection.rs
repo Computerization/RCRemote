@@ -2,8 +2,9 @@
 
 use rcremote::net::Conn;
 use rcremote::peer::PeerInfo;
+use rcremote::quic::{self, relay as udp_relay};
 use rcremote::relay::{self, RelayInspection, WaitingHost};
-use rcremote::transport::{ConnectAttempt, DirectTransport, Endpoint};
+use rcremote::transport::{ConnectAttempt, Endpoint};
 use std::net::{IpAddr, SocketAddrV4};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -160,7 +161,7 @@ impl PreviewTarget {
 
     fn inspect(&self, attempt: &ConnectAttempt) -> Report {
         match self {
-            Self::Node(address) => relay_report(address, None, relay::PRIVATE_VERSION, attempt),
+            Self::Node(address) => relay_report(address, None, attempt),
             Self::Device(endpoints) => {
                 let mut report = Report::default();
                 for endpoint in endpoints {
@@ -177,10 +178,10 @@ impl PreviewTarget {
                             }
                         }
                         Endpoint::Relay { addr, room } => {
-                            relay_report(addr, Some(room), relay::PUBLIC_VERSION, attempt)
+                            relay_report(addr, Some(room), attempt)
                         }
                         Endpoint::PrivateRelay { addr, room } => {
-                            relay_report(addr, Some(room), relay::PRIVATE_VERSION, attempt)
+                            relay_report(addr, Some(room), attempt)
                         }
                     };
                     if matches!(
@@ -200,12 +201,12 @@ impl PreviewTarget {
 }
 
 fn direct_preview(address: &str, attempt: &ConnectAttempt) -> Option<Status> {
-    let transport = DirectTransport::connect_with_attempt(address, TIMEOUT, Some(attempt)).ok()?;
+    let transport = quic::QuicTransport::connect(address, TIMEOUT, attempt).ok()?;
     let mut connection = Conn::new(Box::new(transport)).ok()?;
     let (peer, encryption_matches) =
         rcremote::session::preview_host(&mut connection, true, TIMEOUT).ok()?;
     Some(Status::Detected {
-        compatible: encryption_matches && peer.compatible_with(rcremote::PROTO_VERSION),
+        compatible: encryption_matches && peer.compatible_with(quic::VERSION),
         peer,
     })
 }
@@ -213,13 +214,12 @@ fn direct_preview(address: &str, attempt: &ConnectAttempt) -> Option<Status> {
 fn relay_report(
     address: &str,
     room: Option<&str>,
-    expected: u8,
     attempt: &ConnectAttempt,
 ) -> Report {
-    let (node, host) = match relay::inspect(address, room, TIMEOUT, attempt) {
+    let (node, host) = match udp_relay::inspect(address, room, TIMEOUT, attempt) {
         Ok(RelayInspection::Detected { node, host }) => {
             let node = Status::Detected {
-                compatible: node.compatible_with(u16::from(expected)),
+                compatible: node.compatible_with(udp_relay::VERSION),
                 peer: node,
             };
             let host = match host {
@@ -234,7 +234,7 @@ fn relay_report(
                     Status::Unknown
                 }
                 WaitingHost::Present(Some(peer)) => Status::Detected {
-                    compatible: peer.compatible_with(rcremote::PROTO_VERSION),
+                    compatible: peer.compatible_with(quic::VERSION),
                     peer,
                 },
                 WaitingHost::Present(None) => Status::Present,
@@ -292,7 +292,7 @@ pub fn registered_node_line(inspection: Option<RelayInspection>) -> String {
         Some(RelayInspection::Detected { node, .. }) => peer_line(
             "中继",
             &node,
-            node.compatible_with(u16::from(relay::PRIVATE_VERSION)),
+            node.compatible_with(udp_relay::VERSION),
         ),
         _ => "中继已接入 / 版本与兼容性未知".into(),
     }

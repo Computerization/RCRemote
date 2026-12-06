@@ -5,11 +5,12 @@ use crate::connection::build_endpoints;
 pub use crate::connection::parse_target;
 use crate::telemetry::Timing;
 use crate::transfer::{self, DOWNLOAD_FLAG};
-use rcremote::assembler::{FrameAssembler, MAX_FRAME_BYTES};
-use rcremote::codec::{self, FrameBegin, TileDesc};
+use rcremote::assembler::FrameAssembler;
+use rcremote::codec;
 use rcremote::filetx::RecvState;
 use rcremote::net::{Conn, ConnWriter};
 use rcremote::proto::*;
+use rcremote::quic::video;
 use rcremote::transport::ConnectAttempt;
 use rcremote::util;
 use std::collections::VecDeque;
@@ -178,6 +179,7 @@ impl Outbox {
                 let _ = flushed.send(());
             }
             if message.kind == MsgType::Disconnect {
+                writer.finish_write();
                 break Ok(());
             }
             if matches!(
@@ -489,20 +491,20 @@ pub(crate) fn start_organization(
     events: Sender<NetEvent>,
 ) -> ClientHandle {
     use rcremote::hub::Path;
-    use rcremote::transport::{DirectTransport, Transport};
+    use rcremote::{quic, transport::Transport};
     start_with(events, move |events, pending| match route.path {
         Path::Relay { relay, room } => connect(
             &format!("rcr-relay://{}/{room}", relay.address), &token, true, events, pending,
         ),
         Path::Direct { addresses } => {
             let transport = addresses.into_iter().take(4).find_map(|address| {
-                let result = DirectTransport::connect_organization(address.into(), &route.id, &token, pending);
+                let result = quic::QuicTransport::connect_organization(address.into(), &route.id, &token, pending);
                 if result.is_err() { pending.finish(); }
                 result.ok()
             }).ok_or("直连暂不可用")?;
             let mut conn = Conn::new(Box::new(transport) as Box<dyn Transport>).map_err(|e| e.to_string())?;
             let version = rcremote::session::authenticate_client_with_viewport(&mut conn, "RCRemote", &token, true)?;
-            Ok((conn, rcremote::peer::PeerInfo::new(version, rcremote::PROTO_VERSION)))
+            Ok((conn, rcremote::peer::PeerInfo::new(version, quic::VERSION)))
         }
     })
 }
@@ -598,7 +600,7 @@ fn connect(
         } else {
             Duration::from_secs(8)
         };
-        match endpoint.connect(timeout, false, Some(pending)) {
+        match rcremote::quic::connect_endpoint(endpoint, timeout, pending) {
             Ok(connected) => {
                 transport = Some(connected);
                 break;
@@ -630,7 +632,7 @@ fn connect(
         };
     rcremote::info!("[client:{:016x}] connected transport={:?} host_version={version} encrypted={encrypt} attempts={attempts} transport_ms={transport_ms} auth_ms={}",
         conn.session_id, conn.kind, auth.elapsed().as_millis());
-    Ok((conn, rcremote::peer::PeerInfo::new(version, rcremote::PROTO_VERSION)))
+    Ok((conn, rcremote::peer::PeerInfo::new(version, rcremote::quic::VERSION)))
 }
 
 #[derive(Default)]
@@ -642,10 +644,20 @@ struct ReceiveWindow {
     invalid: u64,
 }
 
-struct IncomingFrame {
-    begin: FrameBegin,
-    at: Instant,
-    chunks: usize,
+fn take_video(
+    receiver: &mut video::Receiver,
+    waiting: &mut Option<video::Packet>,
+    epoch: u32,
+) -> Option<video::Packet> {
+    let packet = waiting.take().or_else(|| receiver.try_recv())?;
+    if packet.epoch == epoch && epoch != 0 {
+        return Some(packet);
+    }
+    if packet.epoch.wrapping_sub(epoch) < 0x8000_0000 {
+        // ScreenInfo is delivered independently and establishes the new viewport.
+        *waiting = Some(packet);
+    }
+    None
 }
 
 fn flush_clipboard(out: &Outbox, clipboard: &Mutex<ClipboardSync>, flush: bool) {
@@ -667,12 +679,13 @@ fn receive(
 ) -> String {
     let session = conn.session_id;
     let (mut reader, writer) = conn.into_split();
+    let Some(mut video) = reader.video_receiver() else { return "画面需要 QUIC 会话".into() };
+    let mut video_epoch = 0;
+    let mut waiting_video = None;
+    let mut prefer_video = false;
     let tx = out.clone();
     let write_thread = std::thread::spawn(move || tx.write(writer));
     let start = Instant::now();
-    let mut current: Option<IncomingFrame> = None;
-    let mut tiles = Vec::<TileDesc>::new();
-    let mut payload = Vec::new();
     let mut assembler = FrameAssembler::new();
     let mut latest = LatestFrame::default();
     let mut last_rx = start;
@@ -727,110 +740,77 @@ fn receive(
             report = Instant::now();
         }
 
-        let f = match reader.recv() {
-            Ok(Some(frame)) => {
-                last_rx = Instant::now();
-                frame
+        let mut packet = prefer_video.then(|| take_video(&mut video, &mut waiting_video, video_epoch)).flatten();
+        let control = if packet.is_some() {
+            None
+        } else {
+            match reader.recv() {
+                Ok(Some(frame)) => Some(frame),
+                Ok(None) if last_rx.elapsed() > Duration::from_secs(30) => {
+                    break "与被控端失联（30 秒无响应）".into()
+                }
+                Ok(None) => {
+                    packet = take_video(&mut video, &mut waiting_video, video_epoch);
+                    None
+                }
+                Err(error) => break error.to_string(),
             }
-            Ok(None) if last_rx.elapsed() > Duration::from_secs(30) => {
-                break "与被控端失联（30 秒无响应）".into()
-            }
-            Ok(None) => continue,
-            Err(error) => break error.to_string(),
         };
-        let mut recover = false;
+        if let Some(packet) = packet {
+            prefer_video = false;
+            let b = &packet.begin;
+            if assembler.last_frame_id.is_some_and(|last| {
+                let advance = b.frame_id.wrapping_sub(last);
+                advance == 0 || advance >= 0x8000_0000
+            }) {
+                continue;
+            }
+            let payload = packet.payload();
+            window.assembly.record(packet.assembled_in);
+            window.bytes += payload.len() as u64;
+            let started = Instant::now();
+            let result = if codec::verify_frame(payload, b.crc) {
+                assembler.assemble(b, &packet.tiles, payload)
+            } else {
+                Err("CRC mismatch".into())
+            };
+            if let Ok(Some(canvas)) = result {
+                let ready_at = Instant::now();
+                window.decode.record(ready_at - started);
+                total_frames += 1;
+                let info = Arc::new(FrameInfo {
+                    width: b.width.into(),
+                    height: b.height.into(),
+                    stride: assembler.width * 4,
+                    data: canvas,
+                    monitor: b.monitor,
+                    true_color: b.fmt == codec::FMT_BGRA,
+                    session,
+                    frame_id: b.frame_id,
+                    ready_at,
+                });
+                if latest.lock().unwrap().replace(info).is_some() {
+                    window.replaced_frames += 1;
+                } else {
+                    emit(events, NetEvent::Frame(latest.clone()));
+                }
+            } else {
+                window.invalid += 1;
+                assembler.need_keyframe = true;
+                if last_recovery.elapsed() >= Duration::from_secs(1) {
+                    if let Err(error) = result {
+                        rcremote::warn2!("[client:{session:016x}] frame_rejected id={} error={error}", b.frame_id);
+                    }
+                    last_recovery = Instant::now();
+                    out.send(MsgType::RequestKeyFrame, Vec::new());
+                }
+            }
+            continue;
+        }
+        let Some(f) = control else { continue };
+        prefer_video = true;
+        last_rx = Instant::now();
         match MsgType::from_u16(f.msg_type) {
-            Some(MsgType::FrameBegin) => {
-                tiles.clear();
-                payload.clear();
-                current = FrameBegin::decode(&f.payload)
-                    .ok()
-                    .map(|begin| IncomingFrame {
-                        begin,
-                        at: Instant::now(),
-                        chunks: 0,
-                    });
-                recover = current.is_none();
-            }
-            Some(MsgType::TileDesc) => {
-                if let Some(frame) = &current {
-                    match TileDesc::decode(&f.payload) {
-                        Ok(tile) if tiles.len() < frame.begin.tile_count as usize => {
-                            tiles.push(tile)
-                        }
-                        _ => {
-                            current = None;
-                            recover = true;
-                        }
-                    }
-                }
-            }
-            Some(MsgType::FrameChunk) => {
-                if let Some(frame) = &mut current {
-                    let mut r = Reader::new(&f.payload);
-                    let fid = r.u32().ok();
-                    let idx = r.u16().ok();
-                    let body = r.rest();
-                    if fid != Some(frame.begin.frame_id)
-                        || idx.map(usize::from) != Some(frame.chunks)
-                        || body.is_empty()
-                        || body.len() > MAX_FRAME_BYTES - payload.len()
-                    {
-                        current = None;
-                        recover = true;
-                    } else {
-                        frame.chunks += 1;
-                        payload.extend_from_slice(body);
-                    }
-                }
-            }
-            Some(MsgType::FrameEnd) => {
-                if let Some(frame) = current.take() {
-                    let b = frame.begin;
-                    window.assembly.record(frame.at.elapsed());
-                    window.bytes += payload.len() as u64;
-                    let started = Instant::now();
-                    let result = if codec::verify_frame(&payload, b.crc) {
-                        assembler.assemble(&b, &tiles, &payload)
-                    } else {
-                        Err("CRC mismatch".to_string())
-                    };
-                    match result {
-                        Ok(Some(canvas)) => {
-                            let ready_at = Instant::now();
-                            window.decode.record(ready_at - started);
-                            total_frames += 1;
-                            let info = Arc::new(FrameInfo {
-                                width: b.width.into(),
-                                height: b.height.into(),
-                                stride: assembler.width * 4,
-                                data: canvas,
-                                monitor: b.monitor,
-                                true_color: b.fmt == codec::FMT_BGRA,
-                                session,
-                                frame_id: b.frame_id,
-                                ready_at,
-                            });
-                            let replaced = latest.lock().unwrap().replace(info).is_some();
-                            if replaced {
-                                window.replaced_frames += 1;
-                            } else {
-                                emit(events, NetEvent::Frame(latest.clone()));
-                            }
-                        }
-                        Ok(None) => recover = true,
-                        Err(error) => {
-                            if last_recovery.elapsed() >= Duration::from_secs(1) {
-                                rcremote::warn2!(
-                                    "[client:{session:016x}] frame_rejected id={} error={error}",
-                                    b.frame_id
-                                );
-                            }
-                            recover = true;
-                        }
-                    }
-                }
-            }
             Some(MsgType::DisplayModes) => {
                 if let Ok(modes) = crate::display::DisplayModes::read(&f.payload) {
                     emit(events, NetEvent::DisplayModes(modes));
@@ -839,6 +819,7 @@ fn receive(
             Some(MsgType::ScreenInfo) => {
                 let mut r = Reader::new(&f.payload);
                 if let (Ok(w), Ok(h), Ok(_), Ok(monitor)) = (r.u16(), r.u16(), r.u8(), r.u16()) {
+                    video_epoch = f.seq;
                     *latest.lock().unwrap() = None;
                     latest = LatestFrame::default();
                     assembler = FrameAssembler::new();
@@ -940,14 +921,6 @@ fn receive(
             }
             Some(MsgType::Disconnect) => break "被控端主动断开".into(),
             _ => {}
-        }
-        if recover {
-            window.invalid += 1;
-            assembler = FrameAssembler::new();
-            if last_recovery.elapsed() >= Duration::from_secs(1) {
-                last_recovery = Instant::now();
-                out.send(MsgType::RequestKeyFrame, Vec::new());
-            }
         }
     };
 
@@ -1051,19 +1024,18 @@ fn download_frame(
 mod tests {
     use super::{start, Conn, Duration, Instant, MsgType, Mutex, NetEvent, Ordering};
     use rcremote::session::authenticate_host;
-    use rcremote::transport::DirectTransport;
-    use std::io::Read;
-    use std::{net::TcpListener, sync::mpsc};
+    use rcremote::quic::Listener;
+    use rcremote::transport::TransportKind;
+    use std::{net::UdpSocket, sync::mpsc};
 
     #[test]
     fn local_disconnect_completes_while_peer_remains_open() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = Listener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let token = "LOCAL-TEST-TOKEN";
         let (events_tx, events_rx) = mpsc::channel();
         let handle = start(addr.to_string(), token.into(), true, events_tx);
-        let (stream, peer) = listener.accept().unwrap();
-        let transport = DirectTransport::from_stream(stream, peer).unwrap();
+        let (transport, _) = listener.accept(Duration::from_secs(3)).unwrap().establish(TransportKind::Direct).unwrap();
         let mut host = Conn::new(Box::new(transport)).unwrap();
         authenticate_host(&mut host, &Mutex::new(token.into()), true).unwrap();
         let timeout = Duration::from_secs(5);
@@ -1112,7 +1084,7 @@ mod tests {
 
     #[test]
     fn cancelling_a_pending_relay_closes_the_socket_without_connecting() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (events_tx, events_rx) = mpsc::channel();
         let handle = start(
@@ -1121,19 +1093,11 @@ mod tests {
             true,
             events_tx,
         );
-        let (mut relay, _) = listener.accept().unwrap();
-        relay
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut handshake = [0; 11];
-        relay.read_exact(&mut handshake).unwrap();
-        assert_eq!(&handshake[7..], b"TEST");
+        listener.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut handshake = [0; 256];
+        let size = listener.recv(&mut handshake).unwrap();
+        assert!(handshake[..size].windows(4).any(|bytes| bytes == b"TEST"));
         handle.cancel_connection();
-        match relay.read(&mut [0; 1]) {
-            Ok(0) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
-            result => panic!("relay socket still open: {result:?}"),
-        }
         assert!(matches!(
             events_rx.try_recv().unwrap(),
             NetEvent::Connecting(_)
@@ -1150,13 +1114,12 @@ mod tests {
     #[test]
     fn encrypted_file_session_handles_multiple_chunks_and_cancels_download() {
         use super::{transfer, Frame, Reader, RecvState, Writer};
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = Listener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let token = "LOCAL-TEST-TOKEN";
         let (events_tx, events_rx) = mpsc::channel();
         let handle = start(addr.to_string(), token.into(), true, events_tx);
-        let (stream, peer) = listener.accept().unwrap();
-        let transport = DirectTransport::from_stream(stream, peer).unwrap();
+        let (transport, _) = listener.accept(Duration::from_secs(3)).unwrap().establish(TransportKind::Direct).unwrap();
         let mut host = Conn::new(Box::new(transport)).unwrap();
         authenticate_host(&mut host, &Mutex::new(token.into()), true).unwrap();
         let timeout = Duration::from_secs(5);

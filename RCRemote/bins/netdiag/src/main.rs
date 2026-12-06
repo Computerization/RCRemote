@@ -5,7 +5,7 @@
 //!
 //! 用法:
 //!   rcrnet.exe                 本机诊断（NAT 类型 / UPnP / 公网映射）
-//!   rcrnet.exe --map 9000      尝试用 UPnP 把 9000/TCP 映射到公网
+//!   rcrnet.exe --map 9000      尝试用 UPnP 把 9000/UDP 映射到公网
 //!   rcrnet.exe --code HOST PORT TOKEN   生成连接码
 //!   rcrnet.exe --decode CODE   解析连接码
 
@@ -154,14 +154,14 @@ fn diagnose() {
         println!("    → 若两端都不能开：需要中继（自建或第三方）");
     } else {
         println!("    → STUN 全部失败，先关闭代理软件重测");
-        println!("    → 若仍失败，说明 UDP 出站被封，可用 TCP 模式 + UPnP");
+        println!("    → 若仍失败，请检查网络是否允许 UDP 出站");
     }
     println!();
 }
 
 fn do_map(port: u16) {
-    println!("尝试通过 UPnP 映射 TCP {port} …");
-    match nat::try_upnp_map(port, "TCP") {
+    println!("尝试通过 UPnP 映射 UDP {port} …");
+    match nat::try_upnp_map(port, "UDP") {
         Ok((ext, dev)) => {
             println!("✓ 映射成功");
             println!("  公网地址: {ext}:{port}");
