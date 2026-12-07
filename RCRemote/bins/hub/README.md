@@ -48,11 +48,38 @@ rcrrelay --managed --port 9100 --public-address relay.example.org:9100 \
 | `capacity` | 节点等待与活跃会话的总上限。调度使用此值与节点实际 `--max-rooms` 中的较小值。 |
 | `probe_address` | 可选。组织服务到节点的探测地址。客户端始终测实际接入地址。 |
 | `priority`、`enabled` | 分数相同优先选择较小的优先级数字。设 `enabled: false` 禁止分配。修改配置后重启组织服务生效。 |
+| `allow_updates` | 允许组织服务向该节点下发独立中继更新。默认 `false`，修改后重启组织服务生效。 |
 | `key_file` | 节点密钥文件。各节点分别使用独立密钥。 |
 
 调度先尝试被控端公布的局域网地址和已有公网映射的地址。直连不可用时，筛掉不健康、任一端探测不可达或带宽与会话数不足的节点。剩余节点按两端探测耗时和占用率排序。缺少测量时优先同地区，其次同国家。公网直连需要被控端具备可达公网地址或端口映射。
 
 直连不限码率。中继按会话预留额度，包含视频以外的流量余量。节点余量充足时，普通会话默认可在 30 Mbps 额度内即时调节，初始目标仍取主控请求值。节点负载变化会影响后续分配。服务端签发限时、房间专用的登记凭据。建立会话失败时继续尝试其他节点。已连接会话意外中断时，客户端尝试重连一次。
+
+## 托管中继更新
+
+在 Hub 配置中为节点设置 `allow_updates: true`。启动支持托管更新的 `rcrrelay` 时，在现有参数中加入 `--update-hub https://remote.example.org --node-id shanghai-1`。节点以自己的托管密钥作为 Bearer 凭据，向 `POST /api/v1/relay/update/{node}` 上报版本和平台。排队前需收到该节点的首次更新轮询。
+
+托管更新从 v1.8.2 起支持 Windows x64 和 Linux x64、ARM64、ARMv7 独立中继。先手动升级旧版组织服务和中继。每个节点使用自己的可执行文件，运行账户需要能在该目录写入新版和备份。同机部署可使用环回 HTTP 地址，例如 `http://127.0.0.1:9800`。其他部署使用 HTTPS。
+
+在组织服务本机使用同一份配置和 SQLite 数据库执行以下命令。将 `X.Y.Z` 替换为高于节点已安装版本的正式版本号。
+
+```sh
+rcrhub --config hub.json --relay-update shanghai-1 X.Y.Z
+rcrhub --config hub.json --relay-updates
+rcrhub --config hub.json --cancel-relay-update shanghai-1
+```
+
+也可通过 HTTPS 调用管理 API，请求携带 `Authorization: Bearer <管理员密钥>`。
+
+| 请求 | 用途 |
+| --- | --- |
+| `POST /api/v1/admin/relay-updates/{node}` | 以 `application/json` 提交 `{"version":"X.Y.Z"}`，返回排队记录。 |
+| `GET /api/v1/admin/relay-updates` | 列出各节点最近一次更新及最后上报的已安装版本。 |
+| `DELETE /api/v1/admin/relay-updates/{node}` | 取消尚在排队或等待空闲的更新，成功时返回 HTTP 204。 |
+
+排队时 Hub 读取 RCRemote 正式发布中的 `rcrrelay-sha256.txt`，按节点上报的平台选取文件的 SHA-256 和大小。该清单随正式发布由 CI 生成。更新指令只包含任务 ID、目标版本、SHA-256 和文件大小。中继自行从 RCRemote 官方发布下载并校验对应文件。[RCRemote Releases](https://github.com/Computerization/RCRemote/releases)
+
+每个节点保留最近一次更新，Hub 重启后继续处理队列。中继等待托管入口和同一进程内的独立入口空闲后安装，等待期间仍可获得组织分配。替换时会留下旧版可执行文件作为备份。节点上报目标版本或更高版本时，Hub 将更新标为 `completed`。`failed` 状态可查看节点上报的原因并重新排队。取消会停止后续轮询下发，已经开始安装的更新可能仍会完成。
 
 ## 带宽与画质策略
 
@@ -82,7 +109,7 @@ rcrrelay --managed --port 9100 --public-address relay.example.org:9100 \
 - `same_account_connections` 控制同账号免码连接。跨账号授权写入 `access_rules`，例如 `{"controller": 12345678, "host_owner": 87654321}`。可用 `controller_device`、`host_device` 设备 ID 收窄权限。被控端需单独允许管理员授权的其他账号。
 - `rcrhub --config hub.json --devices` 查看已登记设备。`--revoke DEVICE_ID` 撤销设备。`--audit` 读取最近 200 条审计事件，其中含设备 ID、选用节点和连接结果。
 - 可选的 `admin_key_file` 保存独立生成的 32 位十六进制随机密钥。以 `Authorization: Bearer <管理员密钥>` 调用 `GET /api/v1/admin/relays`，可查看机房、配置带宽与容量、节点版本、健康状态、活跃和预留会话。仅需直连时可将 `relays` 配置为空数组。
-- SQLite 保留设备登记、凭据哈希和审计。在线状态与线路分配保存在进程内。可使用 SQLite 在线备份，另行保护配置和节点密钥。重启组织服务会触发设备重新登记，受影响的会话需要重新建立连接。一个数据库对应一个运行中的组织服务进程。
+- SQLite 保留设备登记、凭据哈希、审计和中继更新。在线状态与线路分配保存在进程内。可使用 SQLite 在线备份，另行保护配置和节点密钥。重启组织服务会触发设备重新登记，受影响的会话需要重新建立连接。一个数据库对应一个运行中的组织服务进程。
 
 ## 传输路线
 

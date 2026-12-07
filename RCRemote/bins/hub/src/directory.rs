@@ -34,6 +34,8 @@ pub struct NodeConfig {
     pub priority: u16,
     #[serde(default = "enabled")]
     pub enabled: bool,
+    #[serde(default)]
+    pub allow_updates: bool,
 }
 
 pub fn enabled() -> bool {
@@ -141,6 +143,7 @@ pub struct NodeStatus<'a> {
     #[serde(flatten)]
     relay: &'a RelayNode,
     enabled: bool,
+    allow_updates: bool,
     healthy: bool,
     version: Option<&'a str>,
     ingress_mbps: u32,
@@ -701,6 +704,7 @@ impl Directory {
                 NodeStatus {
                     relay: &config.public,
                     enabled: config.enabled,
+                    allow_updates: config.allow_updates,
                     healthy: health.is_some(),
                     version: health.map(|value| value.version.as_str()),
                     ingress_mbps: config.ingress_mbps,

@@ -203,10 +203,18 @@ impl WindowsBackend {
         }
     }
 
-    fn hide(&mut self) {
-        if !self.tray.as_ref().is_some_and(Tray::hide) {
-            self.notice = "无法缩到系统托盘".into();
+    fn hide(&mut self) -> bool {
+        const TRAY_HIDE_NOTICE: &str = "无法缩到系统托盘";
+        let hidden = self.tray.as_ref().map(Tray::hide).unwrap_or_else(|| {
+            rcremote::warn2!("[tray] no tray attached to the main window");
+            false
+        });
+        if !hidden {
+            self.notice = TRAY_HIDE_NOTICE.into();
+        } else if self.notice == TRAY_HIDE_NOTICE {
+            self.notice.clear();
         }
+        hidden
     }
 }
 
@@ -518,7 +526,9 @@ impl Backend for WindowsBackend {
                         self.close_prompt = true;
                     }
                 }
-                CloseChoice::Tray => self.hide(),
+                CloseChoice::Tray => {
+                    self.hide();
+                }
                 CloseChoice::Quit => self.quit(ctx),
             }
         }
@@ -553,10 +563,16 @@ impl WindowsBackend {
             return false;
         }
         if let Some(behavior) = decision {
-            self.save_close_behavior(behavior);
             match behavior {
-                CloseChoice::Tray => self.hide(),
-                CloseChoice::Quit => self.quit(ctx),
+                CloseChoice::Tray => {
+                    if self.hide() {
+                        self.save_close_behavior(behavior);
+                    }
+                }
+                CloseChoice::Quit => {
+                    self.save_close_behavior(behavior);
+                    self.quit(ctx);
+                }
                 CloseChoice::Ask => {}
             }
             return false;
@@ -573,6 +589,33 @@ impl Drop for WindowsBackend {
 
 fn update_reminder_path() -> PathBuf {
     crate::paths::data_root().join("deferred-update")
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    #[test]
+    fn tray_failure_cancels_the_root_close_and_reports_the_error() {
+        let ctx = Context::default();
+        let mut backend = WindowsBackend::without_services();
+        backend.close_behavior = CloseChoice::Tray;
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(egui::ViewportEvent::Close);
+
+        let output = ctx.run(input, |ctx| {
+            assert!(!backend.handle_window(ctx));
+        });
+        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+        assert!(!commands.contains(&egui::ViewportCommand::Close));
+        assert_eq!(backend.notice, "无法缩到系统托盘");
+    }
 }
 
 

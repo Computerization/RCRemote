@@ -116,6 +116,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang llvm qemu-user
       - name: Build and test the standalone relays
         run: |
+          cargo test --locked -p rcrrelay --bin rcrrelay
           mkdir -p relay-assets
           for spec in \
             'armv7-unknown-linux-musleabihf armv7 qemu-arm' \
@@ -163,9 +164,11 @@ jobs:
           cargo -Z build-std=std,panic_abort build --release --locked -p rcrrelay --target x86_64-win7-windows-msvc
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item -LiteralPath target/x86_64-win7-windows-msvc/release/rcrrelay.exe -Destination rcrrelay-windows-x64.exe
-      - name: Verify private relay connections
+      - name: Verify relay updates and private connections
         shell: pwsh
         run: |
+          cargo test --locked -p rcrrelay --bin rcrrelay
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $env:RCR_RELAY_TEST_BINARY = (Resolve-Path -LiteralPath 'rcrrelay-windows-x64.exe').Path
           cargo test --locked -p rcrrelay --test private_cli
       - uses: actions/upload-artifact@v4
@@ -325,8 +328,12 @@ jobs:
           merge-multiple: true
       - name: Publish GitHub Release
         run: |
+          for asset in rcrrelay-linux-x64 rcrrelay-linux-arm64 rcrrelay-linux-armv7 rcrrelay-windows-x64.exe; do
+            digest=$(sha256sum "$asset" | cut -d' ' -f1)
+            printf '%s %s %s\n' "$digest" "$(stat -c '%s' "$asset")" "$asset"
+          done > rcrrelay-sha256.txt
           gh release create "$RELEASE_TAG" rcr-windows-x64.exe rcr-windows-x64.manifest rcr-windows-x64-setup.exe \
             rcrhub-windows-x64.exe rcrhub-linux-x64 \
-            rcrrelay-windows-x64.exe rcrrelay-linux-armv7 rcrrelay-linux-arm64 rcrrelay-linux-x64 \
+            rcrrelay-windows-x64.exe rcrrelay-linux-armv7 rcrrelay-linux-arm64 rcrrelay-linux-x64 rcrrelay-sha256.txt \
             rcr-client-linux-x64.tar.gz rcr-client-macos-arm64.zip \
             --verify-tag --latest --title "RCRemote $RELEASE_TAG" --notes-from-tag

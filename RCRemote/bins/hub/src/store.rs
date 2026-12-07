@@ -4,6 +4,9 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod relay_updates;
+pub use relay_updates::{QueueError, RelayUpdate};
+
 pub const SESSION_SECONDS: u64 = 30 * 24 * 60 * 60;
 
 pub fn unix_time() -> u64 {
@@ -41,6 +44,14 @@ impl Store {
              CREATE TABLE IF NOT EXISTS audit (
                 seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, action TEXT NOT NULL,
                 actor TEXT NOT NULL, target TEXT NOT NULL, node TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS relay_update_nodes (
+                node TEXT PRIMARY KEY, asset TEXT NOT NULL, installed_version TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS relay_updates (
+                node TEXT PRIMARY KEY, asset TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL,
+                sha256 TEXT NOT NULL, size INTEGER NOT NULL, state TEXT NOT NULL, detail TEXT,
+                queued_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
              );",
         )?;
         Ok(Self(db))

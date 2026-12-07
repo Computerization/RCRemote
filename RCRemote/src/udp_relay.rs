@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -78,6 +78,7 @@ struct Room {
 struct Node {
     key: Option<String>,
     managed: bool,
+    paused: bool,
     cookie_key: String,
     capacity: usize,
     rooms: HashMap<String, Room>,
@@ -115,6 +116,14 @@ impl Node {
             .collect();
         for id in expired {
             self.remove(&id);
+        }
+    }
+
+    fn is_idle_for_update(&self) -> bool {
+        if self.managed {
+            self.rooms.is_empty()
+        } else {
+            self.rooms.values().all(|room| room.guest.is_none())
         }
     }
 
@@ -234,6 +243,9 @@ impl Node {
                 }) {
                     return None;
                 }
+                if self.paused {
+                    return Some(response(DENIED, nonce));
+                }
                 let proof = &packet[CLAIM_END + 32..];
                 let status = if command == REGISTER {
                     let size = usize::from(packet[room_end]);
@@ -330,10 +342,28 @@ fn response(command: u8, nonce: &[u8]) -> Vec<u8> {
     [MAGIC.as_slice(), &[command], nonce].concat()
 }
 
+enum UpdateCommand {
+    TryPause(mpsc::Sender<bool>),
+    Resume,
+}
+
 pub struct Service {
     port: u16,
     stop: Arc<AtomicBool>,
+    updates: mpsc::Sender<UpdateCommand>,
     worker: Option<JoinHandle<()>>,
+}
+
+/// Holds relay admission closed until dropped.
+#[must_use = "relay admission resumes when the guard is dropped"]
+pub struct UpdatePause<'a> {
+    service: &'a Service,
+}
+
+impl Drop for UpdatePause<'_> {
+    fn drop(&mut self) {
+        let _ = self.service.updates.send(UpdateCommand::Resume);
+    }
 }
 
 impl Service {
@@ -366,12 +396,14 @@ impl Service {
             .map_err(|error| error.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let shutdown = stop.clone();
+        let (updates, commands) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("rcr-udp-relay".into())
             .spawn(move || {
                 let mut node = Node {
                     key,
                     managed,
+                    paused: false,
                     cookie_key: relay::random_secret(),
                     capacity,
                     rooms: HashMap::new(),
@@ -384,7 +416,29 @@ impl Service {
                         node.prune();
                         last_prune = Instant::now();
                     }
-                    match socket.recv_from(&mut data) {
+                    let received = socket.recv_from(&mut data);
+                    // Serialize pause decisions and admission on the room-owning worker.
+                    for command in commands.try_iter() {
+                        // A stop request takes precedence over resuming admission.
+                        if shutdown.load(Ordering::Acquire) || crate::util::is_shutdown() {
+                            return;
+                        }
+                        match command {
+                            UpdateCommand::TryPause(reply)
+                                if !node.paused && node.is_idle_for_update() =>
+                            {
+                                node.paused = true;
+                                if reply.send(true).is_err() {
+                                    node.paused = false;
+                                }
+                            }
+                            UpdateCommand::TryPause(reply) => {
+                                let _ = reply.send(false);
+                            }
+                            UpdateCommand::Resume => node.paused = false,
+                        }
+                    }
+                    match received {
                         Ok((count, peer)) if data[..count].starts_with(MAGIC) => {
                             if let Some(reply) = node.control(peer, &data[..count]) {
                                 let _ = socket.send_to(&reply, peer);
@@ -410,12 +464,32 @@ impl Service {
         Ok(Self {
             port,
             stop,
+            updates,
             worker: Some(worker),
         })
     }
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Waits for the worker to check whether it can pause admission. Paired rooms prevent a pause,
+    /// as do waiting hosts on managed listeners. Returns `None` if busy, already
+    /// paused, or stopped.
+    pub fn try_pause_for_update(&self) -> Option<UpdatePause<'_>> {
+        let (reply, result) = mpsc::channel();
+        self.updates.send(UpdateCommand::TryPause(reply)).ok()?;
+        result.recv().ok()?.then(|| UpdatePause { service: self })
+    }
+
+    /// Reports whether the relay worker has exited.
+    pub fn is_finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Signals the relay worker to exit and returns immediately.
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
     }
 
     pub fn wait(mut self) -> Result<(), String> {
@@ -429,7 +503,7 @@ impl Service {
 
 impl Drop for Service {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.request_stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -558,4 +632,148 @@ pub fn probe_managed(address: &str, key: &str, timeout: Duration) -> io::Result<
         waiting: number(8),
         version,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+    fn control(socket: &UdpSocket, peer: SocketAddr, packet: &[u8]) -> Vec<u8> {
+        exchange(
+            socket,
+            peer,
+            packet,
+            Instant::now() + TEST_TIMEOUT,
+            &ConnectAttempt::default(),
+        )
+        .unwrap()
+    }
+
+    fn admission(
+        socket: &UdpSocket,
+        peer: SocketAddr,
+        room: &str,
+        host_key: Option<&str>,
+    ) -> Vec<u8> {
+        let role = if host_key.is_some() { HOST } else { GUEST };
+        let mut packet = request(role, &crate::crypto::rand_salt(), room).unwrap();
+        if role == HOST {
+            let info = PeerInfo::local(VERSION).encode();
+            let start = HEADER + ROOM_BYTES;
+            packet[start] = info.len() as u8;
+            packet[start + 1..start + 1 + info.len()].copy_from_slice(&info);
+        }
+        let reply = control(socket, peer, &packet);
+        assert_eq!(reply[MAGIC.len()], CHALLENGE);
+        let cookie = &reply[HEADER..];
+        packet[MAGIC.len()] = role + 2;
+        packet[CLAIM_END..CLAIM_END + 32].copy_from_slice(cookie);
+        if let Some(key) = host_key {
+            let proof = tag(key, &[b"register", cookie, room.as_bytes()]);
+            packet[CLAIM_END + 32..].copy_from_slice(&proof);
+        }
+        packet
+    }
+
+    fn reply_code(socket: &UdpSocket, peer: SocketAddr, packet: &[u8]) -> u8 {
+        control(socket, peer, packet)[MAGIC.len()]
+    }
+
+    #[test]
+    fn personal_pause_ignores_waiting_host_and_rejects_paired_room() {
+        let key = relay::random_secret();
+        let service = Service::start(0, key.clone()).unwrap();
+        let peer = SocketAddr::from(([127, 0, 0, 1], service.port()));
+        let room = relay::random_secret();
+        let host = client_socket(peer).unwrap();
+        let register = admission(&host, peer, &room, Some(&key));
+        assert_eq!(reply_code(&host, peer, &register), WAITING);
+
+        let guest = client_socket(peer).unwrap();
+        let join = admission(&guest, peer, &room, None);
+        let pause = service.try_pause_for_update().unwrap();
+        assert!(service.try_pause_for_update().is_none());
+        assert_eq!(reply_code(&guest, peer, &join), DENIED);
+        assert_eq!(reply_code(&host, peer, &register), DENIED);
+
+        drop(pause);
+        assert_eq!(reply_code(&guest, peer, &join), PAIRED);
+        assert!(service.try_pause_for_update().is_none());
+    }
+
+    #[test]
+    fn managed_pause_waits_for_registered_host_to_leave() {
+        let key = relay::random_secret();
+        let (room, room_key) = relay::reserve_room(&key, 4_000);
+        let service = Service::start_with_options(0, Some(key), 64, true).unwrap();
+        let peer = SocketAddr::from(([127, 0, 0, 1], service.port()));
+        let host = client_socket(peer).unwrap();
+        let register = admission(&host, peer, &room, Some(&room_key));
+        assert_eq!(reply_code(&host, peer, &register), WAITING);
+        assert!(service.try_pause_for_update().is_none());
+
+        let mut leave = register.clone();
+        leave[MAGIC.len()] = LEAVE;
+        host.send_to(&leave, peer).unwrap();
+        let inspect = request(INSPECT, &crate::crypto::rand_salt(), &room).unwrap();
+        assert_eq!(control(&host, peer, &inspect)[HEADER], 0);
+
+        let pause = service.try_pause_for_update().unwrap();
+        assert_eq!(reply_code(&host, peer, &register), DENIED);
+        drop(pause);
+        assert_eq!(reply_code(&host, peer, &register), WAITING);
+    }
+
+    #[test]
+    fn racing_join_and_pause_cannot_both_succeed() {
+        let key = relay::random_secret();
+        let service = Service::start(0, key.clone()).unwrap();
+        let peer = SocketAddr::from(([127, 0, 0, 1], service.port()));
+        let room = relay::random_secret();
+        let host = client_socket(peer).unwrap();
+        let register = admission(&host, peer, &room, Some(&key));
+        assert_eq!(reply_code(&host, peer, &register), WAITING);
+
+        let guest = client_socket(peer).unwrap();
+        let join = admission(&guest, peer, &room, None);
+        thread::scope(|scope| {
+            let joining = scope.spawn(|| reply_code(&guest, peer, &join));
+            let pause = service.try_pause_for_update();
+            let expected = if pause.is_some() { DENIED } else { PAIRED };
+            assert_eq!(joining.join().unwrap(), expected);
+        });
+    }
+
+    #[test]
+    fn stopping_keeps_admission_closed_after_guard_drop() {
+        let key = relay::random_secret();
+        let service = Service::start(0, key.clone()).unwrap();
+        let peer = SocketAddr::from(([127, 0, 0, 1], service.port()));
+        let host = client_socket(peer).unwrap();
+        let register = admission(&host, peer, &relay::random_secret(), Some(&key));
+        let pause = service.try_pause_for_update().unwrap();
+        assert!(!service.is_finished());
+
+        service.request_stop();
+        drop(pause);
+        match exchange(
+            &host,
+            peer,
+            &register,
+            Instant::now() + CONTROL_RETRY,
+            &ConnectAttempt::default(),
+        ) {
+            Ok(reply) => assert_eq!(reply[MAGIC.len()], DENIED),
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::TimedOut),
+        }
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while !service.is_finished() {
+            assert!(Instant::now() < deadline, "relay worker did not stop");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(service.try_pause_for_update().is_none());
+        service.wait().unwrap();
+    }
 }

@@ -6,7 +6,12 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(any(target_os = "linux", windows))]
+mod update;
+
 fn main() -> Result<(), String> {
+    #[cfg(windows)]
+    update::wait_for_parent()?;
     let mut port = 9100;
     let mut max_rooms = None;
     let mut verbose = false;
@@ -17,6 +22,8 @@ fn main() -> Result<(), String> {
     let mut personal_port = None;
     let mut personal_key_file = None;
     let mut quiet_invite = false;
+    let mut update_hub = None;
+    let mut node_id = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -55,6 +62,10 @@ fn main() -> Result<(), String> {
                 ));
             }
             "--quiet-invite" => quiet_invite = true,
+            "--update-hub" => {
+                update_hub = Some(args.next().ok_or("--update-hub 需要组织服务地址")?)
+            }
+            "--node-id" => node_id = Some(args.next().ok_or("--node-id 需要托管节点 ID")?),
             "--public-address" => {
                 let address = args.next().ok_or("请为 --public-address 提供地址")?;
                 relay::validate_address(&address)?;
@@ -74,6 +85,7 @@ fn main() -> Result<(), String> {
                     "RCRemote 中继服务器 v{}\n\
                      rcrrelay --public-address HOST:PORT [--port 9100] [--key-file rcrrelay.key] [--managed]\n\
                      托管节点可同时指定 --personal-port 9101 --personal-address HOST:9101 --personal-key-file personal.key\n\
+                     托管更新：--update-hub https://remote.example.org --node-id NODE_ID\n\
                      --quiet-invite 隐藏启动日志中的中继接入码\n\
                      rcrrelay --port 9100 [--max-rooms 256]（UDP）",
                     rcremote::VERSION_STR
@@ -82,6 +94,24 @@ fn main() -> Result<(), String> {
             }
             _ => return Err(format!("未知选项 {arg}，用 --help 查看用法")),
         }
+    }
+
+    let update_options = match (update_hub, node_id) {
+        (None, None) => None,
+        (Some(hub), Some(id)) if managed && public_address.is_some() => Some((hub, id)),
+        _ => {
+            return Err(
+                "托管更新需要 --managed、--public-address、--update-hub 与 --node-id".into(),
+            )
+        }
+    };
+    #[cfg(any(target_os = "linux", windows))]
+    let updater = update_options
+        .map(|(hub, id)| update::Updater::new(&hub, &id))
+        .transpose()?;
+    #[cfg(not(any(target_os = "linux", windows)))]
+    if update_options.is_some() {
+        return Err("当前平台没有托管中继更新包".into());
     }
 
     let personal = match (personal_port, personal_address, personal_key_file) {
@@ -134,6 +164,15 @@ fn main() -> Result<(), String> {
         println!("独立节点已启动，监听 UDP {}", service.port());
         if !quiet_invite {
             println!("{invitation}");
+        }
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    if let Some(updater) = updater {
+        if let Some(restart) = updater.run(&node, personal.as_ref().map(|entry| &entry.0), &key) {
+            drop(personal);
+            drop(node);
+            restart.release();
+            return Ok(());
         }
     }
     node.wait()

@@ -45,6 +45,7 @@
       "capacity": 12,
       "priority": 10,
       "enabled": true,
+      "allow_updates": false,
       "key_file": "keys/shanghai-1.key"
     },
     {
@@ -58,6 +59,7 @@
       "capacity": 20,
       "priority": 20,
       "enabled": true,
+      "allow_updates": false,
       "key_file": "keys/singapore-1.key"
     }
   ]

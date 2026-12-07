@@ -25,6 +25,8 @@ pub mod proto;
 pub mod rate;
 pub mod session;
 pub mod relay;
+#[cfg(feature = "hub")]
+pub mod relay_update;
 pub mod transport;
 #[cfg(feature = "quic")]
 pub mod quic;

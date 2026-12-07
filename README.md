@@ -33,6 +33,11 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.2
+
+- Windows 关闭到托盘时重新确认主窗口和托盘图标注册状态。 Windows verifies the main window and tray icon registration when closing to the tray.
+- 自部署组织可以从服务端安排托管中继更新。中继等待会话结束、校验发行包后重启。 Self-hosted organizations can schedule managed relay updates from their server. Relays wait for sessions to finish, verify the release and restart. [配置与命令 / Configuration and commands](RCRemote/bins/hub/README.md#托管中继更新)
+
 ### v1.8.1
 
 | 变更 / Change | 中文 | English |
@@ -55,7 +60,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.1**。 The table describes **v1.8.1**.
+下表对应 **v1.8.2**。 The table describes **v1.8.2**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 
@@ -68,6 +73,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 | UDP + QUIC 远控 / UDP + QUIC sessions | 主控、被控、中继 / Controller, host, relay | 主控、中继 / Controller, relay | 主控，待真机验证 / Controller, device testing pending |
 | 统一界面（egui，三个桌面共用一套实现）/ One shared interface (egui, one implementation for all three desktops) | 有 / Yes | 有 / Yes | 有 / Yes |
 | 中继节点 / Relay node | 有 / Yes | 有 / Yes | 无 / No |
+| 服务端调度中继更新 / Server-scheduled relay updates | 独立中继 / Standalone relay | 独立中继 / Standalone relay | 无 / No |
 | 独立会话窗口 / Separate session windows | 有 / Yes | 有 / Yes | 待真机验证 / Device testing pending |
 | 自定义帧率 / Frame rate selection | 有 / Yes | 有 / Yes | 待真机验证 / Device testing pending |
 | 中继码率档位与自定义 / Relay presets and custom bitrate | 有 / Yes | 有 / Yes | 待真机验证 / Device testing pending |

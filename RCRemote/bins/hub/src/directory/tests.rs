@@ -26,6 +26,7 @@ fn node(id: &str, port: u16, key: String, egress_mbps: u32) -> Node {
             egress_mbps,
             priority: 0,
             enabled: true,
+            allow_updates: false,
         },
         root_key: key,
         health: Some(health),

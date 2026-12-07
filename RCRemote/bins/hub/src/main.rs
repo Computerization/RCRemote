@@ -15,9 +15,15 @@ use std::time::{Duration, Instant};
 
 mod directory;
 mod oauth;
+mod relay_updates;
 mod store;
 
 use directory::{AccessRule, Directory, Node, NodeConfig, RelayPolicy};
+use relay_updates::catalog::Catalog;
+
+const USAGE: &str = "rcrhub --config hub.json [--check | --join-code URL | --devices | \
+    --revoke DEVICE_ID | --audit | --relay-update NODE VERSION | --relay-updates | \
+    --cancel-relay-update NODE]";
 
 #[derive(Deserialize)]
 struct Config {
@@ -46,6 +52,7 @@ struct App {
     pending: Arc<Mutex<HashMap<String, oauth::Pending>>>,
     oauth_requests: Arc<tokio::sync::Semaphore>,
     http: reqwest::Client,
+    relay_catalog: reqwest::Client,
     github_client_id: String,
     github_users: Arc<HashSet<u64>>,
     allow_any_github_user: bool,
@@ -69,19 +76,20 @@ async fn main() -> Result<(), String> {
             return Ok(());
         }
         None | Some("--help" | "-h") => {
-            println!(
-                "rcrhub --config hub.json [--check | --join-code URL | --devices | --revoke DEVICE_ID | --audit]"
-            );
+            println!("{USAGE}");
             return Ok(());
         }
-        _ => return Err("用法：rcrhub --config hub.json".into()),
+        _ => return Err(format!("用法：{USAGE}")),
     };
     let path = Path::new(&path);
     let bytes = std::fs::read(path).map_err(|error| format!("无法读取服务端配置 / {error}"))?;
     let config: Config =
         serde_json::from_slice(&bytes).map_err(|error| format!("服务端配置格式无效 / {error}"))?;
     let root = path.parent().unwrap_or_else(|| Path::new("."));
-    let args = (args.next(), args.next(), args.next());
+    let command = (args.next(), args.next(), args.next());
+    if args.next().is_some() {
+        return Err(format!("用法：{USAGE}"));
+    }
     let join_key = config.join_key_file.as_ref()
         .map(|path| read_key(&root.join(path))).transpose()?;
     let admin_key = config.admin_key_file.as_ref()
@@ -95,12 +103,12 @@ async fn main() -> Result<(), String> {
             return Err("组织接入密钥必须与管理和中继密钥分开".into());
         }
     }
-    if let (Some("--join-code"), Some(url), None) = (args.0.as_deref(), &args.1, &args.2) {
+    if let (Some("--join-code"), Some(url), None) = (command.0.as_deref(), &command.1, &command.2) {
         println!("{}", rcremote::hub::join_code(url, join_key.as_deref())?);
         return Ok(());
     }
     if matches!(
-        (&args.0.as_deref(), &args.1, &args.2),
+        (command.0.as_deref(), &command.1, &command.2),
         (Some("--check"), None, None)
     ) {
         load_nodes(root, &config)?;
@@ -109,7 +117,7 @@ async fn main() -> Result<(), String> {
     }
     let database = root.join(&config.database);
     let mut store = store::Store::open(&database).map_err(|error| error.to_string())?;
-    match (args.0.as_deref(), args.1, args.2) {
+    match (command.0.as_deref(), command.1, command.2) {
         (Some("--devices"), None, None) => {
             println!(
                 "{}",
@@ -133,11 +141,40 @@ async fn main() -> Result<(), String> {
             }
             return Ok(());
         }
+        (Some("--relay-update"), Some(id), Some(version)) => {
+            relay_updates::require_opt_in(&load_nodes(root, &config)?, &id)
+                .map_err(|(_, message)| message.to_string())?;
+            let version = Catalog::target_version(&version).map_err(|error| error.message())?;
+            store
+                .check_relay_update_target(&id, version)
+                .map_err(|error| error.to_string())?;
+            let client = relay_updates::catalog::client().map_err(|error| error.to_string())?;
+            let catalog = Catalog::fetch(&client, version)
+                .await
+                .map_err(|error| error.message())?;
+            let update = store
+                .queue_relay_update(&id, &catalog)
+                .map_err(|error| error.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&update).unwrap());
+            return Ok(());
+        }
+        (Some("--relay-updates"), None, None) => {
+            let updates = store.relay_updates().map_err(|error| error.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&updates).unwrap());
+            return Ok(());
+        }
+        (Some("--cancel-relay-update"), Some(id), None) => {
+            if !store
+                .cancel_relay_update(&id)
+                .map_err(|error| error.to_string())?
+            {
+                return Err("找不到该节点待执行的更新".into());
+            }
+            println!("已取消中继更新");
+            return Ok(());
+        }
         (None, None, None) => {}
-        _ => return Err(
-            "用法：rcrhub --config hub.json [--check | --devices | --revoke DEVICE_ID | --audit]"
-                .into(),
-        ),
+        _ => return Err(format!("用法：{USAGE}")),
     }
     let nodes = load_nodes(root, &config)?;
     let mut lock_path = database.as_os_str().to_os_string();
@@ -169,6 +206,7 @@ async fn main() -> Result<(), String> {
             .timeout(Duration::from_secs(8))
             .build()
             .map_err(|error| error.to_string())?,
+        relay_catalog: relay_updates::catalog::client().map_err(|error| error.to_string())?,
         github_client_id: config.github_client_id,
         github_users: Arc::new(config.github_users),
         allow_any_github_user: config.allow_any_github_user,
@@ -198,6 +236,12 @@ fn router(app: App) -> Router {
         .route("/sync", post(sync))
         .route("/logout", post(logout))
         .route("/admin/relays", get(relay_status))
+        .route("/relay/update/{node}", post(relay_updates::poll))
+        .route("/admin/relay-updates", get(relay_updates::list))
+        .route(
+            "/admin/relay-updates/{node}",
+            post(relay_updates::queue).delete(relay_updates::cancel),
+        )
         .layer(DefaultBodyLimit::max(16 * 1024));
     Router::new().nest(API, api).with_state(app)
 }
@@ -314,15 +358,20 @@ async fn relay_status(
     State(app): State<App>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let expected = app.admin_hash.ok_or(StatusCode::NOT_FOUND)?;
-    let provided = store::token_hash(bearer(&headers)?);
-    if !rcremote::crypto::ct_eq(&expected, &provided) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+    require_admin(&app, &headers)?;
     Ok(Json(serde_json::json!({
         "version": rcremote::VERSION_STR,
         "relays": app.directory.lock().unwrap().node_status()
     })))
+}
+
+fn require_admin(app: &App, headers: &HeaderMap) -> Result<(), StatusCode> {
+    let expected = app.admin_hash.ok_or(StatusCode::NOT_FOUND)?;
+    let provided = store::token_hash(bearer(headers)?);
+    if !rcremote::crypto::ct_eq(&expected, &provided) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(())
 }
 
 fn bearer(headers: &HeaderMap) -> Result<&str, StatusCode> {

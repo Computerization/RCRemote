@@ -2,6 +2,7 @@ use eframe::egui::Context;
 use std::cell::Cell;
 use windows::core::{s, w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -10,6 +11,13 @@ const EVENT: u32 = WM_APP + 4;
 const SUBCLASS: usize = 1;
 // The RT_GROUP_ICON containing app.ico is declared as "1 ICON" in build.rs.
 const APP_ICON: PCWSTR = PCWSTR(1usize as *const u16);
+const APP_PNG: &[u8; include_bytes!("../../portable/app.png").len()] =
+    include_bytes!("../../portable/app.png");
+
+// CreateIconFromResourceEx requires DWORD-aligned icon data.
+#[repr(align(4))]
+struct IconBytes([u8; APP_PNG.len()]);
+static BUNDLED_ICON: IconBytes = IconBytes(*APP_PNG);
 
 pub struct Tray {
     hwnd: HWND,
@@ -39,11 +47,28 @@ impl Tray {
 
     pub fn hide(&self) -> bool {
         unsafe {
-            if !add(self.hwnd) {
+            if !self.state.hidden.get() && !add(self.hwnd) {
                 return false;
             }
             self.state.hidden.set(true);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+            if IsWindowVisible(self.hwnd).as_bool() {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+                );
+            }
+            if IsWindowVisible(self.hwnd).as_bool() {
+                self.state.hidden.set(false);
+                remove(self.hwnd);
+                rcremote::warn2!("[tray] main window is still visible after hiding");
+                return false;
+            }
         }
         true
     }
@@ -78,6 +103,14 @@ unsafe extern "system" fn window_event(
             remove(hwnd);
         }
         let _ = RemoveWindowSubclass(hwnd, Some(window_event), SUBCLASS);
+    } else if msg == WM_CLOSE {
+        // Let winit deliver CloseRequested and give the root window a paint pass.
+        let _ = InvalidateRect(hwnd, None, false);
+    } else if msg == WM_WINDOWPOSCHANGING && state.hidden.get() {
+        // eframe can show its window at the end of the first rendered frame.
+        if let Some(position) = (lp.0 as *mut WINDOWPOS).as_mut() {
+            position.flags &= !SWP_SHOWWINDOW;
+        }
     } else if msg == EVENT && state.hidden.get() {
         match lp.0 as u32 & 0xffff {
             0x400 | 0x401 | WM_LBUTTONUP | WM_LBUTTONDBLCLK => restore(hwnd, state),
@@ -103,7 +136,8 @@ unsafe fn restore(hwnd: HWND, state: &TrayState) {
     remove(hwnd);
     let _ = ShowWindow(hwnd, SW_RESTORE);
     let _ = SetForegroundWindow(hwnd);
-    state.ctx.request_repaint();
+    let _ = InvalidateRect(hwnd, None, false);
+    state.ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
 }
 
 fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -173,13 +207,32 @@ unsafe fn tray_icon(hwnd: HWND) -> Option<HICON> {
         )
         .ok()
     });
-    resource.map(|handle| HICON(handle.0)).or_else(|| {
-        window_icon(hwnd, dpi).and_then(|handle| CopyIcon(handle).ok())
-    })
+    resource
+        .map(|handle| HICON(handle.0))
+        .or_else(|| window_icon(hwnd, dpi).and_then(|handle| CopyIcon(handle).ok()))
+        .or_else(|| {
+            CreateIconFromResourceEx(
+                &BUNDLED_ICON.0,
+                true,
+                0x00030000,
+                width,
+                height,
+                LR_DEFAULTCOLOR,
+            )
+            .ok()
+        })
+        .or_else(|| {
+            LoadIconW(None, IDI_APPLICATION)
+                .and_then(|handle| CopyIcon(handle))
+                .ok()
+        })
 }
 
 pub unsafe fn add(hwnd: HWND) -> bool {
-    let Some(handle) = tray_icon(hwnd) else { return false };
+    let Some(handle) = tray_icon(hwnd) else {
+        rcremote::warn2!("[tray] could not create a notification icon");
+        return false;
+    };
     let mut icon = icon_data(hwnd);
     icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     icon.uCallbackMessage = EVENT;
@@ -187,12 +240,17 @@ pub unsafe fn add(hwnd: HWND) -> bool {
     for (slot, unit) in icon.szTip.iter_mut().zip("RCRemote".encode_utf16()) {
         *slot = unit;
     }
+    // Explorer may already own an icon for this HWND and ID.
     let added = Shell_NotifyIconW(NIM_ADD, &icon).as_bool();
-    // Explorer copied the icon during NIM_ADD; WM_GETICON's original, if
-    // used, still belongs to the window.
+    let registered = added || Shell_NotifyIconW(NIM_MODIFY, &icon).as_bool();
+    // Explorer copies the supplied icon. Any source window icon stays borrowed.
     let _ = DestroyIcon(handle);
-    if !added {
+    if !registered {
+        rcremote::warn2!("[tray] Shell_NotifyIconW(NIM_ADD and NIM_MODIFY) failed");
         return false;
+    }
+    if !added {
+        rcremote::info!("[tray] reused an existing notification icon with NIM_MODIFY");
     }
     let mut version = icon_data(hwnd);
     version.Anonymous.uVersion = NOTIFYICON_VERSION_4;
@@ -292,14 +350,37 @@ mod tests {
     }
 
     #[test]
+    fn tray_icon_is_available_without_executable_resource_or_window_icon() {
+        unsafe {
+            // The app resource is linked into the rcr executable only.
+            let hwnd = test_window();
+            let assigned = window_icon(hwnd, 0);
+            let icon = tray_icon(hwnd);
+            DestroyWindow(hwnd).unwrap();
+            if let Some(icon) = icon {
+                DestroyIcon(icon).unwrap();
+            }
+            assert!(assigned.is_none());
+            assert!(icon.is_some(), "the tray needs an icon to register");
+        }
+    }
+
+    #[test]
     #[ignore = "requires an interactive Windows Explorer notification area"]
     fn tray_icon_is_registered_and_recreated_after_taskbar_created() {
         unsafe {
-            let hwnd = test_window();
-            let original = CreateIconFromResourceEx(
-                include_bytes!("../../portable/app.png"), true, 0x00030000, 32, 32, LR_DEFAULTCOLOR,
-            ).unwrap();
-            SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(original.0 as isize));
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("RCRemote tray test"),
+                WS_OVERLAPPEDWINDOW,
+                -16000, -16000, 100, 100,
+                None, None, None, None,
+            )
+            .unwrap();
+            // Explorer already has the icon while the window is still visible.
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            assert!(add(hwnd));
             let tray = Tray::attach(hwnd, Context::default()).unwrap();
             let identifier = NOTIFYICONIDENTIFIER {
                 cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
@@ -307,15 +388,25 @@ mod tests {
                 uID: icon_data(hwnd).uID,
                 ..Default::default()
             };
+            assert!(Shell_NotifyIconGetRect(&identifier).is_ok());
+            assert!(IsWindowVisible(hwnd).as_bool());
+            assert!(tray.hide());
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            assert!(!IsWindowVisible(hwnd).as_bool());
             assert!(tray.hide());
             assert!(Shell_NotifyIconGetRect(&identifier).is_ok());
             remove(hwnd);
             SendMessageW(hwnd, tray.state.taskbar_created, WPARAM(0), LPARAM(0));
             assert!(Shell_NotifyIconGetRect(&identifier).is_ok());
+            SendMessageW(hwnd, EVENT, WPARAM(0), LPARAM(WM_LBUTTONUP as isize));
+            assert!(IsWindowVisible(hwnd).as_bool());
+            assert!(Shell_NotifyIconGetRect(&identifier).is_err());
+            assert!(tray.hide());
+            assert!(!IsWindowVisible(hwnd).as_bool());
             drop(tray);
             assert!(Shell_NotifyIconGetRect(&identifier).is_err());
             DestroyWindow(hwnd).unwrap();
-            DestroyIcon(original).unwrap();
         }
     }
 }
