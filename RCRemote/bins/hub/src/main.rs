@@ -17,6 +17,7 @@ mod admin_console;
 mod directory;
 mod location;
 mod oauth;
+mod relay_removals;
 mod relay_updates;
 mod store;
 
@@ -111,16 +112,18 @@ async fn main() -> Result<(), String> {
         println!("{}", rcremote::hub::join_code(url, join_key.as_deref())?);
         return Ok(());
     }
+    let database = root.join(&config.database);
     if matches!(
         (command.0.as_deref(), &command.1, &command.2),
         (Some("--check"), None, None)
     ) {
-        load_nodes(root, &config)?;
+        let revoked = store::Store::read_relay_revocations(&database)
+            .map_err(|error| error.to_string())?;
+        load_nodes(root, &config, &revoked)?;
         location::GeoIp::load(root, config.egress_location.as_ref())?;
         println!("组织服务配置有效");
         return Ok(());
     }
-    let database = root.join(&config.database);
     let mut store = store::Store::open(&database).map_err(|error| error.to_string())?;
     match (command.0.as_deref(), command.1, command.2) {
         (Some("--devices"), None, None) => {
@@ -147,20 +150,22 @@ async fn main() -> Result<(), String> {
             return Ok(());
         }
         (Some("--relay-update"), Some(id), Some(version)) => {
-            let mut nodes = load_nodes(root, &config)?;
+            let revoked = store.relay_revocations().map_err(|error| error.to_string())?;
+            let mut nodes = load_nodes(root, &config, &revoked)?;
             Directory::restore_node_overrides(&store, &mut nodes)?;
-            relay_updates::require_opt_in(&nodes, &id)
-                .map_err(|(_, message)| message.to_string())?;
+            let credential = relay_updates::require_opt_in(&nodes, &id)
+                .map_err(|(_, message)| message.to_string())?
+                .credential_fingerprint();
             let version = Catalog::target_version(&version).map_err(|error| error.message())?;
             store
-                .check_relay_update_target(&id, version)
+                .check_relay_update_target(&id, &credential, version)
                 .map_err(|error| error.to_string())?;
             let client = relay_updates::catalog::client().map_err(|error| error.to_string())?;
             let catalog = Catalog::fetch(&client, version)
                 .await
                 .map_err(|error| error.message())?;
             let update = store
-                .queue_relay_update(&id, &catalog)
+                .queue_relay_update(&id, &credential, &catalog)
                 .map_err(|error| error.to_string())?;
             println!("{}", serde_json::to_string_pretty(&update).unwrap());
             return Ok(());
@@ -171,8 +176,13 @@ async fn main() -> Result<(), String> {
             return Ok(());
         }
         (Some("--cancel-relay-update"), Some(id), None) => {
+            let revoked = store.relay_revocations().map_err(|error| error.to_string())?;
+            let nodes = load_nodes(root, &config, &revoked)?;
+            let credential = relay_updates::find_node(&nodes, &id)
+                .ok_or("找不到该中继节点")?
+                .credential_fingerprint();
             if !store
-                .cancel_relay_update(&id)
+                .cancel_relay_update(&id, &credential)
                 .map_err(|error| error.to_string())?
             {
                 return Err("找不到该节点待执行的更新".into());
@@ -183,7 +193,6 @@ async fn main() -> Result<(), String> {
         (None, None, None) => {}
         _ => return Err(format!("用法：{USAGE}")),
     }
-    let nodes = load_nodes(root, &config)?;
     let mut lock_path = database.as_os_str().to_os_string();
     lock_path.push(".lock");
     let lock = std::fs::OpenOptions::new()
@@ -194,6 +203,8 @@ async fn main() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     lock.try_lock()
         .map_err(|error| format!("无法锁定组织服务数据库 / {error}"))?;
+    let revoked = store.relay_revocations().map_err(|error| error.to_string())?;
+    let nodes = load_nodes(root, &config, &revoked)?;
     let admin_hash = admin_key.as_deref().map(store::token_hash);
     let join_hash = join_key.as_deref().map(store::token_hash);
     let geoip = location::GeoIp::load(root, config.egress_location.as_ref())?.map(Arc::new);
@@ -206,6 +217,7 @@ async fn main() -> Result<(), String> {
         config.relay_policy,
     );
     directory.load_relay_overrides()?;
+    directory.load_relay_removals().map_err(|error| error.to_string())?;
     directory.load_policy_override()?;
     let app = App {
         directory: Arc::new(Mutex::new(directory)),
@@ -250,6 +262,7 @@ fn router(app: App) -> Router {
         .route("/admin/relays", get(relay_status))
         .route("/admin/relay-versions", get(relay_updates::versions))
         .route("/relay/update/{node}", post(relay_updates::poll))
+        .route("/relay/removal/{node}", post(relay_removals::relay_action))
         .route("/admin/relay-updates", get(relay_updates::list))
         .route(
             "/admin/relay-updates/{node}",
@@ -260,7 +273,7 @@ fn router(app: App) -> Router {
     Router::new().nest(API, api).with_state(app)
 }
 
-fn load_nodes(root: &Path, config: &Config) -> Result<Vec<Node>, String> {
+fn load_nodes(root: &Path, config: &Config, revoked: &HashSet<[u8; 32]>) -> Result<Vec<Node>, String> {
     if !config.listen.ip().is_loopback() {
         return Err("listen 须绑定环回地址，远程客户端请通过 HTTPS 反向代理接入".into());
     }
@@ -275,9 +288,6 @@ fn load_nodes(root: &Path, config: &Config) -> Result<Vec<Node>, String> {
     if config.github_users.is_empty() && !config.allow_any_github_user {
         return Err("请配置 github_users，或明确开启 allow_any_github_user".into());
     }
-    if config.relays.len() > 32 {
-        return Err("当前支持最多 32 个托管中继节点".into());
-    }
     if !(1..=150).contains(&config.max_session_mbps) {
         return Err("max_session_mbps 须为 1–150".into());
     }
@@ -288,6 +298,16 @@ fn load_nodes(root: &Path, config: &Config) -> Result<Vec<Node>, String> {
     let mut nodes = Vec::new();
     for relay in &config.relays {
         let id = &relay.public.id;
+        let key = read_key(&root.join(&relay.key_file))
+            .map_err(|error| format!("节点 {id} / {error}"))?;
+        // Leave the old key file alongside its static configuration until the
+        // administrator removes that entry. The same ID with a new key can enroll.
+        if revoked.contains(&store::relay_revocation(id, &key)) {
+            continue;
+        }
+        if nodes.len() == 32 {
+            return Err("当前支持最多 32 个托管中继节点".into());
+        }
         if id.is_empty()
             || id.len() > 32
             || !id
@@ -328,8 +348,6 @@ fn load_nodes(root: &Path, config: &Config) -> Result<Vec<Node>, String> {
         if let Some(probe_address) = &relay.probe_address {
             relay::validate_address(probe_address)?;
         }
-        let key = read_key(&root.join(&relay.key_file))
-            .map_err(|error| format!("节点 {id} / {error}"))?;
         if !keys.insert(key.clone()) {
             return Err(format!("节点 {id} 需要独立密钥"));
         }
@@ -431,24 +449,26 @@ async fn refresh_authorizations(app: App) {
 
 fn start_relay_checks(app: &App) {
     let directory = app.directory.lock().unwrap();
-    for (index, node) in directory.nodes.iter().enumerate() {
-        let address = node
-            .config
-            .probe_address
-            .as_ref()
-            .unwrap_or(&node.config.public.address);
-        let relay = (address.clone(), node.root_key.clone());
+    for node in &directory.nodes {
+        let id = node.config.public.id.clone();
         let directory = app.directory.clone();
         tokio::spawn(async move {
             loop {
-                let (address, key) = relay.clone();
+                let relay = directory.lock().unwrap().nodes.iter()
+                    .find(|node| node.config.public.id == id)
+                    .map(|node| {
+                        let address = node.config.probe_address.as_ref()
+                            .unwrap_or(&node.config.public.address);
+                        (address.clone(), node.root_key.clone())
+                    });
+                let Some((address, key)) = relay else { break };
                 let mut probe = tokio::task::spawn_blocking(move || {
                     rcremote::quic::relay::probe_managed(&address, &key, Duration::from_secs(2)).ok()
                 });
                 match tokio::time::timeout(Duration::from_secs(3), &mut probe).await {
-                    Ok(health) => set_relay_health(&directory, index, health.unwrap_or(None)),
+                    Ok(health) => set_relay_health(&directory, &id, health.unwrap_or(None)),
                     Err(_) => {
-                        set_relay_health(&directory, index, None);
+                        set_relay_health(&directory, &id, None);
                         // Wait for this node's DNS lookup before starting another.
                         let _ = probe.await;
                     }
@@ -461,11 +481,13 @@ fn start_relay_checks(app: &App) {
 
 fn set_relay_health(
     directory: &Mutex<Directory>,
-    index: usize,
+    id: &str,
     health: Option<relay::ManagedHealth>,
 ) {
     let mut directory = directory.lock().unwrap();
-    let node = &mut directory.nodes[index];
+    let Some(node) = directory.nodes.iter_mut().find(|node| node.config.public.id == id) else {
+        return;
+    };
     if health.is_some() != node.health.is_some() {
         println!(
             "relay={} health={}",

@@ -45,6 +45,7 @@ struct DisplayPatch {
 #[derive(Debug)]
 pub(crate) enum RelayPatchError {
     NotFound,
+    Removing,
     Invalid(&'static str),
     Database(rusqlite::Error),
 }
@@ -55,6 +56,9 @@ impl Directory {
         id: &str,
         patch: RelayPatch,
     ) -> Result<(), RelayPatchError> {
+        if self.relay_removal_pending(id) {
+            return Err(RelayPatchError::Removing);
+        }
         let node = self
             .nodes
             .iter_mut()

@@ -343,7 +343,11 @@ fn response(command: u8, nonce: &[u8]) -> Vec<u8> {
 }
 
 enum UpdateCommand {
-    TryPause(mpsc::Sender<bool>),
+    TryPause {
+        require_idle: bool,
+        reply: mpsc::Sender<bool>,
+    },
+    IsIdle(mpsc::Sender<bool>),
     Resume,
 }
 
@@ -358,6 +362,18 @@ pub struct Service {
 #[must_use = "relay admission resumes when the guard is dropped"]
 pub struct UpdatePause<'a> {
     service: &'a Service,
+}
+
+impl UpdatePause<'_> {
+    /// Checks the room state while registration and joining are paused.
+    pub fn is_idle(&self) -> bool {
+        let (reply, result) = mpsc::channel();
+        self.service
+            .updates
+            .send(UpdateCommand::IsIdle(reply))
+            .is_ok()
+            && result.recv().unwrap_or(false)
+    }
 }
 
 impl Drop for UpdatePause<'_> {
@@ -424,16 +440,20 @@ impl Service {
                             return;
                         }
                         match command {
-                            UpdateCommand::TryPause(reply)
-                                if !node.paused && node.is_idle_for_update() =>
-                            {
+                            UpdateCommand::TryPause {
+                                require_idle,
+                                reply,
+                            } if !node.paused && (!require_idle || node.is_idle_for_update()) => {
                                 node.paused = true;
                                 if reply.send(true).is_err() {
                                     node.paused = false;
                                 }
                             }
-                            UpdateCommand::TryPause(reply) => {
+                            UpdateCommand::TryPause { reply, .. } => {
                                 let _ = reply.send(false);
+                            }
+                            UpdateCommand::IsIdle(reply) => {
+                                let _ = reply.send(node.paused && node.is_idle_for_update());
                             }
                             UpdateCommand::Resume => node.paused = false,
                         }
@@ -477,8 +497,22 @@ impl Service {
     /// as do waiting hosts on managed listeners. Returns `None` if busy, already
     /// paused, or stopped.
     pub fn try_pause_for_update(&self) -> Option<UpdatePause<'_>> {
+        self.try_pause(true)
+    }
+
+    /// Closes admission immediately and lets existing rooms continue transferring until idle.
+    pub fn try_pause_for_removal(&self) -> Option<UpdatePause<'_>> {
+        self.try_pause(false)
+    }
+
+    fn try_pause(&self, require_idle: bool) -> Option<UpdatePause<'_>> {
         let (reply, result) = mpsc::channel();
-        self.updates.send(UpdateCommand::TryPause(reply)).ok()?;
+        self.updates
+            .send(UpdateCommand::TryPause {
+                require_idle,
+                reply,
+            })
+            .ok()?;
         result.recv().ok()?.then(|| UpdatePause { service: self })
     }
 
@@ -701,6 +735,54 @@ mod tests {
         drop(pause);
         assert_eq!(reply_code(&guest, peer, &join), PAIRED);
         assert!(service.try_pause_for_update().is_none());
+    }
+
+    #[test]
+    fn removal_pause_drains_a_live_room_without_admitting_new_rooms() {
+        for managed in [false, true] {
+            let key = relay::random_secret();
+            let service = Service::start_with_options(0, Some(key.clone()), 64, managed).unwrap();
+            let peer = SocketAddr::from(([127, 0, 0, 1], service.port()));
+            let (room, room_key) = if managed {
+                relay::reserve_room(&key, 4_000)
+            } else {
+                (relay::random_secret(), key.clone())
+            };
+            let host = client_socket(peer).unwrap();
+            let registration = admission(&host, peer, &room, Some(&room_key));
+            assert_eq!(reply_code(&host, peer, &registration), WAITING);
+            let guest = client_socket(peer).unwrap();
+            assert_eq!(
+                reply_code(&guest, peer, &admission(&guest, peer, &room, None)),
+                PAIRED
+            );
+
+            let guard = service.try_pause_for_removal().unwrap();
+            assert!(!guard.is_idle());
+            let other = client_socket(peer).unwrap();
+            let (other_room, other_key) = if managed {
+                relay::reserve_room(&key, 4_000)
+            } else {
+                (relay::random_secret(), key)
+            };
+            let other_registration = admission(&other, peer, &other_room, Some(&other_key));
+            assert_eq!(reply_code(&other, peer, &other_registration), DENIED);
+
+            host.send_to(b"live frame", peer).unwrap();
+            let mut frame = [0; 32];
+            let (length, _) = guest.recv_from(&mut frame).unwrap();
+            assert_eq!(&frame[..length], b"live frame");
+
+            let mut leave = registration;
+            leave[MAGIC.len()] = LEAVE;
+            host.send_to(&leave, peer).unwrap();
+            let inspect = request(INSPECT, &crate::crypto::rand_salt(), &room).unwrap();
+            assert_eq!(control(&host, peer, &inspect)[HEADER], 0);
+            assert!(guard.is_idle());
+            assert_eq!(reply_code(&other, peer, &other_registration), DENIED);
+            drop(guard);
+            assert_eq!(reply_code(&other, peer, &other_registration), WAITING);
+        }
     }
 
     #[test]

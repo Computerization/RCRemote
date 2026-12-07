@@ -1,6 +1,6 @@
 use super::catalog::{Catalog, CatalogError};
 use crate::directory::{Directory, Node, RelayPolicy};
-use crate::store::{token_hash, QueueError, Store};
+use crate::store::{relay_revocation, token_hash, QueueError, Store};
 use crate::{router, App, Config};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
@@ -45,6 +45,7 @@ fn poll(
     store
         .poll_relay_update(
             node,
+            &credential(node),
             RelayUpdateRequest {
                 version: version.into(),
                 platform,
@@ -53,6 +54,10 @@ fn poll(
             stable_version(version).unwrap(),
         )
         .unwrap()
+}
+
+fn credential(node: &str) -> [u8; 32] {
+    relay_revocation(node, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 }
 
 fn report(id: &str, state: RelayUpdateState) -> Option<RelayUpdateReport> {
@@ -108,11 +113,11 @@ fn sqlite_queue_survives_restart_and_ignores_reports_for_replaced_jobs() {
         let mut cli = Store::open(&db).unwrap();
         let release = catalog("1.10.0");
         assert!(matches!(
-            cli.queue_relay_update("east", &release),
+            cli.queue_relay_update("east", &credential("east"), &release),
             Err(QueueError::NotPolled)
         ));
         assert!(poll(&mut server, "east", "1.9.9", LinuxArm64, None).is_none());
-        cli.queue_relay_update("east", &release).unwrap();
+        cli.queue_relay_update("east", &credential("east"), &release).unwrap();
         let command = poll(&mut server, "east", "1.9.9", LinuxArm64, None).unwrap();
         assert_eq!(command.version, "1.10.0");
         assert_eq!(command.sha256, "b".repeat(64));
@@ -127,7 +132,7 @@ fn sqlite_queue_survives_restart_and_ignores_reports_for_replaced_jobs() {
             ),
             Some(command.clone())
         );
-        cli.queue_relay_update("east", &release).unwrap();
+        cli.queue_relay_update("east", &credential("east"), &release).unwrap();
         assert_eq!(status(&cli)[0]["state"], "waiting_for_idle");
         command
     };
@@ -140,7 +145,7 @@ fn sqlite_queue_survives_restart_and_ignores_reports_for_replaced_jobs() {
         );
 
         let release = catalog("1.10.1");
-        server.queue_relay_update("east", &release).unwrap();
+        server.queue_relay_update("east", &credential("east"), &release).unwrap();
         let next = poll(
             &mut server,
             "east",
@@ -162,7 +167,7 @@ fn sqlite_queue_survives_restart_and_ignores_reports_for_replaced_jobs() {
         assert_eq!(status(&server)[0]["state"], "failed");
         assert!(poll(&mut server, "east", "1.9.9", LinuxArm64, None).is_none());
 
-        server.queue_relay_update("east", &release).unwrap();
+        server.queue_relay_update("east", &credential("east"), &release).unwrap();
         let retry = poll(&mut server, "east", "1.9.9", LinuxArm64, None).unwrap();
         assert_ne!(retry.id, next.id);
         assert!(poll(
@@ -175,11 +180,11 @@ fn sqlite_queue_survives_restart_and_ignores_reports_for_replaced_jobs() {
         .is_none());
         assert_eq!(status(&server)[0]["state"], "completed");
         assert!(matches!(
-            server.queue_relay_update("east", &release),
+            server.queue_relay_update("east", &credential("east"), &release),
             Err(QueueError::NotNewer)
         ));
         assert!(matches!(
-            server.queue_relay_update("east", &catalog("1.9.9")),
+            server.queue_relay_update("east", &credential("east"), &catalog("1.9.9")),
             Err(QueueError::NotNewer)
         ));
     }
@@ -193,11 +198,11 @@ fn polls_infer_higher_version_and_never_send_another_platforms_asset() {
     let mut store = Store::open(Path::new(":memory:")).unwrap();
     assert!(poll(&mut store, "east", "1.1.0", WindowsX64, None).is_none());
     let release = catalog("1.2.0");
-    store.queue_relay_update("east", &release).unwrap();
+    store.queue_relay_update("east", &credential("east"), &release).unwrap();
     assert!(poll(&mut store, "east", "1.1.0", LinuxX64, None).is_none());
     assert_eq!(status(&store)[0]["state"], "failed");
 
-    store.queue_relay_update("east", &release).unwrap();
+    store.queue_relay_update("east", &credential("east"), &release).unwrap();
     let command = poll(&mut store, "east", "1.1.0", LinuxX64, None).unwrap();
     assert_eq!(command.size, 101);
     assert!(poll(&mut store, "east", "2.0.0", LinuxX64, None).is_none());
@@ -328,7 +333,7 @@ async fn update_routes_check_node_key_admin_key_and_opt_in() {
             .lock()
             .unwrap()
             .store
-            .queue_relay_update("singapore-1", &catalog("1.2.0")),
+            .queue_relay_update("singapore-1", &credential("singapore-1"), &catalog("1.2.0")),
         Err(QueueError::NotPolled)
     ));
 
@@ -349,7 +354,7 @@ async fn update_routes_check_node_key_admin_key_and_opt_in() {
         .lock()
         .unwrap()
         .store
-        .queue_relay_update("shanghai-1", &catalog("1.2.0"))
+        .queue_relay_update("shanghai-1", &credential("shanghai-1"), &catalog("1.2.0"))
         .unwrap();
     let response = http
         .post(&poll_url)

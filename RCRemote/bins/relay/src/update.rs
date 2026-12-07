@@ -1,3 +1,4 @@
+use crate::decommission::{Decommission, HookError, Poll};
 use rcremote::hub::API;
 use rcremote::relay::{random_secret, valid_secret};
 use rcremote::relay_update::{
@@ -30,11 +31,15 @@ pub struct Updater {
     endpoint: Url,
     platform: RelayPlatform,
     executable: PathBuf,
+    decommission: Option<Decommission>,
 }
 
 impl Updater {
-    pub fn new(hub: &str, id: &str) -> Result<Self, String> {
+    pub fn new(hub: &str, id: &str, decommission_hook: Option<PathBuf>) -> Result<Self, String> {
         let endpoint = endpoint(hub, id)?;
+        let decommission = decommission_hook
+            .map(|hook| Decommission::new(&endpoint, id, hook))
+            .transpose()?;
         let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
             ("linux", "x86_64") => RelayPlatform::LinuxX64,
             ("linux", "aarch64") => RelayPlatform::LinuxArm64,
@@ -66,14 +71,67 @@ impl Updater {
             endpoint,
             platform,
             executable: std::env::current_exe().map_err(|e| e.to_string())?,
+            decommission,
         })
     }
 
-    pub fn run(&self, node: &Service, personal: Option<&Service>, key: &str) -> Option<Restart> {
+    pub fn run(
+        &mut self,
+        node: &Service,
+        personal: Option<&Service>,
+        key: &str,
+    ) -> Option<Restart> {
         let mut report = None;
         let mut prepared: Option<Prepared> = None;
+        let mut draining = None;
         let mut poll_error = None;
         while !node.is_finished() {
+            if let Some(removal) = &mut self.decommission {
+                match removal.check(&self.control, key) {
+                    Poll::Clear => draining = None,
+                    Poll::Wait => {
+                        thread::sleep(POLL_INTERVAL);
+                        continue;
+                    }
+                    Poll::Job(job) => {
+                        // Remove staged binaries before the host-local service takes over.
+                        prepared = None;
+                        if draining.is_none() {
+                            draining = pause(node, personal, Service::try_pause_for_removal);
+                        }
+                        if draining.as_ref().is_some_and(|(managed, personal)| {
+                            managed.is_idle() && personal.as_ref().is_none_or(UpdatePause::is_idle)
+                        }) {
+                            let uncertain = match removal.hand_off(&job) {
+                                Ok(()) => None,
+                                Err(HookError::Uncertain(detail)) => Some(detail),
+                                Err(HookError::NotStarted(detail)) => {
+                                    draining = None;
+                                    removal.failed(&self.control, key, job, detail);
+                                    thread::sleep(POLL_INTERVAL);
+                                    continue;
+                                }
+                            };
+                            removal.wait_for_stop_or_failure(
+                                &self.control,
+                                key,
+                                job,
+                                uncertain,
+                                || node.is_finished(),
+                            );
+                            if node.is_finished() {
+                                if let Some(service) = personal {
+                                    service.request_stop();
+                                }
+                                return None;
+                            }
+                            draining = None;
+                        }
+                        thread::sleep(POLL_INTERVAL);
+                        continue;
+                    }
+                }
+            }
             let request = RelayUpdateRequest {
                 version: VERSION_STR.into(),
                 platform: self.platform,
@@ -128,7 +186,7 @@ impl Updater {
         node: &Service,
         personal: Option<&Service>,
     ) -> Result<Option<Restart>, String> {
-        let Some(guards) = pause(node, personal) else {
+        let Some(guards) = pause(node, personal, Service::try_pause_for_update) else {
             return Ok(None);
         };
         if let Some(entry) = prepared.take() {
@@ -250,10 +308,11 @@ fn valid_command(command: &RelayUpdateCommand) -> bool {
 fn pause<'a>(
     node: &'a Service,
     personal: Option<&'a Service>,
+    acquire: fn(&'a Service) -> Option<UpdatePause<'a>>,
 ) -> Option<(UpdatePause<'a>, Option<UpdatePause<'a>>)> {
-    let managed = node.try_pause_for_update()?;
+    let managed = acquire(node)?;
     let personal = match personal {
-        Some(service) => Some(service.try_pause_for_update()?),
+        Some(service) => Some(acquire(service)?),
         None => None,
     };
     Some((managed, personal))
@@ -501,6 +560,25 @@ mod tests {
             assert!(endpoint(hub, "relay-1").is_err());
         }
         assert!(endpoint("https://remote.example", "../relay").is_err());
+    }
+
+    #[test]
+    fn removal_holds_both_guards_and_unwinds_a_partial_pause() {
+        let managed = Service::start_with_options(0, Some(random_secret()), 64, true).unwrap();
+        let personal = Service::start(0, random_secret()).unwrap();
+        let already_paused = personal.try_pause_for_removal().unwrap();
+        assert!(pause(&managed, Some(&personal), Service::try_pause_for_removal).is_none());
+        assert!(managed.try_pause_for_update().is_some());
+        drop(already_paused);
+
+        let (managed_guard, personal_guard) =
+            pause(&managed, Some(&personal), Service::try_pause_for_removal).unwrap();
+        assert!(managed_guard.is_idle() && personal_guard.as_ref().unwrap().is_idle());
+        assert!(personal.try_pause_for_update().is_none());
+        assert!(managed.try_pause_for_update().is_none());
+        drop((managed_guard, personal_guard));
+        assert!(personal.try_pause_for_update().is_some());
+        assert!(managed.try_pause_for_update().is_some());
     }
 
     #[test]

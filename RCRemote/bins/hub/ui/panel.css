@@ -322,6 +322,17 @@ dialog h2 { margin-bottom: 8px; }
 .editor-fields input { display: block; width: 100%; margin-top: 4px; }
 #relay-editor, #policy-editor { margin-block: 12px 16px; }
 #policy-editor .help { margin-top: 8px; }
+.decommission { display: grid; justify-items: start; gap: 8px; margin-top: 12px; }
+.decommission .feedback { margin: 0; }
+#action-dialog[data-removal] h2 { color: var(--danger); }
+#action-dialog[data-removal] #action-description {
+  padding: 12px;
+  border-left: 3px solid var(--danger);
+  border-radius: var(--small-radius);
+  background: var(--danger-tint);
+  color: var(--danger);
+  font-weight: 600;
+}
 .check { display: flex; align-items: center; gap: 8px; margin: 12px 0; font-weight: 600; }
 
 @media (max-width: 960px) {

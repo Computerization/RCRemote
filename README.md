@@ -33,6 +33,11 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.12
+
+- 组织管理面板支持在两次确认后删除已启用卸载的 Linux 中继。节点先等待现有会话结束，然后卸载本机中继并清空节点记录。 The organization console can decommission a Linux relay configured for remote removal. After two confirmations, the relay drains existing sessions, uninstalls locally and clears its node records. [部署指南 / Setup guide](RCRemote/bins/relay/deploy/linux/README.md)
+- 中继已安排更新时，面板会标记目标版本，避免重复安排。 The relay version picker marks the queued target to prevent scheduling it twice.
+
 ### v1.8.11
 
 - 管理面板从 GitHub 读取可用于托管中继更新的正式版本，展开最新版本和发行说明，旧版本可按需展开。选择版本即可安排空闲时更新。 The admin console lists stable releases available for managed relays, shows the latest release and its notes, and folds earlier releases. Select a version to schedule installation when the relay is idle.
@@ -99,7 +104,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.11**。 The table describes **v1.8.11**.
+下表对应 **v1.8.12**。 The table describes **v1.8.12**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

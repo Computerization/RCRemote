@@ -23,6 +23,8 @@ const TERMINAL_MESSAGE: &str = "已断开远程会话";
 const OWNER_ID: u64 = 9_007_199_254_740_993;
 const VIP_ID: u64 = 9_007_199_254_740_995;
 
+mod removals;
+
 fn fixture_node() -> Node {
     Node {
         config: serde_json::from_value(json!({

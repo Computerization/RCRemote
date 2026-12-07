@@ -6,7 +6,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod policy_override;
 mod relay_overrides;
+mod relay_removals;
 mod relay_updates;
+pub(crate) use relay_removals::{relay_revocation, RemovalJob, RemovalState};
 pub use relay_updates::{QueueError, RelayUpdate};
 
 pub const SESSION_SECONDS: u64 = 30 * 24 * 60 * 60;
@@ -49,6 +51,16 @@ impl Store {
              );
              CREATE TABLE IF NOT EXISTS relay_overrides (
                 node TEXT PRIMARY KEY, settings TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS relay_removals (
+                node TEXT PRIMARY KEY, job TEXT NOT NULL, credential BLOB NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('queued','cleaning','failed')), detail TEXT
+             );
+             CREATE TABLE IF NOT EXISTS relay_revocations (
+                fingerprint BLOB PRIMARY KEY
+             );
+             CREATE TABLE IF NOT EXISTS relay_removal_receipts (
+                fingerprint BLOB PRIMARY KEY
              );
              CREATE TABLE IF NOT EXISTS relay_policy_override (
                 id INTEGER PRIMARY KEY CHECK (id=1), settings TEXT NOT NULL

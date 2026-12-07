@@ -226,6 +226,14 @@
           <div data-field="update-details" hidden><dt>更新详情</dt><dd><time data-field="update-at"></time><p data-field="update-detail"></p></dd></div>
         </dl>
       </details>
+      <div class="decommission">
+        <p data-field="removal-status" class="feedback warning" role="status" hidden></p>
+        <button data-field="remove" type="button" class="danger-text">删除节点并清空记录</button>
+        <details class="help" data-field="removal-help">
+          <summary>删除条件</summary>
+          <p>节点接入本机卸载服务并向 Hub 报到后，此操作可用。</p>
+        </details>
+      </div>
     </article>
   </template>
   <template id="device-template">

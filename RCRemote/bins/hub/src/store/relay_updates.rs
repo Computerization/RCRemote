@@ -84,6 +84,7 @@ impl RelayUpdate {
 pub enum QueueError {
     NotPolled,
     NotNewer,
+    Removing,
     Database(rusqlite::Error),
 }
 
@@ -98,6 +99,7 @@ impl std::fmt::Display for QueueError {
         match self {
             Self::NotPolled => formatter.write_str("等待节点首次发送更新轮询"),
             Self::NotNewer => formatter.write_str("目标版本须高于节点上报的已安装版本"),
+            Self::Removing => formatter.write_str("该中继节点正在移除"),
             Self::Database(error) => error.fmt(formatter),
         }
     }
@@ -115,21 +117,23 @@ impl Store {
     pub fn check_relay_update_target(
         &self,
         node: &str,
+        credential: &[u8; 32],
         target: [u32; 3],
     ) -> Result<(), QueueError> {
-        update_asset(&self.0, node, target).map(|_| ())
+        update_asset(&self.0, node, credential, target).map(|_| ())
     }
 
     pub fn queue_relay_update(
         &mut self,
         node: &str,
+        credential: &[u8; 32],
         catalog: &Catalog,
     ) -> Result<RelayUpdate, QueueError> {
         // The HTTP service and local CLI may both use this database.
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let asset = update_asset(&tx, node, catalog.version_parts)?;
+        let asset = update_asset(&tx, node, credential, catalog.version_parts)?;
         let metadata = catalog
             .assets
             .get(asset.as_str())
@@ -159,8 +163,18 @@ impl Store {
         Ok(update)
     }
 
-    pub fn cancel_relay_update(&self, node: &str) -> rusqlite::Result<bool> {
-        let changed = self.0.execute(
+    pub fn cancel_relay_update(&mut self, node: &str, credential: &[u8; 32]) -> Result<bool, QueueError> {
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if Self::relay_removal_blocks_update(&tx, node, credential)? {
+            return Err(QueueError::Removing);
+        }
+        let cancelled = Self::cancel_pending_relay_update(&tx, node)?;
+        tx.commit()?;
+        Ok(cancelled)
+    }
+
+    pub(super) fn cancel_pending_relay_update(db: &Connection, node: &str) -> rusqlite::Result<bool> {
+        let changed = db.execute(
             "UPDATE relay_updates SET state='cancelled', detail=NULL, updated_at=?
              WHERE node=? AND state IN ('queued','waiting_for_idle')",
             params![unix_time(), node],
@@ -171,12 +185,16 @@ impl Store {
     pub fn poll_relay_update(
         &mut self,
         node: &str,
+        credential: &[u8; 32],
         request: RelayUpdateRequest,
         installed: [u32; 3],
     ) -> rusqlite::Result<Option<RelayUpdateCommand>> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if Self::relay_removal_blocks_update(&tx, node, credential)? {
+            return Ok(None);
+        }
         tx.execute(
             "INSERT INTO relay_update_nodes(node, asset, installed_version) VALUES(?,?,?)
              ON CONFLICT(node) DO UPDATE SET asset=excluded.asset, installed_version=excluded.installed_version
@@ -201,7 +219,10 @@ impl Store {
     }
 }
 
-fn update_asset(db: &Connection, node: &str, target: [u32; 3]) -> Result<String, QueueError> {
+fn update_asset(db: &Connection, node: &str, credential: &[u8; 32], target: [u32; 3]) -> Result<String, QueueError> {
+    if Store::relay_removal_blocks_update(db, node, credential)? {
+        return Err(QueueError::Removing);
+    }
     let (asset, installed): (String, String) = db
         .query_row(
             "SELECT asset, installed_version FROM relay_update_nodes WHERE node=?",

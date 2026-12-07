@@ -21,6 +21,8 @@ pub(crate) fn routes() -> Router<App> {
         .route("/devices/{device}/disconnect", post(disconnect_device))
         .route("/sessions/{id}", delete(terminate_session))
         .route("/relays/{node}", patch(patch_relay))
+        .route("/relays/{node}/removal/prepare", post(crate::relay_removals::prepare))
+        .route("/relays/{node}/removal", post(crate::relay_removals::queue))
         .route("/policy", patch(patch_policy))
 }
 
@@ -166,6 +168,7 @@ async fn patch_relay(
         .patch_relay(&node, patch)
         .map_err(|error| match error {
             RelayPatchError::NotFound => (StatusCode::NOT_FOUND, "找不到该中继节点"),
+            RelayPatchError::Removing => (StatusCode::CONFLICT, "该中继节点正在移除"),
             RelayPatchError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
             RelayPatchError::Database(error) => (database_error(error), "无法保存中继配置"),
         })?;

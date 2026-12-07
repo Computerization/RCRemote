@@ -14,12 +14,15 @@ mod admin;
 mod policy;
 mod policy_override;
 mod relay_overrides;
+mod relay_removals;
 pub(crate) use admin::AdminSession;
 use admin::ADMIN_DISCONNECT_MESSAGE;
 pub use policy::RelayPolicy;
 pub(crate) use policy::AdminPolicy;
 pub(crate) use policy_override::{PolicyPatch, PolicyPatchError};
 pub(crate) use relay_overrides::{RelayPatch, RelayPatchError};
+pub(crate) use relay_removals::{RemovalAction, RemovalError};
+use relay_removals::RelayRemovals;
 
 #[cfg(test)]
 mod tests;
@@ -62,6 +65,12 @@ pub struct Node {
     pub config: NodeConfig,
     pub root_key: String,
     pub health: Option<rcremote::relay::ManagedHealth>,
+}
+
+impl Node {
+    pub(crate) fn credential_fingerprint(&self) -> [u8; 32] {
+        crate::store::relay_revocation(&self.config.public.id, &self.root_key)
+    }
 }
 
 struct Session {
@@ -188,6 +197,10 @@ pub struct NodeStatus<'a> {
     admission: RelayAdmission,
     node_active: Option<usize>,
     node_waiting: Option<usize>,
+    removal_ready: bool,
+    removal_state: Option<crate::store::RemovalState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removal_detail: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -216,6 +229,7 @@ enum RelayRejection {
     UnknownNode,
     AlreadyTried,
     Disabled,
+    Removing,
     Offline,
     RoomsFull { occupied: usize, capacity: usize },
     Bitrate(policy::GrantFailure),
@@ -228,6 +242,7 @@ impl RelayRejection {
             Self::UnknownNode => "Hub 的中继目录中找不到选定的中继节点".into(),
             Self::AlreadyTried => "选定的中继节点已尝试连接但未能建立会话".into(),
             Self::Disabled => "选定的中继节点已停用".into(),
+            Self::Removing => "选定的中继节点正在移除，无法分配新会话".into(),
             Self::Offline => "选定的中继节点在 Hub 中离线（暂无有效的健康探测结果）".into(),
             Self::RoomsFull { occupied, capacity } => {
                 format!("选定的中继节点会话数已满（已占用 {occupied}，容量 {capacity}）")
@@ -294,6 +309,7 @@ pub struct Directory {
     same_account: bool,
     max_session_kbps: u32,
     relay_policy: RelayPolicy,
+    removals: RelayRemovals,
 }
 
 #[derive(Serialize)]
@@ -325,6 +341,7 @@ impl Directory {
             same_account,
             max_session_kbps,
             relay_policy,
+            removals: RelayRemovals::default(),
             sessions: HashMap::new(),
             links: Vec::new(),
             notices: HashMap::new(),
@@ -861,12 +878,14 @@ impl Directory {
     }
 
     pub fn node_status(&self) -> Vec<NodeStatus<'_>> {
+        let now = Instant::now();
         self.nodes
             .iter()
             .map(|node| {
                 let config = &node.config;
                 let health = node.health.as_ref();
                 let admission = self.relay_admission(node);
+                let job = self.removals.job(&config.public.id);
                 NodeStatus {
                     relay: &config.public,
                     enabled: config.enabled,
@@ -881,6 +900,9 @@ impl Directory {
                     priority: config.priority,
                     node_active: health.map(|value| value.active),
                     node_waiting: health.map(|value| value.waiting),
+                    removal_ready: self.removals.ready(&config.public.id, now),
+                    removal_state: job.map(|job| job.state),
+                    removal_detail: job.and_then(|job| job.detail.as_deref()),
                 }
             })
             .collect()
@@ -934,7 +956,9 @@ impl Directory {
                     )
                 });
         let online = node.health.is_some();
-        let blocker = if !config.enabled {
+        let blocker = if self.relay_removal_pending(&config.public.id) {
+            Some(RelayRejection::Removing)
+        } else if !config.enabled {
             Some(RelayRejection::Disabled)
         } else if !online {
             Some(RelayRejection::Offline)

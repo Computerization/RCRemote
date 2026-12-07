@@ -67,6 +67,7 @@
   const queued = (update) => update?.state === "queued" || update?.state === "waiting_for_idle";
   const relayUpdatePath = (id) => `./relay-updates/${encodeURIComponent(id)}`;
   const relayPath = (id) => `./relays/${encodeURIComponent(id)}`;
+  const relayRemovalPath = (id) => `${relayPath(id)}/removal`;
   const devicePath = (id) => `./devices/${encodeURIComponent(id)}`;
   const errorMessage = (error) => error instanceof Error ? error.message : "请求失败，请重试。";
   const countryNames = new Intl.DisplayNames(["zh-CN"], { type: "region" });
@@ -165,6 +166,7 @@
     view.fields.cancel.addEventListener("click", () => openCancellation(node.id));
     view.fields.edit.addEventListener("click", () => openRelayEditor(node.id));
     view.fields.toggle.addEventListener("click", () => openRelayToggle(node.id));
+    view.fields.remove.addEventListener("click", () => openRelayRemoval(node.id));
     return view;
   }
 
@@ -173,7 +175,10 @@
     text(fields.location, /^[A-Z]{2}$/.test(node.country) ? countryNames.of(node.country) : node.region);
     text(fields.id, node.id);
     text(fields.address, node.address);
-    if (!node.enabled) badge(fields.availability, "暂停接入", "warning");
+    const retiring = node.removal_state === "queued" || node.removal_state === "cleaning";
+    if (retiring) badge(fields.availability, "正在退出服务", "warning");
+    else if (node.removal_state === "failed") badge(fields.availability, "清理失败", "error");
+    else if (!node.enabled) badge(fields.availability, "暂停接入", "warning");
     else if (!node.online) badge(fields.availability, "离线", "error");
     else if (!node.accepting) badge(fields.availability, "容量已满", "warning");
     else badge(fields.availability, "可接入", "ok");
@@ -208,7 +213,18 @@
     fields["update-details"].hidden = !update?.updated_at && !update?.detail;
     fields.queue.hidden = !node.allow_updates;
     fields.cancel.hidden = !queued(update);
+    for (const name of ["edit", "toggle", "queue", "cancel"]) fields[name].disabled = retiring;
     text(fields.toggle, node.enabled ? "暂停新连接" : "恢复接入");
+    fields.remove.disabled = !node.removal_ready || retiring;
+    fields["removal-help"].hidden = Boolean(node.removal_ready) || retiring;
+    const removalLabels = {
+      queued: "等待当前会话结束",
+      cleaning: "节点正在清理 RCRemote",
+      failed: node.removal_detail || "节点清理失败，请重试。",
+    };
+    fields["removal-status"].hidden = !node.removal_state;
+    fields["removal-status"].className = node.removal_state === "failed" ? "feedback error" : "feedback warning";
+    text(fields["removal-status"], removalLabels[node.removal_state]);
   }
 
   function newDevice(device) {
@@ -409,9 +425,9 @@
     }
   }
 
-  function openAction(next) {
-    if (!session?.overview || session.mutating || dialog.open) return false;
+  function showAction(next) {
     action = next;
+    dialog.toggleAttribute("data-removal", Boolean(next.removal));
     text(byId("action-title"), next.title);
     text(byId("action-description"), next.description);
     byId("version-picker").hidden = !next.picker;
@@ -423,8 +439,13 @@
     cancelAction.disabled = false;
     confirmAction.className = next.danger ? "danger" : "primary";
     text(confirmAction, next.label);
-    dialog.showModal();
+    if (!dialog.open) dialog.showModal();
     cancelAction.focus();
+  }
+
+  function openAction(next) {
+    if (!session?.overview || session.mutating || dialog.open) return false;
+    showAction(next);
     return true;
   }
 
@@ -464,7 +485,7 @@
     card.append(section);
   }
 
-  function versionCard(release, installed, latest, current, next) {
+  function versionCard(release, installed, pending, latest, current, next) {
     const card = document.createElement("article");
     card.className = latest ? "release latest" : "release";
     const heading = document.createElement("div");
@@ -473,7 +494,10 @@
     const button = appendText(heading, "button", "安排更新", latest ? "primary" : "");
     button.type = "button";
     const order = installed ? compareVersions(versionParts(release.version), installed) : 1;
-    if (order <= 0) {
+    if (release.version === pending) {
+      button.disabled = true;
+      text(button, "已排队");
+    } else if (order <= 0) {
       button.disabled = true;
       text(button, order === 0 ? "已安装" : "早于已安装版本");
     }
@@ -497,10 +521,14 @@
     const current = session;
     const node = session?.overview?.relays.find((candidate) => candidate.id === id);
     if (!node?.allow_updates) return;
-    const installed = current.updates?.get(id)?.installed_version || node.version;
+    const existing = current.updates?.get(id);
+    const installed = existing?.installed_version || node.version;
+    const pending = queued(existing) ? existing.version : null;
     const next = {
       title: `更新 ${relayName(node)}`,
-      description: `已安装 ${installed || "未知"}。选定版本后，节点将在空闲时安装。`,
+      description: pending
+        ? `已安装 ${installed || "未知"}，已安排安装 ${pending}。节点将在空闲时安装。`
+        : `已安装 ${installed || "未知"}。选定版本后，节点将在空闲时安装。`,
       path: relayUpdatePath(id),
       method: "POST",
       picker: true,
@@ -528,11 +556,11 @@
         return;
       }
       const previous = versionParts(installed);
-      latest.append(versionCard(versions[0], previous, true, current, next));
+      latest.append(versionCard(versions[0], previous, pending, true, current, next));
       older.hidden = versions.length === 1;
       text(byId("older-summary"), `其他版本 · ${versions.length - 1}`);
       for (const release of versions.slice(1)) {
-        byId("older-release-list").append(versionCard(release, previous, false, current, next));
+        byId("older-release-list").append(versionCard(release, previous, pending, false, current, next));
       }
     } catch (error) {
       if (current !== session || next !== action) return;
@@ -646,6 +674,36 @@
     });
   }
 
+  function openRelayRemoval(id) {
+    const node = session?.overview?.relays.find((candidate) => candidate.id === id);
+    if (!node?.removal_ready) return;
+    const name = relayName(node);
+    const path = relayRemovalPath(id);
+    openAction({
+      title: `删除 ${name} · 1/2`,
+      description: "删除后，这台节点的 RCRemote 程序、配置、密钥和专属记录将被清理。节点会先等待现有会话结束。",
+      label: "继续确认删除",
+      path: `${path}/prepare`,
+      method: "POST",
+      danger: true,
+      removal: true,
+      advance(result) {
+        if (!result?.confirmation) throw new Error("Hub 未返回删除确认，请稍后重试。");
+        return {
+          title: `永久删除 ${name} · 2/2`,
+          description: `确认永久删除 ${name}（${id}）并清空此节点的记录？提交后会停止向该节点分配新会话。`,
+          label: "永久删除并清空记录",
+          path,
+          method: "POST",
+          body: { confirmation: result.confirmation },
+          danger: true,
+          removal: true,
+          success: `已安排清理 ${name}。`,
+        };
+      },
+    });
+  }
+
   function openCancellation(id) {
     const update = session?.updates?.get(id);
     if (!queued(update)) return;
@@ -738,6 +796,10 @@
         body,
       });
       if (current !== session) return;
+      if (next.advance) {
+        showAction(next.advance(result));
+        return;
+      }
       next.apply?.(current, result);
       dialog.close();
       render(current);

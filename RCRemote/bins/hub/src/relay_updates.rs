@@ -53,10 +53,11 @@ pub async fn poll(
     if !node.config.allow_updates {
         return Ok(Json(RelayUpdateReply { command: None }));
     }
+    let credential = node.credential_fingerprint();
     let installed = stable_version(&request.version).ok_or(StatusCode::BAD_REQUEST)?;
     let command = directory
         .store
-        .poll_relay_update(&id, request, installed)
+        .poll_relay_update(&id, &credential, request, installed)
         .map_err(database_error)?;
     Ok(Json(RelayUpdateReply { command }))
 }
@@ -85,20 +86,20 @@ pub async fn queue(
     let version = Catalog::target_version(&request.version).map_err(catalog_error)?;
     {
         let directory = app.directory.lock().unwrap();
-        require_opt_in(&directory.nodes, &node)?;
+        let credential = require_opt_in(&directory.nodes, &node)?.credential_fingerprint();
         directory
             .store
-            .check_relay_update_target(&node, version)
+            .check_relay_update_target(&node, &credential, version)
             .map_err(queue_error)?;
     }
     let catalog = Catalog::fetch(&app.relay_catalog, version)
         .await
         .map_err(catalog_error)?;
     let mut directory = app.directory.lock().unwrap();
-    require_opt_in(&directory.nodes, &node)?;
+    let credential = require_opt_in(&directory.nodes, &node)?.credential_fingerprint();
     directory
         .store
-        .queue_relay_update(&node, &catalog)
+        .queue_relay_update(&node, &credential, &catalog)
         .map(Json)
         .map_err(queue_error)
 }
@@ -116,6 +117,7 @@ fn queue_error(error: QueueError) -> AdminError {
     match error {
         QueueError::NotPolled => (StatusCode::CONFLICT, "等待节点首次发送更新轮询"),
         QueueError::NotNewer => (StatusCode::CONFLICT, "目标版本须高于节点上报的已安装版本"),
+        QueueError::Removing => (StatusCode::CONFLICT, "该中继节点正在移除"),
         QueueError::Database(error) => (database_error(error), "无法保存中继更新"),
     }
 }
@@ -126,27 +128,28 @@ pub async fn cancel(
     headers: HeaderMap,
 ) -> Result<StatusCode, StatusCode> {
     require_admin(&app, &headers)?;
-    if !app
-        .directory
-        .lock()
-        .unwrap()
+    let mut directory = app.directory.lock().unwrap();
+    let credential = find_node(&directory.nodes, &node)
+        .ok_or(StatusCode::NOT_FOUND)?
+        .credential_fingerprint();
+    if !directory
         .store
-        .cancel_relay_update(&node)
-        .map_err(database_error)?
+        .cancel_relay_update(&node, &credential)
+        .map_err(|error| queue_error(error).0)?
     {
         return Err(StatusCode::NOT_FOUND);
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub fn require_opt_in(nodes: &[Node], id: &str) -> Result<(), AdminError> {
+pub fn require_opt_in<'a>(nodes: &'a [Node], id: &str) -> Result<&'a Node, AdminError> {
     let node = find_node(nodes, id).ok_or((StatusCode::NOT_FOUND, "找不到该中继节点"))?;
     if !node.config.allow_updates {
         return Err((StatusCode::FORBIDDEN, "该中继节点尚未开启 allow_updates"));
     }
-    Ok(())
+    Ok(node)
 }
 
-fn find_node<'a>(nodes: &'a [Node], id: &str) -> Option<&'a Node> {
+pub(crate) fn find_node<'a>(nodes: &'a [Node], id: &str) -> Option<&'a Node> {
     nodes.iter().find(|node| node.config.public.id == id)
 }

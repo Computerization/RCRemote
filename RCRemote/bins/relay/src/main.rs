@@ -7,6 +7,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(any(target_os = "linux", windows))]
+mod decommission;
+#[cfg(any(target_os = "linux", windows))]
 mod update;
 
 fn main() -> Result<(), String> {
@@ -24,6 +26,7 @@ fn main() -> Result<(), String> {
     let mut quiet_invite = false;
     let mut update_hub = None;
     let mut node_id = None;
+    let mut decommission_hook = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -66,6 +69,11 @@ fn main() -> Result<(), String> {
                 update_hub = Some(args.next().ok_or("--update-hub 需要组织服务地址")?)
             }
             "--node-id" => node_id = Some(args.next().ok_or("--node-id 需要托管节点 ID")?),
+            "--decommission-hook" => {
+                decommission_hook = Some(PathBuf::from(
+                    args.next().ok_or("--decommission-hook 需要绝对路径")?,
+                ));
+            }
             "--public-address" => {
                 let address = args.next().ok_or("请为 --public-address 提供地址")?;
                 relay::validate_address(&address)?;
@@ -86,6 +94,7 @@ fn main() -> Result<(), String> {
                      rcrrelay --public-address HOST:PORT [--port 9100] [--key-file rcrrelay.key] [--managed]\n\
                      托管节点可同时指定 --personal-port 9101 --personal-address HOST:9101 --personal-key-file personal.key\n\
                      托管更新：--update-hub https://remote.example.org --node-id NODE_ID\n\
+                     托管卸载交接（Linux / Windows）：--decommission-hook ABSOLUTE_EXECUTABLE\n\
                      --quiet-invite 隐藏启动日志中的中继接入码\n\
                      rcrrelay --port 9100 [--max-rooms 256]（UDP）",
                     rcremote::VERSION_STR
@@ -105,9 +114,12 @@ fn main() -> Result<(), String> {
             )
         }
     };
+    if decommission_hook.is_some() && update_options.is_none() {
+        return Err("--decommission-hook 需要托管更新配置（--update-hub 与 --node-id）".into());
+    }
     #[cfg(any(target_os = "linux", windows))]
     let updater = update_options
-        .map(|(hub, id)| update::Updater::new(&hub, &id))
+        .map(|(hub, id)| update::Updater::new(&hub, &id, decommission_hook))
         .transpose()?;
     #[cfg(not(any(target_os = "linux", windows)))]
     if update_options.is_some() {
@@ -167,7 +179,7 @@ fn main() -> Result<(), String> {
         }
     }
     #[cfg(any(target_os = "linux", windows))]
-    if let Some(updater) = updater {
+    if let Some(mut updater) = updater {
         if let Some(restart) = updater.run(&node, personal.as_ref().map(|entry| &entry.0), &key) {
             drop(personal);
             drop(node);
