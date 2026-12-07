@@ -39,7 +39,7 @@ rcrrelay --managed --port 9100 --public-address relay.example.org:9100 \
 
 ## 浏览器管理面板
 
-从 Hub v1.8.7 起，管理员可以打开组织 HTTPS 地址下的 `/api/v1/admin/console`，例如 `https://remote.example.org/api/v1/admin/console`。使用 `admin_key_file` 内容解锁。页面关闭或主动锁定后需要重新解锁。Hub 直接提供页面和接口。
+从 Hub v1.8.8 起，管理员可以打开组织 HTTPS 地址下的 `/api/v1/admin/console`，例如 `https://remote.example.org/api/v1/admin/console`。使用 `admin_key_file` 内容解锁。页面关闭或主动锁定后需要重新解锁。Hub 直接提供页面和接口。
 
 - **中继节点**显示机房、在线状态、可接入状态、带宽预留和会话容量。占用率按预留额度计算。可按节点安排和取消托管更新，查看最近的结果。
 - **设备与审计**显示已登记设备及当前在线状态，可撤销单台设备的组织授权，查看最近 200 条审计记录。

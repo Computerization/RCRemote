@@ -140,7 +140,12 @@ nav a:hover { background: var(--inset); color: var(--ink); }
 }
 .field input[aria-invalid="true"] { border-color: var(--danger); }
 
-.dashboard { display: grid; gap: 36px; padding-block: 32px 56px; }
+.dashboard {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 36px;
+  padding-block: 32px 56px;
+}
 .overview-heading, .section-heading {
   display: flex;
   flex-wrap: wrap;
