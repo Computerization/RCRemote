@@ -33,6 +33,10 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.4
+
+- 在组织会话的「控制中心 → 高级 → 连接方式 → 中继」中，每个节点同时显示占用率和本机到节点的 UDP 往返延迟（ms）。兼容 v1.8.3 组织服务。 In a managed session, Control Center → Advanced → Connection Method → Relay shows both load and the client's UDP round-trip time (ms) for each node. Works with the v1.8.3 organization server.
+
 ### v1.8.3
 
 - 组织会话在「控制中心 → 高级 → 连接方式 → 中继」提供自动选点和手动选点，显示各节点的预留带宽占用率。新连接按所选码率预留，达到 90% 的节点暂停接收新连接。需要新版组织服务。 In a managed session, open Control Center → Advanced → Connection Method → Relay to let the server pick a node or choose one yourself. The menu shows each node’s reserved bandwidth. Reservations follow the selected bitrate and nodes at 90% stop accepting new sessions. Requires an updated organization server. [调度规则 / Scheduling policy](RCRemote/bins/hub/README.md#中继节点配置)
@@ -64,7 +68,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.3**。 The table describes **v1.8.3**.
+下表对应 **v1.8.4**。 The table describes **v1.8.4**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 
@@ -79,7 +83,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 | 中继节点 / Relay node | 有 / Yes | 有 / Yes | 无 / No |
 | 服务端调度中继更新 / Server-scheduled relay updates | 独立中继 / Standalone relay | 独立中继 / Standalone relay | 无 / No |
 | 独立会话窗口 / Separate session windows | 有 / Yes | 有 / Yes | 待真机验证 / Device testing pending |
-| 手动选组织中继与节点占用率 / Managed relay selection and load | 有 / Yes | 有 / Yes | 有，待真机验证 / Yes, device testing pending |
+| 手动选组织中继、占用率与延迟 / Managed relay selection, load and latency | 有 / Yes | 有 / Yes | 有，待真机验证 / Yes, device testing pending |
 | 自定义帧率 / Frame rate selection | 有 / Yes | 有 / Yes | 待真机验证 / Device testing pending |
 | 中继码率档位与自定义 / Relay presets and custom bitrate | 有 / Yes | 有 / Yes | 待真机验证 / Device testing pending |
 | 截图剪贴板 / Screenshot clipboard sync | 有 / Yes | X11 已验证 / X11 verified | 待真机验证 / Device testing pending |

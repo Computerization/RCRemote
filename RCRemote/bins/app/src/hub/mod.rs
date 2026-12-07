@@ -31,6 +31,7 @@ const HEARTBEAT: Duration = Duration::from_secs(2);
 const LEASE: Duration = Duration::from_secs(15);
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(48);
 const PROBE_INTERVAL: Duration = Duration::from_secs(25);
+const RELAY_SAMPLE_MAX_AGE: Duration = PROBE_INTERVAL.saturating_mul(2);
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Settings {
@@ -151,9 +152,22 @@ pub(crate) enum Event {
     LogoutFinished(bool),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RelayLatency {
+    Unmeasured,
+    Unavailable,
+    Measured(u32),
+}
+
+pub(crate) struct RelayStatus {
+    pub node: RelayNode,
+    pub load: RelayLoad,
+    pub latency: RelayLatency,
+}
+
 enum Update {
     RouteSupport(bool),
-    RelayNodes(Option<Vec<(RelayNode, RelayLoad)>>),
+    RelayNodes(Option<Vec<RelayStatus>>),
     State(Box<State>),
     Event(Event),
 }
@@ -161,7 +175,7 @@ enum Update {
 pub(crate) struct Agent {
     pub state: State,
     pub supports_route_switch: bool,
-    pub relay_nodes: Option<Vec<(RelayNode, RelayLoad)>>,
+    pub relay_nodes: Option<Vec<RelayStatus>>,
     commands: Sender<Command>,
     updates: Receiver<Update>,
     #[cfg(windows)]
@@ -432,6 +446,12 @@ struct Job {
     opening: bool,
 }
 
+struct RelaySample {
+    address: String,
+    measured_at: Instant,
+    rtt_ms: Option<u32>,
+}
+
 struct Worker {
     http: Client,
     profile: Profile,
@@ -446,8 +466,8 @@ struct Worker {
     next_sync: Instant,
     last_sync: Option<Instant>,
     next_probe: Instant,
-    probes: Option<Receiver<BTreeMap<String, Option<u32>>>>,
-    latency: BTreeMap<String, Option<u32>>,
+    probes: Option<Receiver<BTreeMap<String, RelaySample>>>,
+    relay_samples: BTreeMap<String, RelaySample>,
     reports: Vec<Report>,
     jobs: BTreeMap<String, Job>,
     cancels: BTreeSet<String>,
@@ -479,7 +499,7 @@ impl Worker {
             last_sync: None,
             next_probe: Instant::now(),
             probes: None,
-            latency: BTreeMap::new(),
+            relay_samples: BTreeMap::new(),
             reports: Vec::new(),
             jobs: BTreeMap::new(),
             cancels: BTreeSet::new(),
@@ -919,7 +939,7 @@ impl Worker {
         self.state.multi_session = false;
         let _ = self.output.send(Update::RelayNodes(None));
         self.reports.clear();
-        self.latency.clear();
+        self.relay_samples.clear();
         self.probes = None;
         self.next_probe = Instant::now();
         self.cancels.clear();
@@ -999,7 +1019,11 @@ impl Worker {
                 Vec::new()
             },
             region: self.profile.region.clone(),
-            latency: self.latency.clone(),
+            latency: self
+                .relay_samples
+                .iter()
+                .map(|(id, sample)| (id.clone(), sample.rtt_ms))
+                .collect(),
             reports: self
                 .reports
                 .iter()
@@ -1036,7 +1060,7 @@ impl Worker {
             self.failed(&target, "连接超时".into());
         }
         if let Some(result) = self.probes.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.latency = result;
+            self.relay_samples = result;
             self.probes = None;
         }
         let request = self.sync_request();
@@ -1291,7 +1315,23 @@ impl Worker {
         let nodes = loads.map(|mut loads| {
             relays
                 .iter()
-                .filter_map(|node| loads.remove(&node.id).map(|load| (node.clone(), load)))
+                .filter_map(|node| {
+                    let load = loads.remove(&node.id)?;
+                    let latency = if load.online {
+                        self.relay_samples
+                            .get(&node.id)
+                            .filter(|sample| {
+                                sample.address == node.address
+                                    && sample.measured_at.elapsed() < RELAY_SAMPLE_MAX_AGE
+                            })
+                            .map_or(RelayLatency::Unmeasured, |sample| {
+                                sample.rtt_ms.map_or(RelayLatency::Unavailable, RelayLatency::Measured)
+                            })
+                    } else {
+                        RelayLatency::Unavailable
+                    };
+                    Some(RelayStatus { node: node.clone(), load, latency })
+                })
                 .collect()
         });
         let _ = self.output.send(Update::RelayNodes(nodes));
@@ -1323,17 +1363,26 @@ impl Worker {
                                     Duration::from_millis(900),
                                     &ConnectAttempt::default(),
                                 );
-                                let elapsed =
-                                    matches!(result, Ok(RelayInspection::Detected { node, .. })
-                            if node.compatible_with(VERSION))
-                                    .then(|| start.elapsed().as_millis() as u32);
-                                (node.id.clone(), elapsed)
+                                let measured_at = Instant::now();
+                                let rtt_ms = matches!(
+                                    result, Ok(RelayInspection::Detected { node, .. })
+                                        if node.compatible_with(VERSION)
+                                )
+                                .then(|| measured_at.duration_since(start).as_millis() as u32);
+                                (
+                                    node.id.clone(),
+                                    RelaySample {
+                                        address: node.address.clone(),
+                                        measured_at,
+                                        rtt_ms,
+                                    },
+                                )
                             })
                         })
                         .collect();
                     for task in tasks {
-                        if let Ok((id, latency)) = task.join() {
-                            samples.insert(id, latency);
+                        if let Ok((id, sample)) = task.join() {
+                            samples.insert(id, sample);
                         }
                     }
                 });

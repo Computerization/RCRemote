@@ -6,12 +6,12 @@ use crate::{
     client::{ClientHandle, FrameInfo, NetEvent},
     display::DisplayModes,
     frontend::{SessionStats, FRAME_RATES, RATE_LIMITED, STATS_LABEL},
-    hub::{Agent, Switch},
+    hub::{Agent, RelayLatency, RelayStatus, Switch},
     telemetry::Timing,
 };
 use eframe::egui::{self, Color32, Context, RichText, Ui, ViewportId};
 use rcremote::{
-    hub::{ConnectionMethod, Dial, Path, RelayLoad, RelayNode},
+    hub::{ConnectionMethod, Dial, Path},
     peer::PeerInfo,
     rate::{self, adaptive::Profile},
     transport::TransportKind,
@@ -21,8 +21,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const RELAY_LOAD_HINT: &str =
-    "百分比为已预留带宽占节点配置带宽的比例。实时传输码率可在连接参数浮层查看。";
+const RELAY_METRICS_HINT: &str =
+    "百分比为已预留带宽占节点配置带宽的比例。延迟为本机到该节点的 UDP 探测往返时间。";
 
 pub enum Lifecycle {
     Connected,
@@ -740,7 +740,7 @@ impl Session {
         &mut self,
         ctx: &Context,
         rates: Option<RelayRates<'_>>,
-        relay_nodes: Option<&[(RelayNode, RelayLoad)]>,
+        relay_nodes: Option<&[RelayStatus]>,
         backend: &mut dyn Backend,
     ) -> bool {
         let builder = egui::ViewportBuilder::default()
@@ -771,7 +771,7 @@ impl Session {
         &mut self,
         ctx: &Context,
         rates: Option<RelayRates<'_>>,
-        relay_nodes: Option<&[(RelayNode, RelayLoad)]>,
+        relay_nodes: Option<&[RelayStatus]>,
         backend: &mut dyn Backend,
     ) -> bool {
         let pal = theme::palette();
@@ -904,7 +904,7 @@ impl Session {
         ui: &mut Ui,
         available: egui::Vec2,
         rates: Option<RelayRates<'_>>,
-        relay_nodes: Option<&[(RelayNode, RelayLoad)]>,
+        relay_nodes: Option<&[RelayStatus]>,
         backend: &mut dyn Backend,
     ) {
         let pal = theme::palette();
@@ -943,7 +943,7 @@ impl Session {
         });
     }
 
-    fn route_controls(&mut self, ui: &mut Ui, relay_nodes: Option<&[(RelayNode, RelayLoad)]>) {
+    fn route_controls(&mut self, ui: &mut Ui, relay_nodes: Option<&[RelayStatus]>) {
         ui.heading(if self.relay_menu_open { "连接方式 · 中继" } else { "连接方式" });
         let route = self.route.map_or("连接中", |r| r.label());
         ui.label(self.current_relay.as_ref().map_or_else(
@@ -1008,7 +1008,7 @@ impl Session {
         }
     }
 
-    fn relay_controls(&mut self, ui: &mut Ui, nodes: Option<&[(RelayNode, RelayLoad)]>) {
+    fn relay_controls(&mut self, ui: &mut Ui, nodes: Option<&[RelayStatus]>) {
         let automatic = RouteChoice::from(ConnectionMethod::Relay);
         if row(
             ui,
@@ -1028,8 +1028,7 @@ impl Session {
             ui.label("组织服务暂无中继节点。");
             return;
         }
-        // Keep the node IDs actionable and the load details below each one in the session theme.
-        for (node, load) in nodes {
+        for RelayStatus { node, load, latency } in nodes {
             let current = self.current_relay.as_deref() == Some(node.id.as_str());
             let selected = self.choice.relay_node.as_deref() == Some(node.id.as_str());
             let marker = match (current, selected) {
@@ -1070,8 +1069,13 @@ impl Session {
                         relay_node: Some(node.id.clone()),
                     });
                 }
+                let latency = match latency {
+                    RelayLatency::Measured(ms) => format!("{ms} ms"),
+                    RelayLatency::Unmeasured => "延迟未测".into(),
+                    RelayLatency::Unavailable => "延迟不可用".into(),
+                };
                 let meter = ui.horizontal(|ui| {
-                    ui.label(format!("{status} {percent}%"));
+                    ui.label(format!("{status} {percent}% · {latency}"));
                     let width = ui.available_width();
                     ui.add(
                         egui::ProgressBar::new(f32::from(percent) / 100.0)
@@ -1080,7 +1084,7 @@ impl Session {
                             .fill(color),
                     );
                 });
-                hint(meter.response, RELAY_LOAD_HINT);
+                hint(meter.response, RELAY_METRICS_HINT);
                 ui.add_space(4.0);
             });
         }
@@ -1595,6 +1599,7 @@ pub(super) mod tests {
     use super::super::app::NoBackend;
     use super::*;
     use egui::{Event, FullOutput, Pos2, RawInput, Rect};
+    use rcremote::hub::{RelayLoad, RelayNode};
 
     fn frame(ctx: &Context, time: f64, events: Vec<Event>, draw: impl FnMut(&Context)) -> FullOutput {
         ctx.run(
@@ -1627,21 +1632,22 @@ pub(super) mod tests {
         }
     }
 
-    fn relay_node(id: &str, percent: u8, online: bool, accepting: bool) -> (RelayNode, RelayLoad) {
-        (
-            RelayNode {
+    fn relay_node(id: &str, percent: u8, online: bool, accepting: bool, latency: RelayLatency) -> RelayStatus {
+        RelayStatus {
+            node: RelayNode {
                 id: id.into(),
                 address: "127.0.0.1:9100".into(),
                 region: String::new(),
                 country: String::new(),
                 city: String::new(),
             },
-            RelayLoad { percent, online, accepting },
-        )
+            load: RelayLoad { percent, online, accepting },
+            latency,
+        }
     }
 
     #[test]
-    fn relay_submenu_at_minimum_window_size_shows_load_help_and_scrolls_to_manual_nodes() {
+    fn relay_submenu_at_minimum_window_size_shows_load_and_latency_and_scrolls_to_manual_nodes() {
         let ctx = Context::default();
         theme::load_fonts(&ctx);
         let mut s = Session::new(4, "pc".into());
@@ -1653,12 +1659,12 @@ pub(super) mod tests {
         let mut hub = Agent::isolated();
         hub.state.online = true;
         hub.relay_nodes = Some(vec![
-            relay_node("active-node", 22, true, true),
-            relay_node("full-node", 90, true, true),
-            relay_node("closed-node", 45, true, false),
-            relay_node("offline-node", 0, false, true),
-            relay_node("busy-node", 75, true, true),
-            relay_node("last-node", 45, true, true),
+            relay_node("active-node", 22, true, true, RelayLatency::Measured(42)),
+            relay_node("full-node", 90, true, true, RelayLatency::Measured(78)),
+            relay_node("closed-node", 45, true, false, RelayLatency::Unavailable),
+            relay_node("offline-node", 0, false, true, RelayLatency::Unavailable),
+            relay_node("busy-node", 75, true, true, RelayLatency::Unmeasured),
+            relay_node("last-node", 45, true, true, RelayLatency::Measured(13)),
         ]);
         s.update_switch_availability(&hub);
         let draw = |s: &mut Session, time, events| {
@@ -1671,11 +1677,11 @@ pub(super) mod tests {
         assert!(visible_text(&first, "当前线路 · 中继 · active-node").is_some());
         assert!(visible_text(&first, "自动最优").is_some());
         assert!(visible_text(&first, "active-node · 当前").is_some());
-        let load = visible_text(&first, "空闲 22%").unwrap().center();
+        let load = visible_text(&first, "空闲 22% · 42 ms").unwrap().center();
         draw(&mut s, 0.3, vec![Event::PointerMoved(load)]);
         draw(&mut s, 1.2, vec![]);
         let hover = draw(&mut s, 1.4, vec![]);
-        assert!(visible_text(&hover, RELAY_LOAD_HINT).is_some());
+        assert!(visible_text(&hover, RELAY_METRICS_HINT).is_some());
 
         let wheel = || Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
@@ -1690,14 +1696,14 @@ pub(super) mod tests {
         };
         for (label, click) in [
             ("full-node", true),
-            ("已满 90%", false),
+            ("已满 90% · 78 ms", false),
             ("closed-node", true),
-            ("已满 45%", false),
+            ("已满 45% · 延迟不可用", false),
             ("offline-node", true),
-            ("离线 0%", false),
-            ("拥挤 75%", false),
+            ("离线 0% · 延迟不可用", false),
+            ("拥挤 75% · 延迟未测", false),
             ("last-node", true),
-            ("可用 45%", false),
+            ("可用 45% · 13 ms", false),
         ] {
             let mut rect = visible_text(&output, label);
             for _ in 0..24 {
@@ -1984,7 +1990,7 @@ pub(super) mod tests {
         let active = session.handle.as_ref().unwrap().session;
         let mut hub = Agent::isolated();
         hub.state.online = true;
-        hub.relay_nodes = Some(vec![relay_node("test", 20, true, true)]);
+        hub.relay_nodes = Some(vec![relay_node("test", 20, true, true, RelayLatency::Unmeasured)]);
         session.update_switch_availability(&hub);
         let choice = RouteChoice { method: ConnectionMethod::Relay, relay_node: Some("test".into()) };
         session.switch_requested = Some(choice.clone());

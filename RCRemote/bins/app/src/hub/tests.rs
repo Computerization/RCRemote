@@ -21,7 +21,7 @@ fn worker() -> (Worker, Receiver<Update>) {
         last_sync: None,
         next_probe: now,
         probes: None,
-        latency: BTreeMap::new(),
+        relay_samples: BTreeMap::new(),
         reports: Vec::new(),
         jobs: BTreeMap::new(),
         cancels: BTreeSet::new(),
@@ -51,7 +51,7 @@ fn direct(id: &str) -> Outgoing {
 }
 
 #[test]
-fn relay_roster_joins_loads_by_id_and_clears_when_the_hub_goes_offline() {
+fn relay_roster_joins_loads_and_local_udp_samples_and_clears_when_the_hub_goes_offline() {
     let (mut worker, updates) = worker();
     let mut agent = Agent::isolated();
     agent.updates = updates;
@@ -64,6 +64,20 @@ fn relay_roster_joins_loads_by_id_and_clears_when_the_hub_goes_offline() {
     };
     let (probe_tx, probe_rx) = mpsc::channel();
     worker.probes = Some(probe_rx);
+    let now = Instant::now();
+    let sample = |address: &str, measured_at, rtt_ms| RelaySample {
+        address: address.into(),
+        measured_at,
+        rtt_ms,
+    };
+    let address = relay("first").address;
+    worker.relay_samples = BTreeMap::from([
+        ("first".into(), sample(&address, now, Some(42))),
+        ("second".into(), sample(&address, now, Some(18))),
+        ("failed".into(), sample(&address, now, None)),
+        ("moved".into(), sample("127.0.0.1:9001", now, Some(21))),
+        ("expired".into(), sample(&address, now - RELAY_SAMPLE_MAX_AGE, Some(30))),
+    ]);
     let online = RelayLoad {
         percent: 60,
         online: true,
@@ -75,21 +89,36 @@ fn relay_roster_joins_loads_by_id_and_clears_when_the_hub_goes_offline() {
         accepting: false,
     };
     worker.sync_relays(
-        vec![relay("second"), relay("first")],
+        ["second", "first", "failed", "moved", "expired", "new"]
+            .into_iter()
+            .map(relay)
+            .collect(),
         Some(BTreeMap::from([
-            ("first".into(), online),
+            ("first".into(), online.clone()),
             ("second".into(), offline),
+            ("failed".into(), online.clone()),
+            ("moved".into(), online.clone()),
+            ("expired".into(), online.clone()),
+            ("new".into(), online.clone()),
         ])),
     );
     agent.poll();
     let nodes = agent.relay_nodes.as_ref().unwrap();
-    assert_eq!(nodes.len(), 2);
-    assert_eq!(nodes[0].0.id, "second");
-    assert!(!nodes[0].1.online);
-    assert_eq!(nodes[1].0.id, "first");
-    assert_eq!(nodes[1].1.percent, 60);
-    assert!(nodes[1].1.online);
-    assert!(!nodes[1].1.accepting);
+    assert_eq!(nodes[0].node.id, "second");
+    assert!(!nodes[0].load.online);
+    assert_eq!(nodes[1].node.id, "first");
+    assert_eq!(nodes[1].load, online);
+    assert_eq!(
+        nodes.iter().map(|node| node.latency).collect::<Vec<_>>(),
+        [
+            RelayLatency::Unavailable,
+            RelayLatency::Measured(42),
+            RelayLatency::Unavailable,
+            RelayLatency::Unmeasured,
+            RelayLatency::Unmeasured,
+            RelayLatency::Unmeasured,
+        ]
+    );
 
     worker.sync_relays(vec![relay("first")], None);
     agent.poll();
@@ -99,15 +128,21 @@ fn relay_roster_joins_loads_by_id_and_clears_when_the_hub_goes_offline() {
     agent.poll();
     assert!(agent.relay_nodes.as_ref().unwrap().is_empty());
     probe_tx
-        .send(BTreeMap::from([("first".into(), Some(42))]))
+        .send(BTreeMap::from([("first".into(), sample(&address, now, None))]))
         .unwrap();
     worker.profile.url = "invalid URL".into();
     worker.sync();
     worker.publish();
     agent.poll();
-    assert_eq!(worker.latency.get("first"), Some(&Some(42)));
+    assert_eq!(worker.sync_request().latency, BTreeMap::from([("first".into(), None)]));
     assert!(!agent.state.online);
     assert!(agent.relay_nodes.is_none());
+
+    worker.state.online = true;
+    worker.next_probe = Instant::now() + PROBE_INTERVAL;
+    worker.sync_relays(vec![relay("first")], Some(BTreeMap::from([("first".into(), online)])));
+    agent.poll();
+    assert_eq!(agent.relay_nodes.as_ref().unwrap()[0].latency, RelayLatency::Unavailable);
 }
 
 #[test]
