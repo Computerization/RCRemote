@@ -1,13 +1,17 @@
 use crate::directory::{PolicyPatch, PolicyPatchError, RelayPatch, RelayPatchError};
 use crate::{database_error, require_admin, App};
-use axum::extract::{rejection::JsonRejection, Path, State};
+use axum::extract::{
+    rejection::{JsonRejection, QueryRejection},
+    Path, Query, State,
+};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
+mod accounts;
 #[cfg(test)]
 mod tests;
 
@@ -16,9 +20,13 @@ pub(crate) fn routes() -> Router<App> {
         .route("/console", get(index))
         .route("/console/panel.css", get(styles))
         .route("/console/panel.js", get(script))
+        .route("/console/directory.js", get(directory_script))
         .route("/overview", get(overview))
+        .route("/devices", get(accounts::devices))
         .route("/devices/{device}", delete(revoke_device))
         .route("/devices/{device}/disconnect", post(disconnect_device))
+        .route("/users", get(accounts::users))
+        .route("/users/{github_id}", patch(accounts::patch_user))
         .route("/sessions/{id}", delete(terminate_session))
         .route("/relays/{node}", patch(patch_relay))
         .route("/relays/{node}/removal/prepare", post(crate::relay_removals::prepare))
@@ -36,6 +44,10 @@ async fn styles(State(app): State<App>) -> impl IntoResponse {
 
 async fn script(State(app): State<App>) -> impl IntoResponse {
     asset(&app, "text/javascript", include_str!("../ui/panel.js"))
+}
+
+async fn directory_script(State(app): State<App>) -> impl IntoResponse {
+    asset(&app, "text/javascript", include_str!("../ui/directory.js"))
 }
 
 fn asset(app: &App, mime: &str, content: &'static str) -> axum::response::Response {
@@ -67,24 +79,43 @@ struct Overview<'a> {
     policy: crate::directory::AdminPolicy,
     presets_kbps: &'a [u32],
     relays: Vec<crate::directory::NodeStatus<'a>>,
-    devices: Vec<crate::directory::AdminDevice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    devices: Option<Vec<crate::directory::AdminDevice>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    totals: Option<crate::store::accounts::DirectoryTotals>,
     sessions: Vec<crate::directory::AdminSession<'a>>,
     audit: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct OverviewQuery {
+    #[serde(default)]
+    compact: bool,
 }
 
 async fn overview(
     State(app): State<App>,
     headers: HeaderMap,
+    query: Result<Query<OverviewQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, StatusCode> {
     require_admin(&app, &headers)?;
+    let Query(query) = query.map_err(|error| error.status())?;
     let directory = app.directory.lock().unwrap();
+    let now = Instant::now();
     let snapshot = Overview {
         version: rcremote::VERSION_STR,
         policy: directory.admin_policy(),
         presets_kbps: directory.policy_presets_kbps(),
         relays: directory.node_status(),
-        devices: directory.admin_devices().map_err(database_error)?,
-        sessions: directory.admin_sessions(Instant::now()),
+        devices: (!query.compact)
+            .then(|| directory.admin_devices())
+            .transpose()
+            .map_err(database_error)?,
+        totals: query.compact
+            .then(|| directory.admin_directory_totals(now))
+            .transpose()
+            .map_err(database_error)?,
+        sessions: directory.admin_sessions(now),
         audit: directory.store.recent_audit().map_err(database_error)?,
     };
     Ok((

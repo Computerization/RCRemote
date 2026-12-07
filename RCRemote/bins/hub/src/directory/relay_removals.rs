@@ -198,6 +198,7 @@ impl Directory {
                     .complete_relay_removal(node, &credential, &receipt(node, key, &job))?;
                 self.nodes
                     .retain(|candidate| candidate.config.public.id != node);
+                self.relay_probes.remove(node);
                 self.removals.jobs.remove(node);
                 self.removals.polls.remove(node);
                 self.removals.confirmations.remove(node);

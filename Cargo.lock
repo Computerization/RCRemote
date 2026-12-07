@@ -454,6 +454,7 @@ checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
  "bytes",
+ "form_urlencoded",
  "futures-util",
  "http",
  "http-body",
@@ -469,6 +470,7 @@ dependencies = [
  "serde_core",
  "serde_json",
  "serde_path_to_error",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tower",
@@ -3052,7 +3054,7 @@ dependencies = [
 
 [[package]]
 name = "rcr"
-version = "1.8.12"
+version = "1.8.13"
 dependencies = [
  "arboard",
  "eframe",
@@ -3070,7 +3072,7 @@ dependencies = [
 
 [[package]]
 name = "rcr-client"
-version = "1.8.12"
+version = "1.8.13"
 dependencies = [
  "rcr",
  "rcremote",
@@ -3096,7 +3098,7 @@ dependencies = [
 
 [[package]]
 name = "rcremote"
-version = "1.8.12"
+version = "1.8.13"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -3119,7 +3121,7 @@ dependencies = [
 
 [[package]]
 name = "rcrhub"
-version = "1.8.12"
+version = "1.8.13"
 dependencies = [
  "axum",
  "maxminddb",

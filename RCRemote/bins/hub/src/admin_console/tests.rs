@@ -23,6 +23,7 @@ const TERMINAL_MESSAGE: &str = "已断开远程会话";
 const OWNER_ID: u64 = 9_007_199_254_740_993;
 const VIP_ID: u64 = 9_007_199_254_740_995;
 
+mod accounts;
 mod removals;
 
 fn fixture_node() -> Node {
@@ -230,6 +231,7 @@ async fn public_console_assets_are_uncached_and_have_a_restrictive_csp() {
         ("console", "text/html"),
         ("console/panel.css", "text/css"),
         ("console/panel.js", "text/javascript"),
+        ("console/directory.js", "text/javascript"),
     ] {
         let response = hub.request(Method::GET, path, None).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{path}");

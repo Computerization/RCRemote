@@ -119,6 +119,7 @@ async fn removal_drains_active_sessions_and_requires_both_room_counts_to_be_idle
     let overview = hub.overview().await;
     assert_eq!(overview["sessions"][0]["state"], "active");
     assert_eq!(overview["relays"][0]["removal_state"], "queued");
+    assert_eq!(overview["relays"][0]["online"], true);
     assert_eq!(overview["relays"][0]["accepting"], false);
     assert_eq!(overview["relays"][0]["reserved_sessions"], 1);
     let update = format!("relay-updates/{RELAY_ID}");
@@ -203,6 +204,7 @@ async fn removal_drains_active_sessions_and_requires_both_room_counts_to_be_idle
         StatusCode::CONFLICT
     );
 
+    let probe_target = crate::relay_probes::Target::new(&hub.directory.lock().unwrap().nodes[0]);
     for _ in 0..2 {
         let response = hub.removal_action(&key, completed.clone()).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -222,5 +224,12 @@ async fn removal_drains_active_sessions_and_requires_both_room_counts_to_be_idle
             .status(),
         StatusCode::UNAUTHORIZED
     );
-    crate::set_relay_health(&hub.directory, RELAY_ID, Some(health(0, 0)));
+    let mut dir = hub.directory.lock().unwrap();
+    let late_response = rcremote::udp_relay::ManagedProbe {
+        health: health(0, 0),
+        rtt: std::time::Duration::from_millis(1),
+        received_at: std::time::Instant::now(),
+    };
+    assert!(!dir.record_relay_probe(&probe_target, Some(late_response)));
+    assert!(dir.node_status().is_empty());
 }

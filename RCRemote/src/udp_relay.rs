@@ -3,7 +3,7 @@
 use crate::peer::PeerInfo;
 use crate::proto::{Reader, Writer};
 use crate::rate::RateLimiter;
-use crate::relay::{self, ManagedHealth, RelayInspection, WaitingHost};
+use crate::relay::{self, RelayInspection, WaitingHost};
 use crate::transport::ConnectAttempt;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -36,6 +36,9 @@ const REQUEST: usize = CLAIM_END + 64;
 const ROOM_IDLE: Duration = Duration::from_secs(24);
 const CONTROL_RETRY: Duration = Duration::from_millis(350);
 pub const VERSION: u16 = 3;
+
+mod managed_probe;
+pub use managed_probe::{probe_managed, probe_managed_timed, ManagedProbe};
 
 #[cfg(feature = "quic")]
 mod connect;
@@ -634,38 +637,6 @@ pub fn inspect(
         WaitingHost::Absent
     };
     Ok(RelayInspection::Detected { node, host })
-}
-
-pub fn probe_managed(address: &str, key: &str, timeout: Duration) -> io::Result<ManagedHealth> {
-    let nonce = crate::crypto::rand_salt();
-    let mut packet = request(HEALTH, &nonce, "")?;
-    let proof = tag(key, &[b"health check", &nonce]);
-    packet[CLAIM_END..CLAIM_END + 32].copy_from_slice(&proof);
-    let reply = probe(address, &packet, timeout, &ConnectAttempt::default())?;
-    let end = reply
-        .len()
-        .checked_sub(32)
-        .filter(|&end| end > HEADER + 12)
-        .ok_or(io::ErrorKind::InvalidData)?;
-    if !crate::crypto::ct_eq(&tag(key, &[b"health result", &reply[..end]]), &reply[end..]) {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    let number = |offset| {
-        u32::from_be_bytes(
-            reply[HEADER + offset..HEADER + offset + 4]
-                .try_into()
-                .unwrap(),
-        ) as usize
-    };
-    let version = std::str::from_utf8(&reply[HEADER + 12..end])
-        .map_err(io::Error::other)?
-        .to_owned();
-    Ok(ManagedHealth {
-        capacity: number(0),
-        active: number(4),
-        waiting: number(8),
-        version,
-    })
 }
 
 #[cfg(test)]

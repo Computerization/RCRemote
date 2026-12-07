@@ -95,7 +95,7 @@ impl Directory {
         Ok(true)
     }
 
-    fn end_admin_links(&mut self, now: Instant, matches: impl Fn(&Link) -> bool) {
+    pub(super) fn end_admin_links(&mut self, now: Instant, matches: impl Fn(&Link) -> bool) {
         let ended: Vec<_> = self.links.extract_if(.., |link| matches(link)).collect();
         for link in ended {
             // If the transport closes before the controller gets its failure reply,

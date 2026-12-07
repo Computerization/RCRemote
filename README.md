@@ -33,6 +33,11 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.13
+
+- 组织管理面板支持用户与设备的服务端分页、按名称或 ID 搜索、在线状态和角色筛选。可查看某位用户的设备、调整 VIP、停用或恢复访问，也可断开设备会话和撤销授权。 The organization console adds server-side pagination, search by name or ID, and presence and role filters. Administrators can inspect a user's devices, manage VIP access, suspend or restore access, disconnect device sessions, and revoke device authorization.
+- 中继卡片分别显示网络在线状态和新会话准入。Hub 定时以认证 UDP 探测节点，并显示 RTT、最近一次响应及近期失败率。 Relay cards show network status and session admission separately. The Hub regularly probes each relay over authenticated UDP and displays RTT, the last successful response, and the recent probe failure rate.
+
 ### v1.8.12
 
 - 组织管理面板支持在两次确认后删除已启用卸载的 Linux 中继。节点先等待现有会话结束，然后卸载本机中继并清空节点记录。 The organization console can decommission a Linux relay configured for remote removal. After two confirmations, the relay drains existing sessions, uninstalls locally and clears its node records. [部署指南 / Setup guide](RCRemote/bins/relay/deploy/linux/README.md)
@@ -104,7 +109,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.12**。 The table describes **v1.8.12**.
+下表对应 **v1.8.13**。 The table describes **v1.8.13**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

@@ -1,3 +1,5 @@
+import { createDirectory } from "./directory.js";
+
 (() => {
   "use strict";
 
@@ -8,7 +10,6 @@
   const confirmAction = byId("confirm-action");
   const cancelAction = byId("cancel-action");
   const relayCards = new Map();
-  const deviceRows = new Map();
   const sessionRows = new Map();
   const number = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 3 });
   const dateTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "medium" });
@@ -38,6 +39,10 @@
     ["connection_lease_ended", "连接授权结束"],
     ["session_terminated", "管理员断开会话"],
     ["device_disconnected", "管理员断开设备"],
+    ["user_suspended", "停用用户"],
+    ["user_resumed", "恢复用户访问"],
+    ["user_vip_granted", "授予 VIP"],
+    ["user_vip_revoked", "取消 VIP"],
     ["relay_config_updated", "修改中继设置"],
     ["relay_policy_updated", "修改组织策略"],
   ]);
@@ -62,13 +67,14 @@
   const count = (value) => Number.isFinite(value) ? number.format(value) : missing;
   const mbps = (kbps) => Number.isFinite(kbps) ? `${count(kbps / 1000)} Mbps` : missing;
   const percentage = (value) => Number.isFinite(value) ? `${count(value)}%` : missing;
+  const milliseconds = (value) => Number.isFinite(value)
+    ? `${value > 0 && value < 0.1 ? "<0.1" : count(Math.round(value * 10) / 10)} ms` : missing;
   const timestamp = (seconds) => Number.isFinite(seconds) && seconds > 0
     ? dateTime.format(seconds * 1000) : missing;
   const queued = (update) => update?.state === "queued" || update?.state === "waiting_for_idle";
   const relayUpdatePath = (id) => `./relay-updates/${encodeURIComponent(id)}`;
   const relayPath = (id) => `./relays/${encodeURIComponent(id)}`;
   const relayRemovalPath = (id) => `${relayPath(id)}/removal`;
-  const devicePath = (id) => `./devices/${encodeURIComponent(id)}`;
   const errorMessage = (error) => error instanceof Error ? error.message : "请求失败，请重试。";
   const countryNames = new Intl.DisplayNames(["zh-CN"], { type: "region" });
 
@@ -118,9 +124,9 @@
   }
 
   async function getOverview(current) {
-    const overview = await request(current, "./overview");
-    if (!overview || !Array.isArray(overview.relays) || !Array.isArray(overview.devices)
-      || !Array.isArray(overview.audit) || !Array.isArray(overview.vip_github_users)) {
+    const overview = await request(current, "./overview?compact=true");
+    if (!overview || !Array.isArray(overview.relays) || !Array.isArray(overview.audit)
+      || !Array.isArray(overview.vip_github_users) || !overview.totals) {
       throw new Error("Hub 返回的概览格式无效。");
     }
     return overview;
@@ -170,22 +176,47 @@
     return view;
   }
 
-  function paintRelay({ fields }, node, admission, updates) {
+  function networkState(node, snapshotAge) {
+    const probe = node.probe;
+    if (!probe) return node.online ? "online" : "offline";
+    if (Number.isFinite(probe.last_checked_age_ms)
+      && probe.last_checked_age_ms + snapshotAge >= probe.stale_after_ms) return "stale";
+    return probe.state;
+  }
+
+  function paintRelay({ fields }, node, admission, updates, snapshotAge) {
     text(fields.name, relayName(node));
     text(fields.location, /^[A-Z]{2}$/.test(node.country) ? countryNames.of(node.country) : node.region);
     text(fields.id, node.id);
     text(fields.address, node.address);
+    const state = networkState(node, snapshotAge);
+    const probe = node.probe;
+    const networkLabel = {
+      online: ["在线", "ok"], offline: ["离线", "error"],
+      stale: ["探测已过期", "warning"], checking: ["正在探测", "warning"],
+    };
+    badge(fields["network-state"], ...(networkLabel[state] || ["状态未知", "warning"]));
+    const historical = state === "stale";
+    const window = probe?.window;
+    text(fields.rtt, state === "online" ? milliseconds(probe?.rtt_ms) : "暂无有效读数");
+    text(fields["probe-loss"], historical ? "已过期" : percentage(window?.failure_percent));
+    text(fields["probe-responses"], historical || !window?.attempts ? missing : `${count(window.responses)} / ${count(window.attempts)}`);
+    text(fields["last-probe"], timestamp(probe?.last_checked_at));
+    text(fields["last-success"], timestamp(probe?.last_response_at));
+    text(fields["average-rtt"], historical || !window?.responses ? missing : `${milliseconds(window.avg_rtt_ms)} / ${milliseconds(window.min_rtt_ms)}`);
+    text(fields.jitter, historical ? missing : milliseconds(window?.jitter_ms));
+    text(fields["probe-address"], probe?.address);
     const retiring = node.removal_state === "queued" || node.removal_state === "cleaning";
     if (retiring) badge(fields.availability, "正在退出服务", "warning");
     else if (node.removal_state === "failed") badge(fields.availability, "清理失败", "error");
     else if (!node.enabled) badge(fields.availability, "暂停接入", "warning");
-    else if (!node.online) badge(fields.availability, "离线", "error");
+    else if (state !== "online" || !node.online) badge(fields.availability, "暂不可接入", "warning");
     else if (!node.accepting) badge(fields.availability, "容量已满", "warning");
     else badge(fields.availability, "可接入", "ok");
 
     const percent = Math.max(0, Math.min(100, node.percent));
     fields.meter.value = percent;
-    const meterTone = !node.enabled || !node.online ? "inactive"
+    const meterTone = !node.enabled || state !== "online" ? "inactive"
       : percent >= admission ? "error" : percent >= admission * 0.75 ? "warning" : "";
     fields.meter.className = meterTone;
     text(fields.percent, percentage(percent));
@@ -193,7 +224,7 @@
     text(fields.reserved, `${count(node.reserved_kbps / 1000)} / ${mbps(node.admission_limit_kbps)}`);
     text(fields.available, mbps(Math.max(0, node.admission_limit_kbps - node.reserved_kbps)));
     text(fields.rooms, `${count(node.occupied_rooms)} / ${count(node.effective_room_capacity)}`);
-    text(fields.traffic, `${count(node.node_active)} / ${count(node.node_waiting)}`);
+    text(fields.traffic, state === "online" ? `${count(node.node_active)} / ${count(node.node_waiting)}` : missing);
     text(fields.sessions, count(node.reserved_sessions));
 
     const update = updates?.get(node.id);
@@ -227,30 +258,6 @@
     text(fields["removal-status"], removalLabels[node.removal_state]);
   }
 
-  function newDevice(device) {
-    const view = makeView("device-template");
-    view.fields.revoke.addEventListener("click", () => openRevocation(device.id));
-    view.fields.disconnect.addEventListener("click", () => openDeviceDisconnect(device.id));
-    return view;
-  }
-
-  function paintDevice({ fields }, device, owner, vips, sessions) {
-    const account = String(device.account ?? "");
-    const tier = account === owner ? "所有者" : vips.has(account) ? "VIP" : "普通成员";
-    text(fields.name, device.name || "未命名设备");
-    text(fields.id, device.id);
-    text(fields.account, device.login ? `@${device.login} · ${tier}` : tier);
-    text(fields["account-id"], account ? `GitHub ID ${account}` : missing);
-    fields.online.hidden = typeof device.online !== "boolean";
-    badge(fields.online, device.online ? "在线" : "离线", device.online ? "ok" : "");
-    text(fields.expiration, `授权到期 ${timestamp(device.expires_at)}`);
-    fields.version.hidden = !device.version;
-    text(fields.version, `v${device.version} · 协议 ${device.protocol} · ${device.can_host ? "可被控" : "仅主控"}`);
-    fields["session-count"].hidden = !sessions;
-    text(fields["session-count"], `${count(sessions)} 个会话`);
-    fields.disconnect.hidden = !sessions;
-  }
-
   function appendText(parent, tag, value, className = "") {
     const item = document.createElement(tag);
     if (className) item.className = className;
@@ -277,26 +284,6 @@
     text(fields.bandwidth, connection.route === "relay" ? mbps(connection.bitrate_kbps) : "不限码率");
   }
 
-  function renderDevices(overview, sessions) {
-    const query = byId("device-search").value.trim().toLowerCase();
-    const status = byId("device-status").value;
-    const devices = overview.devices.filter((device) =>
-      (status === "all" || Boolean(device.online) === (status === "online"))
-      && [device.name, device.login, device.id].some((value) => String(value || "").toLowerCase().includes(query)));
-    const deviceCounts = new Map();
-    for (const connection of sessions) {
-      for (const id of [connection.controller_id, connection.host_id]) {
-        deviceCounts.set(id, (deviceCounts.get(id) || 0) + 1);
-      }
-    }
-    const vips = new Set(overview.vip_github_users);
-    renderRows(byId("device-list"), deviceRows, devices, newDevice, (view, device) =>
-      paintDevice(view, device, overview.owner_github_user, vips, deviceCounts.get(device.id) || 0));
-    byId("device-list").hidden = !devices.length;
-    byId("device-empty").hidden = Boolean(devices.length);
-    text(byId("device-empty"), overview.devices.length ? "没有符合条件的设备。" : "暂无有效的设备授权。");
-  }
-
   function renderAudit(audit) {
     const rows = document.createDocumentFragment();
     for (const event of audit) {
@@ -313,32 +300,35 @@
     byId("audit-empty").hidden = Boolean(audit.length);
   }
 
-  function render(current) {
+  function renderRelays(current) {
     const { overview, updates } = current;
-    const { relays, devices, sessions = [], owner_github_user: owner, vip_github_users: vips } = overview;
-    const online = relays.filter((node) => node.enabled && node.online);
+    const { relays } = overview;
+    const snapshotAge = performance.now() - current.overviewAt;
+    const online = relays.filter((node) => networkState(node, snapshotAge) === "online");
+    text(byId("summary-relays"), `${count(online.length)} / ${count(relays.length)}`);
+    renderRows(byId("relay-list"), relayCards, relays, newRelay,
+      (view, node) => paintRelay(view, node, overview.admission_percent, updates, snapshotAge));
+    byId("relay-empty").hidden = Boolean(relays.length);
+  }
+
+  function render(current) {
+    const { overview } = current;
+    const { relays, sessions = [], owner_github_user: owner, totals } = overview;
+    renderRelays(current);
     text(byId("hub-version"), overview.version);
-    text(byId("summary-relays"), `${count(online.filter((node) => node.accepting).length)} / ${count(online.length)}`);
     text(byId("summary-reserved"), mbps(relays.reduce((sum, node) => sum + node.reserved_kbps, 0)));
     text(byId("summary-sessions"), count(sessions.filter((connection) => connection.state === "active").length));
-    text(byId("summary-devices"), count(devices.length));
+    text(byId("summary-devices"), count(totals.devices.total));
+    text(byId("summary-users"), count(totals.users.total));
     text(byId("admission-policy"), `带宽准入上限 ${percentage(overview.admission_percent)} · 预留余量 ${percentage(overview.headroom_percent)}`);
     text(byId("member-max"), mbps(overview.member_max_kbps));
     text(byId("vip-max"), mbps(overview.vip_max_kbps));
     text(byId("owner"), owner ? `GitHub ID ${owner}` : "未配置");
-    const ids = document.createDocumentFragment();
-    for (const id of vips) appendText(ids, "li", id, "mono");
-    byId("vip-users").replaceChildren(ids);
-    byId("vip-empty").hidden = Boolean(vips.length);
 
-    renderRows(byId("relay-list"), relayCards, relays, newRelay,
-      (view, node) => paintRelay(view, node, overview.admission_percent, updates));
     renderRows(byId("session-list"), sessionRows, sessions, newSession,
       (view, connection) => paintSession(view, connection, relays));
     byId("session-list").hidden = !sessions.length;
     byId("session-empty").hidden = Boolean(sessions.length);
-    renderDevices(overview, sessions);
-    byId("relay-empty").hidden = Boolean(relays.length);
     const auditKey = JSON.stringify(overview.audit);
     if (current.auditKey !== auditKey) {
       current.auditKey = auditKey;
@@ -367,16 +357,14 @@
     key.removeAttribute("aria-invalid");
     key.disabled = false;
     unlock.disabled = false;
-    byId("device-search").value = "";
-    byId("device-status").value = "all";
+    directory.reset();
     relayCards.clear();
-    deviceRows.clear();
     sessionRows.clear();
-    for (const id of ["relay-list", "session-list", "device-list", "vip-users", "audit-body", "latest-release", "older-release-list"]) {
+    for (const id of ["relay-list", "session-list", "audit-body", "latest-release", "older-release-list"]) {
       byId(id).replaceChildren();
     }
     for (const id of [
-      "hub-version", "summary-relays", "summary-reserved", "summary-sessions", "summary-devices",
+      "hub-version", "summary-relays", "summary-reserved", "summary-sessions", "summary-devices", "summary-users",
       "member-max", "vip-max", "owner", "admission-policy", "last-refresh", "sync-state",
       "action-title", "action-description",
     ]) byId(id).textContent = "";
@@ -403,6 +391,7 @@
     }
     if (overview.status === "fulfilled") {
       current.overview = overview.value;
+      current.overviewAt = performance.now();
       text(byId("last-refresh"), `概览更新于 ${dateTime.format(Date.now())}`);
     } else if (initial) {
       const message = overview.reason?.status === 404
@@ -417,11 +406,16 @@
     badge(byId("sync-state"), warnings.length ? "刷新异常" : "自动刷新中", warnings.length ? "warning" : "ok");
     feedback("refresh-status", warnings.join(" "), "warning");
     render(current);
+    void directory.refresh(current);
     if (initial) {
       feedback("login-status");
       setUnlocked(true);
       byId("overview-heading").focus();
-      current.timer = setInterval(() => void refresh(current), 12_000);
+      current.timer = setInterval(() => {
+        if (document.hidden) return;
+        renderRelays(current);
+        void refresh(current);
+      }, 5_000);
     }
   }
 
@@ -625,7 +619,8 @@
     inputs.admission_percent.value = overview.admission_percent;
     inputs.headroom_percent.value = overview.headroom_percent;
     inputs.presets_kbps.value = (overview.presets_kbps || []).map((kbps) => kbps / 1000).join(", ");
-    inputs.vip_github_users.value = overview.vip_github_users.join(", ");
+    const previousVips = overview.vip_github_users.join(", ");
+    inputs.vip_github_users.value = previousVips;
     panel.querySelector("details").open = false;
     openAction({
       title: "编辑组织策略",
@@ -653,7 +648,7 @@
           admission_percent: inputs.admission_percent.valueAsNumber,
           headroom_percent: inputs.headroom_percent.valueAsNumber,
           presets_kbps: presets.map((rate) => Math.round(Number(rate) * 1000)),
-          vip_github_users: vipIds,
+          ...(previousVips !== inputs.vip_github_users.value ? { vip_github_users: vipIds } : {}),
         };
       },
     });
@@ -718,39 +713,6 @@
       apply(current) {
         current.updates?.set(id, { ...update, state: "cancelled", detail: null, updated_at: null });
       },
-    });
-  }
-
-  function openRevocation(id) {
-    const device = session?.overview?.devices.find((candidate) => candidate.id === id);
-    if (!device) return;
-    const name = device.name || "未命名设备";
-    openAction({
-      title: "撤销设备授权",
-      description: `撤销「${name}」（${id}）的授权？该设备需要重新登录组织才能建立远程连接。`,
-      label: "确认撤销",
-      danger: true,
-      path: devicePath(id),
-      method: "DELETE",
-      success: `已撤销「${name}」的设备授权。`,
-      apply(current) {
-        current.overview.devices = current.overview.devices.filter((candidate) => candidate.id !== id);
-      },
-    });
-  }
-
-  function openDeviceDisconnect(id) {
-    const device = session?.overview?.devices.find((candidate) => candidate.id === id);
-    if (!device) return;
-    const name = device.name || "未命名设备";
-    openAction({
-      title: `断开 ${name} 的会话`,
-      description: "该设备当前的远程会话将结束，设备授权保留。",
-      label: "确认断开",
-      danger: true,
-      method: "POST",
-      path: `${devicePath(id)}/disconnect`,
-      success: `已断开 ${name} 的会话。`,
     });
   }
 
@@ -823,6 +785,14 @@
     }
   }
 
+  const directory = createDirectory({
+    getSession: () => session,
+    request,
+    openAction,
+    onUnauthorized: () => lock("管理员密钥无效或访问已被撤销，请重新解锁。", "error"),
+    makeView, text, badge, count, timestamp, errorMessage,
+  });
+
   byId("unlock-form").addEventListener("submit", (event) => {
     event.preventDefault();
     if (session) return;
@@ -848,11 +818,9 @@
     void refresh(session, true);
   });
   key.addEventListener("input", () => key.removeAttribute("aria-invalid"));
-  for (const id of ["device-search", "device-status"]) {
-    byId(id).addEventListener("input", () => {
-      if (session?.overview) renderDevices(session.overview, session.overview.sessions || []);
-    });
-  }
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && session?.overview) void refresh(session);
+  });
   byId("refresh").addEventListener("click", () => {
     if (session && !session.refreshing && !session.mutating) {
       badge(byId("sync-state"), "正在刷新");

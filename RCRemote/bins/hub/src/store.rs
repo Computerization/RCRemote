@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub(crate) mod accounts;
 mod policy_override;
 mod relay_overrides;
 mod relay_removals;
@@ -37,7 +38,7 @@ pub struct Store(Connection);
 
 impl Store {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(2))?;
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -74,16 +75,32 @@ impl Store {
                 queued_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
              );",
         )?;
+        Self::initialize_accounts(&mut db)?;
         Ok(Self(db))
     }
 
     pub fn user(&self, hash: &[u8; 32]) -> rusqlite::Result<Option<Identity>> {
+        self.token_identity(hash, false)
+    }
+
+    pub(crate) fn logout_identity(&self, hash: &[u8; 32]) -> rusqlite::Result<Option<Identity>> {
+        self.token_identity(hash, true)
+    }
+
+    fn token_identity(
+        &self,
+        hash: &[u8; 32],
+        allow_suspended: bool,
+    ) -> rusqlite::Result<Option<Identity>> {
         use rusqlite::OptionalExtension;
-        self.0.query_row(
-            "SELECT id,account,login,name,expires_at FROM devices WHERE token_hash=? AND expires_at>?",
-            params![hash, unix_time()],
-            Self::identity,
-        ).optional()
+        self.0
+            .prepare_cached(
+                "SELECT d.id, d.account, a.login, d.name, d.expires_at
+                 FROM devices d JOIN accounts a USING (account)
+                 WHERE d.token_hash=? AND d.expires_at>? AND (a.suspended=0 OR ?)",
+            )?
+            .query_row(params![hash, unix_time(), allow_suspended], Self::identity)
+            .optional()
     }
 
     pub fn devices(&self) -> rusqlite::Result<Vec<Identity>> {
@@ -132,10 +149,17 @@ impl Store {
         account: u64,
         login: &str,
         token: &str,
-    ) -> rusqlite::Result<()> {
+    ) -> rusqlite::Result<bool> {
         let tx = self.0.transaction()?;
         let now = unix_time();
-        tx.execute("DELETE FROM devices WHERE expires_at<=?", [now])?;
+        let admitted = tx.execute(
+            "INSERT INTO accounts(account,login) VALUES (?,?)
+             ON CONFLICT(account) DO UPDATE SET login=excluded.login WHERE accounts.suspended=0",
+            params![account, login],
+        )? != 0;
+        if !admitted {
+            return Ok(false);
+        }
         tx.execute(
             "INSERT INTO devices VALUES(?,?,?,?,?,?)",
             params![
@@ -148,7 +172,8 @@ impl Store {
             ],
         )?;
         Self::record(&tx, "device_enrolled", &account.to_string(), id, "")?;
-        tx.commit()
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn rename(&self, id: &str, name: &str) {

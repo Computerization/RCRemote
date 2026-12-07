@@ -17,6 +17,7 @@ mod admin_console;
 mod directory;
 mod location;
 mod oauth;
+mod relay_probes;
 mod relay_removals;
 mod relay_updates;
 mod store;
@@ -240,7 +241,7 @@ async fn main() -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(|error| error.to_string())?;
-    start_relay_checks(&app);
+    relay_probes::start(&app.directory);
     tokio::spawn(refresh_authorizations(app.clone()));
     println!(
         "RCRemote Hub {} · {}",
@@ -445,55 +446,4 @@ async fn refresh_authorizations(app: App) {
             .unwrap()
             .refresh_authorizations(Instant::now(), |account| app.admits(account));
     }
-}
-
-fn start_relay_checks(app: &App) {
-    let directory = app.directory.lock().unwrap();
-    for node in &directory.nodes {
-        let id = node.config.public.id.clone();
-        let directory = app.directory.clone();
-        tokio::spawn(async move {
-            loop {
-                let relay = directory.lock().unwrap().nodes.iter()
-                    .find(|node| node.config.public.id == id)
-                    .map(|node| {
-                        let address = node.config.probe_address.as_ref()
-                            .unwrap_or(&node.config.public.address);
-                        (address.clone(), node.root_key.clone())
-                    });
-                let Some((address, key)) = relay else { break };
-                let mut probe = tokio::task::spawn_blocking(move || {
-                    rcremote::quic::relay::probe_managed(&address, &key, Duration::from_secs(2)).ok()
-                });
-                match tokio::time::timeout(Duration::from_secs(3), &mut probe).await {
-                    Ok(health) => set_relay_health(&directory, &id, health.unwrap_or(None)),
-                    Err(_) => {
-                        set_relay_health(&directory, &id, None);
-                        // Wait for this node's DNS lookup before starting another.
-                        let _ = probe.await;
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-        });
-    }
-}
-
-fn set_relay_health(
-    directory: &Mutex<Directory>,
-    id: &str,
-    health: Option<relay::ManagedHealth>,
-) {
-    let mut directory = directory.lock().unwrap();
-    let Some(node) = directory.nodes.iter_mut().find(|node| node.config.public.id == id) else {
-        return;
-    };
-    if health.is_some() != node.health.is_some() {
-        println!(
-            "relay={} health={}",
-            node.config.public.id,
-            if health.is_some() { "up" } else { "down" }
-        );
-    }
-    node.health = health;
 }

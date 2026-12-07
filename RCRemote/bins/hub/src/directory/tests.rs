@@ -116,6 +116,7 @@ fn token(directory: &mut Directory, account: u64) -> String {
     directory
         .authorize(account, &format!("user-{account}"))
         .unwrap()
+        .unwrap()
 }
 
 fn request(target: String, keys: &SessionKey, bitrate_kbps: u32) -> ConnectRequest {
@@ -832,6 +833,76 @@ fn visible_telemetry_and_admission_use_health_and_room_capacity() {
         );
         assert!(dir.links.is_empty());
     }
+}
+
+#[tokio::test]
+async fn node_status_tracks_authenticated_relay_probes_and_hides_stale_samples() {
+    let key = random_secret();
+    let service = Service::start_with_options(0, Some(key.clone()), 7, true).unwrap();
+    let address = format!("127.0.0.1:{}", service.port());
+    let mut disabled = available_node("authenticated", 100);
+    disabled.config.enabled = false;
+    disabled.config.probe_address = Some(address.clone());
+    disabled.health = None;
+    disabled.root_key = key;
+    let mut wrong_key = available_node("unauthenticated", 100);
+    wrong_key.config.probe_address = Some(address.clone());
+    wrong_key.health = None;
+    let dir = std::sync::Arc::new(std::sync::Mutex::new(directory(
+        vec![disabled, wrong_key],
+        vec![],
+    )));
+
+    let initial = serde_json::to_value(dir.lock().unwrap().node_status()).unwrap();
+    assert_eq!(initial[0]["probe"]["state"], "checking");
+    assert_eq!(initial[0]["healthy"], false);
+    assert!(initial[0]["probe"]["last_checked_at"].is_null());
+    crate::relay_probes::start(&dir);
+    let status = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let status = serde_json::to_value(dir.lock().unwrap().node_status()).unwrap();
+            if status[0]["probe"]["state"] != "checking" && status[1]["probe"]["state"] != "checking"
+            {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(status[0]["healthy"], true);
+    assert_eq!(status[0]["online"], true);
+    assert_eq!(status[0]["enabled"], false);
+    assert_eq!(status[0]["accepting"], false);
+    assert_eq!(status[0]["version"], rcremote::VERSION_STR);
+    assert_eq!(status[0]["node_capacity"], 7);
+    assert_eq!(status[0]["node_active"], 0);
+    assert_eq!(status[0]["node_waiting"], 0);
+    assert_eq!(status[0]["probe"]["state"], "online");
+    assert_eq!(status[0]["probe"]["address"], address);
+    assert!(status[0]["probe"]["rtt_ms"].is_number());
+    assert!(status[0]["probe"]["last_response_at"].is_number());
+    assert_eq!(status[1]["probe"]["state"], "offline");
+    assert_eq!(status[1]["probe"]["window"]["responses"], 0);
+    assert!(status[1]["probe"]["rtt_ms"].is_null());
+    assert!(status[1]["probe"]["last_response_at"].is_null());
+    assert!(status[1]["version"].is_null());
+    assert!(status[1]["node_capacity"].is_null());
+
+    let dir = dir.lock().unwrap();
+    let stale_now = Instant::now() + Duration::from_secs(15);
+    let stale = serde_json::to_value(dir.node_status_at(stale_now)).unwrap();
+    assert_eq!(stale[0]["probe"]["state"], "stale");
+    assert_eq!(stale[0]["healthy"], false);
+    assert_eq!(stale[0]["online"], false);
+    assert_eq!(stale[0]["accepting"], false);
+    assert!(stale[0]["probe"]["rtt_ms"].is_null());
+    assert!(stale[0]["node_capacity"].is_null());
+    assert!(stale[0]["version"].is_null());
+    assert_eq!(
+        stale[0]["probe"]["last_response_at"],
+        status[0]["probe"]["last_response_at"]
+    );
 }
 
 #[test]

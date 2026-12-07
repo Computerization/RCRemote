@@ -1,20 +1,24 @@
-use crate::store::{token_hash, Store};
+use crate::relay_probes::{self, ProbeHistory, ProbeState, ProbeStatus, ProbeTime};
+use crate::store::{token_hash, unix_time, Store};
 use rcremote::hub::{
     switch_slot, ConnectRequest, ConnectionMethod, Device, Dial, HostOffer, Outgoing, Path, Phase,
     RelayLoad, RelayNode, Report, SyncReply, SyncRequest, MAX_OUTGOING_SESSIONS, MAX_SYNC_REPORTS,
 };
-use rcremote::relay::{random_secret, reserve_room};
+use rcremote::quic::relay::ManagedProbe;
+use rcremote::relay::{random_secret, reserve_room, ManagedHealth};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddrV4;
 use std::time::{Duration, Instant};
 
+mod accounts;
 mod admin;
 mod policy;
 mod policy_override;
 mod relay_overrides;
 mod relay_removals;
+pub(crate) use accounts::AccountPatchError;
 pub(crate) use admin::AdminSession;
 use admin::ADMIN_DISCONNECT_MESSAGE;
 pub use policy::RelayPolicy;
@@ -28,6 +32,7 @@ use relay_removals::RelayRemovals;
 mod tests;
 
 const OFFLINE_AFTER: Duration = Duration::from_secs(16);
+const ACTIVITY_SAVE_INTERVAL_SECONDS: u64 = 15;
 const OFFER_TIMEOUT: Duration = Duration::from_secs(10);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(18);
 
@@ -64,7 +69,7 @@ pub struct AccessRule {
 pub struct Node {
     pub config: NodeConfig,
     pub root_key: String,
-    pub health: Option<rcremote::relay::ManagedHealth>,
+    pub health: Option<ManagedHealth>,
 }
 
 impl Node {
@@ -77,6 +82,8 @@ struct Session {
     owner: u64,
     device: Device,
     updated: Instant,
+    seen_at: u64,
+    saved_seen_at: u64,
     region: String,
     latency: BTreeMap<String, Option<u32>>,
     allow_cross_account: bool,
@@ -201,6 +208,7 @@ pub struct NodeStatus<'a> {
     removal_state: Option<crate::store::RemovalState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     removal_detail: Option<&'a str>,
+    probe: ProbeStatus<'a>,
 }
 
 #[derive(Serialize)]
@@ -310,6 +318,7 @@ pub struct Directory {
     max_session_kbps: u32,
     relay_policy: RelayPolicy,
     removals: RelayRemovals,
+    relay_probes: HashMap<String, ProbeHistory>,
 }
 
 #[derive(Serialize)]
@@ -342,6 +351,7 @@ impl Directory {
             max_session_kbps,
             relay_policy,
             removals: RelayRemovals::default(),
+            relay_probes: HashMap::new(),
             sessions: HashMap::new(),
             links: Vec::new(),
             notices: HashMap::new(),
@@ -368,15 +378,14 @@ impl Directory {
             })
     }
 
-    pub fn authorize(&mut self, account: u64, login: &str) -> rusqlite::Result<String> {
+    pub fn authorize(&mut self, account: u64, login: &str) -> rusqlite::Result<Option<String>> {
         let token = random_secret();
-        self.store
-            .enroll(&random_secret(), account, login, &token)?;
-        Ok(token)
+        let enrolled = self.store.enroll(&random_secret(), account, login, &token)?;
+        Ok(enrolled.then_some(token))
     }
 
     pub fn logout(&mut self, token: &str) -> rusqlite::Result<()> {
-        if let Some(user) = self.store.user(&token_hash(token))? {
+        if let Some(user) = self.store.logout_identity(&token_hash(token))? {
             self.store.revoke(&user.id, "device_logged_out")?;
             self.sessions.remove(&user.id);
             self.tick(Instant::now());
@@ -414,6 +423,18 @@ impl Directory {
         if name != user.name {
             self.store.rename(&id, &name);
         }
+        let seen_at = unix_time();
+        let saved_seen_at = match self.sessions.get(&id) {
+            Some(session)
+                if seen_at.saturating_sub(session.saved_seen_at) < ACTIVITY_SAVE_INTERVAL_SECONDS =>
+            {
+                session.saved_seen_at
+            }
+            _ => {
+                self.store.record_device_activity(&id, seen_at);
+                seen_at
+            }
+        };
         let can_host = request.can_host && request.protocol == rcremote::quic::VERSION;
         self.sessions.insert(
             id.clone(),
@@ -433,6 +454,8 @@ impl Directory {
                     protocol: request.protocol,
                 },
                 updated: now,
+                seen_at,
+                saved_seen_at,
                 region: request.region.trim().chars().take(32).collect(),
                 latency: request
                     .latency
@@ -712,12 +735,13 @@ impl Directory {
     }
 
     pub fn refresh_authorizations(&mut self, now: Instant, allow: impl Fn(u64) -> bool) {
-        match self.store.devices() {
+        let ids = self.session_ids(|_| true);
+        match self.store.active_devices(&ids) {
             Ok(devices) => {
                 let allowed: HashSet<_> = devices
                     .into_iter()
-                    .filter(|user| allow(user.account))
-                    .map(|user| user.id)
+                    .filter(|(_, account)| allow(*account))
+                    .map(|(id, _)| id)
                     .collect();
                 self.sessions.retain(|id, _| allowed.contains(id));
             }
@@ -729,8 +753,16 @@ impl Directory {
     }
 
     pub fn tick(&mut self, now: Instant) {
-        self.sessions
-            .retain(|_, session| now.saturating_duration_since(session.updated) < OFFLINE_AFTER);
+        let store = &self.store;
+        self.sessions.retain(|id, session| {
+            if now.saturating_duration_since(session.updated) < OFFLINE_AFTER {
+                return true;
+            }
+            if session.seen_at > session.saved_seen_at {
+                store.record_device_activity(id, session.seen_at);
+            }
+            false
+        });
         self.notices.retain(|id, notices| {
             notices.retain(|_, notice| now < notice.expires);
             self.sessions.contains_key(id) && !notices.is_empty()
@@ -877,14 +909,54 @@ impl Directory {
         }
     }
 
+    pub(crate) fn record_relay_probe(
+        &mut self,
+        target: &relay_probes::Target,
+        result: Option<ManagedProbe>,
+    ) -> bool {
+        let Some(node) = self.nodes.iter_mut().find(|node| target.matches(node)) else {
+            return false;
+        };
+        let (time, rtt, health) = match result {
+            Some(probe) => (
+                ProbeTime::at(probe.received_at),
+                Some(probe.rtt),
+                Some(probe.health),
+            ),
+            None => (ProbeTime::at(Instant::now()), None, None),
+        };
+        if health.is_some() != node.health.is_some() {
+            println!(
+                "relay={} health={}",
+                target.id,
+                if health.is_some() { "up" } else { "down" }
+            );
+        }
+        node.health = health;
+        self.relay_probes
+            .entry(target.id.clone())
+            .or_default()
+            .record(time, rtt);
+        true
+    }
+
     pub fn node_status(&self) -> Vec<NodeStatus<'_>> {
-        let now = Instant::now();
+        self.node_status_at(Instant::now())
+    }
+
+    fn node_status_at(&self, now: Instant) -> Vec<NodeStatus<'_>> {
+        let empty_history = ProbeHistory::default();
         self.nodes
             .iter()
             .map(|node| {
                 let config = &node.config;
-                let health = node.health.as_ref();
-                let admission = self.relay_admission(node);
+                let probe = self
+                    .relay_probes
+                    .get(&config.public.id)
+                    .unwrap_or(&empty_history)
+                    .status(relay_probes::address(node), now);
+                let health = node.health.as_ref().filter(|_| probe.state != ProbeState::Stale);
+                let admission = self.relay_admission_with_health(node, health);
                 let job = self.removals.job(&config.public.id);
                 NodeStatus {
                     relay: &config.public,
@@ -903,6 +975,7 @@ impl Directory {
                     removal_ready: self.removals.ready(&config.public.id, now),
                     removal_state: job.map(|job| job.state),
                     removal_detail: job.and_then(|job| job.detail.as_deref()),
+                    probe,
                 }
             })
             .collect()
@@ -938,6 +1011,14 @@ impl Directory {
     }
 
     fn relay_admission(&self, node: &Node) -> RelayAdmission {
+        self.relay_admission_with_health(node, node.health.as_ref())
+    }
+
+    fn relay_admission_with_health(
+        &self,
+        node: &Node,
+        health: Option<&ManagedHealth>,
+    ) -> RelayAdmission {
         let config = &node.config;
         let (reserved_sessions, reserved_kbps) = self.reserved(&config.public.id);
         let bandwidth_kbps = 1_000 * u64::from(config.ingress_mbps.min(config.egress_mbps));
@@ -946,16 +1027,14 @@ impl Directory {
             .scheduling
             .admission_limit_kbps(bandwidth_kbps);
         let (effective_room_capacity, occupied_rooms) =
-            node.health
-                .as_ref()
-                .map_or((config.capacity, reserved_sessions), |health| {
-                    // The relay's sample can include rooms already counted by the hub.
-                    (
-                        config.capacity.min(health.capacity),
-                        reserved_sessions.max(health.active.saturating_add(health.waiting)),
-                    )
-                });
-        let online = node.health.is_some();
+            health.map_or((config.capacity, reserved_sessions), |health| {
+                // The relay's sample can include rooms already counted by the hub.
+                (
+                    config.capacity.min(health.capacity),
+                    reserved_sessions.max(health.active.saturating_add(health.waiting)),
+                )
+            });
+        let online = health.is_some();
         let blocker = if self.relay_removal_pending(&config.public.id) {
             Some(RelayRejection::Removing)
         } else if !config.enabled {

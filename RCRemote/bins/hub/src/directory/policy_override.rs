@@ -60,6 +60,17 @@ impl Directory {
 }
 
 impl PolicyPatch {
+    pub(super) fn with_vips(ids: &std::collections::HashSet<u64>) -> Self {
+        let mut ids: Vec<_> = ids.iter().copied().collect();
+        ids.sort_unstable();
+        Self {
+            vip_github_users: Some(ids.into_iter().map(|id| id.to_string()).collect()),
+            admission_percent: None,
+            headroom_percent: None,
+            presets_kbps: None,
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.admission_percent.is_none()
             && self.headroom_percent.is_none()
@@ -237,7 +248,7 @@ mod tests {
         );
         let now = Instant::now();
         let mut enroll = |can_host| {
-            let token = directory.authorize(42, "test").unwrap();
+            let token = directory.authorize(42, "test").unwrap().unwrap();
             directory
                 .sync(
                     &token,

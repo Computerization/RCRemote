@@ -1,6 +1,6 @@
 <!doctype html>
 <!--
-  优先展示运行状态、带宽和活跃会话。配置与历史通过详情展开，最新可用版本占第一位。
+  首屏突出节点网络状态和会话。目录优先展示搜索、身份和在线状态，详情和管理操作按需展开。
   使用现有曲面、边框和语义颜色，16px 正文，24px 数据主值，间距以 4px 为步长。
 -->
 <html lang="zh-CN">
@@ -9,7 +9,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>管理员控制台 · RCRemote Hub</title>
   <link rel="stylesheet" href="./console/panel.css">
-  <script src="./console/panel.js" defer></script>
+  <script src="./console/panel.js" type="module"></script>
 </head>
 <body>
   <header class="site-header">
@@ -18,7 +18,7 @@
       <nav id="navigation" aria-label="控制台导航" hidden>
         <a href="#relays">中继</a>
         <a href="#sessions">会话</a>
-        <a href="#devices">设备</a>
+        <a href="#directory">用户与设备</a>
         <a href="#organization">组织</a>
         <a href="#audit">审计</a>
       </nav>
@@ -62,10 +62,11 @@
           </div>
         </div>
         <dl class="summary surface">
-          <div><dt>可接入中继 / 在线中继</dt><dd id="summary-relays"></dd></div>
+          <div><dt>在线中继 / 全部</dt><dd id="summary-relays"></dd></div>
           <div><dt>中继预留带宽</dt><dd id="summary-reserved"></dd></div>
           <div><dt>活跃会话</dt><dd id="summary-sessions"></dd></div>
           <div><dt>登记设备</dt><dd id="summary-devices"></dd></div>
+          <div><dt>组织用户</dt><dd id="summary-users"></dd></div>
         </dl>
       </section>
 
@@ -84,18 +85,58 @@
         <p id="session-empty" class="empty surface">当前没有远程会话。</p>
       </section>
 
-      <section id="devices" class="section" aria-labelledby="devices-heading">
-        <div class="section-heading"><h2 id="devices-heading">设备授权</h2></div>
-        <div class="device-filter">
-          <input id="device-search" type="search" placeholder="搜索设备或账号" aria-label="搜索设备或账号">
-          <select id="device-status" aria-label="设备在线状态">
-            <option value="all">全部状态</option>
-            <option value="online">在线</option>
-            <option value="offline">离线</option>
-          </select>
+      <section id="directory" class="section" aria-labelledby="directory-heading">
+        <div class="section-heading"><h2 id="directory-heading">用户与设备</h2></div>
+        <div class="surface directory-surface">
+          <div class="directory-tabs" role="tablist" aria-label="组织目录">
+            <button id="users-tab" type="button" role="tab" aria-controls="directory-content" aria-selected="true">用户</button>
+            <button id="devices-tab" type="button" role="tab" aria-controls="directory-content" aria-selected="false" tabindex="-1">设备</button>
+          </div>
+          <div id="directory-content" role="tabpanel" aria-labelledby="users-tab">
+            <div id="directory-scope" class="directory-scope" hidden>
+              <span id="directory-scope-label"></span><button id="directory-clear-scope" type="button">查看全部设备</button>
+            </div>
+            <form id="directory-filters" class="directory-filter" role="search">
+              <input id="directory-search" type="search" aria-label="搜索组织用户" autocomplete="off" maxlength="128">
+              <select id="directory-status" aria-label="在线状态">
+                <option value="">全部在线状态</option>
+                <option value="online">在线</option>
+                <option value="offline">离线</option>
+                <option value="expired" hidden>授权已过期</option>
+              </select>
+              <select id="directory-role" aria-label="角色">
+                <option value="">全部角色</option>
+                <option value="owner">所有者</option>
+                <option value="vip">VIP</option>
+                <option value="member">普通成员</option>
+              </select>
+              <select id="directory-access" aria-label="用户访问状态">
+                <option value="">全部访问状态</option>
+                <option value="active">可访问</option>
+                <option value="suspended">已停用</option>
+              </select>
+              <button id="directory-reset" type="button" hidden>清除筛选</button>
+            </form>
+            <div id="directory-pager" class="directory-pager" aria-label="目录分页" hidden>
+              <p id="directory-range" role="status"></p>
+              <div class="pager-controls">
+                <label>每页 <select id="directory-limit" aria-label="每页条数"><option>25</option><option>50</option><option>100</option></select></label>
+                <button id="directory-prev" type="button">上一页</button>
+                <form id="directory-jump"><label>第 <input id="directory-page" type="number" aria-label="页码，按回车跳转" min="1" step="1" value="1"> 页</label></form>
+                <button id="directory-next" type="button">下一页</button>
+              </div>
+            </div>
+            <div id="directory-header" class="directory-grid directory-header" aria-hidden="true" hidden>
+              <span id="directory-kind"></span><span id="directory-detail"></span><span>在线状态</span><span>操作</span>
+            </div>
+            <ul id="directory-list" class="directory-list" aria-label="组织用户"></ul>
+            <p id="directory-status-message" class="directory-message" role="status">正在加载…</p>
+            <div id="directory-error" class="directory-error" hidden>
+              <p id="directory-error-message" class="feedback error" role="alert"></p>
+              <button id="directory-retry" type="button">重试</button>
+            </div>
+          </div>
         </div>
-        <ul id="device-list" class="device-list surface" aria-label="登记设备"></ul>
-        <p id="device-empty" class="empty surface" hidden></p>
       </section>
 
       <section id="organization" class="section" aria-labelledby="organization-heading">
@@ -111,8 +152,7 @@
           <div>
             <dt>VIP</dt>
             <dd><span id="vip-max" class="tier-value"></span> 上限</dd>
-            <dd><ul id="vip-users" class="ids" aria-label="VIP GitHub ID"></ul></dd>
-            <dd id="vip-empty" hidden>尚未配置 VIP 账号</dd>
+            <dd><button id="view-vips" type="button">查看 VIP 用户</button></dd>
           </div>
           <div>
             <dt>组织所有者</dt>
@@ -193,11 +233,18 @@
           <h3 data-field="name"></h3>
           <p class="relay-location" data-field="location"></p>
         </div>
-        <span class="badge" data-field="availability"></span>
+        <div class="relay-state">
+          <span class="badge" data-field="network-state"></span>
+          <span class="badge" data-field="availability"></span>
+        </div>
       </header>
+      <dl class="relay-metrics probe-metrics">
+        <div><dt>Hub → 节点 RTT</dt><dd data-field="rtt"></dd></div>
+        <div><dt>近一分钟探测失败率</dt><dd data-field="probe-loss"></dd></div>
+      </dl>
       <div class="load">
         <div class="load-heading">
-          <span>带宽占用</span><strong data-field="percent"></strong>
+          <span>预留带宽占比</span><strong data-field="percent"></strong>
         </div>
         <progress max="100" aria-label="预留带宽占比" data-field="meter"></progress>
       </div>
@@ -217,6 +264,12 @@
       <details class="detail">
         <summary>运行详情</summary>
         <dl class="relay-metrics runtime">
+          <div><dt>最近探测</dt><dd data-field="last-probe"></dd></div>
+          <div><dt>最近响应</dt><dd data-field="last-success"></dd></div>
+          <div><dt>近一分钟探测响应</dt><dd data-field="probe-responses"></dd></div>
+          <div><dt>平均 / 最低 RTT</dt><dd data-field="average-rtt"></dd></div>
+          <div><dt>相邻样本 RTT 变化</dt><dd data-field="jitter"></dd></div>
+          <div><dt>探测地址</dt><dd data-field="probe-address"></dd></div>
           <div><dt>节点 ID</dt><dd data-field="id"></dd></div>
           <div><dt>地址</dt><dd data-field="address"></dd></div>
           <div><dt>配置带宽（入 / 出）</dt><dd data-field="capacity"></dd></div>
@@ -236,22 +289,20 @@
       </div>
     </article>
   </template>
-  <template id="device-template">
-    <li class="device">
-      <div>
-        <h3 data-field="name"></h3>
-        <details class="detail"><summary>设备详情</summary><p class="mono" data-field="id"></p><p data-field="account-id"></p><p data-field="version" hidden></p><p data-field="expiration"></p></details>
+  <template id="directory-template">
+    <li class="directory-row">
+      <div class="directory-grid directory-row-main">
+        <div><h3 data-field="name"></h3><p class="mono" data-field="id"></p></div>
+        <div><p data-field="detail"></p><p data-field="detail-extra" hidden></p></div>
+        <div><span class="badge" data-field="online"></span><p data-field="status-extra" hidden></p></div>
+        <div class="directory-row-actions">
+          <button data-field="devices" type="button" hidden>查看设备</button>
+          <button data-field="manage" type="button" aria-expanded="false">管理</button>
+        </div>
       </div>
-      <div>
-        <p data-field="account"></p>
-      </div>
-      <div>
-        <span class="badge" data-field="online" hidden></span>
-        <p data-field="session-count"></p>
-      </div>
-      <div class="row-actions">
-        <button type="button" data-field="disconnect" hidden>断开会话</button>
-        <button type="button" class="danger-text" data-field="revoke">撤销授权</button>
+      <div class="directory-row-more" data-field="more" hidden>
+        <div data-field="facts" class="directory-facts"></div>
+        <div data-field="actions" class="row-actions"></div>
       </div>
     </li>
   </template>

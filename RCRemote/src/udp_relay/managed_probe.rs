@@ -1,0 +1,200 @@
+use super::{client_socket, request, tag, CLAIM_END, CONTROL_RETRY, HEADER, HEALTH, MAGIC, STATUS};
+use crate::relay::ManagedHealth;
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+const ADDRESS_TIMEOUT: Duration = Duration::from_millis(450);
+
+pub struct ManagedProbe {
+    pub health: ManagedHealth,
+    pub rtt: Duration,
+    pub received_at: Instant,
+}
+
+pub fn probe_managed(address: &str, key: &str, timeout: Duration) -> io::Result<ManagedHealth> {
+    probe_managed_timed(address, key, timeout).map(|probe| probe.health)
+}
+
+/// Measures one authenticated UDP round trip, excluding lookup and address fallback.
+pub fn probe_managed_timed(
+    address: &str,
+    key: &str,
+    timeout: Duration,
+) -> io::Result<ManagedProbe> {
+    let deadline = Instant::now() + timeout;
+    let mut error = io::ErrorKind::TimedOut.into();
+    for peer in address.to_socket_addrs()? {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match probe_peer(peer, key, (now + ADDRESS_TIMEOUT).min(deadline)) {
+            Ok(probe) => return Ok(probe),
+            Err(failed) => error = failed,
+        }
+    }
+    Err(error)
+}
+
+fn probe_peer(peer: SocketAddr, key: &str, deadline: Instant) -> io::Result<ManagedProbe> {
+    let socket = client_socket(peer)?;
+    socket.connect(peer)?;
+    let mut buffer = [0; 65_536];
+    let mut previous = None;
+    loop {
+        // Time replies against the nonce of the datagram that produced them.
+        let nonce = crate::crypto::rand_salt();
+        let mut packet = request(HEALTH, &nonce, "")?;
+        packet[CLAIM_END..CLAIM_END + 32].copy_from_slice(&tag(key, &[b"health check", &nonce]));
+        let sent_at = Instant::now();
+        if sent_at >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let retry_at = (sent_at + CONTROL_RETRY).min(deadline);
+        socket.send(&packet)?;
+        loop {
+            let remaining = retry_at.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            socket.set_read_timeout(Some(remaining))?;
+            match socket.recv(&mut buffer) {
+                Ok(size) => {
+                    let received_at = Instant::now();
+                    if received_at >= deadline {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    let response = std::iter::once((nonce, sent_at)).chain(previous).find_map(
+                        |(nonce, sent_at)| {
+                            decode_health(&buffer[..size], key, &nonce)
+                                .map(|health| (health, sent_at))
+                        },
+                    );
+                    if let Some((health, sent_at)) = response {
+                        return Ok(ManagedProbe {
+                            health,
+                            rtt: received_at.duration_since(sent_at),
+                            received_at,
+                        });
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        previous = Some((nonce, sent_at));
+    }
+}
+
+fn decode_health(reply: &[u8], key: &str, nonce: &[u8; 16]) -> Option<ManagedHealth> {
+    let end = reply
+        .len()
+        .checked_sub(32)
+        .filter(|&end| end > HEADER + 12)?;
+    if !reply.starts_with(MAGIC)
+        || reply[MAGIC.len()] != STATUS
+        || &reply[MAGIC.len() + 1..HEADER] != nonce
+        || !crate::crypto::ct_eq(&tag(key, &[b"health result", &reply[..end]]), &reply[end..])
+    {
+        return None;
+    }
+    let number = |offset| {
+        u32::from_be_bytes(
+            reply[HEADER + offset..HEADER + offset + 4]
+                .try_into()
+                .unwrap(),
+        ) as usize
+    };
+    Some(ManagedHealth {
+        capacity: number(0),
+        active: number(4),
+        waiting: number(8),
+        version: std::str::from_utf8(&reply[HEADER + 12..end])
+            .ok()?
+            .to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::udp_relay::{response, REQUEST};
+    use std::net::UdpSocket;
+    use std::thread;
+
+    fn health_reply(nonce: &[u8], key: &str, capacity: u32) -> Vec<u8> {
+        let mut reply = response(STATUS, nonce);
+        for count in [capacity, 0, 0] {
+            reply.extend_from_slice(&count.to_be_bytes());
+        }
+        reply.extend_from_slice(b"1.8.12");
+        reply.extend_from_slice(&tag(key, &[b"health result", &reply]));
+        reply
+    }
+
+    #[test]
+    fn probe_reports_no_sample_from_forged_or_unexpected_source() {
+        let key = crate::relay::random_secret();
+        let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+        relay
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let peer = relay.local_addr().unwrap();
+        let rogue = UdpSocket::bind("127.0.0.1:0").unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut packet = [0; REQUEST];
+                let (_, hub) = relay.recv_from(&mut packet).unwrap();
+                let nonce = &packet[MAGIC.len() + 1..HEADER];
+                relay
+                    .send_to(&health_reply(nonce, "wrong key", 200), hub)
+                    .unwrap();
+                let mut replay_nonce = nonce.to_vec();
+                replay_nonce[0] ^= 1;
+                relay
+                    .send_to(&health_reply(&replay_nonce, &key, 200), hub)
+                    .unwrap();
+                rogue.send_to(&health_reply(nonce, &key, 200), hub).unwrap();
+            });
+            assert!(
+                probe_managed_timed(&peer.to_string(), &key, Duration::from_millis(200)).is_err()
+            );
+        });
+    }
+
+    #[test]
+    fn response_after_retry_is_timed_from_its_own_datagram() {
+        let key = crate::relay::random_secret();
+        let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+        relay
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let peer = relay.local_addr().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut packets = [[0; REQUEST]; 2];
+                let (_, hub) = relay.recv_from(&mut packets[0]).unwrap();
+                let (_, retry_hub) = relay.recv_from(&mut packets[1]).unwrap();
+                assert_eq!(hub, retry_hub);
+                let [first, retry] = packets
+                    .each_ref()
+                    .map(|packet| &packet[MAGIC.len() + 1..HEADER]);
+                assert_ne!(first, retry);
+                relay.send_to(&health_reply(first, &key, 200), hub).unwrap();
+            });
+            let probe = probe_peer(peer, &key, Instant::now() + Duration::from_secs(2)).unwrap();
+            assert_eq!(probe.health.capacity, 200);
+            assert!(probe.rtt >= CONTROL_RETRY);
+        });
+    }
+}

@@ -1,6 +1,6 @@
 use super::Store;
 use crate::directory::PolicyPatch;
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 
 impl Store {
     pub(crate) fn policy_override(&self) -> rusqlite::Result<Option<PolicyPatch>> {
@@ -23,15 +23,20 @@ impl Store {
     }
 
     pub(crate) fn save_policy_override(&mut self, patch: &PolicyPatch) -> rusqlite::Result<()> {
+        let tx = self.0.transaction()?;
+        Self::write_policy_override(&tx, patch)?;
+        Self::record(&tx, "relay_policy_updated", "admin", "relay_policy", "")?;
+        tx.commit()
+    }
+
+    pub(super) fn write_policy_override(db: &Connection, patch: &PolicyPatch) -> rusqlite::Result<()> {
         let settings = serde_json::to_string(patch)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        let tx = self.0.transaction()?;
-        tx.execute(
+        db.execute(
             "INSERT INTO relay_policy_override (id, settings) VALUES (1, ?)
              ON CONFLICT(id) DO UPDATE SET settings=json_patch(relay_policy_override.settings, excluded.settings)",
             [settings],
         )?;
-        Self::record(&tx, "relay_policy_updated", "admin", "relay_policy", "")?;
-        tx.commit()
+        Ok(())
     }
 }

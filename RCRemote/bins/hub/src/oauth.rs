@@ -139,7 +139,8 @@ pub async fn poll(
                 .lock()
                 .unwrap()
                 .authorize(user.id, &user.login)
-                .map_err(crate::database_error)?;
+                .map_err(crate::database_error)?
+                .ok_or(StatusCode::FORBIDDEN)?;
             Ok(Json(LoginReply::Authorized {
                 token,
                 account: user.login,
