@@ -1,25 +1,28 @@
 use crate::client::ClientHandle;
-use eframe::egui::{self, Event, ImeEvent, Key, Modifiers, MouseWheelUnit, Pos2, Rect};
+use eframe::egui::{self, Event, Key, Modifiers, MouseWheelUnit, Pos2, Rect};
 use std::collections::BTreeSet;
 
-mod ime;
+mod keyboard;
 mod paste;
+#[cfg(windows)]
+mod windows;
 
 #[derive(Default)]
 pub struct RemoteInput {
     keys: BTreeSet<u16>,
     buttons: BTreeSet<u8>,
     cursor: Option<Pos2>,
-    ime_anchor: ime::Anchor,
-    composing: bool,
     paste: paste::Shortcut,
+    #[cfg(windows)]
+    window: windows::CanvasWindow,
 }
 
 impl RemoteInput {
     pub fn release(&mut self, handle: &ClientHandle) {
         handle.set_clipboard_active(false);
         self.paste = paste::Shortcut::default();
-        handle.set_ime_tracking(false);
+        #[cfg(windows)]
+        self.window.clear();
         for key in std::mem::take(&mut self.keys) {
             handle.send_key(key, false);
         }
@@ -27,7 +30,6 @@ impl RemoteInput {
             handle.send_mouse_button(button, false);
         }
         self.cursor = None;
-        self.composing = false;
     }
 
     /// Call in the viewport that owns the canvas. Pass `view_only` also while
@@ -73,14 +75,13 @@ impl RemoteInput {
         let on_canvas = |pos: Pos2| {
             canvas_hit && visible.contains(pos) && ctx.layer_id_at(pos) == Some(canvas.layer_id)
         };
-        focus_on_click(canvas, &mut events, on_canvas);
-        if !canvas.has_focus() {
+        if !focus_canvas(canvas, &mut events, on_canvas) {
             self.release(handle);
             return;
         }
-        self.paste.watch();
+        #[cfg(windows)]
+        self.window.watch();
         handle.set_clipboard_active(true);
-        handle.set_ime_tracking(true);
         if canvas.gained_focus() {
             // egui installs a focus filter once the widget has held focus for a pass.
             ctx.request_repaint();
@@ -96,7 +97,7 @@ impl RemoteInput {
                 },
             );
         });
-        let mut input = ime::InputPass::new(self.composing);
+        let mut input = keyboard::InputPass::default();
         for (index, event) in events.iter().enumerate() {
             let forward = input.accepts(event, events.get(index + 1));
             match *event {
@@ -116,9 +117,6 @@ impl RemoteInput {
                     self.cursor = Some(pos);
                     let button = button as u8;
                     if pressed && on_canvas(pos) && self.buttons.insert(button) {
-                        if button == egui::PointerButton::Primary as u8 {
-                            self.ime_anchor.record_click(pos, area);
-                        }
                         send_position(handle, pos, area, size);
                         handle.send_mouse_button(button, true);
                     } else if !pressed && self.buttons.remove(&button) {
@@ -147,17 +145,18 @@ impl RemoteInput {
                     modifiers,
                 } => {
                     #[cfg(windows)]
-                    if key == Key::F24 && physical_key == Some(Key::V) {
-                        if pressed {
-                            self.paste.native_press();
-                            if forward {
-                                self.shortcut(handle, b'V');
-                            }
-                        } else {
-                            self.paste.key_event(Key::V, false, modifiers);
+                    let (key, physical_key, repeat) = match windows::decode(key, physical_key) {
+                        Some(windows::NativeKey::Modifiers) => {
+                            self.modifiers(handle, modifiers);
+                            continue;
                         }
-                        continue;
-                    }
+                        Some(windows::NativeKey::CapsLock) => {
+                            self.key(handle, 0x14, pressed, true);
+                            continue;
+                        }
+                        Some(windows::NativeKey::Shortcut(key)) => (key, None, true),
+                        None => (key, physical_key, repeat),
+                    };
                     if self.paste.key_event(key, pressed, modifiers) {
                         if forward {
                             if key == Key::Insert {
@@ -171,17 +170,15 @@ impl RemoteInput {
                         }
                         continue;
                     }
-                    if let Some(vk) = virtual_key(physical_key.unwrap_or(key)) {
-                        if !pressed && self.keys.remove(&vk) {
-                            handle.send_key(vk, false);
-                        } else if pressed && forward {
+                    if let Some(vk) = keyboard::virtual_key(physical_key.unwrap_or(key)) {
+                        if pressed && forward {
                             self.modifiers(handle, modifiers);
-                            if self.keys.insert(vk) || repeat {
-                                if paste::is_shortcut(key, modifiers) {
-                                    handle.flush_clipboard_for_paste();
-                                }
-                                handle.send_key(vk, true);
+                            if paste::is_shortcut(key, modifiers) {
+                                handle.flush_clipboard_for_paste();
                             }
+                            self.key(handle, vk, true, repeat);
+                        } else if !pressed {
+                            self.key(handle, vk, false, false);
                         }
                     }
                 }
@@ -192,18 +189,22 @@ impl RemoteInput {
                         self.shortcut(handle, b'V');
                     }
                 }
-                Event::Text(ref text) | Event::Ime(ImeEvent::Commit(ref text)) if forward => {
-                    send_text(handle, text);
-                }
+                Event::Text(ref text) if forward => send_text(handle, text),
                 _ => {}
             }
         }
-        self.composing = input.composing;
         self.modifiers(handle, modifiers);
-        let caret = handle.remote_caret(size);
-        ctx.output_mut(|output| {
-            output.ime = Some(self.ime_anchor.output_with_caret(area, visible, caret));
-        });
+    }
+
+    fn key(&mut self, handle: &ClientHandle, vk: u16, pressed: bool, repeat: bool) {
+        let send = if pressed {
+            self.keys.insert(vk) || repeat
+        } else {
+            self.keys.remove(&vk)
+        };
+        if send {
+            handle.send_key(vk, pressed);
+        }
     }
 
     fn modifiers(&mut self, handle: &ClientHandle, modifiers: Modifiers) {
@@ -236,12 +237,12 @@ impl RemoteInput {
     }
 }
 
-fn focus_on_click(
+fn focus_canvas(
     canvas: &egui::Response,
     events: &mut Vec<Event>,
     on_canvas: impl Fn(Pos2) -> bool,
-) {
-    let Some((index, pos)) =
+) -> bool {
+    if let Some((index, pos)) =
         events
             .iter()
             .enumerate()
@@ -252,16 +253,22 @@ fn focus_on_click(
                 } => Some((index, *pos)),
                 _ => None,
             })
-    else {
-        return;
-    };
-    if !on_canvas(pos) {
-        canvas.surrender_focus();
-    } else if !canvas.has_focus() {
-        canvas.request_focus();
-        // The preceding key and IME events belonged to the previously focused widget.
-        events.drain(..index);
+    {
+        if !on_canvas(pos) {
+            canvas.surrender_focus();
+        } else if !canvas.has_focus() {
+            canvas.request_focus();
+            // The preceding key and IME events belonged to the previously focused widget.
+            events.drain(..index);
+        }
     }
+    let focused = canvas.has_focus();
+    if focused {
+        // egui-winit enables local IME from the focused editor's output. Clear
+        // any output left by an editor that drew before the canvas took focus.
+        canvas.ctx.output_mut(|output| output.ime = None);
+    }
+    focused
 }
 
 fn send_position(handle: &ClientHandle, pos: Pos2, area: Rect, [w, h]: [u32; 2]) {
@@ -279,51 +286,10 @@ fn send_text(handle: &ClientHandle, text: &str) {
     }
 }
 
-fn is_printable_key(key: u16) -> bool {
-    matches!(key, 0x20 | 0x30..=0x39 | 0x41..=0x5a | 0xba..=0xc0 | 0xdb..=0xde)
-}
-
-fn virtual_key(key: Key) -> Option<u16> {
-    use Key::*;
-    let code = match key {
-        key if (A..=Z).contains(&key) => u16::from(b'A') + (key as u16 - A as u16),
-        key if (Num0..=Num9).contains(&key) => u16::from(b'0') + (key as u16 - Num0 as u16),
-        key if (F1..=F24).contains(&key) => 0x70 + (key as u16 - F1 as u16),
-        Backspace => 0x08,
-        Tab => 0x09,
-        Enter => 0x0d,
-        Escape => 0x1b,
-        Space => 0x20,
-        PageUp => 0x21,
-        PageDown => 0x22,
-        End => 0x23,
-        Home => 0x24,
-        ArrowLeft => 0x25,
-        ArrowUp => 0x26,
-        ArrowRight => 0x27,
-        ArrowDown => 0x28,
-        Insert => 0x2d,
-        Delete => 0x2e,
-        Colon | Semicolon => 0xba,
-        Plus | Equals => 0xbb,
-        Comma => 0xbc,
-        Minus => 0xbd,
-        Period => 0xbe,
-        Questionmark | Slash => 0xbf,
-        Backtick => 0xc0,
-        OpenBracket | OpenCurlyBracket => 0xdb,
-        Backslash | Pipe => 0xdc,
-        CloseBracket | CloseCurlyBracket => 0xdd,
-        Quote => 0xde,
-        _ => return None,
-    };
-    Some(code)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{pos2, vec2, PointerButton};
+    use egui::{pos2, vec2, ImeEvent, PointerButton};
 
     fn press(pos: Pos2) -> Event {
         Event::PointerButton {
@@ -335,29 +301,42 @@ mod tests {
     }
 
     #[test]
-    fn canvas_drops_previous_widgets_ime_events_when_claiming_focus() {
+    fn only_the_local_editor_enables_ime_when_focus_moves_to_and_from_canvas() {
         let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let area = Rect::from_min_size(pos2(30.0, 40.0), vec2(100.0, 100.0));
-                let canvas =
-                    ui.interact(area, egui::Id::new("canvas"), egui::Sense::click_and_drag());
-                let mut events = vec![
-                    Event::Ime(ImeEvent::Commit("旧".into())),
-                    press(area.center()),
-                    Event::Ime(ImeEvent::Commit("新".into())),
-                ];
+        let frame = |click_canvas| {
+            ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let editor = egui::Id::new("editor");
+                    ui.memory_mut(|memory| memory.request_focus(editor));
+                    ui.add(egui::TextEdit::singleline(&mut String::new()).id(editor));
+                    assert!(ctx.output(|output| output.ime.is_some()));
 
-                focus_on_click(&canvas, &mut events, |pos| area.contains(pos));
-                assert!(canvas.has_focus());
-                assert_eq!(events.len(), 2);
-                assert!(matches!(&events[1], Event::Ime(ImeEvent::Commit(text)) if text == "新"));
-
-                focus_on_click(&canvas, &mut vec![press(Pos2::ZERO)], |pos| {
-                    area.contains(pos)
+                    let area = Rect::from_min_size(pos2(30.0, 40.0), vec2(100.0, 100.0));
+                    let canvas =
+                        ui.interact(area, egui::Id::new("canvas"), egui::Sense::click_and_drag());
+                    if click_canvas {
+                        let mut events = vec![
+                            Event::Ime(ImeEvent::Commit("旧".into())),
+                            press(area.center()),
+                            Event::Ime(ImeEvent::Commit("新".into())),
+                        ];
+                        assert!(focus_canvas(&canvas, &mut events, |pos| area.contains(pos)));
+                        assert_eq!(events.len(), 2);
+                        assert!(
+                            matches!(&events[1], Event::Ime(ImeEvent::Commit(text)) if text == "新")
+                        );
+                    } else {
+                        assert!(!focus_canvas(
+                            &canvas,
+                            &mut vec![press(Pos2::ZERO)],
+                            |pos| area.contains(pos)
+                        ));
+                    }
                 });
-                assert!(!canvas.has_focus());
-            });
-        });
+            })
+        };
+        assert!(frame(false).platform_output.ime.is_some());
+        assert!(frame(true).platform_output.ime.is_none());
+        assert!(frame(false).platform_output.ime.is_some());
     }
 }

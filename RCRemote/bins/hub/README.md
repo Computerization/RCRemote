@@ -55,7 +55,7 @@ rcrrelay --managed --port 9100 --public-address relay.example.org:9100 \
 
 直连不限码率。组织中继按会话所选码率预留额度，额外计入 `headroom_percent` 指定的流量余量。节点占用率以预留带宽除以上下行带宽中的较小值计算。等待建立和正在转发的会话均计入。达到 90% 或新申请会使其超过 90% 时停止分配，也会检查节点的会话数上限。断开后额度释放。带宽不足时，默认拒绝本次申请。管理员可启用 `allow_reduced_bitrate` 来允许降档。VIP 选择「不限」时，`unlimited_share_percent` 决定目标预留份额。
 
-会话菜单可以自动选中继，也可以按节点选择。自动选点在可选节点中综合两端延迟和负载。v1.8.4 起，手动选点列表同时显示节点占用率和当前客户端到节点的 UDP 往返延迟（ms）。手动指定的节点不可用时会提示原因，已有会话继续使用原线路。会话中可从码率菜单重新申请额度。切换线路或额度时需为候选线路预留带宽，切换成功后释放旧额度。服务端签发限时、房间专用的登记凭据。自动模式下，建立会话失败时继续尝试其他节点。已连接会话意外中断时，客户端尝试重连一次。
+会话菜单可以自动选中继，也可以按节点选择。自动选点在可选节点中综合两端延迟和负载。手动选点列表显示节点占用率和当前客户端到节点的 UDP 往返延迟（ms）。v1.8.5 Hub 会说明手动选点失败的原因。v1.8.5 客户端在码率改动后自动申请所需额度。切换线路或额度时为候选线路预留带宽，验证通过后才释放原线路。服务端签发限时、房间专用的登记凭据。自动模式下，建立会话失败时继续尝试其他节点。已连接会话意外中断时，客户端尝试重连一次。
 
 ## 托管中继更新
 
@@ -85,9 +85,9 @@ rcrhub --config hub.json --cancel-relay-update shanghai-1
 
 ## 带宽与画质策略
 
-普通成员默认可选 30、20、10 Mbps 或自定义。管理员通过 `relay_policy.accounts.presets_kbps` 配置预设，通过 `vip_github_users` 填写 VIP 的 GitHub 数字 ID。`max_session_mbps` 是普通成员的自定义上限。VIP 可选不限，实际传输仍占用中继会话额度。超过当前额度时，可在客户端申请所选码率并重连。
+普通成员默认可选 30、20、10 Mbps 或自定义。管理员在配置顶层将 `max_session_mbps` 设为 `100`，即可开放普通成员的 100 Mbps 自定义选项。如需显示 100 Mbps 的快捷档位，在 `relay_policy.accounts.presets_kbps` 加入 `100000`。通过 `relay_policy.accounts.vip_github_users` 填写 VIP 的 GitHub 数字 ID，开放「不限码率」。VIP 同样受节点为会话分配的额度约束。客户端调整数值后立即发送新设置，需要更换中继额度时自动申请。
 
-在 `relay_policy.scheduling` 中配置预留余量 `headroom_percent`、默认预留媒体额度 `live_bitrate_floor_kbps`、VIP 不限档默认申请的节点带宽占比 `unlimited_share_percent`、负载权重 `load_weight_ms` 以及缺少实测时的估计延迟。默认开启 `allow_reduced_bitrate`。节点余量不足时，低于 `min_session_kbps` 的降配候选会被排除。修改后重启服务。
+在 `relay_policy.scheduling` 中配置预留余量 `headroom_percent`、VIP 不限档默认申请的节点带宽占比 `unlimited_share_percent`、负载权重 `load_weight_ms` 以及缺少实测时的估计延迟。`allow_reduced_bitrate` 默认关闭。开启后，节点可按剩余容量分配较低的额度，下限为 `min_session_kbps`。修改后重启服务。
 
 「控制中心 → 画质」提供均衡、省流和清晰优先。发送端按带宽、排队和发送耗时调整更新频率、色彩和压缩。静止画面沿用差分检测。拥塞时保留当前分辨率，未发送的旧帧可被更新帧替换。主控可在「屏幕与分辨率」手动切换被控屏幕的分辨率。
 

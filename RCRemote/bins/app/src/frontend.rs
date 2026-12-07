@@ -84,7 +84,7 @@ impl SessionStats<'_> {
             rows.insert(2, ("远端屏幕", format!("{screen_w} × {screen_h}")));
         }
         if self.route == TransportKind::Relay {
-            rows.push(("已选码率", preset_label(self.bitrate_cap)));
+            rows.push(("已选上限", preset_label(self.bitrate_cap)));
             if let Some(cap) = self.allocated_bitrate_cap.filter(|&cap| cap > 0) {
                 rows.push(("中继额度", preset_label(cap)));
             }
@@ -127,11 +127,11 @@ mod tests {
             stats.route = route;
             let rows = stats.rows();
             assert!(rows.contains(&("目标帧率", "60 FPS".into())));
-            assert!(!rows.iter().any(|(label, _)| matches!(*label, "已选码率" | "中继额度" | "生效上限")));
+            assert!(!rows.iter().any(|(label, _)| matches!(*label, "已选上限" | "中继额度" | "生效上限")));
         }
         stats.route = TransportKind::Relay;
         let rows = stats.rows();
-        assert!(rows.contains(&("已选码率", "20 Mbps".into())));
+        assert!(rows.contains(&("已选上限", "20 Mbps".into())));
         assert!(rows.contains(&("中继额度", "30 Mbps".into())));
         assert!(rows.contains(&("生效上限", "10 Mbps".into())));
     }

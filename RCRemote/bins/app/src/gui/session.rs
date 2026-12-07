@@ -23,6 +23,7 @@ use std::{
 
 const RELAY_METRICS_HINT: &str =
     "百分比为已预留带宽占节点配置带宽的比例。延迟为本机到该节点的 UDP 探测往返时间。";
+const BITRATE_EDIT_DELAY: Duration = Duration::from_millis(220);
 
 pub enum Lifecycle {
     Connected,
@@ -176,6 +177,7 @@ pub struct Session {
     limited: bool,
     goal: u32,
     bitrate: u32,
+    bitrate_edit: Option<(u32, Instant)>,
     allocated_cap: Option<u32>,
     allocated_request: Option<u32>,
     effective_cap: Option<u32>,
@@ -232,6 +234,7 @@ impl Session {
             limited: false,
             goal: 30,
             bitrate: 20_000,
+            bitrate_edit: None,
             allocated_cap: None,
             allocated_request: None,
             effective_cap: None,
@@ -514,11 +517,15 @@ impl Session {
     }
 
     pub fn update_reallocation(&mut self, agent: &Agent, target: &str) {
-        if !std::mem::take(&mut self.reallocate)
+        if !self.reallocate
             || self.handover.is_some()
             || self.switch_requested.is_some()
-            || !self.needs_reallocation()
+            || matches!(self.reservation_refresh, ReservationRefresh::Unavailable)
         {
+            return;
+        }
+        self.reallocate = false;
+        if !self.needs_reallocation() {
             return;
         }
         match self.reservation_refresh {
@@ -575,6 +582,21 @@ impl Session {
 
     pub fn requested_bitrate(&self) -> u32 {
         self.bitrate
+    }
+
+    fn set_bitrate(&mut self, rate: u32) {
+        self.bitrate_edit = None;
+        self.reallocate = true;
+        if self.bitrate != rate {
+            self.bitrate = rate;
+            self.tune();
+        }
+    }
+
+    pub fn apply_bitrate_edit(&mut self) {
+        if let Some((rate, _)) = self.bitrate_edit.filter(|(_, deadline)| Instant::now() >= *deadline) {
+            self.set_bitrate(rate);
+        }
     }
 
     pub fn status(&self) -> &str {
@@ -1204,12 +1226,13 @@ impl Session {
                 }
             }
         });
+        let selected = self.bitrate_edit.map_or(self.bitrate, |(rate, _)| rate);
         hint(
             ui.label(
-                RichText::new(format!("已选 {}", rate::preset_label(self.bitrate)))
+                RichText::new(format!("已选上限 {}", rate::preset_label(selected)))
                     .font(theme::Face::Bold.id(14)),
             ),
-            "这是你选择的发送上限。当前实际码率可在参数浮层查看。",
+            "调整后自动生效。中继额度由组织服务分配，当前实际码率可在参数浮层查看。",
         );
         if let Some(cap) = self.allocated_cap.filter(|&cap| cap > 0) {
             hint(
@@ -1222,68 +1245,46 @@ impl Session {
                 ui,
                 &rate::preset_label(value),
                 "将中继画面的发送上限设为此值，实际可用码率还受中继额度限制。",
-                self.bitrate == value,
+                selected == value,
                 true,
             ) {
-                self.bitrate = value;
-                self.tune();
+                self.set_bitrate(value);
             }
         }
         if rates.unlimited
-            && row(ui, "不限码率", "取消本机设置的发送上限，本次中继额度仍然有效。", self.bitrate == 0, true)
+            && row(ui, "不限码率", "取消本机设置的发送上限，本次中继额度仍然有效。", selected == 0, true)
         {
-            self.bitrate = 0;
-            self.tune();
+            self.set_bitrate(0);
         }
         ui.separator();
         let min = f64::from(rate::BITRATE_MIN_KBPS) / 1000.0;
         let max = f64::from(rates.custom_max.max(rate::BITRATE_MIN_KBPS)) / 1000.0;
-        let mut custom = if self.bitrate == 0 { max } else { f64::from(self.bitrate) / 1000.0 };
+        let selected = self.bitrate_edit.map_or(self.bitrate, |(rate, _)| rate);
+        let mut custom = if selected == 0 { max } else { f64::from(selected) / 1000.0 };
         let custom_hint = "拖动滑块或编辑数值，调整中继画面的发送上限。单位为兆比特每秒。";
         hint(ui.label("自定义码率"), custom_hint);
         ui.style_mut().explanation_tooltips = false;
         ui.spacing_mut().slider_width = (ui.available_width() - 88.0).clamp(16.0, 140.0);
-        let slider = ui.add(egui::Slider::new(&mut custom, min..=max).step_by(0.5).suffix(" Mbps"));
-        if hint(slider, custom_hint).changed() {
-            self.bitrate = rate::snap_kbps((custom * 1000.0).round() as u32).min(rates.custom_max);
-            self.tune();
+        let slider = hint(ui.add(egui::Slider::new(&mut custom, min..=max).step_by(0.5).suffix(" Mbps")), custom_hint);
+        if slider.changed() || (slider.dragged() && self.bitrate_edit.is_some()) {
+            let value = rate::snap_kbps((custom * 1000.0).round() as u32).min(rates.custom_max);
+            self.bitrate_edit = Some((value, Instant::now() + BITRATE_EDIT_DELAY));
+            ui.ctx().request_repaint_after(BITRATE_EDIT_DELAY);
+        }
+        if slider.drag_stopped() || slider.lost_focus() {
+            if let Some((value, _)) = self.bitrate_edit {
+                self.set_bitrate(value);
+            }
         }
         if self.handover.as_ref().is_some_and(|h| h.refresh_reservation) {
             self.handover_controls(ui);
-            return;
-        }
-        let switching = self.handover.is_some() || self.switch_requested.is_some();
-        let (label, caption, enabled) = match self.reservation_refresh {
-            ReservationRefresh::Unavailable => (
-                "重新申请所选码率",
-                self.switch_unavailable.unwrap_or("等待远程连接建立后可重新申请。"),
-                false,
-            ),
-            ReservationRefresh::Reconnect => (
-                "重新连接并申请所选码率",
-                "暂时断开本次连接，向组织服务端重新申请所选额度。",
-                true,
-            ),
-            ReservationRefresh::Handover { .. } => (
-                "重新申请所选码率",
-                "向组织服务申请所选额度，新线路建立后再切换。",
-                true,
-            ),
-        };
-        if self.needs_reallocation()
-            && row(
-                ui,
-                label,
-                if switching {
-                    "正在切换连接方式，切换结束后可重新申请中继额度。"
-                } else {
-                    caption
-                },
-                false,
-                enabled && !switching,
-            )
-        {
-            self.reallocate = true;
+        } else if self.reallocate && self.needs_reallocation() {
+            let message = if self.handover.is_some() || self.switch_requested.is_some() {
+                "切换线路后自动更新中继额度"
+            } else {
+                self.switch_unavailable.unwrap_or("正在更新中继额度")
+            };
+            ui.label(message);
         }
     }
 
@@ -2016,7 +2017,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn bitrate_reallocation_explains_pending_switch_and_keeps_the_current_line() {
+    fn selecting_bitrate_queues_automatic_reallocation_until_the_line_is_ready() {
         use super::super::organization::DeviceSession;
         let ctx = Context::default();
         theme::load_fonts(&ctx);
@@ -2034,28 +2035,25 @@ pub(super) mod tests {
             frame(&ctx, time, events, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     s.bitrate_controls(ui, Some(RelayRates {
-                        presets: &[], unlimited: false, custom_max: 30_000,
+                        presets: &[40_000], unlimited: false, custom_max: 100_000,
                     }));
                 });
             })
         };
         let output = draw(&mut s, 0., vec![]);
-        let pos = visible_text(&output, "重新申请所选码率").unwrap().center();
-        draw(&mut s, 0.1, vec![Event::PointerMoved(pos)]);
-        let hover = draw(&mut s, 1.0, vec![]);
-        assert!(visible_text(&hover, "正在切换连接方式，切换结束后可重新申请中继额度。").is_some());
+        assert!(visible_text(&output, "重新申请所选码率").is_none());
+        let pos = visible_text(&output, &rate::preset_label(40_000)).unwrap().center();
         draw(&mut s, 1.1, vec![pointer(pos, true)]);
-        draw(&mut s, 1.2, vec![pointer(pos, false)]);
-        assert!(!s.reallocate);
+        let pending = draw(&mut s, 1.2, vec![pointer(pos, false)]);
+        assert_eq!(s.bitrate, 40_000);
+        assert!(visible_text(&pending, "切换线路后自动更新中继额度").is_some());
+        s.update_reallocation(&hub, "pc");
+        assert!(s.reallocate);
         s.cancel_switch(&hub);
-        let enabled = draw(&mut s, 1.25, vec![]);
-        let pos = visible_text(&enabled, "重新申请所选码率").unwrap().center();
-        draw(&mut s, 1.3, vec![pointer(pos, true)]);
-        draw(&mut s, 1.4, vec![pointer(pos, false)]);
         s.update_reallocation(&hub, "pc");
         let h = s.handover.as_ref().unwrap();
         assert!(h.refresh_reservation);
-        assert_eq!(h.bitrate, 20_000);
+        assert_eq!(h.bitrate, 40_000);
         assert_eq!(h.choice.method, ConnectionMethod::Auto);
         assert_eq!(s.route_id.as_deref(), Some("old"));
         assert_eq!(s.allocated_cap, Some(30_000));

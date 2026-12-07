@@ -18,10 +18,10 @@ enum Contents {
     Image(RgbaImage),
 }
 
-enum WriteResult {
-    Applied(u32),
+enum WriteResult<R> {
+    Applied(R),
     Busy,
-    Stale,
+    Rejected,
 }
 
 #[derive(Clone, Copy)]
@@ -42,6 +42,7 @@ impl ReadIntent {
 
 trait Clipboard {
     type Prepared;
+    type Receipt;
     fn prepare(value: Arc<Contents>) -> Option<Self::Prepared>;
     fn sequence(&self, images: bool) -> u32;
     fn read(
@@ -56,7 +57,9 @@ trait Clipboard {
         value: &Self::Prepared,
         images: bool,
         source: u64,
-    ) -> WriteResult;
+    ) -> WriteResult<Self::Receipt>;
+    #[cfg(any(windows, test))]
+    fn is_current(&self, receipt: &Self::Receipt) -> Option<bool>;
 }
 
 #[derive(Default)]
@@ -71,6 +74,7 @@ impl SystemClipboard {
 #[cfg(windows)]
 impl Clipboard for SystemClipboard {
     type Prepared = rcremote::clipboard::PreparedClipboard;
+    type Receipt = rcremote::clipboard::WriteReceipt;
 
     fn prepare(value: Arc<Contents>) -> Option<Self::Prepared> {
         match value.as_ref() {
@@ -110,15 +114,18 @@ impl Clipboard for SystemClipboard {
         value: &Self::Prepared,
         _images: bool,
         source: u64,
-    ) -> WriteResult {
-        use rcremote::clipboard;
-        if let Some(written) = value.write_revision(sequence, source) {
-            WriteResult::Applied(written)
-        } else if clipboard::sequence_number() != sequence {
-            WriteResult::Stale
-        } else {
-            WriteResult::Busy
+    ) -> WriteResult<Self::Receipt> {
+        use rcremote::clipboard::WriteError;
+
+        match value.write_revision(sequence, source) {
+            Ok(receipt) => WriteResult::Applied(receipt),
+            Err(WriteError::Busy) => WriteResult::Busy,
+            Err(WriteError::Stale | WriteError::Failed) => WriteResult::Rejected,
         }
+    }
+
+    fn is_current(&self, receipt: &Self::Receipt) -> Option<bool> {
+        receipt.is_current()
     }
 }
 
@@ -205,6 +212,7 @@ mod shared_clipboard {
 
     impl Clipboard for SystemClipboard {
         type Prepared = Arc<Contents>;
+        type Receipt = u32;
         fn prepare(value: Arc<Contents>) -> Option<Self::Prepared> {
             Some(value)
         }
@@ -239,13 +247,13 @@ mod shared_clipboard {
             value: &Arc<Contents>,
             images: bool,
             source: u64,
-        ) -> WriteResult {
+        ) -> WriteResult<Self::Receipt> {
             let mut clipboard = native().lock().unwrap();
             if !clipboard.observe(images, true) {
                 return WriteResult::Busy;
             }
             if sequence != clipboard.generation {
-                return WriteResult::Stale;
+                return WriteResult::Rejected;
             }
             let Some(handle) = clipboard.handle.as_mut() else {
                 return WriteResult::Busy;
@@ -266,6 +274,11 @@ mod shared_clipboard {
             clipboard.origin = Some((source, clipboard.generation));
             WriteResult::Applied(clipboard.generation)
         }
+
+        #[cfg(test)]
+        fn is_current(&self, receipt: &Self::Receipt) -> Option<bool> {
+            Some(self.sequence(true) == *receipt)
+        }
     }
 }
 
@@ -279,7 +292,7 @@ pub struct ClipboardSync<C: Clipboard = SystemClipboard> {
     seen_image: u32,
     next: Instant,
     pending: Option<(ClipboardRevision, C::Prepared)>,
-    delivery: Delivery,
+    delivery: Delivery<C::Receipt>,
     bound_paste: bool,
     controller: Option<(u64, Arc<Mutex<ControllerClipboard>>)>,
     multipart: bool,
@@ -294,17 +307,10 @@ struct ClipboardRevision {
     transfer: u32,
 }
 
-#[derive(Default)]
-enum Delivery {
-    #[default]
+enum Delivery<R> {
     Idle,
-    Unwritten {
-        transfer: u32,
-    },
-    Written {
-        transfer: u32,
-        sequence: u32,
-    },
+    Unwritten { transfer: u32 },
+    Written { transfer: u32, receipt: R },
 }
 
 /// Shared by the controller windows. Hold its lock through each native write
@@ -555,13 +561,15 @@ impl<C: Clipboard> ClipboardSync<C> {
             if self.pending.is_some() {
                 return None;
             }
-            Some(match self.delivery {
-                Delivery::Idle if transfer == 0 => Ok(()),
-                Delivery::Written {
-                    transfer: id,
-                    sequence,
-                } if id == transfer && self.clipboard.sequence(true) == sequence => Ok(()),
-                _ => Err("粘贴已取消：被控端剪贴板已更改，或本次内容未成功写入。"),
+            let ready = match &self.delivery {
+                Delivery::Idle => transfer == 0,
+                Delivery::Written { receipt, .. } => self.clipboard.is_current(receipt)?,
+                Delivery::Unwritten { .. } => false,
+            };
+            Some(if ready {
+                Ok(())
+            } else {
+                Err("粘贴已取消：被控端剪贴板已更改，或本次内容未成功写入。")
             })
         })
         .unwrap_or(Err("粘贴已取消：被控端剪贴板正被占用，请重试。"));
@@ -589,13 +597,13 @@ impl<C: Clipboard> ClipboardSync<C> {
             self.clipboard
                 .write(revision.sequence, value, self.images, self.source)
         };
-        if let WriteResult::Applied(sequence) = result {
-            self.delivery = Delivery::Written {
-                transfer: revision.transfer,
-                sequence,
-            };
-        }
         if !matches!(result, WriteResult::Busy) {
+            if let WriteResult::Applied(receipt) = result {
+                self.delivery = Delivery::Written {
+                    transfer: revision.transfer,
+                    receipt,
+                };
+            }
             self.pending = None;
         }
     }
@@ -861,6 +869,7 @@ mod tests {
         busy: bool,
         busy_reads: usize,
         busy_writes: usize,
+        busy_verifications: usize,
     }
 
     impl MemoryClipboard {
@@ -874,6 +883,7 @@ mod tests {
 
     impl Clipboard for MemoryClipboard {
         type Prepared = Arc<Contents>;
+        type Receipt = u32;
         fn prepare(value: Arc<Contents>) -> Option<Self::Prepared> {
             Some(value)
         }
@@ -911,10 +921,10 @@ mod tests {
             value: &Arc<Contents>,
             _images: bool,
             source: u64,
-        ) -> WriteResult {
+        ) -> WriteResult<Self::Receipt> {
             let mut contents = self.0.borrow_mut();
             if sequence != contents.sequence {
-                return WriteResult::Stale;
+                return WriteResult::Rejected;
             }
             if contents.busy_writes > 0 {
                 contents.busy_writes -= 1;
@@ -927,6 +937,15 @@ mod tests {
             contents.value = Some(value.clone());
             contents.origin = Some((source, contents.sequence));
             WriteResult::Applied(contents.sequence)
+        }
+
+        fn is_current(&self, receipt: &Self::Receipt) -> Option<bool> {
+            let mut contents = self.0.borrow_mut();
+            if contents.busy_verifications > 0 {
+                contents.busy_verifications -= 1;
+                return None;
+            }
+            (!contents.busy).then_some(contents.sequence == *receipt)
         }
     }
 
@@ -1316,6 +1335,38 @@ mod tests {
         assert_eq!(
             focus.paste(7, &mut host).unwrap().unwrap().0,
             MsgType::ClipboardImage
+        );
+    }
+
+    #[test]
+    fn host_waits_for_a_clipboard_listener_after_publishing_a_screenshot() {
+        let clipboard = MemoryClipboard::default();
+        let mut host = ClipboardSync::with_clipboard(true, clipboard.clone());
+        host.accept_image_capability(BOUND_PASTE_CAPABILITY);
+        clipboard.copy(text("old host clipboard"));
+        let initial = clipboard.sequence(true);
+        clipboard.0.borrow_mut().busy_verifications = 2;
+
+        host.receive_part(
+            MsgType::ClipboardImage,
+            17 << 2,
+            &encode_image(&screenshot()).unwrap(),
+        );
+        assert_eq!(clipboard.sequence(true), initial + 1);
+        assert!(host.pending.is_none());
+        assert!(host.ready_to_paste(17).is_ok());
+        assert_eq!(clipboard.0.borrow().busy_verifications, 0);
+        assert_eq!(clipboard.sequence(true), initial + 1);
+        assert_eq!(
+            clipboard.0.borrow().value.as_deref(),
+            Some(&Contents::Image(screenshot()))
+        );
+
+        clipboard.copy(text("new host clipboard"));
+        assert!(host.ready_to_paste(17).is_err());
+        assert_eq!(
+            clipboard.0.borrow().value.as_deref(),
+            Some(&text("new host clipboard"))
         );
     }
 

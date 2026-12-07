@@ -33,6 +33,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.5
+
+- 调整中继码率后自动应用。组织会话需要新额度时会自动申请，候选线路就绪后在原窗口切换。参数浮层分别显示当前码率、已选上限、中继额度与生效上限。 Relay bitrate changes apply automatically. When the session needs a new reservation, it requests one and switches in the same window once the replacement route is ready. The overlay separates measured throughput, selected cap, relay grant and effective cap.
+- 中文组字及候选窗留在被控端。Windows 截图粘贴在被控端核对剪贴板写入结果，等待短暂占用解除后再执行。 Text composition and candidate lists stay on the host. Windows screenshot paste waits for brief clipboard contention to clear and verifies the host write before pasting.
+- 组织服务会说明手动选点失败的具体原因。被控端区分码率等待、QUIC 排队和关键帧确认，拥塞时仍保留选定分辨率。 The organization server explains why a manually selected relay was rejected. The host distinguishes bitrate waits, QUIC backpressure and keyframe confirmation while preserving the selected resolution under congestion.
+
 ### v1.8.4
 
 - 在组织会话的「控制中心 → 高级 → 连接方式 → 中继」中，每个节点同时显示占用率和本机到节点的 UDP 往返延迟（ms）。兼容 v1.8.3 组织服务。 In a managed session, Control Center → Advanced → Connection Method → Relay shows both load and the client's UDP round-trip time (ms) for each node. Works with the v1.8.3 organization server.
@@ -68,7 +74,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.4**。 The table describes **v1.8.4**.
+下表对应 **v1.8.5**。 The table describes **v1.8.5**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

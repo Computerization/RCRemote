@@ -538,6 +538,7 @@ impl Controller {
                     disconnected = true;
                     return false;
                 }
+                session.apply_bitrate_edit();
                 if let Some(id) = managed {
                     session.update_reallocation(organization, id);
                 }

@@ -189,12 +189,86 @@ struct RelayAdmission {
     occupied_rooms: usize,
     reserved_sessions: usize,
     reserved_kbps: u64,
+    #[serde(skip)]
+    blocker: Option<RelayRejection>,
 }
 
 impl RelayAdmission {
     fn available_kbps(&self) -> u64 {
         self.admission_limit_kbps.saturating_sub(self.reserved_kbps)
     }
+}
+
+#[derive(Clone, Copy)]
+enum RelayRejection {
+    UnknownNode,
+    AlreadyTried,
+    Disabled,
+    Offline,
+    RoomsFull { occupied: usize, capacity: usize },
+    Bitrate(policy::GrantFailure),
+    ProbeFailed(&'static str),
+}
+
+impl RelayRejection {
+    fn message(self, requested: Option<u32>) -> String {
+        match self {
+            Self::UnknownNode => "Hub 的中继目录中找不到选定的中继节点".into(),
+            Self::AlreadyTried => "选定的中继节点已尝试连接但未能建立会话".into(),
+            Self::Disabled => "选定的中继节点已停用".into(),
+            Self::Offline => "选定的中继节点在 Hub 中离线（暂无有效的健康探测结果）".into(),
+            Self::RoomsFull { occupied, capacity } => {
+                format!("选定的中继节点会话数已满（已占用 {occupied}，容量 {capacity}）")
+            }
+            Self::ProbeFailed(endpoints) => {
+                format!("选定的中继节点未通过{endpoints}最近上报的可达性探测，请待探测刷新后重试")
+            }
+            Self::Bitrate(policy::GrantFailure::BelowMinimum {
+                desired_kbps,
+                min_kbps,
+            }) => {
+                let label = if requested.is_some() {
+                    "请求码率"
+                } else {
+                    "不限档的目标码率"
+                };
+                format!(
+                    "选定的中继节点接入失败，{label} {} 低于会话下限 {}",
+                    mbps(desired_kbps),
+                    mbps(min_kbps),
+                )
+            }
+            Self::Bitrate(policy::GrantFailure::RoomBitrateLimit {
+                requested_kbps,
+                max_kbps,
+            }) => format!(
+                "选定的中继节点接入失败，请求码率 {} 超出单个中继会话的协议上限 {}",
+                mbps(requested_kbps),
+                mbps(max_kbps),
+            ),
+            Self::Bitrate(policy::GrantFailure::InsufficientBandwidth {
+                required_kbps,
+                available_kbps,
+                available_media_kbps,
+            }) => {
+                let demand = requested.map_or_else(
+                    || "请求不限码率".into(),
+                    |rate| format!("请求码率 {}", mbps(rate)),
+                );
+                format!(
+                    "选定的中继节点带宽不足（{demand}，计入余量至少需预留 {}，当前可预留 {}，最高可用码率 {}）",
+                    mbps(required_kbps),
+                    mbps(available_kbps),
+                    mbps(available_media_kbps),
+                )
+            }
+        }
+    }
+}
+
+fn mbps(kbps: impl Into<u64>) -> String {
+    let rate = format!("{:.3}", kbps.into() as f64 / 1_000.0);
+    format!("{} Mbps", rate.trim_end_matches('0').trim_end_matches('.'))
 }
 
 pub struct Directory {
@@ -800,9 +874,19 @@ impl Directory {
                     )
                 });
         let online = node.health.is_some();
-        let accepting = config.enabled
-            && online
-            && occupied_rooms < effective_room_capacity
+        let blocker = if !config.enabled {
+            Some(RelayRejection::Disabled)
+        } else if !online {
+            Some(RelayRejection::Offline)
+        } else if occupied_rooms >= effective_room_capacity {
+            Some(RelayRejection::RoomsFull {
+                occupied: occupied_rooms,
+                capacity: effective_room_capacity,
+            })
+        } else {
+            None
+        };
+        let accepting = blocker.is_none()
             && self
                 .relay_policy
                 .scheduling
@@ -819,6 +903,7 @@ impl Directory {
             occupied_rooms,
             reserved_sessions,
             reserved_kbps,
+            blocker,
         }
     }
 
@@ -936,39 +1021,45 @@ impl Directory {
             rate => Some(rate),
         };
         let scheduling = &self.relay_policy.scheduling;
-        if !scheduling.allow_reduced_bitrate && requested.is_some_and(|rate| rate > max_kbps) {
-            self.notice(
-                controller,
-                &slot,
-                &request,
-                "所选码率超出当前账号的中继码率上限",
-                now,
-            );
+        if let Some(rate) =
+            requested.filter(|&rate| !scheduling.allow_reduced_bitrate && rate > max_kbps)
+        {
+            let message = if request.relay_node.is_some() {
+                format!(
+                    "请求码率 {} 超出当前账号的中继码率上限 {}",
+                    mbps(rate),
+                    mbps(max_kbps),
+                )
+            } else {
+                "所选码率超出当前账号的中继码率上限".into()
+            };
+            self.notice(controller, &slot, &request, &message, now);
             return;
         }
+        let manual = request.relay_node.as_deref();
+        let mut rejection = RelayRejection::UnknownNode;
         let selected = self
             .nodes
             .iter()
-            .filter_map(|node| {
+            .filter(|node| manual.is_none_or(|id| id == node.config.public.id))
+            .map(|node| {
                 let relay = &node.config.public;
-                if request
-                    .relay_node
-                    .as_ref()
-                    .is_some_and(|id| id != &relay.id)
-                    || tried.contains(&relay.id)
-                {
-                    return None;
+                if tried.contains(&relay.id) {
+                    return Err(RelayRejection::AlreadyTried);
                 }
                 let admission = self.relay_admission(node);
-                if !admission.load.accepting {
-                    return None;
+                if let Some(blocker) = admission.blocker {
+                    return Err(blocker);
                 }
-                let allocation = scheduling.grant(
-                    requested,
-                    max_kbps,
-                    admission.bandwidth_kbps,
-                    admission.available_kbps(),
-                )?;
+                // The grant checks the bandwidth floor used by relay telemetry as well as this request.
+                let allocation = scheduling
+                    .grant(
+                        requested,
+                        max_kbps,
+                        admission.bandwidth_kbps,
+                        admission.available_kbps(),
+                    )
+                    .map_err(RelayRejection::Bitrate)?;
                 let latency = |session: &Session| match session.latency.get(&relay.id) {
                     Some(sample) => *sample,
                     None if relay.region.eq_ignore_ascii_case(&session.region) => {
@@ -979,7 +1070,12 @@ impl Directory {
                     }
                     None => Some(scheduling.unknown_rtt_ms),
                 };
-                let delay = latency(from)? + latency(to)?;
+                let delay = match (latency(from), latency(to)) {
+                    (Some(from_ms), Some(to_ms)) => from_ms + to_ms,
+                    (None, Some(_)) => return Err(RelayRejection::ProbeFailed("主控端")),
+                    (Some(_), None) => return Err(RelayRejection::ProbeFailed("被控端")),
+                    (None, None) => return Err(RelayRejection::ProbeFailed("主控端和被控端")),
+                };
                 let weight = u64::from(scheduling.load_weight_ms);
                 let room_load = admission.occupied_rooms as u64 * weight
                     / admission.effective_room_capacity as u64;
@@ -993,16 +1089,23 @@ impl Directory {
                     node.config.priority,
                     &relay.id,
                 );
-                Some((rank, allocation, node))
+                Ok((rank, allocation, node))
+            })
+            .filter_map(|candidate| match candidate {
+                Ok(candidate) => Some(candidate),
+                Err(reason) => {
+                    rejection = reason;
+                    None
+                }
             })
             .min_by(|a, b| a.0.cmp(&b.0));
         let Some((_, allocation, node)) = selected else {
-            let message = if request.relay_node.is_some() {
-                "选定的中继节点不可用或余量不足，请选择其他节点或降低码率"
+            let message = if manual.is_some() {
+                rejection.message(requested)
             } else {
-                "没有双方可达且有带宽与会话余量的中继节点"
+                "没有双方可达且有带宽与会话余量的中继节点".into()
             };
-            self.notice(controller, &slot, &request, message, now);
+            self.notice(controller, &slot, &request, &message, now);
             self.store
                 .audit("connection_no_capacity", controller, &request.target, "");
             return;

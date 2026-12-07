@@ -135,21 +135,60 @@ impl Scheduling {
         max_kbps: u32,
         bandwidth_kbps: u64,
         available_kbps: u64,
-    ) -> Option<Allocation> {
+    ) -> Result<Allocation, GrantFailure> {
         let desired = requested.unwrap_or_else(|| {
             self.media_kbps(bandwidth_kbps * u64::from(self.unlimited_share_percent) / 100)
         });
-        let media_kbps = desired.min(max_kbps).min(self.media_kbps(available_kbps));
-        if media_kbps < self.min_session_kbps
-            || (!self.allow_reduced_bitrate && requested.is_some_and(|kbps| media_kbps < kbps))
-        {
-            return None;
+        if desired < self.min_session_kbps {
+            return Err(GrantFailure::BelowMinimum {
+                desired_kbps: desired,
+                min_kbps: self.min_session_kbps,
+            });
         }
-        Some(Allocation {
+        let available_media_kbps = self.media_kbps(available_kbps);
+        let media_kbps = desired.min(max_kbps).min(available_media_kbps);
+        let required_media_kbps = if self.allow_reduced_bitrate {
+            self.min_session_kbps
+        } else {
+            self.min_session_kbps.max(requested.unwrap_or(0))
+        };
+        if media_kbps < required_media_kbps {
+            let required_kbps = self.wire_kbps(required_media_kbps);
+            return Err(if required_kbps > MAX_ROOM_KBPS {
+                GrantFailure::RoomBitrateLimit {
+                    requested_kbps: required_media_kbps,
+                    max_kbps: self.media_kbps(MAX_ROOM_KBPS),
+                }
+            } else {
+                GrantFailure::InsufficientBandwidth {
+                    required_kbps,
+                    available_kbps,
+                    available_media_kbps,
+                }
+            });
+        }
+        Ok(Allocation {
             media_kbps,
             reserved_kbps: self.wire_kbps(media_kbps) as u32,
         })
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum GrantFailure {
+    BelowMinimum {
+        desired_kbps: u32,
+        min_kbps: u32,
+    },
+    RoomBitrateLimit {
+        requested_kbps: u32,
+        max_kbps: u32,
+    },
+    InsufficientBandwidth {
+        required_kbps: u64,
+        available_kbps: u64,
+        available_media_kbps: u32,
+    },
 }
 
 pub struct Allocation {

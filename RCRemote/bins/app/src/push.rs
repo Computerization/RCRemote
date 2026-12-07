@@ -28,12 +28,15 @@ pub struct PushCtx {
 struct StreamWindow {
     capture: Timing,
     encode: Timing,
-    send: Timing,
+    queue: Timing,
+    confirm: Timing,
+    frames: u64,
     idle: u64,
     unchanged: u64,
     faults: u64,
     full: u64,
     rate_waits: u64,
+    network_waits: u64,
     ticks: u64,
     replaced: u64,
     bytes: u64,
@@ -41,13 +44,13 @@ struct StreamWindow {
 
 impl StreamWindow {
     fn pressure(&self, elapsed: Duration) -> u32 {
-        let waits = self.rate_waits * 100 / self.ticks.max(1);
-        let writes = self.send.total().as_micros() * 100 / elapsed.as_micros().max(1);
+        let waits = (self.rate_waits + self.network_waits) * 100 / self.ticks.max(1);
+        let writes = self.queue.total().as_micros() * 100 / elapsed.as_micros().max(1);
         waits.max(writes.min(100) as u64) as u32
     }
 
     fn report(self, ctx: &PushCtx, elapsed: Duration, backend: &str, live_fps: u32) {
-        let frames = self.send.count();
+        let frames = self.frames;
         let fps = (frames as f64 / elapsed.as_secs_f64()).round() as u64;
         let kbps = (self.bytes as f64 * 0.008 / elapsed.as_secs_f64()).round() as u64;
         ctx.stats.real_fps.store(fps, Ordering::Relaxed);
@@ -57,11 +60,24 @@ impl StreamWindow {
             .store(u64::from(self.rate_waits > 0), Ordering::Relaxed);
         let target_fps = ctx.state.lock().unwrap().fps;
         rcremote::info!(
-            "[host:{:016x}] stream window_ms={} backend={backend} target_fps={target_fps} adaptive_fps={live_fps} capture_ticks={} idle={} unchanged={} failures={} sent={} fps={fps} kbps={kbps} full={} rate_wait_ticks={} replaced={} capture_ms={} encode_ms={} send_ms={}",
+            "[host:{:016x}] stream window_ms={} backend={backend} target_fps={target_fps} adaptive_fps={live_fps} capture_ticks={} idle={} unchanged={} failures={} sent={} fps={fps} kbps={kbps} full={} rate_wait_ticks={} network_wait_ticks={} replaced={} capture_ms={} encode_ms={} queue_ms={} confirm_ms={}",
             ctx.session, elapsed.as_millis(), self.capture.count(), self.idle, self.unchanged,
-            self.faults, frames, self.full, self.rate_waits, self.replaced, self.capture, self.encode, self.send
+            self.faults, frames, self.full, self.rate_waits, self.network_waits, self.replaced,
+            self.capture, self.encode, self.queue, self.confirm
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn successful_keyframe_confirmation_does_not_count_as_queue_pressure() {
+    let mut window = StreamWindow { ticks: 10, ..StreamWindow::default() };
+    window.queue.record(Duration::from_millis(10));
+    window.confirm.record(Duration::from_millis(80));
+    assert_eq!(window.pressure(Duration::from_millis(100)), 10);
+    window.network_waits = 3;
+    assert_eq!(window.pressure(Duration::from_millis(100)), 30);
+    assert_eq!(window.rate_waits, 0);
 }
 
 struct PreparedFrame {
@@ -133,7 +149,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         let elapsed = last_report.elapsed();
         if elapsed >= report_interval {
             if !paused {
-                adaptive.observe(&policy, window.pressure(elapsed), window.send.count());
+                adaptive.observe(&policy, window.pressure(elapsed), window.frames);
             }
             std::mem::take(&mut window).report(&ctx, elapsed, cap.backend_name(), last_fps);
             last_report = Instant::now();
@@ -151,7 +167,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         };
         let next_encoding = (true_color, quality, stage);
         let expired_video = video.needs_keyframe();
-        window.rate_waits += u64::from(expired_video);
+        window.network_waits += u64::from(expired_video);
         if keyframe || expired_video || encoding != Some(next_encoding) {
             if let Some(frame) = pending.take() {
                 recycle(&mut cap, frame.data);
@@ -349,24 +365,27 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             data,
             picture,
         } = pending.take().unwrap();
-        let sent = Instant::now();
         let deadline = if need_keyframe {
             keyframe_deadline
         } else {
             max_frame_age.max(video.rtt().saturating_mul(3)).min(keyframe_deadline)
         };
-        let delivery = video
-            .send(epoch, &begin, &tiles, &payload, deadline, need_keyframe)
-            .map_err(|error| error.to_string());
-        if let Err(error) = delivery {
-            if !ctx.state.lock().unwrap().alive.load(Ordering::Acquire) || util::is_shutdown() {
-                break;
+        let delivery = match video.send(epoch, &begin, &tiles, &payload, deadline, need_keyframe) {
+            Ok(report) => report,
+            Err(error) => {
+                if !ctx.state.lock().unwrap().alive.load(Ordering::Acquire) || util::is_shutdown() {
+                    break;
+                }
+                window.report(&ctx, last_report.elapsed(), cap.backend_name(), last_fps);
+                return Err(error.to_string());
             }
-            window.report(&ctx, last_report.elapsed(), cap.backend_name(), last_fps);
-            return Err(error);
+        };
+        window.queue.record(delivery.queued_in);
+        if let Some(confirmed_in) = delivery.confirmed_in {
+            window.confirm.record(confirmed_in);
         }
-        if delivery == Ok(false) {
-            window.rate_waits += 1;
+        if !delivery.delivered {
+            window.network_waits += 1;
             need_keyframe = true;
             frame_id = frame_id.wrapping_add(1);
             recycle(&mut cap, data);
@@ -375,7 +394,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         if let Some((change, _)) = display_change.take() {
             change.confirm();
         }
-        window.send.record(sent.elapsed());
+        window.frames += 1;
         need_keyframe = false;
         window.full += u64::from(begin.mode == FrameMode::Full as u8);
         window.bytes += payload.len() as u64;
@@ -389,7 +408,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             recycle(&mut cap, old);
         }
     }
-    if window.capture.count() != 0 || window.rate_waits != 0 {
+    if window.capture.count() != 0 || window.rate_waits != 0 || window.network_waits != 0 {
         window.report(&ctx, last_report.elapsed(), cap.backend_name(), last_fps);
     }
     Ok(())

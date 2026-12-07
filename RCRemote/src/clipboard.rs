@@ -320,6 +320,34 @@ fn decode_dib(bytes: &[u8]) -> Option<RgbaImage> {
 /// re-encoding the screenshot while another application holds the lock.
 pub struct PreparedClipboard(Vec<(Format, Vec<u8>)>);
 
+pub enum WriteError {
+    Busy,
+    Stale,
+    Failed,
+}
+
+/// The native revision and unique marker of a published clipboard write.
+pub struct WriteReceipt {
+    sequence: u32,
+    marker: [u8; 24],
+}
+
+impl WriteReceipt {
+    /// None means the clipboard is busy. Check the sequence and marker under
+    /// the same lock because another writer may have won just after CloseClipboard.
+    pub fn is_current(&self) -> Option<bool> {
+        let _guard = OpenRead::open()?;
+        if sequence_number() != self.sequence {
+            return Some(false);
+        }
+        match unsafe { read_format(sync_format(), 64) } {
+            NativeData::Bytes(bytes) => Some(bytes.starts_with(&self.marker)),
+            NativeData::Absent => Some(false),
+            NativeData::Unrendered => None,
+        }
+    }
+}
+
 impl PreparedClipboard {
     pub fn text(text: &str) -> Option<Self> {
         if text.len() > MAX_CHARS * 4 || text.contains('\0') {
@@ -355,12 +383,12 @@ impl PreparedClipboard {
     }
 
     pub fn write_synchronized(&self, sequence: u32) -> bool {
-        self.write_revision(sequence, 0).is_some()
+        self.write_revision(sequence, 0).is_ok()
     }
 }
 
 pub fn set_text(text: &str) -> bool {
-    PreparedClipboard::text(text).is_some_and(|data| data.write(None).is_some())
+    PreparedClipboard::text(text).is_some_and(|data| data.write(None).is_ok())
 }
 
 pub fn set_synchronized_text(text: &str, sequence: u32) -> bool {
@@ -430,24 +458,20 @@ fn encode_dib(image: &RgbaImage) -> Option<Vec<u8>> {
 }
 
 impl PreparedClipboard {
-    /// Verify the marker after CloseClipboard, when the final sequence is visible.
-    /// Another writer winning the race must never produce a successful receipt.
-    pub fn write_revision(&self, expected: u32, source: u64) -> Option<u32> {
+    /// CloseClipboard can notify listeners that immediately open the clipboard.
+    /// Record the completed write without reopening it. Paste verifies the receipt.
+    pub fn write_revision(&self, expected: u32, source: u64) -> Result<WriteReceipt, WriteError> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SERIAL: AtomicU64 = AtomicU64::new(1);
         let mut marker = [0u8; 24];
         marker[..8].copy_from_slice(&u64::from(std::process::id()).to_le_bytes());
         marker[8..16].copy_from_slice(&source.to_le_bytes());
         marker[16..].copy_from_slice(&SERIAL.fetch_add(1, Ordering::Relaxed).to_le_bytes());
-        self.write(Some((expected, &marker)))?;
-        let _guard = OpenRead::open()?;
-        match unsafe { read_format(sync_format(), 64) } {
-            NativeData::Bytes(bytes) if bytes.starts_with(&marker) => Some(sequence_number()),
-            _ => None,
-        }
+        let sequence = self.write(Some((expected, &marker)))?;
+        Ok(WriteReceipt { sequence, marker })
     }
 
-    fn write(&self, sync: Option<(u32, &[u8])>) -> Option<()> {
+    fn write(&self, sync: Option<(u32, &[u8])>) -> Result<u32, WriteError> {
         unsafe {
             // EmptyClipboard requires an owner window even on worker threads.
             let Ok(owner) = CreateWindowExW(
@@ -464,13 +488,13 @@ impl PreparedClipboard {
                 None,
                 None,
             ) else {
-                return None;
+                return Err(WriteError::Failed);
             };
             let result = (|| {
-                OpenClipboard(owner).ok()?;
+                OpenClipboard(owner).map_err(|_| WriteError::Busy)?;
                 let result = (|| {
                     if sync.is_some_and(|(sequence, _)| sequence != sequence_number()) {
-                        return None;
+                        return Err(WriteError::Stale);
                     }
                     let values = self
                         .0
@@ -484,32 +508,34 @@ impl PreparedClipboard {
                         })
                         .collect::<Vec<_>>();
                     if values.is_empty() {
-                        return None;
+                        return Err(WriteError::Failed);
                     }
                     let marker = if let Some((_, stamp)) = sync {
                         let format = sync_format();
                         if format == 0 {
-                            return None;
+                            return Err(WriteError::Failed);
                         }
-                        Some((format, ClipboardMemory::new(stamp)?))
+                        let memory = ClipboardMemory::new(stamp).ok_or(WriteError::Failed)?;
+                        Some((format, memory))
                     } else {
                         None
                     };
-                    EmptyClipboard().ok()?;
+                    EmptyClipboard().map_err(|_| WriteError::Failed)?;
                     if let Some((format, marker)) = marker {
-                        marker.transfer(format)?;
+                        marker.transfer(format).ok_or(WriteError::Failed)?;
                     }
                     let mut published = false;
                     for (format, value) in values {
                         published |= value.transfer(format).is_some();
                     }
-                    published.then_some(())
+                    published.then_some(()).ok_or(WriteError::Failed)
                 })();
-                let _ = CloseClipboard();
-                result
+                let closed = CloseClipboard();
+                result?;
+                closed.map_err(|_| WriteError::Failed)
             })();
             let _ = DestroyWindow(owner);
-            result
+            result.map(|()| sequence_number())
         }
     }
 }

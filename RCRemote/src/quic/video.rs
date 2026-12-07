@@ -71,6 +71,12 @@ pub struct Sender {
     refresh: Arc<AtomicBool>,
 }
 
+pub struct SendReport {
+    pub delivered: bool,
+    pub queued_in: Duration,
+    pub confirmed_in: Option<Duration>,
+}
+
 impl Sender {
     pub(crate) fn new(connection: &quinn::Connection) -> Self {
         Self {
@@ -95,7 +101,7 @@ impl Sender {
         payload: &[u8],
         budget: Duration,
         confirm: bool,
-    ) -> io::Result<bool> {
+    ) -> io::Result<SendReport> {
         let mut header = Vec::with_capacity(4 + FRAME_HEADER + TILE_HEADER * tiles.len());
         header.extend_from_slice(&epoch.to_le_bytes());
         header.extend_from_slice(&begin.encode());
@@ -103,9 +109,14 @@ impl Sender {
             header.extend_from_slice(&tile.encode());
         }
         let start = Instant::now();
+        let expired = || SendReport {
+            delivered: false,
+            queued_in: start.elapsed(),
+            confirmed_in: None,
+        };
         let mut stream = match block(bounded(self.connection.open_uni(), budget)) {
             Ok(stream) => stream,
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(expired()),
             Err(error) => return Err(error),
         };
         let queued = block(bounded(
@@ -119,16 +130,23 @@ impl Sender {
         if queued.is_err() {
             let _ = stream.reset(EXPIRED.into());
             return if self.connection.close_reason().is_none() {
-                Ok(false)
+                Ok(expired())
             } else {
-                queued.map(|_| false)
+                queued.map(|_| expired())
             };
         }
         stream.finish().map_err(io::Error::other)?;
-        let left = budget.saturating_sub(start.elapsed());
+        let queued_in = start.elapsed();
+        let left = budget.saturating_sub(queued_in);
         if confirm {
             // New deltas depend on this image. Control uses its own stream.
-            return Ok(block(complete(stream, left)));
+            let waiting = Instant::now();
+            let delivered = block(complete(stream, left));
+            return Ok(SendReport {
+                delivered,
+                queued_in,
+                confirmed_in: Some(waiting.elapsed()),
+            });
         }
         let refresh = self.refresh.clone();
         runtime().spawn(async move {
@@ -136,7 +154,11 @@ impl Sender {
                 refresh.store(true, Ordering::Release);
             }
         });
-        Ok(true)
+        Ok(SendReport {
+            delivered: true,
+            queued_in,
+            confirmed_in: None,
+        })
     }
 }
 
@@ -232,7 +254,8 @@ mod tests {
             transport.write_all(b"ping").unwrap();
             assert!(video
                 .send(1, &begin, &[], &[1, 2, 3, 4], timeout, true)
-                .unwrap());
+                .unwrap()
+                .delivered);
             received.recv_timeout(timeout).unwrap();
             stalled.reset(EXPIRED.into()).unwrap();
         });

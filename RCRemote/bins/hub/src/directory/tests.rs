@@ -561,7 +561,7 @@ fn relay_presets_and_room_budget_depend_on_account_policy_and_capacity() {
             );
             if media == 0 {
                 assert!(
-                    matches!(reply.outgoing, Some(Outgoing::Failed { message }) if message.contains("账号"))
+                    matches!(reply.outgoing, Some(Outgoing::Failed { message }) if message == "请求码率 35 Mbps 超出当前账号的中继码率上限 30 Mbps")
                 );
                 assert_eq!(directory.reserved("east"), (0, 0));
                 continue;
@@ -588,7 +588,7 @@ fn old_scheduling_config_loads_and_reduction_is_opt_in() {
     assert!(default
         .scheduling
         .grant(Some(10_000), 30_000, 100_000, 11_900)
-        .is_none());
+        .is_err());
 
     let legacy: RelayPolicy = serde_json::from_str(
         r#"{"scheduling":{"live_bitrate_floor_kbps":30000,"allow_reduced_bitrate":true}}"#,
@@ -645,13 +645,13 @@ fn reservations_can_reach_the_bandwidth_ceiling_and_disconnect_reopens_admission
     assert_eq!(load.percent, 90);
     assert!(load.online && !load.accepting);
     assert!(matches!(
-        full.outgoing_many[&crossing],
-        Outgoing::Failed { .. }
+        &full.outgoing_many[&crossing],
+        Outgoing::Failed { message } if message.contains("请求码率 10.001 Mbps，计入余量至少需预留 12.1 Mbps，当前可预留 12 Mbps")
     ));
     assert!(matches!(full.outgoing_many[&filling], Outgoing::Waiting));
     assert!(matches!(
-        full.outgoing_many[&blocked],
-        Outgoing::Failed { .. }
+        &full.outgoing_many[&blocked],
+        Outgoing::Failed { message } if message.contains("请求码率 0.5 Mbps，计入余量至少需预留 0.6 Mbps，当前可预留 0 Mbps")
     ));
     let status = serde_json::to_value(&dir.node_status()[0]).unwrap();
     assert_eq!(status["percent"], load.percent);
@@ -684,6 +684,38 @@ fn reservations_can_reach_the_bandwidth_ceiling_and_disconnect_reopens_admission
     ));
     assert!(refilled.relay_loads.unwrap()["east"].accepting);
     assert_eq!(dir.reserved("east"), (2, 24_600));
+}
+
+#[test]
+fn manual_seoul_admission_reports_request_and_budget_at_zero_load() {
+    let mut seoul = available_node("seoul", 128);
+    seoul.config.ingress_mbps = 128;
+    let mut east = available_node("east", 160);
+    east.config.ingress_mbps = 160;
+    let mut dir = directory(vec![seoul, east], vec![]);
+    dir.max_session_kbps = 100_000;
+    let ctl = token(&mut dir, 1);
+    let (_, target) = enroll_host(&mut dir, 1, false);
+    let connect = |bitrate_kbps| SyncRequest {
+        multi_session: true,
+        connect_many: vec![manual_relay(&target, "seoul", bitrate_kbps)],
+        ..Default::default()
+    };
+
+    let reply = sync(&mut dir, &ctl, connect(100_000));
+    let load = &reply.relay_loads.as_ref().unwrap()["seoul"];
+    assert_eq!(load.percent, 0);
+    assert!(load.online && load.accepting);
+    assert!(matches!(
+        &reply.outgoing_many[&target],
+        Outgoing::Failed { message }
+            if message == "选定的中继节点带宽不足（请求码率 100 Mbps，计入余量至少需预留 120 Mbps，当前可预留 115.2 Mbps，最高可用码率 96 Mbps）"
+    ));
+    assert!(dir.links.is_empty());
+
+    let reply = sync(&mut dir, &ctl, connect(96_000));
+    assert!(matches!(reply.outgoing_many[&target], Outgoing::Waiting));
+    assert_eq!(dir.reserved("seoul"), (1, 115_200));
 }
 
 #[test]
@@ -732,7 +764,12 @@ fn visible_telemetry_and_admission_use_health_and_room_capacity() {
     assert_eq!(statuses[2]["enabled"], false);
     assert_eq!(statuses[2]["accepting"], false);
 
-    for node in ["offline", "full", "disabled", "unknown"] {
+    for (node, reason) in [
+        ("offline", "在 Hub 中离线（暂无有效的健康探测结果）"),
+        ("full", "会话数已满（已占用 2，容量 2）"),
+        ("disabled", "已停用"),
+        ("unknown", "中继目录中找不到选定的中继节点"),
+    ] {
         let response = sync(
             &mut dir,
             &ctl,
@@ -742,8 +779,45 @@ fn visible_telemetry_and_admission_use_health_and_room_capacity() {
             },
         );
         assert!(
-            matches!(response.outgoing, Some(Outgoing::Failed { message }) if message.contains("选定的中继"))
+            matches!(response.outgoing, Some(Outgoing::Failed { message }) if message.contains(reason))
         );
+        assert!(dir.links.is_empty());
+    }
+}
+
+#[test]
+fn manual_admission_reports_which_endpoints_failed_the_probe() {
+    let mut dir = directory(vec![available_node("seoul", 128)], vec![]);
+    let ctl = token(&mut dir, 1);
+    let (pc, target) = enroll_host(&mut dir, 1, false);
+    for (controller_failed, host_failed, endpoints) in [
+        (true, false, "主控端"),
+        (false, true, "被控端"),
+        (true, true, "主控端和被控端"),
+    ] {
+        let latency = |failed: bool| failed.then(|| ("seoul".into(), None)).into_iter().collect();
+        sync(
+            &mut dir,
+            &pc,
+            SyncRequest {
+                latency: latency(host_failed),
+                ..host(false, vec![])
+            },
+        );
+        let reply = sync(
+            &mut dir,
+            &ctl,
+            SyncRequest {
+                latency: latency(controller_failed),
+                connect_to: Some(manual_relay(&target, "seoul", 10_000)),
+                ..Default::default()
+            },
+        );
+        let reason = format!("未通过{endpoints}最近上报的可达性探测");
+        assert!(matches!(
+            reply.outgoing,
+            Some(Outgoing::Failed { message }) if message.contains(&reason)
+        ));
         assert!(dir.links.is_empty());
     }
 }
@@ -958,7 +1032,7 @@ fn handover_preserves_the_old_relay_and_honors_a_selected_node_until_commit() {
     for _ in 0..2 {
         let reply = sync(&mut dir, &ctl, failed());
         assert!(
-            matches!(&reply.outgoing_many[&slot], Outgoing::Failed {message} if message.contains("选定的中继"))
+            matches!(&reply.outgoing_many[&slot], Outgoing::Failed {message} if message.contains("未通过主控端最近上报的可达性探测"))
         );
         assert!(matches!(&reply.outgoing_many[&target], Outgoing::Active {id} if id == &original));
         assert_eq!(dir.reserved("local"), (1, 12_000));
