@@ -4,6 +4,7 @@
 //! tray, the update flow and the registry-backed preferences. The shared
 //! controller asks through [`Backend`] and never sees any of it.
 
+use crate::tr;
 use super::app::{Backend, FIELD_INVITATION, FIELD_NODE_ADDRESS, FIELD_NODE_PORT};
 use super::layout::Action;
 use super::state::{
@@ -82,13 +83,13 @@ impl WindowsBackend {
         hostsvc::start(host.clone(), token);
         let mut notice = String::new();
         let profile = Profile::load().unwrap_or_else(|error| {
-            notice = format!("无法读取中继配置 / {error}");
+            notice = tr!(format!("无法读取中继配置 / {error}"), format!("Could not read relay settings / {error}"));
             Profile::default()
         });
         let startup = preferences::startup()
             .map(Startup::from)
             .unwrap_or_else(|error| {
-                notice = format!("无法读取自启设置 / {error}");
+                notice = tr!(format!("无法读取自启设置 / {error}"), format!("Could not read startup settings / {error}"));
                 Startup::Off
             });
         let auto_update = preferences::auto_update().unwrap_or(false);
@@ -183,7 +184,7 @@ impl WindowsBackend {
     fn save_close_behavior(&mut self, behavior: CloseChoice) {
         match behavior.save() {
             Ok(()) => self.close_behavior = behavior,
-            Err(error) => self.notice = format!("无法保存关窗设置 / {error}"),
+            Err(error) => self.notice = tr!(format!("无法保存关窗设置 / {error}"), format!("Could not save close-window settings / {error}")),
         }
     }
 
@@ -196,7 +197,7 @@ impl WindowsBackend {
         if let Some(update) = self.ready_update.take() {
             if let Err(error) = update.install_after_exit() {
                 self.update_status = UpdateStatus::Failed;
-                self.notice = format!("无法安装更新 / {error}");
+                self.notice = tr!(format!("无法安装更新 / {error}"), format!("Could not install the update / {error}"));
             } else {
                 self.quit(ctx);
             }
@@ -204,14 +205,14 @@ impl WindowsBackend {
     }
 
     fn hide(&mut self) -> bool {
-        const TRAY_HIDE_NOTICE: &str = "无法缩到系统托盘";
+        let tray_hide_notice = tr!("无法缩到系统托盘", "Could not minimize to the system tray");
         let hidden = self.tray.as_ref().map(Tray::hide).unwrap_or_else(|| {
             rcremote::warn2!("[tray] no tray attached to the main window");
             false
         });
         if !hidden {
-            self.notice = TRAY_HIDE_NOTICE.into();
-        } else if self.notice == TRAY_HIDE_NOTICE {
+            self.notice = tray_hide_notice.into();
+        } else if self.notice == tray_hide_notice {
             self.notice.clear();
         }
         hidden
@@ -314,7 +315,7 @@ impl Backend for WindowsBackend {
                 let enabled = self.startup != Startup::ThisCopy;
                 match preferences::set_startup(enabled) {
                     Ok(()) => self.startup = if enabled { Startup::ThisCopy } else { Startup::Off },
-                    Err(error) => self.notice = format!("无法保存开机自启设置 / {error}"),
+                    Err(error) => self.notice = tr!(format!("无法保存开机自启设置 / {error}"), format!("Could not save startup settings / {error}")),
                 }
                 return true;
             }
@@ -327,7 +328,7 @@ impl Backend for WindowsBackend {
                             checks.set_automatic(enabled);
                         }
                     }
-                    Err(error) => self.notice = format!("无法保存更新设置 / {error}"),
+                    Err(error) => self.notice = tr!(format!("无法保存更新设置 / {error}"), format!("Could not save update settings / {error}")),
                 }
                 return true;
             }
@@ -368,9 +369,9 @@ impl Backend for WindowsBackend {
                 if !code.is_empty() {
                     let copied = rcremote::clipboard::set_text(&code);
                     self.host.lock().unwrap().host_notice = Some(if copied {
-                        "已复制局域网连接码"
+                        tr!("已复制局域网连接码", "LAN connection code copied")
                     } else {
-                        "无法访问剪贴板"
+                        tr!("无法访问剪贴板", "Could not access the clipboard")
                     });
                     self.notice.clear();
                 }
@@ -400,9 +401,9 @@ impl Backend for WindowsBackend {
                 if let Some(code) = code {
                     let copied = rcremote::clipboard::set_text(&code);
                     self.host.lock().unwrap().host_notice = Some(if copied {
-                        "已复制公网连接码"
+                        tr!("已复制公网连接码", "Public connection code copied")
                     } else {
-                        "无法访问剪贴板"
+                        tr!("无法访问剪贴板", "Could not access the clipboard")
                     });
                 }
                 return true;
@@ -421,9 +422,10 @@ impl Backend for WindowsBackend {
             CopyInvitation => {
                 if self.relay.node.is_some() {
                     self.relay.node_status = if rcremote::clipboard::set_text(&self.relay.invitation()) {
-                        format!("已复制接入信息 · UDP {}", self.relay.profile.port)
+                        let port = self.relay.profile.port;
+                        tr!(format!("已复制接入信息 · UDP {port}"), format!("Relay node code copied · UDP {port}"))
                     } else {
-                        "无法访问剪贴板".into()
+                        tr!("无法访问剪贴板", "Could not access the clipboard").into()
                     };
                 }
                 return true;
@@ -450,10 +452,10 @@ impl Backend for WindowsBackend {
             }
             RenewRelayCode => {
                 self.relay.registration_notice = match self.relay.renew_registration_code() {
-                    Ok(()) => "已更换中继连接码，旧码已失效".into(),
+                    Ok(()) => tr!("已更换中继连接码，旧码已失效", "Relay code replaced. The previous code has expired.").into(),
                     Err(error) => {
                         rcremote::warn2!("[relay] renew_access_failed error={error}");
-                        "无法保存新码，已保留原中继连接码".into()
+                        tr!("无法保存新码，已保留原中继连接码", "Could not save the relay code. The previous code is still active.").into()
                     }
                 };
                 return true;
@@ -547,14 +549,14 @@ impl WindowsBackend {
         let mut decision = None;
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::new("window-close")).show(ctx, |ui| {
-            ui.heading("关闭窗口时");
+            ui.heading(tr!("关闭窗口时", "When closing the window"));
             ui.horizontal(|ui| {
                 for behavior in [CloseChoice::Tray, CloseChoice::Quit] {
                     if ui.button(behavior.label()).clicked() {
                         decision = Some(behavior);
                     }
                 }
-                if ui.button("取消").clicked() {
+                if ui.button(tr!("取消", "Cancel")).clicked() {
                     cancel = true;
                 }
             });
@@ -614,7 +616,7 @@ mod close_tests {
         let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(commands.contains(&egui::ViewportCommand::CancelClose));
         assert!(!commands.contains(&egui::ViewportCommand::Close));
-        assert_eq!(backend.notice, "无法缩到系统托盘");
+        assert_eq!(backend.notice, tr!("无法缩到系统托盘", "Could not minimize to the system tray"));
     }
 }
 

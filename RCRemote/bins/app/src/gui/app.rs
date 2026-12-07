@@ -15,6 +15,8 @@ use crate::account::Account;
 use crate::client;
 use crate::connection::{self, Preview, PreviewTarget, POLL_INTERVAL};
 use crate::hub;
+use crate::locale;
+use crate::tr;
 use eframe::egui::{self, Context};
 use rcremote::transport::Endpoint;
 use std::collections::BTreeMap;
@@ -24,7 +26,6 @@ use std::time::{Duration, Instant};
 #[path = "apple_ui.rs"]
 mod apple_ui;
 
-const OWN_CONNECTION: &str = "这是本机的连接码，请输入另一台设备的连接码。";
 
 /// The text fields, in the order the pages show them.
 pub const FIELD_CODE: usize = 0;
@@ -70,7 +71,7 @@ pub struct NoBackend;
 
 impl Backend for NoBackend {
     fn snapshot(&mut self, out: &mut Snapshot) {
-        out.host_status = "此版本只能作为主控端".into();
+        out.host_status = tr!("此版本只能作为主控端", "This version supports controlling remote devices.").into();
         out.update_status = super::state::UpdateStatus::Unsupported;
     }
 
@@ -224,7 +225,7 @@ impl Controller {
         if code.starts_with(rcremote::hub::JOIN_PREFIX) {
             match rcremote::hub::parse_join_code(&code) {
                 Ok(_) if self.organization.state.signed_in => {
-                    self.status = "切换组织服务前请先退出当前账号".into();
+                    self.status = tr!("切换组织服务前请先退出当前账号", "Sign out before switching organization services").into();
                 }
                 Ok(_) => {
                     self.organization_page.prefill(&code);
@@ -242,14 +243,14 @@ impl Controller {
                 Err(error) => self.status = error,
                 Ok(_) => {
                     if !cfg!(windows) {
-                        self.status = "这是节点接入信息。请使用被控端生成的中继连接码".into();
+                        self.status = tr!("这是节点接入信息。请使用被控端生成的中继连接码", "This code adds a relay node. Enter the remote device's relay connection code.").into();
                         return;
                     }
                     if self.snapshot.relay_registration.is_none() {
                         self.fields[FIELD_INVITATION] = code;
                         self.backend.action(&egui::Context::default(), Action::RegistrationToggle, 0, &mut self.fields);
                     } else if rcremote::relay::parse_invitation(&code) != rcremote::relay::parse_invitation(&self.fields[FIELD_INVITATION]) {
-                        self.status = "当前已接入中继。请先在中继页解除旧接入，再粘贴新接入码".into();
+                        self.status = tr!("当前已接入中继。请先在中继页解除旧接入，再粘贴新接入码", "Disconnect the current relay on the Relay page before adding another.").into();
                         return;
                     }
                     self.set_page(Page::RelayHost);
@@ -259,7 +260,7 @@ impl Controller {
             return;
         }
         if rcremote::relay::valid_secret(&code) {
-            self.status = "只有一段密钥，请复制完整的连接码".into();
+            self.status = tr!("只有一段密钥，请复制完整的连接码", "Enter the full connection code").into();
             return;
         }
         let (address, token) = match client::parse_target(&code) {
@@ -271,7 +272,7 @@ impl Controller {
         };
         self.refresh();
         if connection::build_endpoints(&address).is_ok_and(|routes| self.is_local_target(&routes)) {
-            self.status = OWN_CONNECTION.into();
+            self.status = tr!("这是本机的连接码，请输入另一台设备的连接码。", "This is your connection code. Enter another device's code.").into();
             self.motion.status();
             return;
         }
@@ -281,10 +282,11 @@ impl Controller {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        let mut session = self.new_session(format!("远程会话 {}", self.next_session + 1));
+        let number = self.next_session + 1;
+        let mut session = self.new_session(tr!(format!("远程会话 {number}"), format!("Remote session {number}")));
         session.attach(client::start(address, token, true, tx), rx, None);
         self.sessions.insert(target, session);
-        self.status = "正在连接".into();
+        self.status = tr!("正在连接", "Connecting…").into();
         self.motion.status();
     }
 
@@ -423,8 +425,8 @@ impl Controller {
                 self.status = if copy == Action::CopyRelayCode {
                     self.refresh();
                     match self.snapshot.relay_registration.as_ref().and_then(|host| host.copy_result) {
-                        Some(true) => "已复制中继连接码".into(),
-                        _ => "无法复制中继连接码".into(),
+                        Some(true) => tr!("已复制中继连接码", "Relay connection code copied").into(),
+                        _ => tr!("无法复制中继连接码", "Could not copy the relay connection code").into(),
                     }
                 } else {
                     String::new()
@@ -451,7 +453,7 @@ impl Controller {
             None
         };
         if matches!(&target, Some(PreviewTarget::Device(routes)) if self.is_local_target(routes)) {
-            self.snapshot.status = OWN_CONNECTION.into();
+            self.snapshot.status = tr!("这是本机的连接码，请输入另一台设备的连接码。", "This is your connection code. Enter another device's code.").into();
             target = None;
         }
         self.preview.set_target(target);
@@ -530,8 +532,7 @@ impl Controller {
                     unlimited: policy.allow_unlimited,
                     custom_max: policy.custom_max_kbps.unwrap_or(rcremote::rate::BITRATE_MAX_KBPS),
                 });
-                let relay_nodes = managed.and(organization.relay_nodes.as_deref());
-                if session.show(ctx, policy, relay_nodes, backend) {
+                if session.show(ctx, policy, backend) {
                     if let Some(id) = managed {
                         organization.cancel(id);
                     }
@@ -628,7 +629,20 @@ impl Controller {
                         theme::set_appearance(choice);
                         self.status.clear();
                     }
-                    Err(error) => self.status = format!("无法保存外观设置 / {error}"),
+                    Err(error) => self.status = tr!(format!("无法保存外观设置 / {error}"), format!("Could not save appearance / {error}")),
+                }
+                return;
+            }
+            Language => {
+                match locale::choose(locale::Language::from_index(group)) {
+                    Ok(()) => {
+                        self.status.clear();
+                        ctx.request_repaint();
+                    }
+                    Err(error) => self.status = tr!(
+                        format!("无法保存语言设置 / {error}"),
+                        format!("Could not save the language preference / {error}"),
+                    ),
                 }
                 return;
             }
@@ -659,7 +673,7 @@ impl Controller {
                     self.fields[FIELD_CODE] = text.trim().to_owned();
                     self.status.clear();
                 } else {
-                    self.status = "剪贴板内容太长，请只复制连接码".into();
+                    self.status = tr!("剪贴板内容太长，请只复制连接码", "The clipboard text is too long. Copy only the connection code.").into();
                 }
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
@@ -831,7 +845,7 @@ impl Controller {
                         view::unsupported_setting_hints(ui, &layout, &snapshot);
                     }
                     if let Err(error) = theme::style_picker(ui, &layout, !snapshot.status.is_empty()) {
-                        self.status = format!("无法保存界面风格 / {error}");
+                        self.status = tr!(format!("无法保存界面风格 / {error}"), format!("Could not save the interface style / {error}"));
                     }
                 }
                 if matches!(layout.page, Page::Organization | Page::Account) {
@@ -871,13 +885,13 @@ impl Controller {
                 }
                 // Editors share the page layer. Only their individual rectangles take input.
                 if layout.home() && !snapshot.organization_home && self.motion.input_ready() {
-                    self.field(ui, &layout, FIELD_CODE, true, "粘贴到这里");
+                    self.field(ui, &layout, FIELD_CODE, true, tr!("粘贴到这里", "Paste here"));
                 }
                 for index in [FIELD_NODE_PORT, FIELD_NODE_ADDRESS, FIELD_INVITATION] {
                     let cue = match index {
                         FIELD_NODE_PORT => "9100",
-                        FIELD_NODE_ADDRESS => "域名或 IP:端口",
-                        _ => "粘贴节点接入信息",
+                        FIELD_NODE_ADDRESS => tr!("域名或 IP:端口", "Hostname or IP:port"),
+                        _ => tr!("粘贴节点接入信息", "Paste the relay node code"),
                     };
                     if self.field_rect(&layout, index).is_some() {
                         self.field(ui, &layout, index, index == FIELD_INVITATION, cue);
@@ -943,13 +957,13 @@ fn update_prompt_action(ctx: &Context, version: &str) -> Option<Action> {
             let text = |label: &str, size, face: theme::Face| {
                 egui::RichText::new(label).font(face.id(size)).color(ink)
             };
-            ui.label(text(&format!("RCRemote {version} 已发布"), 20, theme::Face::Bold));
-            ui.label(text("下载后将重启 RCRemote，正在进行的连接会断开。", 15, theme::Face::Body));
+            ui.label(text(&tr!(format!("RCRemote {version} 已发布"), format!("RCRemote {version} is available")), 20, theme::Face::Bold));
+            ui.label(text(tr!("下载后将重启 RCRemote，正在进行的连接会断开。", "RCRemote will restart after downloading. Active connections will close."), 15, theme::Face::Body));
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let later = egui::Button::new(text("稍后", 15, theme::Face::Body))
+                let later = egui::Button::new(text(tr!("稍后", "Later"), 15, theme::Face::Body))
                     .fill(theme::color(colors.chip));
-                let update = egui::Button::new(text("立即更新", 15, theme::Face::Bold)
+                let update = egui::Button::new(text(tr!("立即更新", "Update now"), 15, theme::Face::Bold)
                     .color(theme::color(colors.on_accent)))
                     .fill(theme::color(colors.accent));
                 let later = ui.add_sized([82.0, 34.0], later).clicked();
@@ -978,12 +992,12 @@ impl Controller {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     for (label, path) in [
-                        ("打开接收目录", crate::paths::received_dir()),
-                        ("打开共享目录", crate::paths::shared_dir()),
+                        (tr!("打开接收目录", "Open Received folder"), crate::paths::received_dir()),
+                        (tr!("打开共享目录", "Open Shared folder"), crate::paths::shared_dir()),
                     ] {
                         if ui.button(label).clicked() {
                             if let Err(error) = super::open_folder(&path) {
-                                self.status = format!("无法打开目录 / {error}");
+                                self.status = tr!(format!("无法打开目录 / {error}"), format!("Could not open folder / {error}"));
                             }
                             self.menu = None;
                         }

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::net::SocketAddrV4;
+use std::num::NonZeroU16;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 pub const API: &str = "/api/v1";
@@ -145,6 +146,30 @@ pub struct RelayNode {
     pub region: String,
     pub country: String,
     pub city: String,
+    #[serde(default, skip_serializing_if = "RelayDisplay::is_empty")]
+    pub display: RelayDisplay,
+}
+
+/// Optional presentation metadata. The node ID remains the routing key.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct RelayDisplay {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name_zh: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name_en: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub city_en: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<NonZeroU16>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub large_region: String,
+}
+
+impl RelayDisplay {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -3,22 +3,19 @@ use crate::gui::state::{PublicStatus, SettingsPlatform};
 use organization::Action as Org;
 
 fn device_service_status(ui: &mut Ui, state: &crate::hub::State) {
-    let connection = if state.online {
-        "组织服务在线"
-    } else {
-        "正在重新连接组织服务"
-    };
+    let connection = organization::connection_status(state.online);
+    let status = organization::localize_status(&state.status);
     if ui.ctx().screen_rect().width() < SIDEBAR_BREAKPOINT {
         match state.status.as_str() {
             "" | "已接入组织服务" | "组织服务在线" => notice(ui, connection),
-            message @ ("正在连接组织服务" | "组织服务暂不可达，正在重试") => {
-                notice(ui, if state.online { connection } else { message });
+            "正在连接组织服务" | "组织服务暂不可达，正在重试" => {
+                notice(ui, if state.online { connection } else { &status });
             }
-            detail => notice(ui, &format!("{connection} · {detail}")),
+            _ => notice(ui, &format!("{connection} · {status}")),
         }
     } else {
         notice(ui, connection);
-        notice(ui, &state.status);
+        notice(ui, &status);
     }
 }
 
@@ -29,12 +26,20 @@ fn device_button(
 ) -> egui::Response {
     let open = row.session.can_focus();
     let enabled = open || (row.session == organization::DeviceSession::Idle && can_connect);
-    let response = button(ui, if open { "打开会话" } else { "连接" }, enabled, false);
+    let label = if open {
+        tr!("打开会话", "Open Session")
+    } else {
+        tr!("连接", "Connect")
+    };
+    let response = button(ui, label, enabled, false);
     response.ctx.accesskit_node_builder(response.id, |node| {
         node.set_label(if open {
-            format!("打开{}的会话", row.name)
+            tr!(
+                format!("打开{}的会话", row.name),
+                format!("Open session with {}", row.name),
+            )
         } else {
-            format!("连接{}", row.name)
+            tr!(format!("连接{}", row.name), format!("Connect to {}", row.name))
         });
     });
     response
@@ -43,9 +48,9 @@ fn device_button(
 impl Controller {
     pub(super) fn apple_devices(&mut self, ui: &mut Ui) {
         if !self.organization.state.signed_in {
-            group(ui, "组织设备", |ui| {
-                ui.label("接入组织服务后，可以在这里连接同一 GitHub 账号下的设备。");
-                self.apple_button(ui, "接入组织服务", Action::Organization, true, true);
+            group(ui, tr!("组织设备", "Organization Devices"), |ui| {
+                ui.label(tr!("接入组织服务后，可以在这里连接同一 GitHub 账号下的设备。", "Join your organization to connect to devices signed in with the same GitHub account."));
+                self.apple_button(ui, tr!("接入组织服务", "Join Organization"), Action::Organization, true, true);
             });
             return;
         }
@@ -63,12 +68,12 @@ impl Controller {
     ) -> Option<String> {
         let devices = super::super::listed_devices(&state.devices, sessions);
         let mut open = None;
-        group(ui, "设备列表", |ui| {
+        group(ui, tr!("设备列表", "Devices"), |ui| {
             if devices.is_empty() {
                 ui.label(if state.online {
-                    "暂无其他在线设备"
+                    tr!("暂无其他在线设备", "No other devices online")
                 } else {
-                    "等待组织服务同步设备"
+                    tr!("等待组织服务同步设备", "Waiting for the organization to sync devices")
                 });
             }
             for (index, row) in devices.iter().enumerate() {
@@ -92,7 +97,8 @@ impl Controller {
                                 } else {
                                     ui.add(name.wrap());
                                 }
-                                ui.label(detail);
+                                ui.add(egui::Label::new(&detail).truncate())
+                                    .on_hover_text(detail);
                             },
                         );
                         if device_button(ui, row, can_connect).clicked() {
@@ -107,20 +113,20 @@ impl Controller {
 
     pub(super) fn apple_connect(&mut self, ui: &mut Ui) {
         widgets::card(ui, |ui| {
-            let field = self.apple_editor(ui, FIELD_CODE, "设备连接码", "输入或粘贴连接码");
+            let field = self.apple_editor(ui, FIELD_CODE, tr!("设备连接码", "Device Connection Code"), tr!("输入或粘贴连接码", "Enter or paste a connection code"));
             let pending = self.snapshot.connecting;
             ui.horizontal_wrapped(|ui| {
                 if pending {
-                    self.apple_button(ui, "取消连接", Action::CancelConnect, true, true);
+                    self.apple_button(ui, tr!("取消连接", "Cancel Connection"), Action::CancelConnect, true, true);
                 } else {
                     self.apple_button(
                         ui,
-                        "建立连接",
+                        tr!("建立连接", "Connect"),
                         Action::Connect,
                         !self.fields[FIELD_CODE].trim().is_empty(),
                         true,
                     );
-                    if button(ui, "粘贴", true, false).clicked() {
+                    if button(ui, tr!("粘贴", "Paste"), true, false).clicked() {
                         field.request_focus();
                         // RequestPaste may arrive in a later frame. The button
                         // replaces the code; ordinary keyboard paste still inserts.
@@ -139,9 +145,9 @@ impl Controller {
             });
             let code = self.fields[FIELD_CODE].trim();
             if code.starts_with(rcremote::hub::JOIN_PREFIX) {
-                notice(ui, "组织接入码");
+                notice(ui, tr!("组织接入码", "Organization Join Code"));
             } else if rcremote::relay::is_invitation(code) {
-                notice(ui, "中继接入码");
+                notice(ui, tr!("中继接入码", "Relay Join Code"));
             }
             for line in &self.snapshot.preview {
                 notice(ui, line);
@@ -151,7 +157,7 @@ impl Controller {
 
     pub(super) fn apple_local(&mut self, ui: &mut Ui) {
         let host = self.snapshot.settings_platform == SettingsPlatform::Windows;
-        group(ui, "远程访问", |ui| {
+        group(ui, tr!("远程访问", "Remote Access"), |ui| {
             ui.label(&self.snapshot.host_status);
             if let Some(controller) = &self.snapshot.controller {
                 notice(ui, controller);
@@ -161,7 +167,7 @@ impl Controller {
             }
             if host {
                 if let Some(addr) = self.snapshot.host_address {
-                    ui.label(format!("局域网 · UDP {addr}"));
+                    ui.label(tr!(format!("局域网 · UDP {addr}"), format!("LAN · UDP {addr}")));
                 }
                 ui.horizontal_wrapped(|ui| {
                     if self.snapshot.organization_home {
@@ -172,13 +178,13 @@ impl Controller {
                                 .relay_registration
                                 .as_ref()
                                 .is_some_and(|r| r.code.is_some());
-                        if button(ui, "复制本机连接码", ready, true).clicked() {
+                        if button(ui, tr!("复制本机连接码", "Copy This Device’s Code"), ready, true).clicked() {
                             self.organization_action(ui.ctx(), Org::CopyHost);
                         }
                     }
                     self.apple_button(
                         ui,
-                        "复制局域网连接码",
+                        tr!("复制局域网连接码", "Copy LAN Code"),
                         Action::Copy,
                         !self.snapshot.host_code.is_empty(),
                         !self.snapshot.organization_home,
@@ -187,62 +193,65 @@ impl Controller {
             }
         });
         if host {
-            group(ui, "公网直连", |ui| {
+            group(ui, tr!("公网直连", "Direct Internet Access"), |ui| {
                 match &self.snapshot.public_status {
                     PublicStatus::Open => {
                         if let Some(address) = self.snapshot.public_address {
-                            ui.label(format!("已开启 · {address}"));
+                            ui.label(tr!(format!("已开启 · {address}"), format!("On · {address}")));
                         } else {
-                            ui.label("已开启");
+                            ui.label(tr!("已开启", "On"));
                         }
                         ui.horizontal_wrapped(|ui| {
                             self.apple_button(
                                 ui,
-                                "复制公网连接码",
+                                tr!("复制公网连接码", "Copy Internet Code"),
                                 Action::CopyPublicCode,
                                 true,
                                 false,
                             );
-                            self.apple_button(ui, "关闭公网直连", Action::PublicRoute, true, false);
+                            self.apple_button(ui, tr!("关闭公网直连", "Turn Off Direct Internet Access"), Action::PublicRoute, true, false);
                         });
                     }
                     PublicStatus::Working => {
-                        notice(ui, "正在请求路由器开放端口");
+                        notice(ui, tr!("正在请求路由器开放端口", "Requesting a port from the router"));
                     }
                     state => {
                         if let PublicStatus::Unavailable(reason) = state {
                             notice(ui, reason);
                         }
-                        self.apple_button(ui, "开启公网直连", Action::PublicRoute, true, false);
+                        self.apple_button(ui, tr!("开启公网直连", "Turn On Direct Internet Access"), Action::PublicRoute, true, false);
                     }
                 }
             });
-            group(ui, "中继服务", |ui| {
+            group(ui, tr!("中继服务", "Relay Service"), |ui| {
                 let label = match &self.snapshot.relay_registration {
-                    Some(r) if r.code.is_some() => "已接入中继",
-                    Some(_) => "正在接入中继",
-                    None => "未接入中继",
+                    Some(r) if r.code.is_some() => tr!("已接入中继", "Connected to relay"),
+                    Some(_) => tr!("正在接入中继", "Connecting to relay"),
+                    None => tr!("未接入中继", "No relay connected"),
                 };
                 ui.label(label);
                 ui.horizontal_wrapped(|ui| {
-                    self.apple_button(ui, "管理中继接入", Action::RelayHostPage, true, false);
-                    self.apple_button(ui, "管理中继节点", Action::RelayNodePage, true, false);
+                    self.apple_button(ui, tr!("管理中继接入", "Manage Relay Access"), Action::RelayHostPage, true, false);
+                    self.apple_button(ui, tr!("管理中继节点", "Manage Relay Node"), Action::RelayNodePage, true, false);
                 });
             });
         } else {
-            group(ui, "中继服务", |ui| {
-                self.apple_button(ui, "中继接入说明", Action::RelayHostPage, true, false);
+            group(ui, tr!("中继服务", "Relay Service"), |ui| {
+                self.apple_button(ui, tr!("中继接入说明", "About Relay Access"), Action::RelayHostPage, true, false);
             });
         }
-        group(ui, "文件目录", |ui| {
+        group(ui, tr!("文件目录", "File Locations"), |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (label, directory) in [
-                    ("打开接收目录", crate::paths::received_dir()),
-                    ("打开共享目录", crate::paths::shared_dir()),
+                    (tr!("打开接收目录", "Open Received Files"), crate::paths::received_dir()),
+                    (tr!("打开共享目录", "Open Shared Files"), crate::paths::shared_dir()),
                 ] {
                     if button(ui, label, true, false).clicked() {
                         if let Err(error) = crate::gui::open_folder(&directory) {
-                            self.status = format!("无法打开目录 / {error}");
+                            self.status = tr!(
+                                format!("无法打开目录 / {error}"),
+                                format!("Could not open folder / {error}"),
+                            );
                         }
                     }
                 }
@@ -256,33 +265,33 @@ impl Controller {
             if self.page == Page::RelayHost {
                 notice(
                     ui,
-                    "在「连接」页输入被控设备的中继连接码，即可通过中继访问。",
+                    tr!("在「连接」页输入被控设备的中继连接码，即可通过中继访问。", "Enter the remote device’s relay code on the Connect page."),
                 );
-                if button(ui, "前往连接", true, true).clicked() {
+                if button(ui, tr!("前往连接", "Go to Connect"), true, true).clicked() {
                     self.apple_navigation.home = Some(Home::Connect);
                     self.set_page(Page::Home);
                 }
             } else {
                 notice(
                     ui,
-                    "此客户端仅支持主控。可在服务器上运行独立中继服务 rcrrelay。",
+                    tr!("此客户端仅支持主控。可在服务器上运行独立中继服务 rcrrelay。", "This client can control other devices. Run rcrrelay on a server to host a relay node."),
                 );
             }
             return;
         }
         if self.page == Page::RelayNode {
-            group(ui, "节点配置", |ui| {
-                self.apple_editor(ui, FIELD_NODE_PORT, "监听端口", "UDP 端口");
-                self.apple_editor(ui, FIELD_NODE_ADDRESS, "公网地址和端口", "域名或 IP:端口")
+            group(ui, tr!("节点配置", "Node Settings"), |ui| {
+                self.apple_editor(ui, FIELD_NODE_PORT, tr!("监听端口", "Listen Port"), tr!("UDP 端口", "UDP port"));
+                self.apple_editor(ui, FIELD_NODE_ADDRESS, tr!("公网地址和端口", "Public Address and Port"), tr!("域名或 IP:端口", "Hostname or IP:port"))
                     .on_hover_text(
-                        "填写客户端能够访问的 UDP 地址，并在服务器或路由器上开放相应端口。",
+                        tr!("填写客户端能够访问的 UDP 地址，并在服务器或路由器上开放相应端口。", "Enter a UDP address the clients can reach and open the port on your server or router."),
                     );
                 let running = self.snapshot.relay_node_running;
                 ui.horizontal_wrapped(|ui| {
                     if running {
                         self.apple_button(
                             ui,
-                            "复制节点接入信息",
+                            tr!("复制节点接入信息", "Copy Node Join Code"),
                             Action::CopyInvitation,
                             true,
                             true,
@@ -291,9 +300,9 @@ impl Controller {
                     self.apple_button(
                         ui,
                         if running {
-                            "停止节点"
+                            tr!("停止节点", "Stop Node")
                         } else {
-                            "启动节点"
+                            tr!("启动节点", "Start Node")
                         },
                         Action::NodeToggle,
                         true,
@@ -302,37 +311,38 @@ impl Controller {
                 });
                 notice(ui, &self.snapshot.relay_node_status);
                 if running {
-                    ui.label(format!(
-                        "本机中继 v{} · 协议 {}",
-                        rcremote::VERSION_STR,
-                        rcremote::quic::relay::VERSION
+                    let version = rcremote::VERSION_STR;
+                    let protocol = rcremote::quic::relay::VERSION;
+                    ui.label(tr!(
+                        format!("本机中继 v{version} · 协议 {protocol}"),
+                        format!("Local relay v{version} · Protocol {protocol}"),
                     ));
                 }
             });
         } else {
-            group(ui, "独立中继", |ui| {
-                self.apple_editor(ui, FIELD_INVITATION, "节点接入信息", "粘贴节点接入码")
-                    .on_hover_text("粘贴节点提供的完整接入信息。上线后，可复制中继连接码。");
+            group(ui, tr!("独立中继", "Standalone Relay"), |ui| {
+                self.apple_editor(ui, FIELD_INVITATION, tr!("节点接入信息", "Node Join Code"), tr!("粘贴节点接入码", "Paste the node join code"))
+                    .on_hover_text(tr!("粘贴节点提供的完整接入信息。上线后，可复制中继连接码。", "Paste the full join code from the relay node. Once online, you can copy your relay connection code."));
                 if let Some(r) = &self.snapshot.relay_registration {
                     let ready = r.code.is_some();
                     let copy = match r.copy_result {
-                        Some(true) => "已复制",
-                        Some(false) => "复制失败 · 重试",
-                        None => "复制中继连接码",
+                        Some(true) => tr!("已复制", "Copied"),
+                        Some(false) => tr!("复制失败 · 重试", "Copy Failed · Retry"),
+                        None => tr!("复制中继连接码", "Copy Relay Code"),
                     };
                     ui.horizontal_wrapped(|ui| {
                         self.apple_button(ui, copy, Action::CopyRelayCode, ready, true);
                         self.apple_button(
                             ui,
-                            "更换中继连接码",
+                            tr!("更换中继连接码", "Regenerate Relay Code"),
                             Action::RenewRelayCode,
                             ready,
                             false,
                         );
-                        self.apple_button(ui, "解除接入", Action::RegistrationToggle, true, false);
+                        self.apple_button(ui, tr!("解除接入", "Disconnect Relay"), Action::RegistrationToggle, true, false);
                     });
                 } else {
-                    self.apple_button(ui, "接入中继", Action::RegistrationToggle, true, true);
+                    self.apple_button(ui, tr!("接入中继", "Join Relay"), Action::RegistrationToggle, true, true);
                 }
                 notice(ui, &self.snapshot.relay_registration_status);
                 notice(ui, &self.snapshot.relay_registration_notice);

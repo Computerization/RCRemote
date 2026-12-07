@@ -1,5 +1,6 @@
 use eframe::egui::Context;
 use std::cell::Cell;
+use crate::tr;
 use windows::core::{s, w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
@@ -269,8 +270,8 @@ pub enum MenuAction {
 
 pub unsafe fn menu(hwnd: HWND) -> Option<MenuAction> {
     let menu = CreatePopupMenu().ok()?;
-    let _ = AppendMenuW(menu, MF_STRING, 1, w!("打开 RCRemote"));
-    let _ = AppendMenuW(menu, MF_STRING, 2, w!("退出 RCRemote"));
+    let _ = AppendMenuW(menu, MF_STRING, 1, tr!(w!("打开 RCRemote"), w!("Open RCRemote")));
+    let _ = AppendMenuW(menu, MF_STRING, 2, tr!(w!("退出 RCRemote"), w!("Quit RCRemote")));
     let mut point = POINT::default();
     let _ = GetCursorPos(&mut point);
     let _ = SetForegroundWindow(hwnd);

@@ -26,6 +26,7 @@ fn available_node(id: &str, egress_mbps: u32) -> Node {
                 region: id.into(),
                 country: "CN".into(),
                 city: if id == "east" { "Shanghai" } else { "Beijing" }.into(),
+                display: Default::default(),
             },
             key_file: "unused".into(),
             probe_address: None,
@@ -44,6 +45,51 @@ fn available_node(id: &str, egress_mbps: u32) -> Node {
             version: rcremote::VERSION_STR.into(),
         }),
     }
+}
+
+#[test]
+fn relay_display_is_optional_in_config_and_on_the_wire() {
+    use serde_json::{json, to_value};
+
+    let mut config = json!({
+        "id": "shanghai-1",
+        "address": "relay.example.org:9100",
+        "region": "CN-EAST",
+        "country": "CN",
+        "city": "上海",
+        "capacity": 4,
+        "ingress_mbps": 100,
+        "egress_mbps": 100,
+        "key_file": "unused",
+    });
+    let legacy = serde_json::from_value::<NodeConfig>(config.clone()).unwrap();
+    assert_eq!(legacy.public.display, Default::default());
+    let mut wire = to_value(legacy.public).unwrap();
+    assert!(wire.get("display").is_none());
+    assert_eq!(
+        serde_json::from_value::<RelayNode>(wire.clone()).unwrap().display,
+        Default::default()
+    );
+
+    let display = json!({
+        "name_zh": "上海专线",
+        "name_en": "Shanghai Private Link",
+        "city_en": "Shanghai",
+        "sequence": 2,
+        "large_region": "EAST-ASIA",
+    });
+    config["display"] = display.clone();
+    let configured = serde_json::from_value::<NodeConfig>(config.clone()).unwrap();
+    assert_eq!(configured.public.display.sequence.unwrap().get(), 2);
+    wire["display"] = display;
+    assert_eq!(to_value(&configured.public).unwrap(), wire);
+    assert_eq!(
+        serde_json::from_value::<RelayNode>(wire).unwrap().display,
+        configured.public.display
+    );
+
+    config["display"]["sequence"] = json!(0);
+    assert!(serde_json::from_value::<NodeConfig>(config).is_err());
 }
 
 fn directory(nodes: Vec<Node>, rules: Vec<AccessRule>) -> Directory {

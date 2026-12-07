@@ -1,5 +1,6 @@
 use super::{apple, color, Face, Palette};
 use crate::gui::layout::{scale, Layout};
+use crate::tr;
 use eframe::egui::{self, pos2, vec2, Rect, RichText};
 use std::{
     io,
@@ -39,7 +40,7 @@ impl ThemeStyle {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Endfield => "终末地",
+            Self::Endfield => tr!("终末地", "Endfield"),
             Self::Apple => "Apple",
         }
     }
@@ -147,7 +148,7 @@ fn choices(ui: &mut egui::Ui, rect: Rect, current: ThemeStyle) -> Option<ThemeSt
     let mut next = None;
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         const WIDTH: f32 = 88.0;
-        let title = RichText::new("界面风格")
+        let title = RichText::new(tr!("界面风格", "Interface Style"))
             .font(Face::Bold.id(17))
             .color(color(p.ink));
         let choices_left = rect.right() - 2.0 * WIDTH - 8.0;

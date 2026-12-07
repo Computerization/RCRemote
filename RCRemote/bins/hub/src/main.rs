@@ -299,6 +299,19 @@ fn load_nodes(root: &Path, config: &Config) -> Result<Vec<Node>, String> {
         {
             return Err(format!("节点 ID、地区、地址或容量无效 / {id}"));
         }
+        let display = &relay.public.display;
+        let large_region = display.large_region.trim();
+        if [&display.name_zh, &display.name_en, &display.city_en]
+            .iter()
+            .any(|label| label.chars().count() > 64 || label.chars().any(char::is_control))
+            || (!large_region.is_empty()
+                && (large_region.len() > 32
+                    || large_region.split('-').any(|part| {
+                        part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    })))
+        {
+            return Err(format!("节点展示名称或大区代码无效 / {id}"));
+        }
         relay::validate_address(&relay.public.address)?;
         if let Some(probe_address) = &relay.probe_address {
             relay::validate_address(probe_address)?;

@@ -3,10 +3,11 @@
 //! The numbers are the ones the Windows interface has always used, so the
 //! portable build lays its pages out exactly like the original.
 
-use super::state::Snapshot;
+use super::state::{CloseChoice, PublicStatus, SettingsPlatform, Snapshot, Startup, UpdateStatus};
 use super::theme::{inside, inside_cut, rc, theme_style, ThemeStyle, RECT};
+use crate::locale::{language, Language as LocaleLanguage};
+use crate::tr;
 use eframe::egui;
-use super::state::{PublicStatus, SettingsPlatform, Startup, UpdateStatus};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Action {
@@ -27,6 +28,7 @@ pub enum Action {
     ConfirmUpdate,
     DeferUpdate,
     Appearance,
+    Language,
     PublicRoute,
     CopyPublicCode,
     CloseBehavior,
@@ -47,6 +49,29 @@ pub enum Page {
     Organization,
     RelayHost,
     RelayNode,
+}
+
+/// Stable help IDs, independent of the order used to display the rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum SettingRow {
+    Startup,
+    AutoUpdate,
+    Update,
+    Relay,
+    Appearance,
+    Close,
+    Language,
+}
+
+impl SettingRow {
+    fn order(style: ThemeStyle) -> &'static [Self] {
+        use SettingRow::*;
+        match style {
+            ThemeStyle::Endfield => &[Startup, Close, AutoUpdate, Update, Relay, Language, Appearance],
+            ThemeStyle::Apple => &[Startup, AutoUpdate, Update, Relay, Appearance, Close],
+        }
+    }
 }
 
 /// How a pressable block is drawn.
@@ -97,8 +122,11 @@ pub struct Layout {
     pub crumb_width: i32,
     /// Home: the two panels. Settings and relay: the content column.
     pub panels: [RECT; 2],
-    /// Settings: one rectangle per row.
+    /// Settings: six shared row slots in visual order. Apple also uses the
+    /// final slot as an anchor for the style picker in its native form.
     pub settings_rows: [RECT; 6],
+    /// Endfield's extra row, before appearance.
+    language_row: RECT,
     /// Settings: where the explanation appears when a row's disclosure is open.
     pub note: RECT,
     /// Relay pages: the content column.
@@ -132,6 +160,29 @@ fn control_right_rect(right: i32, width: i32, top: i32, height: i32) -> RECT {
     rc(right - width, top, right, top + height)
 }
 
+fn add_segments(
+    buttons: &mut Vec<Button>,
+    action: Action,
+    track: RECT,
+    choices: &[(&'static str, bool)],
+    enabled: bool,
+) -> i32 {
+    let width = track.width() / choices.len() as i32;
+    for (index, &(label, on)) in choices.iter().enumerate() {
+        let left = track.left + width * index as i32;
+        buttons.push(Button {
+            action,
+            rect: rc(left, track.top, left + width, track.bottom),
+            label,
+            kind: if on { Kind::SegmentOn } else { Kind::Segment },
+            enabled,
+            on,
+            group: index as u8,
+        });
+    }
+    track.width()
+}
+
 /// Widest the content column gets at 96 DPI. Lines stay readable on a very
 /// wide window.
 const COLUMN: i32 = 1120;
@@ -154,6 +205,7 @@ impl Layout {
     pub(super) fn for_style(window: RECT, dpi: u32, state: &Snapshot, style: ThemeStyle) -> Self {
         use Action::*;
         let apple = style == ThemeStyle::Apple;
+        let english = language() == LocaleLanguage::English;
         let (w, h) = (window.right, window.bottom);
         let page = state.page;
         let dpi = if matches!(page, Page::Organization | Page::Account) {
@@ -186,12 +238,13 @@ impl Layout {
         let mut input = RECT::default();
         let mut panels = [RECT::default(); 2];
         let mut settings_rows = [RECT::default(); 6];
+        let mut language_row = RECT::default();
         let mut note = RECT::default();
         let mut relay_panel = RECT::default();
         let mut relay_inputs = [None; 3];
         let mut relay_note = RECT::default();
         let mut notice = RECT::default();
-        let mut crumb = "首页";
+        let mut crumb = tr!("首页", "Home");
         let mut crumb_width = p(56);
 
         let column = (w - pad * 2).clamp(p(COLUMN_MIN), p(COLUMN));
@@ -199,29 +252,30 @@ impl Layout {
         let right = left + column;
 
         if matches!(page, Page::Organization | Page::Account) {
-            crumb = if page == Page::Account { "账号登录" } else { "组织接入" };
-            crumb_width = p(76);
+            (crumb, crumb_width) = if page == Page::Account {
+                (tr!("账号登录", "Sign In"), p(76))
+            } else {
+                (tr!("组织接入", "Organization"), p(tr!(76, 122)))
+            };
         } else if page == Page::Settings {
-            crumb = "设置";
-            crumb_width = p(56);
+            crumb = tr!("设置", "Settings");
+            crumb_width = p(tr!(56, 80));
             let mut y = bar_h + if apple {
                 // Fit six targets, the style picker, its gap, status and a bottom inset.
                 (h - bar_h - 7 * TOUCH - 8 - p(48) - 4).clamp(1, 6)
-            } else { p(32) };
+            } else {
+                p(32)
+            };
             let row_height = if apple {
                 // Reserve a status line and the independent 44 pt style picker.
                 ((h - y - TOUCH - 8 - p(48) - 4) / 6).clamp(TOUCH, ROW_H)
-            } else { p(ROW_H) };
-            for slot in settings_rows.iter_mut() {
-                *slot = rc(left, y, right, y + row_height);
-                y += row_height;
-            }
-            let note_top = y + p(20);
-            note = rc(left, note_top, right, (note_top + p(NOTE_H)).min(h - p(12)));
+            } else {
+                ((h - y - TOUCH - 8 - p(48) - 4) / 7).clamp(button_h, p(ROW_H))
+            };
             add(
                 Back,
                 back_rect(left),
-                "返回",
+                tr!("返回", "Back"),
                 Kind::Back,
                 true,
                 false,
@@ -233,159 +287,101 @@ impl Layout {
             let help_d = if apple { TOUCH } else { p(36) };
             let gap = p(10);
             let windows = state.settings_platform == SettingsPlatform::Windows;
-            // Row 1: start with Windows.
-            add(
-                ToggleStartup,
-                control_right_rect(
-                    control_right,
-                    switch_w,
-                    row_mid(settings_rows[0]),
-                    button_h,
-                ),
-                "",
-                Kind::Switch,
-                windows,
-                windows && state.startup != Startup::Off,
-            );
-            // Row 2: check for updates automatically.
             let update_supported = !matches!(state.update_status, UpdateStatus::Unsupported);
-            add(
-                ToggleAutoUpdate,
-                control_right_rect(
-                    control_right,
-                    switch_w,
-                    row_mid(settings_rows[1]),
-                    button_h,
-                ),
-                "",
-                Kind::Switch,
-                update_supported,
-                state.auto_update && update_supported,
-            );
-            // Row 3: software update.
-            let (update_action, update_label, update_kind, update_enabled) =
-                match &state.update_status {
-                    UpdateStatus::Available(_) => (InstallUpdate, "查看新版本", Kind::Primary, true),
-                    UpdateStatus::Ready(_) => (InstallUpdate, "安装并重启", Kind::Primary, true),
-                    status => (CheckUpdate, "检查更新", Kind::Quiet, status.can_check()),
-                };
-            let update_w = if apple { p(132).max(100) } else { p(132) };
-            add(
-                update_action,
-                control_right_rect(control_right, update_w, row_mid(settings_rows[2]), button_h),
-                update_label,
-                update_kind,
-                update_enabled,
-                false,
-            );
-            // Row 4: relay. Always available, so this opens the node page
-            // rather than switching anything off.
-            add(
-                RelayNodePage,
-                control_right_rect(
-                    control_right,
-                    update_w,
-                    row_mid(settings_rows[3]),
-                    button_h,
-                ),
-                "管理中继节点",
-                Kind::Quiet,
-                true,
-                false,
-            );
-            // Row 5: appearance, as a segmented choice.
+            let update_w = if apple { p(132).max(100) } else { p(tr!(132, 170)) };
             let appearance_w = if apple { p(112).max(72) } else { p(112) };
-            let top = row_mid(settings_rows[4]);
-            let appearance_x = control_right - appearance_w * 3;
-            for (index, choice) in [
-                super::theme::Appearance::System,
-                super::theme::Appearance::Light,
-                super::theme::Appearance::Dark,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let on = state.appearance == choice;
-                buttons.push(Button {
-                    action: Appearance,
-                    rect: rc(
-                        appearance_x + appearance_w * index as i32,
-                        top,
-                        appearance_x + appearance_w * (index as i32 + 1),
-                        top + button_h,
+            let close_w = if apple { p(124).max(104) } else { p(124) };
+            let mut slots = settings_rows.iter_mut();
+            for &setting in SettingRow::order(style) {
+                let row = rc(left, y, right, y + row_height);
+                y = row.bottom;
+                if setting == SettingRow::Language {
+                    language_row = row;
+                } else {
+                    *slots.next().expect("shared settings row") = row;
+                }
+                let top = row_mid(row);
+                let mut control = |action, width, label, kind, enabled, on| {
+                    buttons.push(Button {
+                        action,
+                        rect: control_right_rect(control_right, width, top, button_h),
+                        label,
+                        kind,
+                        enabled,
+                        on,
+                        group: 0,
+                    });
+                    width
+                };
+                let reserved = match setting {
+                    SettingRow::Startup => control(
+                        ToggleStartup, switch_w, "", Kind::Switch, windows,
+                        windows && state.startup != Startup::Off,
                     ),
-                    label: choice.label(),
-                    kind: if on { Kind::SegmentOn } else { Kind::Segment },
-                    enabled: true,
-                    on,
-                    group: index as u8,
-                });
-            }
-            // Row 6: closing the window, as a segmented choice.
-            let seg_w = if apple { p(124).max(104) } else { p(124) };
-            let top = row_mid(settings_rows[5]);
-            let seg_x = control_right - seg_w * 3;
-            for (index, (behavior, label)) in [
-                (super::state::CloseChoice::Ask, "每次询问"),
-                (super::state::CloseChoice::Tray, "最小化到托盘"),
-                (super::state::CloseChoice::Quit, "直接退出"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let on = windows && state.close_behavior == behavior;
-                buttons.push(Button {
-                    action: CloseBehavior,
-                    rect: rc(
-                        seg_x + seg_w * index as i32,
-                        top,
-                        seg_x + seg_w * (index as i32 + 1),
-                        top + button_h,
+                    SettingRow::AutoUpdate => control(
+                        ToggleAutoUpdate, switch_w, "", Kind::Switch, update_supported,
+                        state.auto_update && update_supported,
                     ),
-                    label,
-                    kind: if on { Kind::SegmentOn } else { Kind::Segment },
-                    enabled: windows,
-                    on,
-                    group: index as u8,
-                });
-            }
-            // One help button per row, left of that row's control.
-            let widths = [
-                switch_w,
-                switch_w,
-                update_w,
-                update_w,
-                appearance_w * 3,
-                seg_w * 3,
-            ];
-            for (index, row) in settings_rows.iter().enumerate() {
-                let reserved = widths[index];
+                    SettingRow::Update => {
+                        let (action, label, kind, enabled) = match &state.update_status {
+                            UpdateStatus::Available(_) => (InstallUpdate, tr!("查看新版本", "View Update"), Kind::Primary, true),
+                            UpdateStatus::Ready(_) => (InstallUpdate, tr!("安装并重启", "Install & Restart"), Kind::Primary, true),
+                            status => (CheckUpdate, tr!("检查更新", "Check for Updates"), Kind::Quiet, status.can_check()),
+                        };
+                        control(action, update_w, label, kind, enabled, false)
+                    }
+                    SettingRow::Relay => control(
+                        RelayNodePage, update_w, tr!("管理中继节点", "Manage Relay Nodes"), Kind::Quiet, true, false,
+                    ),
+                    SettingRow::Appearance => {
+                        use super::theme::Appearance as ColorMode;
+                        let choices = [ColorMode::System, ColorMode::Light, ColorMode::Dark]
+                            .map(|choice| (choice.label(), state.appearance == choice));
+                        add_segments(&mut buttons, Appearance, control_right_rect(
+                            control_right, appearance_w * 3, top, button_h,
+                        ), &choices, true)
+                    }
+                    SettingRow::Close => {
+                        let choices = [CloseChoice::Ask, CloseChoice::Tray, CloseChoice::Quit]
+                            .map(|choice| (choice.label(), windows && state.close_behavior == choice));
+                        add_segments(&mut buttons, CloseBehavior, control_right_rect(
+                            control_right, close_w * 3, top, button_h,
+                        ), &choices, windows)
+                    }
+                    SettingRow::Language => {
+                        let choices = [("简体中文", !english), ("English", english)];
+                        add_segments(&mut buttons, Action::Language, control_right_rect(
+                            control_right, p(112) * 2, top, button_h,
+                        ), &choices, true)
+                    }
+                };
                 let x = control_right - reserved - gap - help_d;
-                let y = (row.top + row.bottom - help_d) / 2;
+                let top = (row.top + row.bottom - help_d) / 2;
                 buttons.push(Button {
                     action: ToggleNote,
-                    rect: rc(x, y, x + help_d, y + help_d),
+                    rect: rc(x, top, x + help_d, top + help_d),
                     label: "",
                     kind: Kind::Help,
                     enabled: true,
-                    on: state.note_row == Some(index as u8),
-                    group: index as u8,
+                    on: state.note_row == Some(setting as u8),
+                    group: setting as u8,
                 });
             }
+            let note_top = y + p(20);
+            note = rc(left, note_top, right, (note_top + p(NOTE_H)).min(h - p(12)));
         } else if matches!(page, Page::RelayHost | Page::RelayNode) {
             let node_page = page == Page::RelayNode;
-            crumb = if node_page {
-                "中继节点"
+            (crumb, crumb_width) = if node_page {
+                (tr!("中继节点", "Relay Node"), p(tr!(76, 106)))
             } else {
-                "中继接入"
+                (tr!("中继接入", "Relay Access"), p(tr!(76, 120)))
             };
-            crumb_width = p(76);
             let top = bar_h + if apple { p(20) } else { p(32 + BUTTON_H + 24) };
             relay_panel = rc(left, top, right, h - p(20));
             add(
                 Back,
                 back_rect(left),
-                "返回",
+                tr!("返回", "Back"),
                 Kind::Back,
                 true,
                 false,
@@ -409,14 +405,14 @@ impl Layout {
                     add(
                         CopyInvitation,
                         main,
-                        "复制节点接入信息",
+                        tr!("复制节点接入信息", "Copy Invite"),
                         Kind::Primary,
                         true,
                         false,
                     );
-                    add(NodeToggle, secondary, "停止节点", Kind::Quiet, true, false);
+                    add(NodeToggle, secondary, tr!("停止节点", "Stop Node"), Kind::Quiet, true, false);
                 } else {
-                    add(NodeToggle, main, "启动节点", Kind::Primary, true, false);
+                    add(NodeToggle, main, tr!("启动节点", "Start Node"), Kind::Primary, true, false);
                 }
             } else {
                 relay_inputs[2] = Some(field(left, right));
@@ -425,9 +421,9 @@ impl Layout {
                         CopyRelayCode,
                         main,
                         match host.copy_result {
-                            Some(true) => "已复制",
-                            Some(false) => "复制失败 · 重试",
-                            None => "复制中继连接码",
+                            Some(true) => tr!("已复制", "Copied"),
+                            Some(false) => tr!("复制失败 · 重试", "Retry Copy"),
+                            None => tr!("复制中继连接码", "Copy Code"),
                         },
                         Kind::Primary,
                         host.code.is_some(),
@@ -436,7 +432,7 @@ impl Layout {
                     add(
                         RegistrationToggle,
                         secondary,
-                        "解除中继接入",
+                        tr!("解除中继接入", "Leave Relay"),
                         Kind::Quiet,
                         true,
                         false,
@@ -451,7 +447,7 @@ impl Layout {
                             left + p(350 + 150),
                             action_top + button_h,
                         ) },
-                        "更换中继连接码",
+                        tr!("更换中继连接码", "Renew Code"),
                         Kind::Quiet,
                         host.code.is_some(),
                         false,
@@ -460,7 +456,7 @@ impl Layout {
                     add(
                         RegistrationToggle,
                         main,
-                        "接入中继",
+                        tr!("接入中继", "Join Relay"),
                         Kind::Primary,
                         true,
                         false,
@@ -512,7 +508,7 @@ impl Layout {
             add(
                 PasteCode,
                 rc(end - p(80), field_top, end, field_top + field_h),
-                "粘贴",
+                tr!("粘贴", "Paste"),
                 Kind::Quiet,
                 !connecting,
                 false,
@@ -521,7 +517,7 @@ impl Layout {
             add(
                 if connecting { CancelConnect } else { Connect },
                 rc(x, action_top, x + p(132), action_top + button_h),
-                if connecting { "取消连接" } else { "连接" },
+                if connecting { tr!("取消连接", "Cancel") } else { tr!("连接", "Connect") },
                 Kind::Primary,
                 true,
                 false,
@@ -533,7 +529,7 @@ impl Layout {
             add(
                 Copy,
                 rc(hright - route_w, row_top, hright, row_top + button_h),
-                "复制连接码",
+                tr!("复制连接码", "Copy Code"),
                 Kind::Quiet,
                 !state.host_code.is_empty(),
                 false,
@@ -547,9 +543,9 @@ impl Layout {
                     row_top + row_step + button_h,
                 ),
                 if state.relay_registration.is_some() {
-                    "管理中继接入"
+                    tr!("管理中继接入", "Manage Relay")
                 } else {
-                    "接入中继"
+                    tr!("接入中继", "Join Relay")
                 },
                 Kind::Quiet,
                 true,
@@ -561,15 +557,20 @@ impl Layout {
             match (state.settings_platform, &state.public_status) {
                 (SettingsPlatform::Linux | SettingsPlatform::MacOS, _) => {}
                 (_, PublicStatus::Open) => {
+                    let (copy_w, close_w) = if english && !apple {
+                        (p(60), p(60))
+                    } else {
+                        (route_w, TOUCH)
+                    };
                     add(
                         CopyPublicCode,
                         rc(
-                            hright - route_w,
+                            hright - copy_w,
                             public_top,
                             hright,
                             public_top + button_h,
                         ),
-                        "复制公网连接码",
+                        tr!("复制公网连接码", "Copy"),
                         Kind::Quiet,
                         true,
                         false,
@@ -577,12 +578,12 @@ impl Layout {
                     add(
                         PublicRoute,
                         rc(
-                            hright - route_w - p(8) - TOUCH,
+                            hright - copy_w - p(8) - close_w,
                             public_top,
-                            hright - route_w - p(8),
+                            hright - copy_w - p(8),
                             public_top + button_h,
                         ),
-                        "关闭",
+                        tr!("关闭", "Close"),
                         Kind::Quiet,
                         true,
                         false,
@@ -597,7 +598,7 @@ impl Layout {
                             hright,
                             public_top + button_h,
                         ),
-                        "正在打开",
+                        tr!("正在打开", "Opening…"),
                         Kind::Quiet,
                         false,
                         false,
@@ -612,7 +613,7 @@ impl Layout {
                             hright,
                             public_top + button_h,
                         ),
-                        "开启公网直连",
+                        tr!("开启公网直连", "Enable Direct"),
                         Kind::Quiet,
                         true,
                         false,
@@ -627,7 +628,7 @@ impl Layout {
                     hright,
                     bottom - 6,
                 ),
-                "本机选项",
+                tr!("本机选项", "Options"),
                 Kind::Menu,
                 true,
                 false,
@@ -641,6 +642,7 @@ impl Layout {
             header,
             panels,
             settings_rows,
+            language_row,
             note,
             relay_panel,
             relay_inputs,
@@ -662,6 +664,18 @@ impl Layout {
 
     pub fn settings(&self) -> bool {
         self.page == Page::Settings
+    }
+
+    pub(super) fn settings_entries(&self) -> impl Iterator<Item = (SettingRow, RECT)> + '_ {
+        let mut slots = self.settings_rows.into_iter();
+        SettingRow::order(self.style).iter().copied().map(move |setting| {
+            let rect = if setting == SettingRow::Language {
+                self.language_row
+            } else {
+                slots.next().expect("shared settings row")
+            };
+            (setting, rect)
+        })
     }
 
     pub fn relay(&self) -> bool {
@@ -689,15 +703,15 @@ impl Layout {
                         true,
                         b.on,
                         if b.action == Action::ToggleStartup {
-                            "开机自启"
+                            tr!("开机自启", "Start at Login")
                         } else {
-                            "自动检查更新"
+                            tr!("自动检查更新", "Auto-check Updates")
                         },
                     ),
                     Kind::Segment | Kind::SegmentOn => {
                         WidgetInfo::selected(WidgetType::RadioButton, true, b.on, b.label)
                     }
-                    Kind::Help => WidgetInfo::labeled(WidgetType::Button, true, "显示说明"),
+                    Kind::Help => WidgetInfo::labeled(WidgetType::Button, true, tr!("显示说明", "Show Help")),
                     _ => WidgetInfo::labeled(WidgetType::Button, true, b.label),
                 }
             });

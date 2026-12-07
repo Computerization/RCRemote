@@ -15,6 +15,7 @@ pub mod view;
 mod file_picker;
 mod input;
 mod organization;
+mod relay_catalog;
 mod session;
 #[cfg(windows)]
 mod windows;

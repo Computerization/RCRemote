@@ -1,3 +1,4 @@
+use crate::tr;
 #[cfg(windows)]
 mod host;
 pub(crate) mod profile;
@@ -25,6 +26,7 @@ use reqwest::blocking::{Client, RequestBuilder};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddrV4;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const HEARTBEAT: Duration = Duration::from_secs(2);
@@ -175,7 +177,7 @@ enum Update {
 pub(crate) struct Agent {
     pub state: State,
     pub supports_route_switch: bool,
-    pub relay_nodes: Option<Vec<RelayStatus>>,
+    pub relay_nodes: Option<Arc<[RelayStatus]>>,
     commands: Sender<Command>,
     updates: Receiver<Update>,
     #[cfg(windows)]
@@ -189,7 +191,7 @@ impl Agent {
         let (profile, status) = match Profile::load() {
             Ok(profile) => {
                 let status = if profile.token.is_some() {
-                    "正在连接组织服务"
+                    tr!("正在连接组织服务", "Connecting to the organization service…")
                 } else {
                     ""
                 };
@@ -197,7 +199,7 @@ impl Agent {
             }
             Err(error) => (
                 Profile::default(),
-                format!("无法读取组织接入配置 / {error}"),
+                tr!(format!("无法读取组织接入配置 / {error}"), format!("Could not read the organization settings / {error}")),
             ),
         };
         let mut state = State::new(&profile, status.clone());
@@ -215,7 +217,7 @@ impl Agent {
                     Worker::new(http, profile, state, out, platform_host, sender).run(rx);
                 });
             }
-            Err(_) => state.status = "无法初始化组织服务的 HTTPS 客户端".into(),
+            Err(_) => state.status = tr!("无法初始化组织服务的 HTTPS 客户端", "Could not initialize the HTTPS client").into(),
         }
         Self {
             supports_route_switch: false,
@@ -246,7 +248,7 @@ impl Agent {
         while let Ok(update) = self.updates.try_recv() {
             match update {
                 Update::RouteSupport(supported) => self.supports_route_switch = supported,
-                Update::RelayNodes(nodes) => self.relay_nodes = nodes,
+                Update::RelayNodes(nodes) => self.relay_nodes = nodes.map(Arc::from),
                 Update::State(state) => self.state = *state,
                 Update::Event(event) => events.push(event),
             }
@@ -272,7 +274,7 @@ impl Agent {
             }
         };
         self.state.busy = true;
-        self.state.status = "正在连接组织服务".into();
+        self.state.status = tr!("正在连接组织服务", "Connecting to the organization service…").into();
         self.send(Command::Login(code));
     }
 
@@ -287,7 +289,7 @@ impl Agent {
 
     pub fn connect(&mut self, target: String, kbps: u32, relay_only: bool) {
         self.state.connecting = true;
-        self.state.status = "正在连接设备".into();
+        self.state.status = tr!("正在连接设备", "Connecting to the device…").into();
         self.send(Command::Connect {
             target,
             kbps,
@@ -542,7 +544,7 @@ impl Worker {
         match command {
             Command::Apply(settings) => {
                 self.state.status = match self.apply(settings) {
-                    Ok(()) => "组织接入设置已保存".into(),
+                    Ok(()) => tr!("组织接入设置已保存", "Organization settings saved").into(),
                     Err(error) => error,
                 };
             }
@@ -554,13 +556,13 @@ impl Worker {
             Command::CancelLogin => {
                 self.login_at = None;
                 self.state.challenge = None;
-                self.state.status = "已取消登录".into();
+                self.state.status = tr!("已取消登录", "Sign-in cancelled").into();
             }
             Command::Logout => {
                 let result = self.logout();
                 let success = result.is_ok();
                 self.state.status = match result {
-                    Ok(()) => "已退出组织服务".into(),
+                    Ok(()) => tr!("已退出组织服务", "Signed out of the organization service").into(),
                     Err(error) => error,
                 };
                 self.emit(Event::LogoutFinished(success));
@@ -635,7 +637,7 @@ impl Worker {
                 if self.jobs.remove(&target).is_some() {
                     self.jobs.retain(|_, job| job.target != target);
                     self.cancels.insert(target);
-                    self.state.status = "已取消连接".into();
+                    self.state.status = tr!("已取消连接", "Connection cancelled").into();
                     self.next_sync = Instant::now();
                 }
             }
@@ -662,14 +664,14 @@ impl Worker {
                 }
                 if phase == Phase::Active {
                     job.active = true;
-                    self.state.status = "已接入组织服务".into();
+                    self.state.status = tr!("已接入组织服务", "Connected to the organization service").into();
                 }
                 if phase == Phase::Finished {
                     if job.id.is_none() {
                         self.cancels.insert(target.clone());
                     }
                     self.jobs.remove(&target);
-                    self.state.status = "已断开远程会话".into();
+                    self.state.status = tr!("已断开远程会话", "Remote session disconnected").into();
                 }
                 self.next_sync = Instant::now();
             }
@@ -708,17 +710,17 @@ impl Worker {
             .as_ref()
             .map_or_else(|| target.clone(), |s| switch_slot(&s.current_id));
         let error = if !self.state.online {
-            Some("组织服务尚未连接")
+            Some(tr!("组织服务尚未连接", "Organization service offline"))
         } else if let Some(s) = &switch {
             (!self
                 .jobs
                 .get(&target)
                 .is_some_and(|job| job.active && job.id.as_ref() == Some(&s.current_id)))
-            .then_some("原连接已结束")
+            .then_some(tr!("原连接已结束", "The original connection ended"))
         } else if self.jobs.contains_key(&target) {
             return;
         } else if !self.state.multi_session && !self.jobs.is_empty() {
-            Some("当前组织服务版本仅支持一个远程会话")
+            Some(tr!("当前组织服务版本仅支持一个远程会话", "This organization service version supports one remote session"))
         } else {
             (self
                 .jobs
@@ -726,7 +728,7 @@ impl Worker {
                 .filter(|job| job.switch.is_none())
                 .count()
                 >= MAX_OUTGOING_SESSIONS)
-                .then_some("远程会话数已达到上限")
+                .then_some(tr!("远程会话数已达到上限", "Remote session limit reached"))
         };
         if let Some(error) = error {
             match switch {
@@ -766,7 +768,7 @@ impl Worker {
             },
         );
         if opening {
-            self.state.status = "正在连接设备".into();
+            self.state.status = tr!("正在连接设备", "Connecting to the device…").into();
         }
         self.next_sync = Instant::now();
     }
@@ -797,7 +799,7 @@ impl Worker {
     fn apply(&mut self, settings: Settings) -> Result<(), String> {
         let url = normalize_url(&settings.url)?;
         if self.profile.token.is_some() && url != self.profile.url {
-            return Err("更换组织服务前请先退出当前账号".into());
+            return Err(tr!("更换组织服务前请先退出当前账号", "Sign out before switching organization services").into());
         }
         let host = cfg!(windows) && settings.can_host && self.profile.token.is_some();
         let profile = Profile {
@@ -810,7 +812,7 @@ impl Worker {
         };
         profile
             .save()
-            .map_err(|error| format!("无法保存组织设置 / {error}"))?;
+            .map_err(|error| tr!(format!("无法保存组织设置 / {error}"), format!("Could not save organization settings / {error}")))?;
         self.profile = profile;
         if !host {
             self.set_offers(Vec::new());
@@ -824,12 +826,12 @@ impl Worker {
             return Ok(());
         }
         if self.profile.token.is_some() {
-            return Err("切换组织服务前请先退出当前账号".into());
+            return Err(tr!("切换组织服务前请先退出当前账号", "Sign out before switching organization services").into());
         }
         let (url, join_secret) =
             code.unwrap_or_else(|| (self.profile.url.clone(), self.profile.join_secret.clone()));
         if url.is_empty() {
-            return Err("请输入管理员提供的组织接入码".into());
+            return Err(tr!("请输入管理员提供的组织接入码", "Enter your administrator's organization code").into());
         }
         let mut request = self.http.post(format!("{url}{API}/login"));
         if let Some(key) = &join_secret {
@@ -837,13 +839,13 @@ impl Worker {
         }
         let response = request
             .send()
-            .map_err(|_| "无法连接组织服务，请核对组织接入码")?;
+            .map_err(|_| tr!("无法连接组织服务，请核对组织接入码", "Could not reach the organization service. Check the join code."))?;
         if response.status() == reqwest::StatusCode::FORBIDDEN {
-            return Err("组织接入码已失效或不匹配，请向管理员获取新码".into());
+            return Err(tr!("组织接入码已失效或不匹配，请向管理员获取新码", "The organization code is invalid or expired. Request a new code from your administrator.").into());
         }
         let challenge: LoginChallenge = response_json(response)?;
         if challenge.verification_uri != "https://github.com/login/device" {
-            return Err("组织服务返回了无效的 GitHub 登录地址".into());
+            return Err(tr!("组织服务返回了无效的 GitHub 登录地址", "The organization service returned an invalid GitHub sign-in URL").into());
         }
         let now = Instant::now();
         self.login_at = Some((
@@ -851,7 +853,7 @@ impl Worker {
             now + Duration::from_secs(challenge.expires_in.min(900)),
         ));
         self.state.challenge = Some(challenge);
-        self.state.status = "等待 GitHub 授权".into();
+        self.state.status = tr!("等待 GitHub 授权", "Waiting for GitHub authorization").into();
         self.profile.url = url;
         self.profile.join_secret = join_secret;
         Ok(())
@@ -891,17 +893,17 @@ impl Worker {
                 match self.profile.save() {
                     Ok(()) => {
                         self.update_identity();
-                        self.state.status = "已登录，正在同步设备".into();
+                        self.state.status = tr!("已登录，正在同步设备", "Signed in. Syncing devices…").into();
                         self.next_sync = Instant::now();
                     }
                     Err(error) => {
                         let _ = self.request("/logout").send();
                         self.profile.token = None;
-                        self.state.status = format!("无法保存登录凭据 / {error}");
+                        self.state.status = tr!(format!("无法保存登录凭据 / {error}"), format!("Could not save sign-in credentials / {error}"));
                     }
                 }
             }
-            Ok(_) => self.state.status = "登录已失效，请重新登录".into(),
+            Ok(_) => self.state.status = tr!("登录已失效，请重新登录", "Your sign-in expired. Sign in again.").into(),
             Err(error) => self.state.status = error,
         }
         self.login_at = None;
@@ -914,7 +916,7 @@ impl Worker {
                 .request("/logout")
                 .timeout(Duration::from_secs(4))
                 .send()
-                .map_err(|_| "无法连接组织服务")?;
+                .map_err(|_| tr!("无法连接组织服务", "Could not connect to the organization service"))?;
             if !response.status().is_success()
                 && response.status() != reqwest::StatusCode::UNAUTHORIZED
             {
@@ -944,10 +946,10 @@ impl Worker {
         self.next_probe = Instant::now();
         self.cancels.clear();
         self.set_offers(Vec::new());
-        self.stop_all("组织登录已结束");
+        self.stop_all(tr!("组织登录已结束", "Organization sign-in ended"));
         self.profile
             .save()
-            .map_err(|error| format!("无法更新本机登录记录 / {error}"))
+            .map_err(|error| tr!(format!("无法更新本机登录记录 / {error}"), format!("Could not update the local sign-in record / {error}")))
     }
 
     fn sync_request(&self) -> SyncRequest {
@@ -1057,7 +1059,7 @@ impl Worker {
             if job.switch.is_none() {
                 self.cancels.insert(target.clone());
             }
-            self.failed(&target, "连接超时".into());
+            self.failed(&target, tr!("连接超时", "Connection timed out").into());
         }
         if let Some(result) = self.probes.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.relay_samples = result;
@@ -1075,7 +1077,7 @@ impl Worker {
                 self.state.status = self
                     .forget_login()
                     .err()
-                    .unwrap_or_else(|| "设备授权已到期或已被撤销".into());
+                    .unwrap_or_else(|| tr!("设备授权已到期或已被撤销", "Device authorization expired or was revoked").into());
                 return;
             }
             Ok(response) if response.status().is_success() => response.json::<SyncReply>().ok(),
@@ -1085,7 +1087,7 @@ impl Worker {
             self.state.online = false;
             self.state.devices.clear();
             let _ = self.output.send(Update::RelayNodes(None));
-            self.state.status = "组织服务暂不可达，正在重试".into();
+            self.state.status = tr!("组织服务暂不可达，正在重试", "Organization service unreachable. Retrying…").into();
             if self.last_sync.is_none_or(|last| last.elapsed() >= LEASE) {
                 self.set_offers(Vec::new());
                 self.cancels.extend(
@@ -1094,12 +1096,12 @@ impl Worker {
                         .filter(|j| j.switch.is_none())
                         .map(|j| j.target.clone()),
                 );
-                self.stop_all("组织服务失去连接");
+                self.stop_all(tr!("组织服务失去连接", "Lost connection to the organization service"));
             }
             return;
         };
         if !self.state.online && self.jobs.is_empty() {
-            self.state.status = "已接入组织服务".into();
+            self.state.status = tr!("已接入组织服务", "Connected to the organization service").into();
         }
         self.last_sync = Some(Instant::now());
         self.state.online = true;
@@ -1124,7 +1126,7 @@ impl Worker {
                 .map(|(slot, _)| slot.clone())
                 .collect();
             for slot in candidates {
-                self.failed(&slot, "当前组织服务版本不支持切换连接方式".into());
+                self.failed(&slot, tr!("当前组织服务版本不支持切换连接方式", "This organization service version cannot change connection methods").into());
             }
         }
         self.state.service_version = reply.version;
@@ -1205,7 +1207,7 @@ impl Worker {
             .map(|(target, _)| target.clone());
         for target in self.jobs.keys().cloned().collect::<Vec<_>>() {
             if pending.as_ref() != Some(&target) {
-                self.failed(&target, "组织服务已切换至仅支持单会话的版本".into());
+                self.failed(&target, tr!("组织服务已切换至仅支持单会话的版本", "The organization service now supports a single session").into());
             }
         }
     }
@@ -1234,13 +1236,13 @@ impl Worker {
             Some(Outgoing::Ready { mut route }) if job.id.as_ref() != Some(&route.id) => {
                 job.check = None;
                 let error = if !job.method.allows(&route.path) {
-                    Some("组织服务返回的线路与所选连接方式不符")
+                    Some(tr!("组织服务返回的线路与所选连接方式不符", "The organization service returned a different connection method"))
                 } else if job
                     .relay_node
                     .as_deref()
                     .is_some_and(|node| route.path.node_id() != node)
                 {
-                    Some("组织服务返回的中继节点与所选节点不符")
+                    Some(tr!("组织服务返回的中继节点与所选节点不符", "The organization service returned a different relay"))
                 } else {
                     None
                 };
@@ -1277,7 +1279,7 @@ impl Worker {
                 job.active = true
             }
             Some(Outgoing::Failed { message }) => self.failed(target, message),
-            None => self.failed(target, "组织连接已结束".into()),
+            None => self.failed(target, tr!("组织连接已结束", "The organization connection ended").into()),
             _ => {}
         }
     }
@@ -1395,7 +1397,7 @@ impl Worker {
 fn json<T: serde::de::DeserializeOwned>(request: RequestBuilder) -> Result<T, String> {
     let response = request
         .send()
-        .map_err(|_| "无法连接组织服务，请核对地址和 HTTPS 证书")?;
+        .map_err(|_| tr!("无法连接组织服务，请核对地址和 HTTPS 证书", "Could not reach the organization service. Check its address and HTTPS certificate."))?;
     response_json(response)
 }
 
@@ -1407,15 +1409,15 @@ fn response_json<T: serde::de::DeserializeOwned>(
     }
     response
         .json()
-        .map_err(|_| "组织服务返回了无效响应，请核对客户端和服务端版本".into())
+        .map_err(|_| tr!("组织服务返回了无效响应，请核对客户端和服务端版本", "Invalid organization service response. Check the client and server versions.").into())
 }
 
 fn http_message(status: reqwest::StatusCode) -> String {
     match status.as_u16() {
-        403 => "此 GitHub 账号没有组织接入权限".into(),
-        429 => "登录请求过多，请稍后重试".into(),
-        502 => "组织服务暂时无法完成 GitHub 授权".into(),
-        value => format!("组织服务请求失败 / HTTP {value}"),
+        403 => tr!("此 GitHub 账号没有组织接入权限", "This GitHub account cannot join the organization").into(),
+        429 => tr!("登录请求过多，请稍后重试", "Too many sign-in requests. Try again later.").into(),
+        502 => tr!("组织服务暂时无法完成 GitHub 授权", "The organization service cannot complete GitHub authorization right now").into(),
+        value => tr!(format!("组织服务请求失败 / HTTP {value}"), format!("Organization service request failed / HTTP {value}")),
     }
 }
 
@@ -1479,6 +1481,7 @@ mod route_tests {
                     region: String::new(),
                     country: String::new(),
                     city: String::new(),
+                    display: Default::default(),
                 },
                 room: "room".into(),
             },

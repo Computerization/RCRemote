@@ -1,29 +1,30 @@
 //! A controller connection and its native window. Each window owns its
 //! input focus, video texture, and stream preferences.
 
-use super::{app::Backend, input::RemoteInput, theme};
+use crate::tr;
+use super::{app::Backend, input::RemoteInput, relay_catalog, theme};
 use crate::{
     client::{ClientHandle, FrameInfo, NetEvent},
     display::DisplayModes,
-    frontend::{SessionStats, FRAME_RATES, RATE_LIMITED, STATS_LABEL},
+    frontend::{preset_label, route_label, SessionStats, FRAME_RATES},
     hub::{Agent, RelayLatency, RelayStatus, Switch},
     telemetry::Timing,
 };
 use eframe::egui::{self, Color32, Context, RichText, Ui, ViewportId};
 use rcremote::{
-    hub::{ConnectionMethod, Dial, Path},
+    hub::{ConnectionMethod, Dial, Path, RelayNode},
     peer::PeerInfo,
     rate::{self, adaptive::Profile},
     transport::TransportKind,
 };
 use std::{
-    sync::mpsc::Receiver,
+    sync::{mpsc::Receiver, Arc},
     time::{Duration, Instant},
 };
 
+const BITRATE_EDIT_DELAY: Duration = Duration::from_millis(220);
 const RELAY_METRICS_HINT: &str =
     "百分比为已预留带宽占节点配置带宽的比例。延迟为本机到该节点的 UDP 探测往返时间。";
-const BITRATE_EDIT_DELAY: Duration = Duration::from_millis(220);
 
 pub enum Lifecycle {
     Connected,
@@ -51,22 +52,24 @@ enum Section {
 }
 
 impl Section {
-    const MENU: [(Self, &'static str, &'static str); 7] = [
-        (Self::Display, "屏幕与分辨率", "选择要查看的远端屏幕，或更改该屏幕的分辨率。"),
-        (Self::FrameRate, "帧率", "设置被控端每秒最多发送多少帧。"),
-        (Self::Quality, "画质", "选择传输画面的策略，也可以切换色彩或刷新画面。"),
-        (Self::Bitrate, "码率", "查看直连状态，或设置中继传输的码率上限。"),
-        (Self::Controls, "操作", "管理剪贴板、观看权限和连接参数浮层。"),
-        (Self::Advanced, "高级", "查看实际线路，或由组织服务切换连接方式。"),
-        (Self::Files, "文件", "向被控端发送文件，或从远端共享目录下载文件。"),
-    ];
+    fn menu() -> [(Self, &'static str, &'static str); 7] {
+        [
+            (Self::Display, tr!("屏幕与分辨率", "Displays"), tr!("选择要查看的远端屏幕，或更改该屏幕的分辨率。", "Select a remote display or change its resolution.")),
+            (Self::FrameRate, tr!("帧率", "Frame rate"), tr!("设置被控端每秒最多发送多少帧。", "Set the maximum remote frame rate.")),
+            (Self::Quality, tr!("画质", "Quality"), tr!("选择传输画面的策略，也可以切换色彩或刷新画面。", "Set video quality, switch color modes, or refresh the screen.")),
+            (Self::Bitrate, tr!("码率", "Bitrate"), tr!("查看直连状态，或设置中继传输的码率上限。", "View direct connection status or set the relay bitrate limit.")),
+            (Self::Controls, tr!("操作", "Input"), tr!("管理剪贴板、观看权限和连接参数浮层。", "Manage clipboard sync, view-only mode, and session stats.")),
+            (Self::Advanced, tr!("高级", "Advanced"), tr!("查看实际线路，或由组织服务切换连接方式。", "View the current route or change the connection method.")),
+            (Self::Files, tr!("文件", "Files"), tr!("向被控端发送文件，或从远端共享目录下载文件。", "Send files or download from the remote Shared folder.")),
+        ]
+    }
 }
 
 fn method_label(method: ConnectionMethod) -> &'static str {
     match method {
-        ConnectionMethod::Auto => "自动",
-        ConnectionMethod::Direct => "直连",
-        ConnectionMethod::Relay => "中继",
+        ConnectionMethod::Auto => tr!("自动", "Automatic"),
+        ConnectionMethod::Direct => tr!("直连", "Direct"),
+        ConnectionMethod::Relay => tr!("中继", "Relay"),
     }
 }
 
@@ -82,13 +85,6 @@ impl From<ConnectionMethod> for RouteChoice {
     }
 }
 
-impl RouteChoice {
-    fn label(&self) -> String {
-        let method = method_label(self.method);
-        self.relay_node.as_ref().map_or_else(|| method.into(), |node| format!("{method} · {node}"))
-    }
-}
-
 #[derive(Clone, Copy)]
 enum ReservationRefresh {
     Unavailable,
@@ -98,7 +94,7 @@ enum ReservationRefresh {
 
 struct Candidate {
     id: String,
-    relay_node: Option<String>,
+    relay_node: Option<RelayNode>,
     handle: ClientHandle,
     events: Receiver<NetEvent>,
     cap: Option<u32>,
@@ -108,7 +104,7 @@ impl Candidate {
     fn start(route: Dial, token: String) -> Self {
         let (tx, events) = std::sync::mpsc::channel();
         let relay_node = match &route.path {
-            Path::Relay { relay, .. } => Some(relay.id.clone()),
+            Path::Relay { relay, .. } => Some(relay.clone()),
             Path::Direct { .. } => None,
         };
         Self {
@@ -157,7 +153,9 @@ pub struct Session {
     promoted_events: std::vec::IntoIter<NetEvent>,
     route: Option<TransportKind>,
     route_id: Option<String>,
-    current_relay: Option<String>,
+    current_relay: Option<RelayNode>,
+    relay_nodes: Option<Arc<[RelayStatus]>>,
+    device_region: String,
     can_retry: bool,
     last_route: Option<TransportKind>,
     peer: Option<PeerInfo>,
@@ -199,7 +197,7 @@ impl Session {
     pub fn new(index: u64, title: String) -> Self {
         Self {
             choice: RouteChoice::default(),
-            switch_unavailable: Some("连接码会话使用自动选路，无法手动切换。"),
+            switch_unavailable: Some(tr!("连接码会话使用自动选路，无法手动切换。", "Connection-code sessions use automatic routing.")),
             reservation_refresh: ReservationRefresh::Unavailable,
             handover: None,
             switch_requested: None,
@@ -215,6 +213,8 @@ impl Session {
             route: None,
             route_id: None,
             current_relay: None,
+            relay_nodes: None,
+            device_region: String::new(),
             can_retry: true,
             last_route: None,
             peer: None,
@@ -291,7 +291,7 @@ impl Session {
 
     pub fn retry(&mut self) -> bool {
         if std::mem::take(&mut self.can_retry) {
-            self.status = "连接中断，正在恢复".into();
+            self.status = tr!("连接中断，正在恢复", "Connection lost. Reconnecting…").into();
             return true;
         }
         false
@@ -306,24 +306,41 @@ impl Session {
     }
 
     pub fn update_switch_availability(&mut self, agent: &Agent) {
+        self.relay_nodes.clone_from(&agent.relay_nodes);
+        self.device_region.clone_from(&agent.state.settings.region);
         let blocked = if !agent.state.online {
-            Some("等待组织服务恢复连接后可切换。")
+            Some(tr!("等待组织服务恢复连接后可切换。", "Routing can change when the organization service reconnects."))
         } else if !self.connected() {
-            Some("等待远程连接建立后可切换。")
+            Some(tr!("等待远程连接建立后可切换。", "Wait for the remote connection to open."))
         } else if self.handle.as_ref().is_some_and(|h| h.transferring()) {
-            Some("文件传输结束后可切换。")
+            Some(tr!("文件传输结束后可切换。", "Wait for file transfers to finish."))
         } else {
             None
         };
         self.switch_unavailable = blocked.or_else(|| {
             (!agent.supports_route_switch)
-                .then_some("当前组织服务仅支持自动选路，升级组织服务后可切换。")
+                .then_some(tr!("当前组织服务仅支持自动选路，升级组织服务后可切换。", "Upgrade the organization service to change routes."))
         });
         self.reservation_refresh = match (blocked, agent.supports_route_switch) {
             (Some(_), _) => ReservationRefresh::Unavailable,
             (None, false) => ReservationRefresh::Reconnect,
             (None, true) => ReservationRefresh::Handover { can_reduce: agent.relay_nodes.is_some() },
         };
+    }
+
+    fn relay_name(&self, id: &str) -> Option<String> {
+        let chinese = tr!(true, false);
+        self.relay_nodes.as_deref()
+            .and_then(|nodes| relay_catalog::name_for_id(nodes, id, chinese))
+            .or_else(|| self.current_relay.as_ref().filter(|relay| relay.id == id)
+                .map(|relay| relay_catalog::public_name(relay, chinese)))
+    }
+
+    fn connection_label(&self, choice: &RouteChoice) -> String {
+        let method = method_label(choice.method);
+        choice.relay_node.as_deref()
+            .and_then(|id| self.relay_name(id))
+            .map_or_else(|| method.into(), |name| format!("{method} · {name}"))
     }
 
     fn begin_switch(&mut self, choice: RouteChoice) -> Option<Switch> {
@@ -337,7 +354,7 @@ impl Session {
             ConnectionMethod::Relay => {
                 route == TransportKind::Relay
                     && match &choice.relay_node {
-                        Some(node) => self.current_relay.as_ref() == Some(node),
+                        Some(node) => self.current_relay.as_ref().is_some_and(|relay| relay.id == *node),
                         None => self.choice.relay_node.is_none(),
                     }
             }
@@ -347,7 +364,12 @@ impl Session {
             if self.status == self.switch_result {
                 self.status.clear();
             }
-            self.switch_result = format!("已使用{}线路，重连方式已设为{}", route.label(), self.choice.label());
+            let route = route_label(route);
+            let method = self.connection_label(&self.choice);
+            self.switch_result = tr!(
+                format!("已使用{route}线路，重连方式已设为{method}"),
+                format!("Using {route} · Reconnect via {method}"),
+            );
             return None;
         }
         self.start_handover(choice, false)
@@ -360,14 +382,14 @@ impl Session {
             generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         };
         let progress = if refresh_reservation {
-            "正在重新申请中继额度".into()
-        } else if let Some(node) = &choice.relay_node {
-            format!("正在申请中继节点 {node}")
+            tr!("正在重新申请中继额度", "Requesting relay bandwidth…").into()
+        } else if let Some(name) = choice.relay_node.as_deref().and_then(|id| self.relay_name(id)) {
+            tr!(format!("正在申请中继节点 {name}"), format!("Requesting relay {name}…"))
         } else {
             match choice.method {
-                ConnectionMethod::Direct => "正在检查主控端可达的直连地址",
-                ConnectionMethod::Relay => "正在由组织服务选择中继节点",
-                ConnectionMethod::Auto => "正在自动选择线路",
+                ConnectionMethod::Direct => tr!("正在检查主控端可达的直连地址", "Checking reachable direct addresses…"),
+                ConnectionMethod::Relay => tr!("正在由组织服务选择中继节点", "Selecting a relay…"),
+                ConnectionMethod::Auto => tr!("正在自动选择线路", "Selecting a route…"),
             }
             .into()
         };
@@ -395,12 +417,13 @@ impl Session {
                 message.push_str(&format!(" · {detail}"));
             }
             if handover.refresh_reservation {
-                format!("中继额度申请失败 · {message}")
+                tr!(format!("中继额度申请失败 · {message}"), format!("Relay bandwidth request failed · {message}"))
             } else {
-                format!("切换到{}失败 · {message}", handover.choice.label())
+                let method = self.connection_label(&handover.choice);
+                tr!(format!("切换到{method}失败 · {message}"), format!("Could not switch to {method} · {message}"))
             }
         } else {
-            "已取消切换".into()
+            tr!("已取消切换", "Route change cancelled").into()
         };
         self.status = self.switch_result.clone();
     }
@@ -418,9 +441,9 @@ impl Session {
         }
         let candidate = Candidate::start(route, token);
         h.progress = if candidate.cap.is_some() {
-            "正在建立中继连接"
+            tr!("正在建立中继连接", "Connecting to relay…")
         } else {
-            "正在验证直连连接"
+            tr!("正在验证直连连接", "Verifying direct connection…")
         }
         .into();
         h.candidate = Some(candidate);
@@ -456,13 +479,13 @@ impl Session {
                 Ok(event) => event,
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    NetEvent::Disconnected("候选连接已关闭".into())
+                    NetEvent::Disconnected(tr!("候选连接已关闭", "Candidate connection closed").into())
                 }
             };
             match event {
                 NetEvent::Connecting(msg) => h.progress = msg,
                 NetEvent::ConnectionFailed(msg) | NetEvent::Disconnected(msg) => {
-                    h.progress = "正在等待组织服务确认可用线路".into();
+                    h.progress = tr!("正在等待组织服务确认可用线路", "Waiting for the organization service to confirm the route…").into();
                     h.dial_error = Some(msg);
                     agent.report_route(
                         &rcremote::hub::switch_slot(&h.switch.current_id),
@@ -496,8 +519,15 @@ impl Session {
         self.choice = handover.choice.clone();
         self.on_connected(route, peer);
         self.switch_result = match self.allocated_cap.filter(|_| handover.refresh_reservation) {
-            Some(cap) => format!("已更新中继额度 · {}", rate::preset_label(cap)),
-            None => format!("已切换 · {}", route.label()),
+            Some(cap) => {
+                let limit = preset_label(cap);
+                tr!(format!("已更新中继额度 · {limit}"), format!("Relay allocation updated · {limit}"))
+            }
+            None => {
+                let name = self.current_relay.as_ref().and_then(|relay| self.relay_name(&relay.id))
+                    .unwrap_or_else(|| route_label(route).into());
+                tr!(format!("已切换 · {name}"), format!("Route changed · {name}"))
+            }
         };
         agent.accept_switch(handover.switch.clone(), id.clone());
         if handover.refresh_reservation && self.method() != ConnectionMethod::Relay {
@@ -533,7 +563,7 @@ impl Session {
             ReservationRefresh::Reconnect => {
                 self.detach();
                 self.menu = None;
-                self.status = "正在重新申请中继额度".into();
+                self.status = tr!("正在重新申请中继额度", "Requesting relay bandwidth…").into();
                 agent.cancel(target);
                 agent.reconnect_via(
                     target,
@@ -762,7 +792,6 @@ impl Session {
         &mut self,
         ctx: &Context,
         rates: Option<RelayRates<'_>>,
-        relay_nodes: Option<&[RelayStatus]>,
         backend: &mut dyn Backend,
     ) -> bool {
         let builder = egui::ViewportBuilder::default()
@@ -785,7 +814,7 @@ impl Session {
             if std::mem::take(&mut self.focus_requested) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
-            self.draw(ctx, rates, relay_nodes, backend)
+            self.draw(ctx, rates, backend)
         })
     }
 
@@ -793,7 +822,6 @@ impl Session {
         &mut self,
         ctx: &Context,
         rates: Option<RelayRates<'_>>,
-        relay_nodes: Option<&[RelayStatus]>,
         backend: &mut dyn Backend,
     ) -> bool {
         let pal = theme::palette();
@@ -819,9 +847,9 @@ impl Session {
                 ui.horizontal(|ui| {
                     let open = self.menu.is_some();
                     let (label, hint) = if open {
-                        ("收起控制", "收起控制中心。也可以按 Esc 或点击菜单外。")
+                        (tr!("收起控制", "Hide controls"), tr!("收起控制中心。也可以按 Esc 或点击菜单外。", "Hide controls by pressing Esc or clicking outside."))
                     } else {
-                        ("控制中心", "打开本次连接的画面、操作和文件设置。")
+                        (tr!("控制中心", "Controls"), tr!("打开本次连接的画面、操作和文件设置。", "Open display, input, and file controls for this session."))
                     };
                     let menu = button(ui, label, hint, true, open, true);
                     menu_anchor = menu.rect.left_bottom();
@@ -830,11 +858,11 @@ impl Session {
                         self.menu = if self.menu.is_some() { None } else { Some(Section::Display) };
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        close = button(ui, "断开连接", "关闭此画面窗口并结束本次连接。", true, false, true)
+                        close = button(ui, tr!("断开连接", "Disconnect"), tr!("关闭此画面窗口并结束本次连接。", "Close this window and end the session."), true, false, true)
                             .clicked();
                         if ui.available_width() >= 95.0 {
-                            let label = if fullscreen { "退出全屏" } else { "全屏" };
-                            if button(ui, label, "切换此窗口的全屏显示，也可以按 F3。", true, false, true)
+                            let label = if fullscreen { tr!("退出全屏", "Exit full screen") } else { tr!("全屏", "Full screen") };
+                            if button(ui, label, tr!("切换此窗口的全屏显示，也可以按 F3。", "Toggle full screen with this button or F3."), true, false, true)
                                 .clicked()
                             {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
@@ -861,7 +889,7 @@ impl Session {
                         .stroke(egui::Stroke::new(1.0_f32, theme::color(pal.rule)))
                         .inner_margin(8)
                         .show(ui, |ui| {
-                            self.controls(ui, bounds.size() - egui::Vec2::splat(18.0), rates, relay_nodes, backend)
+                            self.controls(ui, bounds.size() - egui::Vec2::splat(18.0), rates, backend)
                         })
                 })
                 .response;
@@ -900,7 +928,7 @@ impl Session {
     fn picture(&mut self, ui: &mut Ui, input_enabled: bool) {
         let Some(texture) = self.texture.as_ref() else {
             ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("正在等待画面").color(Color32::WHITE));
+                ui.label(RichText::new(tr!("正在等待画面", "Waiting for the remote screen…")).color(Color32::WHITE));
             });
             return;
         };
@@ -926,7 +954,6 @@ impl Session {
         ui: &mut Ui,
         available: egui::Vec2,
         rates: Option<RelayRates<'_>>,
-        relay_nodes: Option<&[RelayStatus]>,
         backend: &mut dyn Backend,
     ) {
         let pal = theme::palette();
@@ -938,7 +965,7 @@ impl Session {
             ui.vertical(|ui| {
                 ui.set_width((width * 0.32).min(120.0));
                 egui::ScrollArea::vertical().id_salt("sections").max_height(height).show(ui, |ui| {
-                    for (section, label, hint) in Section::MENU {
+                    for (section, label, hint) in Section::menu() {
                         if row(ui, label, hint, self.menu == Some(section), true) {
                             self.menu = Some(section);
                         }
@@ -956,7 +983,7 @@ impl Session {
                             Section::Quality => self.quality_controls(ui),
                             Section::Bitrate => self.bitrate_controls(ui, rates),
                             Section::Controls => self.operation_controls(ui),
-                            Section::Advanced => self.route_controls(ui, relay_nodes),
+                            Section::Advanced => self.route_controls(ui),
                             Section::Files => self.file_controls(ui, backend),
                         });
                     });
@@ -965,19 +992,21 @@ impl Session {
         });
     }
 
-    fn route_controls(&mut self, ui: &mut Ui, relay_nodes: Option<&[RelayStatus]>) {
-        ui.heading(if self.relay_menu_open { "连接方式 · 中继" } else { "连接方式" });
-        let route = self.route.map_or("连接中", |r| r.label());
-        ui.label(self.current_relay.as_ref().map_or_else(
-            || format!("当前线路 · {route}"),
-            |node| format!("当前线路 · {route} · {node}"),
+    fn route_controls(&mut self, ui: &mut Ui) {
+        ui.heading(if self.relay_menu_open { tr!("连接方式 · 中继", "Connection method · Relay") } else { tr!("连接方式", "Connection method") });
+        let route = self.route.map_or(tr!("连接中", "Connecting…"), route_label);
+        ui.label(self.current_relay.as_ref().and_then(|relay| self.relay_name(&relay.id)).map_or_else(
+            || tr!(format!("当前线路 · {route}"), format!("Current route · {route}")),
+            |node| tr!(format!("当前线路 · {route} · {node}"), format!("Current route · {route} · {node}")),
         ));
         if let Some(h) = &self.handover {
-            ui.label(format!("目标方式 · {}", h.choice.label()));
+            let target = self.connection_label(&h.choice);
+            ui.label(tr!(format!("目标方式 · {target}"), format!("Target method · {target}")));
             self.handover_controls(ui);
             return;
         }
-        ui.label(format!("目标方式 · {}", self.choice.label()));
+        let target = self.connection_label(&self.choice);
+        ui.label(tr!(format!("目标方式 · {target}"), format!("Target method · {target}")));
         if let Some(reason) = self.switch_unavailable {
             ui.label(reason);
         }
@@ -985,16 +1014,16 @@ impl Session {
             ui.label(&self.switch_result);
         }
         if self.relay_menu_open {
-            if row(ui, "返回连接方式", "查看自动、直连和中继连接方式。", false, true) {
+            if row(ui, tr!("返回连接方式", "Back to connection methods"), tr!("查看自动、直连和中继连接方式。", "View automatic, direct, and relay connection methods."), false, true) {
                 self.relay_menu_open = false;
                 return;
             }
-            self.relay_controls(ui, relay_nodes);
+            self.relay_controls(ui);
             return;
         }
         for (method, hint) in [
-            (ConnectionMethod::Auto, "先尝试直连，必要时由组织服务分配中继。"),
-            (ConnectionMethod::Direct, "仅通过双方可达的直连地址连接。"),
+            (ConnectionMethod::Auto, tr!("先尝试直连，必要时由组织服务分配中继。", "Try a direct route first, then let the organization service pick a relay.")),
+            (ConnectionMethod::Direct, tr!("仅通过双方可达的直连地址连接。", "Use a direct route reachable by both devices.")),
         ] {
             if row(
                 ui,
@@ -1009,8 +1038,8 @@ impl Session {
         }
         if row(
             ui,
-            "中继 ▸",
-            "查看自动选路和各个中继节点。",
+            tr!("中继 ▸", "Relay ▸"),
+            tr!("查看自动选路和各个中继节点。", "View automatic selection and individual relay nodes."),
             self.method() == ConnectionMethod::Relay,
             self.route_id.is_some(),
         ) {
@@ -1024,105 +1053,120 @@ impl Session {
             ui.spinner();
             ui.label(&h.progress);
         });
-        let action = if h.refresh_reservation { "取消申请" } else { "取消切换" };
-        if row(ui, action, "保留当前连接并释放候选线路。", false, true) {
+        let action = if h.refresh_reservation { tr!("取消申请", "Cancel request") } else { tr!("取消切换", "Cancel route change") };
+        if row(ui, action, tr!("保留当前连接并释放候选线路。", "Keep the current connection and release the candidate route."), false, true) {
             self.cancel_requested = true;
         }
     }
 
-    fn relay_controls(&mut self, ui: &mut Ui, nodes: Option<&[RelayStatus]>) {
+    fn relay_controls(&mut self, ui: &mut Ui) {
         let automatic = RouteChoice::from(ConnectionMethod::Relay);
         if row(
             ui,
-            "自动最优",
-            self.switch_unavailable.unwrap_or("由组织服务选择双方可达且有余量的中继。"),
+            tr!("自动最优", "Best available"),
+            self.switch_unavailable.unwrap_or(tr!("由组织服务选择双方可达且有余量的中继。", "Let the organization service choose a reachable relay with spare capacity.")),
             self.choice == automatic,
             self.switch_unavailable.is_none(),
         ) && self.choice != automatic
         {
             self.switch_requested = Some(automatic);
         }
-        let Some(nodes) = nodes else {
-            ui.label("手动选择节点需要较新版本的组织服务。");
+        let Some(nodes) = self.relay_nodes.clone() else {
+            ui.label(tr!("手动选择节点需要较新版本的组织服务。", "Upgrade the organization service to select a relay manually."));
             return;
         };
         if nodes.is_empty() {
-            ui.label("组织服务暂无中继节点。");
+            ui.label(tr!("组织服务暂无中继节点。", "The organization service has no relay nodes."));
             return;
         }
-        for RelayStatus { node, load, latency } in nodes {
-            let current = self.current_relay.as_deref() == Some(node.id.as_str());
-            let selected = self.choice.relay_node.as_deref() == Some(node.id.as_str());
-            let marker = match (current, selected) {
-                (true, true) => " · 当前 · 已选",
-                (true, false) => " · 当前",
-                (false, true) => " · 已选",
-                (false, false) => "",
-            };
-            let percent = load.percent.min(100);
-            let (status, color, unavailable) = if !load.online {
-                ("离线", Color32::from_gray(128), Some("中继节点当前离线。"))
-            } else if !load.accepting {
-                ("已满", Color32::from_rgb(192, 95, 88), Some("中继节点当前无法接入新会话。"))
-            } else if percent >= 70 {
-                ("拥挤", Color32::from_rgb(162, 112, 23), None)
-            } else if percent >= 30 {
-                ("可用", Color32::from_rgb(38, 126, 158), None)
-            } else {
-                ("空闲", Color32::from_rgb(44, 131, 87), None)
-            };
-            let detail = [node.city.as_str(), node.region.as_str(), node.address.as_str()]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            let unavailable = self.switch_unavailable.or(unavailable);
-            ui.push_id(&node.id, |ui| {
-                if row(
-                    ui,
-                    &format!("{}{marker}", node.id),
-                    unavailable.unwrap_or(&detail),
-                    selected,
-                    unavailable.is_none(),
-                ) && !selected
-                {
-                    self.switch_requested = Some(RouteChoice {
-                        method: ConnectionMethod::Relay,
-                        relay_node: Some(node.id.clone()),
-                    });
+        for region in relay_catalog::groups(&nodes, &self.device_region, tr!(true, false)) {
+            ui.add_space(6.0);
+            ui.heading(region.heading);
+            for country in region.countries {
+                ui.label(RichText::new(country.heading).strong());
+                for entry in country.nodes {
+                    self.relay_row(ui, entry.status, &entry.name);
                 }
-                let latency = match latency {
-                    RelayLatency::Measured(ms) => format!("{ms} ms"),
-                    RelayLatency::Unmeasured => "延迟未测".into(),
-                    RelayLatency::Unavailable => "延迟不可用".into(),
-                };
-                let meter = ui.horizontal(|ui| {
-                    ui.label(format!("{status} {percent}% · {latency}"));
-                    let width = ui.available_width();
-                    ui.add(
-                        egui::ProgressBar::new(f32::from(percent) / 100.0)
-                            .desired_width(width)
-                            .desired_height(8.0)
-                            .fill(color),
-                    );
-                });
-                hint(meter.response, RELAY_METRICS_HINT);
-                ui.add_space(4.0);
-            });
+            }
         }
+    }
+
+    fn relay_row(&mut self, ui: &mut Ui, status: &RelayStatus, name: &str) {
+        let RelayStatus { node, load, latency } = status;
+        let current = self.current_relay.as_ref().is_some_and(|relay| relay.id == node.id);
+        let selected = self.choice.relay_node.as_deref() == Some(node.id.as_str());
+        let marker = match (current, selected) {
+            (true, true) => tr!(" · 当前 · 已选", " · Current · Selected"),
+            (true, false) => tr!(" · 当前", " · Current"),
+            (false, true) => tr!(" · 已选", " · Selected"),
+            (false, false) => "",
+        };
+        let percent = load.percent.min(100);
+        let (status, color, unavailable) = if !load.online {
+            (tr!("离线", "Offline"), Color32::from_gray(128), Some(tr!("中继节点当前离线。", "This relay is offline.")))
+        } else if !load.accepting {
+            (tr!("已满", "Full"), Color32::from_rgb(192, 95, 88), Some(tr!("中继节点当前无法接入新会话。", "This relay cannot accept new sessions.")))
+        } else if percent >= 70 {
+            (tr!("拥挤", "Busy"), Color32::from_rgb(162, 112, 23), None)
+        } else if percent >= 30 {
+            (tr!("可用", "Available"), Color32::from_rgb(38, 126, 158), None)
+        } else {
+            (tr!("空闲", "Idle"), Color32::from_rgb(44, 131, 87), None)
+        };
+        let detail = [node.city.as_str(), node.region.as_str(), node.address.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let unavailable = self.switch_unavailable.or(unavailable);
+        ui.push_id(&node.id, |ui| {
+            if row(
+                ui,
+                &format!("{name}{marker}"),
+                unavailable.unwrap_or(&detail),
+                selected,
+                unavailable.is_none(),
+            ) && !selected
+            {
+                self.switch_requested = Some(RouteChoice {
+                    method: ConnectionMethod::Relay,
+                    relay_node: Some(node.id.clone()),
+                });
+            }
+            let latency = match latency {
+                RelayLatency::Measured(ms) => format!("{ms} ms"),
+                RelayLatency::Unmeasured => tr!("延迟未测", "Latency pending").into(),
+                RelayLatency::Unavailable => tr!("延迟不可用", "Latency unavailable").into(),
+            };
+            let meter = ui.horizontal(|ui| {
+                ui.label(format!("{status} {percent}% · {latency}"));
+                let width = ui.available_width();
+                ui.add(
+                    egui::ProgressBar::new(f32::from(percent) / 100.0)
+                        .desired_width(width)
+                        .desired_height(8.0)
+                        .fill(color),
+                );
+            });
+            hint(meter.response, tr!(RELAY_METRICS_HINT, "Load is the reserved share of relay bandwidth. Latency is UDP round-trip time from this device."));
+            ui.add_space(4.0);
+        });
     }
 
     fn display_controls(&mut self, ui: &mut Ui) {
         let Some(handle) = &self.handle else { return };
         if self.monitors > 1 {
             for (monitor, label) in (0..self.monitors as u8)
-                .map(|i| (i, format!("屏幕 {}", i + 1)))
-                .chain(std::iter::once((rcremote::proto::ALL_MONITORS, "全部屏幕".into())))
+                .map(|i| {
+                    let number = i + 1;
+                    (i, tr!(format!("屏幕 {number}"), format!("Display {number}")))
+                })
+                .chain(std::iter::once((rcremote::proto::ALL_MONITORS, tr!("全部屏幕", "All displays").into())))
             {
                 let hint = if monitor == rcremote::proto::ALL_MONITORS {
-                    "在同一幅画面中查看被控端的所有屏幕。"
+                    tr!("在同一幅画面中查看被控端的所有屏幕。", "View all remote displays together.")
                 } else {
-                    "只查看这块屏幕，并显示它支持的分辨率。"
+                    tr!("只查看这块屏幕，并显示它支持的分辨率。", "View this display and its supported resolutions.")
                 };
                 if row(ui, &label, hint, self.monitor == monitor, true) {
                     handle.select_monitor(monitor);
@@ -1134,11 +1178,11 @@ impl Session {
             for &mode in &display.modes {
                 let current = self.screen_size == [u32::from(mode.0), u32::from(mode.1)];
                 let hint = if current {
-                    "这是远端屏幕正在使用的分辨率。"
+                    tr!("这是远端屏幕正在使用的分辨率。", "This is the current remote display resolution.")
                 } else if self.view_only {
-                    "退出「仅观看」后可以更改远端屏幕的分辨率。"
+                    tr!("退出「仅观看」后可以更改远端屏幕的分辨率。", "Turn off view only to change the remote resolution.")
                 } else {
-                    "将远端屏幕切换到这个分辨率，被控端本机也会随之改变。"
+                    tr!("将远端屏幕切换到这个分辨率，被控端本机也会随之改变。", "Set this resolution on the remote device.")
                 };
                 if row(ui, &format!("{} × {}", mode.0, mode.1), hint, current, current || !self.view_only)
                     && !current
@@ -1148,11 +1192,11 @@ impl Session {
             }
         } else {
             let label = if self.monitor == rcremote::proto::ALL_MONITORS {
-                "选择单个屏幕以修改分辨率"
+                tr!("选择单个屏幕以修改分辨率", "Select one display to change its resolution")
             } else if self.modes.is_some() {
-                "被控端没有可切换的分辨率"
+                tr!("被控端没有可切换的分辨率", "The remote device has no other resolutions")
             } else {
-                "正在读取远端分辨率"
+                tr!("正在读取远端分辨率", "Reading remote resolutions…")
             };
             ui.label(label);
         }
@@ -1163,7 +1207,7 @@ impl Session {
             if row(
                 ui,
                 &format!("{fps} FPS"),
-                &format!("每秒最多发送 {fps} 帧。实际帧率取决于画面变化、设备和网络。"),
+                &tr!(format!("每秒最多发送 {fps} 帧。实际帧率取决于画面变化、设备和网络。"), format!("Send up to {fps} FPS. Actual FPS depends on screen activity, devices, and network.")),
                 self.goal == fps,
                 true,
             ) {
@@ -1175,9 +1219,9 @@ impl Session {
 
     fn quality_controls(&mut self, ui: &mut Ui) {
         for (label, profile, hint) in [
-            ("均衡", Profile::Balanced, "兼顾流畅度和色彩。带宽紧张时，可降低帧率或减少颜色。"),
-            ("省流", Profile::DataSaver, "优先节省带宽。默认使用标准色彩，带宽紧张时可加强压缩。"),
-            ("清晰优先", Profile::Sharp, "优先保留色彩细节。带宽紧张时可降低帧率，适合看图或阅读。"),
+            (tr!("均衡", "Balanced"), Profile::Balanced, tr!("兼顾流畅度和色彩。带宽紧张时，可降低帧率或减少颜色。", "Balance motion and color. Limited bandwidth can reduce frame rate or colors.")),
+            (tr!("省流", "Data saver"), Profile::DataSaver, tr!("优先节省带宽。默认使用标准色彩，带宽紧张时可加强压缩。", "Save bandwidth with standard color and stronger compression when needed.")),
+            (tr!("清晰优先", "Sharp"), Profile::Sharp, tr!("优先保留色彩细节。带宽紧张时可降低帧率，适合看图或阅读。", "Preserve color detail. Frame rate can drop on a constrained connection.")),
         ] {
             if row(ui, label, hint, self.profile == profile, true) {
                 self.profile = profile;
@@ -1187,15 +1231,15 @@ impl Session {
         ui.separator();
         if row(
             ui,
-            if self.true_color { "真彩 · 开" } else { "真彩 · 关" },
-            "请求更丰富的颜色，让渐变更平滑。实际色彩受画质策略限制，可在参数浮层查看。",
+            if self.true_color { tr!("真彩 · 开", "True color · On") } else { tr!("真彩 · 关", "True color · Off") },
+            tr!("请求更丰富的颜色，让渐变更平滑。实际色彩受画质策略限制，可在参数浮层查看。", "Request richer color for smoother gradients. Check the actual mode in session stats."),
             self.true_color,
             true,
         ) {
             self.true_color = !self.true_color;
             self.tune();
         }
-        if row(ui, "刷新画面", "请求被控端重发一张完整画面，用于修复残影或画面缺块。", false, true)
+        if row(ui, tr!("刷新画面", "Refresh screen"), tr!("请求被控端重发一张完整画面，用于修复残影或画面缺块。", "Request a full frame to clear stale or missing pixels."), false, true)
         {
             if let Some(handle) = &self.handle {
                 handle.request_keyframe();
@@ -1205,13 +1249,13 @@ impl Session {
 
     fn bitrate_controls(&mut self, ui: &mut Ui, rates: Option<RelayRates<'_>>) {
         if self.route.is_none() {
-            ui.label("正在确认连接线路");
+            ui.label(tr!("正在确认连接线路", "Confirming the route…"));
             return;
         }
         if self.route != Some(TransportKind::Relay) {
             hint(
-                ui.label(RichText::new("直连 · 不限码率").font(theme::Face::Bold.id(14))),
-                "此连接直接传输画面。实际码率取决于画面内容和网络。",
+                ui.label(RichText::new(tr!("直连 · 不限码率", "Direct · Unlimited bitrate")).font(theme::Face::Bold.id(14))),
+                tr!("此连接直接传输画面。实际码率取决于画面内容和网络。", "Actual bitrate on this direct connection depends on screen activity and network."),
             );
             return;
         }
@@ -1227,24 +1271,26 @@ impl Session {
             }
         });
         let selected = self.bitrate_edit.map_or(self.bitrate, |(rate, _)| rate);
+        let limit = preset_label(selected);
         hint(
             ui.label(
-                RichText::new(format!("已选上限 {}", rate::preset_label(selected)))
+                RichText::new(tr!(format!("已选上限 {limit}"), format!("Selected limit {limit}")))
                     .font(theme::Face::Bold.id(14)),
             ),
-            "调整后自动生效。中继额度由组织服务分配，当前实际码率可在参数浮层查看。",
+            tr!("调整后自动生效。中继额度由组织服务分配，当前实际码率可在参数浮层查看。", "Changes apply automatically. The organization service allocates relay bandwidth. View live bitrate in session stats."),
         );
         if let Some(cap) = self.allocated_cap.filter(|&cap| cap > 0) {
+            let limit = preset_label(cap);
             hint(
-                ui.label(format!("本次中继额度 {}", rate::preset_label(cap))),
-                "组织服务端为本次中继连接分配的码率上限。",
+                ui.label(tr!(format!("本次中继额度 {limit}"), format!("Relay allocation {limit}"))),
+                tr!("组织服务端为本次中继连接分配的码率上限。", "Bitrate allocated by the organization service for this relay session."),
             );
         }
         for &value in rates.presets.iter().filter(|&&value| value >= 10_000) {
             if row(
                 ui,
-                &rate::preset_label(value),
-                "将中继画面的发送上限设为此值，实际可用码率还受中继额度限制。",
+                &preset_label(value),
+                tr!("将中继画面的发送上限设为此值，实际可用码率还受中继额度限制。", "Set the send limit. The relay allocation also limits available bitrate."),
                 selected == value,
                 true,
             ) {
@@ -1252,7 +1298,7 @@ impl Session {
             }
         }
         if rates.unlimited
-            && row(ui, "不限码率", "取消本机设置的发送上限，本次中继额度仍然有效。", selected == 0, true)
+            && row(ui, tr!("不限码率", "Unlimited bitrate"), tr!("取消本机设置的发送上限，本次中继额度仍然有效。", "Remove the local send limit. The relay allocation still applies."), selected == 0, true)
         {
             self.set_bitrate(0);
         }
@@ -1263,8 +1309,8 @@ impl Session {
         let step = if max_kbps % 500 == 0 { 0.5 } else { 0.001 };
         let selected = self.bitrate_edit.map_or(self.bitrate, |(rate, _)| rate);
         let mut custom = if selected == 0 { max } else { (f64::from(selected) / 1000.0).clamp(min, max) };
-        let custom_hint = "拖动滑块或编辑数值，调整中继画面的发送上限。单位为兆比特每秒。";
-        hint(ui.label("自定义码率"), custom_hint);
+        let custom_hint = tr!("拖动滑块或编辑数值，调整中继画面的发送上限。单位为兆比特每秒。", "Drag the slider or enter a send limit in Mbps.");
+        hint(ui.label(tr!("自定义码率", "Custom bitrate")), custom_hint);
         ui.style_mut().explanation_tooltips = false;
         ui.spacing_mut().slider_width = (ui.available_width() - 88.0).clamp(16.0, 140.0);
         let widget = egui::Slider::new(&mut custom, min..=max)
@@ -1287,35 +1333,35 @@ impl Session {
             self.handover_controls(ui);
         } else if self.reallocate && self.needs_reallocation() {
             let message = if self.handover.is_some() || self.switch_requested.is_some() {
-                "切换线路后自动更新中继额度"
+                tr!("切换线路后自动更新中继额度", "Relay bandwidth updates after the route changes")
             } else {
-                self.switch_unavailable.unwrap_or("正在更新中继额度")
+                self.switch_unavailable.unwrap_or(tr!("正在更新中继额度", "Updating relay bandwidth…"))
             };
             ui.label(message);
         }
     }
 
     fn operation_controls(&mut self, ui: &mut Ui) {
-        if row(ui, STATS_LABEL, "在画面右下角显示实际帧率、码率、往返延迟和连接线路。", self.overlay, true)
+        if row(ui, tr!("参数浮层", "Session stats"), tr!("在画面右下角显示实际帧率、码率、往返延迟和连接线路。", "Show live frame rate, bitrate, latency, and route in the lower right."), self.overlay, true)
         {
             self.overlay = !self.overlay;
         }
         let Some(handle) = &self.handle else { return };
         let clipboard_hint = if self.view_only {
-            "退出「仅观看」后可以同步剪贴板。"
+            tr!("退出「仅观看」后可以同步剪贴板。", "Turn off view only to sync the clipboard.")
         } else {
-            "控制此画面时同步两端剪贴板。双方版本支持时也可同步图片。"
+            tr!("控制此画面时同步两端剪贴板。双方版本支持时也可同步图片。", "Sync the clipboard while controlling the remote display. Compatible versions can sync images.")
         };
-        if row(ui, "自动同步剪贴板", clipboard_hint, self.clipboard, !self.view_only) {
+        if row(ui, tr!("自动同步剪贴板", "Sync clipboard"), clipboard_hint, self.clipboard, !self.view_only) {
             self.clipboard = !self.clipboard;
             handle.set_clipboard_sync(self.clipboard);
         }
         #[cfg(windows)]
-        if row(ui, "播放远端声音", "在本机播放被控端的系统声音。", self.audio, true) {
+        if row(ui, tr!("播放远端声音", "Play remote audio"), tr!("在本机播放被控端的系统声音。", "Play the remote device's system audio here."), self.audio, true) {
             self.audio = !self.audio;
             handle.set_audio(self.audio);
         }
-        if row(ui, "仅观看", "只查看远端画面，同时停用远程键鼠、剪贴板同步和文件传输。", self.view_only, true)
+        if row(ui, tr!("仅观看", "View only"), tr!("只查看远端画面，同时停用远程键鼠、剪贴板同步和文件传输。", "View the screen with remote input, clipboard sync, and file transfers disabled."), self.view_only, true)
         {
             self.view_only = !self.view_only;
             handle.set_clipboard_sync(self.clipboard && !self.view_only);
@@ -1327,8 +1373,8 @@ impl Session {
         }
         if row(
             ui,
-            "断开时锁定被控端",
-            "本次连接结束时，请求锁定被控端的系统桌面。",
+            tr!("断开时锁定被控端", "Lock remote device on disconnect"),
+            tr!("本次连接结束时，请求锁定被控端的系统桌面。", "Ask the remote device to lock its desktop when the session ends."),
             self.lock_after_disconnect,
             true,
         ) {
@@ -1342,51 +1388,49 @@ impl Session {
         let busy = handle.transferring();
         let enabled = !busy && !self.view_only && self.handover.is_none();
         let unavailable = if self.handover.is_some() {
-            Some("线路切换完成后可传输文件。")
+            Some(tr!("线路切换完成后可传输文件。", "Wait for the route change to finish."))
         } else if self.view_only {
-            Some("退出「仅观看」后可以传输文件。")
+            Some(tr!("退出「仅观看」后可以传输文件。", "Turn off view only to transfer files."))
         } else if busy {
-            Some("等待当前传输完成，或先取消当前传输。")
+            Some(tr!("等待当前传输完成，或先取消当前传输。", "Wait for the current transfer to finish or cancel it first."))
         } else {
             None
         };
         let send_hint = unavailable.unwrap_or(if cfg!(windows) {
-            "选择本机文件，发送到被控端的接收目录。"
+            tr!("选择本机文件，发送到被控端的接收目录。", "Choose a local file to send to the remote Received folder.")
         } else {
-            "请将本机文件拖入远程画面窗口发送。"
+            tr!("请将本机文件拖入远程画面窗口发送。", "Drop a local file on the remote screen to send it.")
         });
-        if row(ui, "发送文件…", send_hint, false, enabled && cfg!(windows)) {
+        if row(ui, tr!("发送文件…", "Send file…"), send_hint, false, enabled && cfg!(windows)) {
             let paths = backend.pick_files();
             if !paths.is_empty() {
                 handle.send_files(paths);
             }
         }
         let refresh_hint = if self.view_only {
-            "退出「仅观看」后可以查看远端共享文件。"
+            tr!("退出「仅观看」后可以查看远端共享文件。", "Turn off view only to view remote shared files.")
         } else {
-            "重新读取被控端共享目录，更新可下载的文件列表。"
+            tr!("重新读取被控端共享目录，更新可下载的文件列表。", "Refresh the list of downloadable files in the remote Shared folder.")
         };
-        if row(ui, "刷新远端共享目录", refresh_hint, false, !self.view_only) {
+        if row(ui, tr!("刷新远端共享目录", "Refresh remote shared files"), refresh_hint, false, !self.view_only) {
             handle.query_shared_files();
         }
-        if row(ui, "打开本机接收目录", "在本机的文件管理器中查看收到的文件。", false, true)
+        if row(ui, tr!("打开本机接收目录", "Open local Received folder"), tr!("在本机的文件管理器中查看收到的文件。", "View received files in your local file manager."), false, true)
         {
             if let Err(error) = super::open_folder(&crate::paths::received_dir()) {
-                self.status = format!("无法打开接收目录 / {error}");
+                self.status = tr!(format!("无法打开接收目录 / {error}"), format!("Could not open the Received folder / {error}"));
             }
         }
-        if busy && row(ui, "取消当前传输", "停止正在进行的文件传输，远程连接继续。", false, true)
+        if busy && row(ui, tr!("取消当前传输", "Cancel transfer"), tr!("停止正在进行的文件传输，远程连接继续。", "Stop the transfer and keep the remote session open."), false, true)
         {
             handle.cancel_files();
         }
         if let Some(files) = &self.files {
             for (name, size) in files {
-                let hint = format!(
-                    "{}\n{name}（{size} 字节）",
-                    unavailable.unwrap_or("将这个共享文件下载到本机接收目录。")
-                );
+                let help = unavailable.unwrap_or(tr!("将这个共享文件下载到本机接收目录。", "Download this shared file to the local Received folder."));
+                let hint = tr!(format!("{help}\n{name}（{size} 字节）"), format!("{help}\n{name} ({size} bytes)"));
                 if ui
-                    .push_id(name, |ui| row(ui, &format!("下载 {name} · {size} B"), &hint, false, enabled))
+                    .push_id(name, |ui| row(ui, &tr!(format!("下载 {name} · {size} B"), format!("Download {name} · {size} B")), &hint, false, enabled))
                     .inner
                 {
                     handle.download_file(name.clone());
@@ -1427,7 +1471,7 @@ impl Session {
                         }
                     });
                     if self.limited && self.route == Some(TransportKind::Relay) {
-                        ui.label(RichText::new(RATE_LIMITED).color(theme::color(theme::palette().accent)).strong());
+                        ui.label(RichText::new(tr!("码率受限", "Bitrate limited")).color(theme::color(theme::palette().accent)).strong());
                     }
                 });
             });
@@ -1648,6 +1692,7 @@ pub(super) mod tests {
                 region: String::new(),
                 country: String::new(),
                 city: String::new(),
+                display: Default::default(),
             },
             load: RelayLoad { percent, online, accepting },
             latency,
@@ -1661,57 +1706,70 @@ pub(super) mod tests {
         let mut s = Session::new(4, "pc".into());
         s.route = Some(TransportKind::Relay);
         s.route_id = Some("active".into());
-        s.current_relay = Some("active-node".into());
         s.menu = Some(Section::Advanced);
         s.relay_menu_open = true;
         let mut hub = Agent::isolated();
         hub.state.online = true;
+        hub.state.settings.region = "CN-EAST".into();
+        let mut shanghai = relay_node("active-node", 22, true, true, RelayLatency::Measured(13));
+        shanghai.node.country = "CN".into();
+        shanghai.node.region = "CN-EAST".into();
+        shanghai.node.city = "上海".into();
         hub.relay_nodes = Some(vec![
-            relay_node("active-node", 22, true, true, RelayLatency::Measured(42)),
+            shanghai,
             relay_node("full-node", 95, true, false, RelayLatency::Measured(78)),
             relay_node("closed-node", 45, true, false, RelayLatency::Unavailable),
             relay_node("offline-node", 0, false, true, RelayLatency::Unavailable),
             relay_node("busy-node", 75, true, true, RelayLatency::Unmeasured),
-            relay_node("last-node", 94, true, true, RelayLatency::Measured(13)),
-        ]);
+            relay_node("last-node", 94, true, true, RelayLatency::Measured(42)),
+        ].into());
+        s.current_relay = Some(hub.relay_nodes.as_ref().unwrap()[0].node.clone());
         s.update_switch_availability(&hub);
         let draw = |s: &mut Session, time, events| {
             frame(&ctx, time, events, |ctx| {
-                assert!(!s.draw(ctx, None, hub.relay_nodes.as_deref(), &mut NoBackend));
+                assert!(!s.draw(ctx, None, &mut NoBackend));
             })
         };
         draw(&mut s, 0.0, vec![]);
         let first = draw(&mut s, 0.2, vec![]);
-        assert!(visible_text(&first, "当前线路 · 中继 · active-node").is_some());
+        assert!(visible_text(&first, "当前线路 · 中继 · 上海1").is_some());
         assert!(visible_text(&first, "自动最优").is_some());
-        assert!(visible_text(&first, "active-node · 当前").is_some());
-        let load = visible_text(&first, "空闲 22% · 42 ms").unwrap().center();
-        draw(&mut s, 0.3, vec![Event::PointerMoved(load)]);
-        draw(&mut s, 1.2, vec![]);
-        let hover = draw(&mut s, 1.4, vec![]);
-        assert!(visible_text(&hover, RELAY_METRICS_HINT).is_some());
-
+        assert!(visible_text(&first, "东亚").is_some());
+        assert!(visible_text(&first, "中国").is_some());
+        let node_row = visible_text(&first, "上海1 · 当前").unwrap().center();
         let wheel = || Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -28.0),
             modifiers: egui::Modifiers::NONE,
         };
+        draw(&mut s, 0.22, vec![Event::PointerMoved(node_row), wheel()]);
+        for n in 0..24 {
+            draw(&mut s, 0.24 + f64::from(n) * 0.016, vec![]);
+        }
+        let scrolled = draw(&mut s, 0.7, vec![]);
+        let load = visible_text(&scrolled, "空闲 22% · 13 ms").unwrap().center();
+        draw(&mut s, 0.8, vec![Event::PointerMoved(load)]);
+        draw(&mut s, 1.2, vec![]);
+        let hover = draw(&mut s, 1.6, vec![]);
+        assert!(visible_text(&hover, RELAY_METRICS_HINT).is_some());
+
         let mut output = hover;
-        let mut time = 1.4;
+        let mut time = 1.6;
         let mut step = |s: &mut Session, events| {
             time += 0.1;
             draw(s, time, events)
         };
+        let mut pending_choice = None;
         for (label, click) in [
+            ("last-node", true),
+            ("拥挤 94% · 42 ms", false),
             ("full-node", true),
             ("已满 95% · 78 ms", false),
+            ("拥挤 75% · 延迟未测", false),
             ("closed-node", true),
             ("已满 45% · 延迟不可用", false),
             ("offline-node", true),
             ("离线 0% · 延迟不可用", false),
-            ("拥挤 75% · 延迟未测", false),
-            ("last-node", true),
-            ("拥挤 94% · 13 ms", false),
         ] {
             let mut rect = visible_text(&output, label);
             for _ in 0..24 {
@@ -1726,13 +1784,20 @@ pub(super) mod tests {
             if click {
                 step(&mut s, vec![Event::PointerMoved(pos), pointer(pos, true)]);
                 output = step(&mut s, vec![pointer(pos, false)]);
-                assert_eq!(s.switch_requested.is_some(), label == "last-node");
+                let requested = s.switch_requested.take();
+                if label == "last-node" {
+                    pending_choice = requested;
+                    assert!(pending_choice.is_some());
+                } else {
+                    assert!(requested.is_none());
+                }
             }
         }
+        s.switch_requested = pending_choice;
         s.update_handover(&hub, "pc");
         let h = s.handover.as_ref().unwrap();
         assert_eq!(h.choice.relay_node.as_deref(), Some("last-node"));
-        assert_eq!(s.current_relay.as_deref(), Some("active-node"));
+        assert_eq!(s.current_relay.as_ref().map(|relay| relay.id.as_str()), Some("active-node"));
         assert!(s.choice.relay_node.is_none());
     }
 
@@ -1744,7 +1809,7 @@ pub(super) mod tests {
         session.route = Some(TransportKind::Direct);
         let draw = |s: &mut Session, time, events| {
             frame(&ctx, time, events, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| s.route_controls(ui, None));
+                egui::CentralPanel::default().show(ctx, |ui| s.route_controls(ui));
             })
         };
         let click = |s: &mut Session, time, pos| {
@@ -1867,6 +1932,7 @@ pub(super) mod tests {
                     region: String::new(),
                     country: String::new(),
                     city: String::new(),
+                    display: Default::default(),
                 },
                 room,
             },
@@ -1998,7 +2064,7 @@ pub(super) mod tests {
         let active = session.handle.as_ref().unwrap().session;
         let mut hub = Agent::isolated();
         hub.state.online = true;
-        hub.relay_nodes = Some(vec![relay_node("test", 20, true, true, RelayLatency::Unmeasured)]);
+        hub.relay_nodes = Some(vec![relay_node("test", 20, true, true, RelayLatency::Unmeasured)].into());
         session.update_switch_availability(&hub);
         let choice = RouteChoice { method: ConnectionMethod::Relay, relay_node: Some("test".into()) };
         session.switch_requested = Some(choice.clone());
@@ -2087,7 +2153,7 @@ pub(super) mod tests {
         theme::load_fonts(&ctx);
         let mut hub = crate::hub::Agent::isolated();
         hub.state.online = true;
-        hub.relay_nodes = Some(Vec::new());
+        hub.relay_nodes = Some(Vec::new().into());
         let mut s = Session::new(5, "pc".into());
         assert_eq!(DeviceSession::from_session(Some(&s)), DeviceSession::Connecting);
         s.on_connected(TransportKind::Relay, PeerInfo::local(rcremote::quic::VERSION));
@@ -2207,7 +2273,7 @@ pub(super) mod tests {
         session.menu = Some(Section::Quality);
         let draw = |s: &mut Session, time, events| {
             frame(&ctx, time, events, |ctx| {
-                assert!(!s.draw(ctx, None, None, &mut NoBackend));
+                assert!(!s.draw(ctx, None, &mut NoBackend));
             })
         };
         draw(&mut session, 0.0, vec![]);

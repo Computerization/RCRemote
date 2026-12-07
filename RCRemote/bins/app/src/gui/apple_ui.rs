@@ -4,6 +4,7 @@ use super::{
     organization, theme, Action, Controller, Page, Target, FIELD_CODE, FIELD_INVITATION,
     FIELD_NODE_ADDRESS, FIELD_NODE_PORT, POLL_INTERVAL,
 };
+use crate::tr;
 use eframe::egui::{self, vec2, Align, Context, Frame, RichText, Ui};
 use std::time::Instant;
 
@@ -74,9 +75,9 @@ impl Home {
     const ALL: [Self; 3] = [Self::Devices, Self::Connect, Self::Local];
     fn title(self) -> &'static str {
         match self {
-            Self::Devices => "我的设备",
-            Self::Connect => "连接",
-            Self::Local => "本机",
+            Self::Devices => tr!("我的设备", "My Devices"),
+            Self::Connect => tr!("连接", "Connect"),
+            Self::Local => tr!("本机", "This Device"),
         }
     }
 }
@@ -195,7 +196,7 @@ impl Controller {
                 )
                 .interactable(false)
                 .show(ctx, |ui| {
-                    notice(ui, "已断开连接");
+                    notice(ui, tr!("已断开连接", "Disconnected"));
                 });
             ctx.request_repaint_after(duration);
         } else {
@@ -264,7 +265,7 @@ impl Controller {
                             Page::Settings | Page::RelayHost | Page::RelayNode
                         ) || self.page == Page::Organization
                             && self.organization.state.signed_in;
-                        if show_back && button(ui, "返回", true, false).clicked() {
+                        if show_back && button(ui, tr!("返回", "Back"), true, false).clicked() {
                             self.apple_back(ctx);
                         }
                         if !show_back {
@@ -300,14 +301,14 @@ impl Controller {
         widgets::scroll(ui, (page, home), |ui| {
             let title = match page {
                 Page::Home => home.title(),
-                Page::Settings => "设置",
-                Page::Organization => "组织服务",
-                Page::RelayNode => "中继节点",
-                Page::RelayHost => "中继接入",
+                Page::Settings => tr!("设置", "Settings"),
+                Page::Organization => tr!("组织服务", "Organization"),
+                Page::RelayNode => tr!("中继节点", "Relay Node"),
+                Page::RelayHost => tr!("中继接入", "Relay Access"),
                 _ => unreachable!(),
             };
             ui.heading(RichText::new(title).size(28.0).strong());
-            notice(ui, &self.snapshot.status);
+            notice(ui, &organization::localize_status(&self.snapshot.status));
             match page {
                 Page::Home => match home {
                     Home::Devices => self.apple_devices(ui),
@@ -414,14 +415,15 @@ impl Controller {
 fn update_alert(ctx: &Context, version: &str) -> Option<Action> {
     let modal = egui::Modal::new("apple-update".into()).show(ctx, |ui| {
         ui.set_width(320.0);
-        ui.heading("软件更新");
-        ui.label(format!(
-            "RCRemote {version} 已发布。安装并重启时，正在进行的连接会断开。"
+        ui.heading(tr!("软件更新", "Software Update"));
+        ui.label(tr!(
+            format!("RCRemote {version} 已发布。安装并重启时，正在进行的连接会断开。"),
+            format!("RCRemote {version} is available. Installing and restarting will disconnect active sessions.")
         ));
         ui.horizontal(|ui| {
-            if button(ui, "稍后", true, false).clicked() {
+            if button(ui, tr!("稍后", "Later"), true, false).clicked() {
                 Some(Action::DeferUpdate)
-            } else if button(ui, "立即更新", true, true).clicked() {
+            } else if button(ui, tr!("立即更新", "Update Now"), true, true).clicked() {
                 Some(Action::ConfirmUpdate)
             } else {
                 None

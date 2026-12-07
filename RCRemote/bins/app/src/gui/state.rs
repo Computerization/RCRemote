@@ -7,6 +7,7 @@
 
 use super::layout::Page;
 use super::theme::Appearance;
+use crate::tr;
 use std::net::SocketAddrV4;
 
 pub const HOST_KIND_IDLE: u8 = 0;
@@ -41,6 +42,16 @@ pub enum Startup {
     OtherCopy,
 }
 
+impl Startup {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Off => tr!("已关闭", "Off"),
+            Self::ThisCopy => tr!("已开启", "On"),
+            Self::OtherCopy => tr!("由另一份 RCRemote 自启", "Another copy starts at login"),
+        }
+    }
+}
+
 /// What the close button does.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum CloseChoice {
@@ -53,9 +64,9 @@ pub enum CloseChoice {
 impl CloseChoice {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Ask => "每次询问",
-            Self::Tray => "最小化到托盘",
-            Self::Quit => "直接退出",
+            Self::Ask => tr!("每次询问", "Ask"),
+            Self::Tray => tr!("最小化到托盘", "Minimize to Tray"),
+            Self::Quit => tr!("直接退出", "Quit"),
         }
     }
 }
@@ -78,6 +89,19 @@ pub enum UpdateStatus {
 impl UpdateStatus {
     pub fn can_check(&self) -> bool {
         matches!(self, Self::Idle | Self::Current | Self::Failed)
+    }
+
+    pub(super) fn label(&self) -> String {
+        match self {
+            Self::Idle => tr!("尚未检查", "Not checked yet").into(),
+            Self::Checking => tr!("正在检查", "Checking…").into(),
+            Self::Current => tr!("已是最新版本", "Up to date").into(),
+            Self::Available(v) => tr!(format!("发现新版本 {v}"), format!("Version {v} available")),
+            Self::Downloading(v) => tr!(format!("正在下载 {v}"), format!("Downloading {v}")),
+            Self::Ready(v) => tr!(format!("{v} 已就绪"), format!("{v} ready to install")),
+            Self::Failed => tr!("更新失败", "Update failed").into(),
+            Self::Unsupported => tr!("需要手动下载", "Download manually").into(),
+        }
     }
 }
 
@@ -143,7 +167,8 @@ pub struct Snapshot {
     pub update_prompt: Option<String>,
     pub close_behavior: CloseChoice,
     pub appearance: Appearance,
-    /// Which settings row shows its explanation, if any. 9 is the relay page.
+    /// Which setting shows its explanation, using the stable SettingRow IDs.
+    /// 9 is reserved for relay pages.
     pub note_row: Option<u8>,
 
 }
@@ -152,7 +177,7 @@ impl Default for Snapshot {
     fn default() -> Self {
         Self {
             host_code: String::new(),
-            host_status: "正在启动被控服务".into(),
+            host_status: tr!("正在启动被控服务", "Starting host service").into(),
             host_notice: None,
             host_kind: HOST_KIND_IDLE,
             host_address: None,

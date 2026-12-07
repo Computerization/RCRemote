@@ -1,5 +1,6 @@
 //! 主控的输入发送与接收解码独立运行，绘制只取最新的完整画布。
 
+use crate::tr;
 use crate::clip_sync::{
     send_scheduled_parts, ClipboardSync, ControllerClipboard, SystemClipboard, BOUND_PASTE_CAPABILITY, MULTIPART_CAPABILITY,
 };
@@ -231,7 +232,7 @@ fn clipboard_worker(
 ) {
     let mut sent_image: Option<ClipboardVersion> = None;
     let mut transfer = 0;
-    let cancelled = |message: &str| emit(events, NetEvent::Error(format!("粘贴已取消：{message}")));
+    let cancelled = |message: &str| emit(events, NetEvent::Error(tr!(format!("粘贴已取消：{message}"), format!("Paste cancelled · {message}"))));
     while !out.closed.load(Ordering::Acquire) {
         let request = match requests.recv_timeout(crate::clip_sync::POLL) {
             Ok(request) => Some(request),
@@ -243,7 +244,7 @@ fn clipboard_worker(
             .as_ref()
             .is_some_and(|r| r.version.peer_epoch != epoch)
         {
-            cancelled("对端剪贴板或同步状态已更改。");
+            cancelled(tr!("对端剪贴板或同步状态已更改。", "The remote clipboard or sync state changed."));
             continue;
         }
         let mut sync = clipboard.lock().unwrap();
@@ -254,7 +255,7 @@ fn clipboard_worker(
         }
         let bound = sync.can_bind_paste();
         if request.is_some() && !bound {
-            cancelled("请先更新被控端，以便确认剪贴板写入结果。");
+            cancelled(tr!("请先更新被控端，以便确认剪贴板写入结果。", "Upgrade the remote device to confirm clipboard writes."));
             continue;
         }
         let mut focus = *CLIPBOARD_FOCUS.lock().unwrap();
@@ -274,7 +275,7 @@ fn clipboard_worker(
         drop(sync);
         let Some(packet) = packet else {
             if request.is_some() {
-                cancelled("无法读取快捷键按下时的剪贴板内容。");
+                cancelled(tr!("无法读取快捷键按下时的剪贴板内容。", "Could not read the clipboard when the shortcut was pressed."));
             }
             continue;
         };
@@ -283,7 +284,7 @@ fn clipboard_worker(
         }
         if !CLIPBOARD_FOCUS.lock().unwrap().confirm(session, focus) {
             if request.is_some() {
-                cancelled("活动会话已切换。");
+                cancelled(tr!("活动会话已切换。", "The active session changed."));
             }
             continue;
         }
@@ -303,7 +304,7 @@ fn clipboard_worker(
             });
             if sent.is_err() {
                 if request.is_some() {
-                    cancelled("传输期间对端剪贴板或连接状态已更改。");
+                    cancelled(tr!("传输期间对端剪贴板或连接状态已更改。", "The remote clipboard or connection changed during transfer."));
                 }
                 continue;
             }
@@ -320,7 +321,7 @@ fn clipboard_worker(
                 .write_clipboard(ClipboardWork::Paste(request.stroke, transfer), epoch)
                 .is_err()
             {
-                cancelled("传输期间对端剪贴板或连接状态已更改。");
+                cancelled(tr!("传输期间对端剪贴板或连接状态已更改。", "The remote clipboard or connection changed during transfer."));
             }
         }
     }
@@ -364,7 +365,7 @@ impl Outbox {
         self.enqueue(kind, seq, payload, Some(flushed_tx));
         flushed_rx
             .recv_timeout(Duration::from_secs(9))
-            .map_err(|_| "发送文件的连接已中断".into())
+            .map_err(|_| tr!("发送文件的连接已中断", "Connection lost while sending the file").into())
     }
 
     // At most one clipboard item per session can be queued or in write_all.
@@ -711,7 +712,7 @@ impl ClientHandle {
                             NetEvent::AudioFailed {
                                 session,
                                 id,
-                                message: "本机无法播放远端声音",
+                                message: tr!("本机无法播放远端声音", "This device cannot play remote audio"),
                             },
                         );
                     }
@@ -747,7 +748,7 @@ impl ClientHandle {
         if let Some(job) = self.transfers.download.lock().unwrap().take() {
             self.out
                 .send_tagged(MsgType::FileCancel, job.id, Vec::new());
-            self.file_status("文件下载已取消".into());
+            self.file_status(tr!("文件下载已取消", "Download cancelled").into());
         }
     }
 
@@ -862,11 +863,11 @@ pub(crate) fn start_organization(
             pending,
         ),
         Path::Direct { addresses } => {
-            emit(events, NetEvent::Connecting("正在验证直连线路".into()));
-            let mut error = "直连地址不可达".to_string();
+            emit(events, NetEvent::Connecting(tr!("正在验证直连线路", "Verifying direct route…").into()));
+            let mut error = tr!("直连地址不可达", "Direct address unreachable").to_string();
             for address in addresses.into_iter().take(4) {
                 if pending.is_cancelled() {
-                    return Err("已取消连接".into());
+                    return Err(tr!("已取消连接", "Connection cancelled").into());
                 }
                 let established =
                     quic::QuicTransport::connect_organization(address.into(), &route.id, &token, pending)
@@ -881,7 +882,7 @@ pub(crate) fn start_organization(
                     }
                 }
             }
-            Err(format!("直连失败 · {error}"))
+            Err(tr!(format!("直连失败 · {error}"), format!("Direct connection failed · {error}")))
         }
     })
 }
@@ -985,16 +986,16 @@ fn connect(
     let mut transport = None;
     for endpoint in &endpoints {
         if pending.is_cancelled() {
-            return Err("已取消连接".into());
+            return Err(tr!("已取消连接", "Connection cancelled").into());
         }
         attempts += 1;
         let mode = match endpoint {
-            rcremote::transport::Endpoint::Direct(_) => "直连",
+            rcremote::transport::Endpoint::Direct(_) => tr!("直连", "direct connection"),
             rcremote::transport::Endpoint::Relay { .. }
-            | rcremote::transport::Endpoint::PrivateRelay { .. } => "中继",
+            | rcremote::transport::Endpoint::PrivateRelay { .. } => tr!("中继", "relay connection"),
         };
         let attempt_start = Instant::now();
-        emit(events, NetEvent::Connecting(format!("正在尝试{mode}")));
+        emit(events, NetEvent::Connecting(tr!(format!("正在尝试{mode}"), format!("Trying {mode}…"))));
         let timeout = if endpoints.len() > 1 && attempts == 1 {
             Duration::from_millis(700)
         } else {
@@ -1015,7 +1016,7 @@ fn connect(
         }
     }
     let transport =
-        transport.ok_or_else(|| last_error.unwrap_or_else(|| "无可用连接方式".into()))?;
+        transport.ok_or_else(|| last_error.unwrap_or_else(|| tr!("无可用连接方式", "No connection route available").into()))?;
     let transport_ms = start.elapsed().as_millis();
     let conn = Conn::new(transport).map_err(|e| e.to_string())?;
     let auth = Instant::now();
@@ -1069,7 +1070,7 @@ fn receive(
 ) -> String {
     let session = conn.session_id;
     let (mut reader, writer) = conn.into_split();
-    let Some(mut video) = reader.video_receiver() else { return "画面需要 QUIC 会话".into() };
+    let Some(mut video) = reader.video_receiver() else { return tr!("画面需要 QUIC 会话", "Video requires a QUIC session").into() };
     let mut video_epoch = 0;
     let mut waiting_video = None;
     let mut prefer_video = false;
@@ -1093,7 +1094,7 @@ fn receive(
 
     let mut reason = loop {
         if util::is_shutdown() {
-            break "程序退出".into();
+            break tr!("程序退出", "Application exited").into();
         }
         if last_ping.elapsed() >= Duration::from_secs(2) {
             last_ping = Instant::now();
@@ -1113,7 +1114,7 @@ fn receive(
                     events,
                     NetEvent::FileStatus {
                         session: event_session,
-                        message: "文件下载超时".into(),
+                        message: tr!("文件下载超时", "Download timed out").into(),
                     },
                 );
             }
@@ -1139,7 +1140,7 @@ fn receive(
             match reader.recv() {
                 Ok(Some(frame)) => Some(frame),
                 Ok(None) if last_rx.elapsed() > Duration::from_secs(30) => {
-                    break "与被控端失联（30 秒无响应）".into()
+                    break tr!("与被控端失联（30 秒无响应）", "Lost connection to the remote device after 30 seconds").into()
                 }
                 Ok(None) => {
                     packet = take_video(&mut video, &mut waiting_video, video_epoch);
@@ -1263,7 +1264,7 @@ fn receive(
                     NetEvent::AudioFailed {
                         session: event_session,
                         id: f.seq,
-                        message: "被控端无法捕获系统声音",
+                        message: tr!("被控端无法捕获系统声音", "The remote device cannot capture system audio"),
                     },
                 );
             }
@@ -1339,7 +1340,7 @@ fn receive(
                     emit(events, NetEvent::Error(message));
                 }
             }
-            Some(MsgType::Disconnect) => break "被控端主动断开".into(),
+            Some(MsgType::Disconnect) => break tr!("被控端主动断开", "The remote device disconnected").into(),
             _ => {}
         }
     };
@@ -1351,7 +1352,7 @@ fn receive(
     reader.shutdown();
     let write_result = write_thread.join();
     if disconnecting.load(Ordering::Acquire) {
-        reason = "主控端主动断开".into();
+        reason = tr!("主控端主动断开", "The controller disconnected").into();
     } else if let Ok(Err(error)) = write_result {
         reason = error;
     }
@@ -1382,10 +1383,10 @@ fn download_frame(
             };
             let message = if let Some(size) = size {
                 file.size = Some(size);
-                "正在下载文件  /  0%"
+                tr!("正在下载文件  /  0%", "Downloading file / 0%")
             } else {
                 active.take();
-                "无法保存下载文件，请检查接收文件夹是否存在同名文件"
+                tr!("无法保存下载文件，请检查接收文件夹是否存在同名文件", "Could not save the download. Check the Received folder for a file with the same name.")
             };
             out.send_tagged(
                 MsgType::FileAccept,
@@ -1402,24 +1403,24 @@ fn download_frame(
                     return None;
                 }
                 file.percent = percent;
-                Some(format!("正在下载文件  /  {percent}%"))
+                Some(tr!(format!("正在下载文件  /  {percent}%"), format!("Downloading file / {percent}%")))
             } else {
                 active.take();
                 out.send_tagged(
                     MsgType::FileResult,
                     id,
-                    transfer::response(false, "本机文件写入失败", false),
+                    transfer::response(false, tr!("本机文件写入失败", "Could not write the local file"), false),
                 );
-                Some("本机文件写入失败".into())
+                Some(tr!("本机文件写入失败", "Could not write the local file").into())
             }
         }
         MsgType::FileDone => {
             let saved = file.recv.finish(&frame.payload).is_ok();
             active.take();
             let message = if saved {
-                "文件已保存到本机接收文件夹"
+                tr!("文件已保存到本机接收文件夹", "File saved to the local Received folder")
             } else {
-                "下载文件校验失败"
+                tr!("下载文件校验失败", "Download verification failed")
             };
             out.send_tagged(
                 MsgType::FileResult,

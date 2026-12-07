@@ -1,5 +1,6 @@
 //! Settings and background tasks shared by the three relay roles.
 
+use crate::tr;
 use crate::{dpapi, gui, paths, server};
 use rcremote::proto::{Reader, Writer};
 pub(crate) use rcremote::relay::parse_invitation;
@@ -36,20 +37,20 @@ impl RelayUi {
         if relay.profile.resume_node {
             match Service::start(relay.profile.port, relay.profile.key.clone()) {
                 Ok(node) => relay.set_node(node),
-                Err(error) => relay.node_status = format!("无法恢复中继节点 / {error}"),
+                Err(error) => relay.node_status = tr!(format!("无法恢复中继节点 / {error}"), format!("Could not restore the relay node / {error}")),
             }
         }
         if relay.profile.resume_registration {
             match relay.register(&relay.profile) {
                 Ok(registration) => relay.registration = Some(registration),
-                Err(error) => relay.registration_notice = format!("无法恢复中继接入 / {error}"),
+                Err(error) => relay.registration_notice = tr!(format!("无法恢复中继接入 / {error}"), format!("Could not restore the relay connection / {error}")),
             }
         }
         relay
     }
 
     pub fn start_node(&mut self, port: &str, address: &str) -> Result<(), String> {
-        let port = parse_port(port.trim()).ok_or("监听端口须为 1–65535")?;
+        let port = parse_port(port.trim()).ok_or(tr!("监听端口须为 1–65535", "The listening port must be 1–65535"))?;
         let address = address.trim();
         validate_address(address)?;
         let mut profile = self.profile.clone();
@@ -67,17 +68,18 @@ impl RelayUi {
     }
 
     fn set_node(&mut self, node: Service) {
-        self.node_status = format!("正在监听 UDP {}", node.port());
+        let port = node.port();
+        self.node_status = tr!(format!("正在监听 UDP {port}"), format!("Listening on UDP {port}"));
         self.node = Some(node);
     }
 
     pub fn stop_node(&mut self) -> Result<(), String> {
         self.node = None;
         self.profile.resume_node = false;
-        self.node_status = "节点已停止".into();
+        self.node_status = tr!("节点已停止", "Node stopped").into();
         self.profile
             .save()
-            .map_err(|error| format!("节点已停止，无法保存停止状态 / {error}"))
+            .map_err(|error| tr!(format!("节点已停止，无法保存停止状态 / {error}"), format!("Node stopped. Could not save the setting / {error}")))
     }
 
     pub fn invitation(&self) -> String {
@@ -102,7 +104,7 @@ impl RelayUi {
 
     fn register(&self, profile: &Profile) -> Result<Registration, String> {
         let (address, key) = parse_invitation(&profile.invitation)?;
-        let connection = profile.connection.clone().ok_or("没有已保存的中继连接码")?;
+        let connection = profile.connection.clone().ok_or(tr!("没有已保存的中继连接码", "No saved relay code"))?;
         // A local registration can bypass the node's public endpoint.
         let endpoint = self
             .local_node(&address, &key)
@@ -113,10 +115,10 @@ impl RelayUi {
     pub fn stop_registration(&mut self) -> Result<(), String> {
         self.registration = None;
         self.profile.resume_registration = false;
-        self.registration_notice = "已停止接入".into();
+        self.registration_notice = tr!("已停止接入", "Disconnected from relay").into();
         self.profile
             .save()
-            .map_err(|error| format!("已停止接入，无法保存停止状态 / {error}"))
+            .map_err(|error| tr!(format!("已停止接入，无法保存停止状态 / {error}"), format!("Disconnected from relay. Could not save the setting / {error}")))
     }
 
     pub fn local_node(&self, address: &str, key: &str) -> Option<String> {
@@ -127,13 +129,13 @@ impl RelayUi {
     }
 
     pub fn renew_registration_code(&mut self) -> Result<(), String> {
-        let registration = self.registration.as_mut().ok_or("请先接入中继")?;
+        let registration = self.registration.as_mut().ok_or(tr!("请先接入中继", "Connect to a relay first"))?;
         let mut profile = self.profile.clone();
         let (address, _) = parse_invitation(&profile.invitation)?;
         let connection = profile
             .connection
             .as_mut()
-            .ok_or("没有已保存的中继连接码")?;
+            .ok_or(tr!("没有已保存的中继连接码", "No saved relay code"))?;
         connection.token = random_secret();
         let code = connection.at(&address);
         let token = connection.token.clone();
@@ -213,9 +215,9 @@ impl Profile {
     }
 
     fn decode_current(clear: &[u8]) -> Result<Self, String> {
-        let (&flags, payload) = clear.split_first().ok_or("中继配置记录格式有误")?;
+        let (&flags, payload) = clear.split_first().ok_or(tr!("中继配置记录格式有误", "Invalid saved relay settings"))?;
         if flags & !(RESUME_NODE | RESUME_REGISTRATION) != 0 {
-            return Err("中继恢复状态记录格式有误".into());
+            return Err(tr!("中继恢复状态记录格式有误", "Invalid saved relay status").into());
         }
         let mut profile = Self::decode(payload)?;
         profile.resume_node = flags & RESUME_NODE != 0;
@@ -244,7 +246,7 @@ impl Profile {
             let room = reader.str()?;
             let token = reader.str()?;
             if !valid_secret(&room) || !valid_secret(&token) || reader.remaining() != 0 {
-                return Err("中继连接码记录格式有误".into());
+                return Err(tr!("中继连接码记录格式有误", "Invalid saved relay code").into());
             }
             Some(ConnectionCode { room, token })
         };
@@ -316,7 +318,7 @@ impl Registration {
             .map_err(|error| error.to_string())?;
         match profile_lock.try_lock() {
             Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err("另一个 RCRemote 窗口正在接入中继".into()),
+            Err(TryLockError::WouldBlock) => return Err(tr!("另一个 RCRemote 窗口正在接入中继", "Another RCRemote window is connecting to a relay").into()),
             Err(error) => return Err(error.to_string()),
         }
         let code = connection.at(address);
@@ -392,13 +394,13 @@ impl Registration {
 
     pub fn status(&self) -> String {
         match &*self.status.lock().unwrap() {
-            RegistrationStatus::Connecting => "正在连接节点".into(),
-            RegistrationStatus::Waiting => "已上线 · 等待主控连接".into(),
-            RegistrationStatus::Authenticating => "正在验证主控".into(),
+            RegistrationStatus::Connecting => tr!("正在连接节点", "Connecting to the relay…").into(),
+            RegistrationStatus::Waiting => tr!("已上线 · 等待主控连接", "Online · Waiting for controller").into(),
+            RegistrationStatus::Authenticating => tr!("正在验证主控", "Verifying the controller…").into(),
             RegistrationStatus::Connected(peer) => {
-                crate::connection::peer_line("主控端", peer, true)
+                crate::connection::peer_line(tr!("主控端", "Controller"), peer, true)
             }
-            RegistrationStatus::Retry(error) => format!("{error}，正在重试"),
+            RegistrationStatus::Retry(error) => tr!(format!("{error}，正在重试"), format!("{error}. Retrying…")),
         }
     }
 

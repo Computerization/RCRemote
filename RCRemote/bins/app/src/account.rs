@@ -1,5 +1,6 @@
 //! Personal GitHub sign-in. Organization membership has its own authorization.
 
+use crate::tr;
 use crate::hub::profile::{read_private, write_private};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -67,7 +68,7 @@ impl Account {
         });
         let (identity, status) = match result {
             Ok(identity) => (identity, String::new()),
-            Err(_) => (None, "无法读取本机 GitHub 账号，请重新登录".into()),
+            Err(_) => (None, tr!("无法读取本机 GitHub 账号，请重新登录", "Could not read the local GitHub account. Sign in again.").into()),
         };
         Self {
             identity,
@@ -86,7 +87,7 @@ impl Account {
             return;
         }
         let Some(client_id) = oauth_client_id() else {
-            self.status = "此版本的 GitHub 登录尚未配置".into();
+            self.status = tr!("此版本的 GitHub 登录尚未配置", "GitHub sign-in is unavailable in this build").into();
             return;
         };
         let (cancel, cancelled) = mpsc::channel();
@@ -98,7 +99,7 @@ impl Account {
             delivered
         };
         self.code = None;
-        self.status = "正在向 GitHub 请求验证码".into();
+        self.status = tr!("正在向 GitHub 请求验证码", "Requesting a GitHub code…").into();
         self.flow = Some(Flow {
             updates,
             _cancel: cancel,
@@ -118,7 +119,7 @@ impl Account {
     pub fn poll(&mut self) -> Option<&str> {
         match self.flow.as_ref()?.updates.try_recv() {
             Ok(Update::Approval(code)) => {
-                self.status = "验证码已复制，等待 GitHub 授权".into();
+                self.status = tr!("验证码已复制，等待 GitHub 授权", "Code copied. Waiting for GitHub authorization…").into();
                 self.code = Some(code);
                 self.code.as_deref()
             }
@@ -129,7 +130,7 @@ impl Account {
                     .and_then(|bytes| write_private(profile_path(), &bytes));
                 match saved {
                     Ok(()) => self.identity = Some(identity),
-                    Err(_) => self.status = "无法保存本机 GitHub 账号".into(),
+                    Err(_) => self.status = tr!("无法保存本机 GitHub 账号", "Could not save the local GitHub account").into(),
                 }
                 None
             }
@@ -141,7 +142,7 @@ impl Account {
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
                 self.cancel();
-                self.status = "GitHub 登录已中断，请重试".into();
+                self.status = tr!("GitHub 登录已中断，请重试", "GitHub sign-in was interrupted. Try again.").into();
                 None
             }
         }
@@ -157,7 +158,7 @@ impl Account {
         match std::fs::remove_file(profile_path()) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(_) => return Err("无法清除本机 GitHub 登录记录"),
+            Err(_) => return Err(tr!("无法清除本机 GitHub 登录记录", "Could not clear the local GitHub sign-in")),
         }
         self.cancel();
         self.identity = None;
@@ -204,15 +205,15 @@ fn authorize(
     cancelled: Receiver<()>,
     publish: &impl Fn(Update) -> bool,
 ) -> Result<Option<Identity>, &'static str> {
-    const UNREACHABLE: &str = "无法完成 GitHub 请求，请检查网络后重试";
-    const EXPIRED: &str = "GitHub 验证码已过期，请重新登录";
+    let unreachable = tr!("无法完成 GitHub 请求，请检查网络后重试", "Could not reach GitHub. Check the network and try again.");
+    let expired = tr!("GitHub 验证码已过期，请重新登录", "The GitHub code expired. Sign in again.");
     let client = Client::builder()
         .user_agent("RCRemote")
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(12))
         .build()
-        .map_err(|_| UNREACHABLE)?;
+        .map_err(|_| unreachable)?;
     let code: DeviceCode = client
         .post("https://github.com/login/device/code")
         .header("Accept", "application/json")
@@ -220,12 +221,12 @@ fn authorize(
         .send()
         .and_then(reqwest::blocking::Response::error_for_status)
         .and_then(reqwest::blocking::Response::json)
-        .map_err(|_| UNREACHABLE)?;
+        .map_err(|_| unreachable)?;
     if code.verification_uri != VERIFY_URL
         || code.device_code.is_empty()
         || code.user_code.is_empty()
     {
-        return Err("GitHub 返回了无效的验证码");
+        return Err(tr!("GitHub 返回了无效的验证码", "GitHub returned an invalid code"));
     }
     let deadline = Instant::now() + Duration::from_secs(code.expires_in.min(900));
     let mut interval = code.interval.max(5).min(900);
@@ -234,7 +235,7 @@ fn authorize(
     }
     loop {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(EXPIRED);
+            return Err(expired);
         };
         if cancelled.recv_timeout(remaining.min(Duration::from_secs(interval)))
             != Err(RecvTimeoutError::Timeout)
@@ -242,7 +243,7 @@ fn authorize(
             return Ok(None);
         }
         if Instant::now() >= deadline {
-            return Err(EXPIRED);
+            return Err(expired);
         }
         let reply: TokenReply = client
             .post("https://github.com/login/oauth/access_token")
@@ -255,7 +256,7 @@ fn authorize(
             .send()
             .and_then(reqwest::blocking::Response::error_for_status)
             .and_then(reqwest::blocking::Response::json)
-            .map_err(|_| UNREACHABLE)?;
+            .map_err(|_| unreachable)?;
         if let Some(token) = reply.access_token {
             let user: Identity = client
                 .get("https://api.github.com/user")
@@ -264,18 +265,18 @@ fn authorize(
                 .send()
                 .and_then(reqwest::blocking::Response::error_for_status)
                 .and_then(reqwest::blocking::Response::json)
-                .map_err(|_| UNREACHABLE)?;
+                .map_err(|_| unreachable)?;
             if user.id == 0 || user.login.is_empty() {
-                return Err("GitHub 返回了无效的账号信息");
+                return Err(tr!("GitHub 返回了无效的账号信息", "GitHub returned an invalid account"));
             }
             return Ok(Some(user));
         }
         match reply.error.as_deref() {
             Some("authorization_pending") => {}
             Some("slow_down") => interval += 5,
-            Some("expired_token") => return Err(EXPIRED),
-            Some("access_denied") => return Err("已拒绝 GitHub 授权"),
-            _ => return Err("GitHub 登录失败，请重新尝试"),
+            Some("expired_token") => return Err(expired),
+            Some("access_denied") => return Err(tr!("已拒绝 GitHub 授权", "GitHub authorization denied")),
+            _ => return Err(tr!("GitHub 登录失败，请重新尝试", "GitHub sign-in failed. Try again.")),
         }
     }
 }

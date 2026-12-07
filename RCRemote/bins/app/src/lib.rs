@@ -13,6 +13,8 @@ pub mod display;
 pub mod frontend;
 pub mod gui;
 mod hub;
+mod locale;
+pub(crate) use locale::tr;
 pub mod paths;
 pub mod telemetry;
 pub mod transfer;

@@ -8,6 +8,7 @@ mod selection;
 pub(super) use selection::{style_picker, NativeStyles};
 pub use selection::{theme_style, ThemeStyle};
 
+use crate::tr;
 use eframe::egui::{self, Color32, FontFamily, FontId, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -115,9 +116,9 @@ pub enum Appearance {
 impl Appearance {
     pub fn label(self) -> &'static str {
         match self {
-            Self::System => "跟随系统",
-            Self::Light => "浅色",
-            Self::Dark => "深色",
+            Self::System => tr!("跟随系统", "System"),
+            Self::Light => tr!("浅色", "Light"),
+            Self::Dark => tr!("深色", "Dark"),
         }
     }
 

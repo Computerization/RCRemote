@@ -1,13 +1,26 @@
 //! Shared labels and formatted session statistics for the desktop UI.
 
+use crate::tr;
 use rcremote::peer::PeerInfo;
 use rcremote::proto::ALL_MONITORS;
-use rcremote::rate::preset_label;
 use rcremote::transport::TransportKind;
 
 pub const FRAME_RATES: &[u32] = &[24, 30, 45, 60, 90, 120, 144];
-pub const STATS_LABEL: &str = "参数浮层";
-pub const RATE_LIMITED: &str = "码率受限";
+pub(crate) fn route_label(route: TransportKind) -> &'static str {
+    match route {
+        TransportKind::Direct => tr!("直连", "Direct"),
+        TransportKind::Relay => tr!("中继", "Relay"),
+        TransportKind::UdpPunch => tr!("打洞", "UDP hole punching"),
+    }
+}
+
+pub(crate) fn preset_label(kbps: u32) -> String {
+    if kbps == 0 {
+        tr!("不限", "Unlimited").into()
+    } else {
+        rcremote::rate::preset_label(kbps)
+    }
+}
 
 pub struct SessionStats<'a> {
     pub route: TransportKind,
@@ -32,7 +45,7 @@ impl SessionStats<'_> {
     pub fn rows(&self) -> Vec<(&'static str, String)> {
         let (w, h) = self.size;
         let resolution = if w == 0 || h == 0 {
-            "等待画面".into()
+            tr!("等待画面", "Awaiting video").into()
         } else {
             format!("{w} × {h}")
         };
@@ -42,58 +55,56 @@ impl SessionStats<'_> {
             format!("{} kbps", self.kbps)
         };
         let screen = if self.monitor == ALL_MONITORS {
-            "全部屏幕".into()
+            tr!("全部屏幕", "All displays").into()
         } else {
-            format!(
-                "屏幕 {}/{}",
-                usize::from(self.monitor) + 1,
-                self.monitors.max(1)
-            )
+            let index = usize::from(self.monitor) + 1;
+            let count = self.monitors.max(1);
+            tr!(format!("屏幕 {index}/{count}"), format!("Display {index}/{count}"))
         };
         let color = if self.true_color {
-            "真彩"
+            tr!("真彩", "True color")
         } else {
-            "标准色彩"
+            tr!("标准色彩", "Standard color")
         };
         let operation = if self.view_only {
-            "仅观看"
+            tr!("仅观看", "View only")
         } else if self.clipboard {
-            "剪贴板同步"
+            tr!("剪贴板同步", "Clipboard sync on")
         } else {
-            "剪贴板关闭"
+            tr!("剪贴板关闭", "Clipboard sync off")
         };
         let mut rows = vec![
-            ("线路", self.route.label().into()),
-            ("接收分辨率", resolution),
-            ("接收帧率", format!("{} FPS", self.fps)),
-            ("当前码率", bitrate),
+            (tr!("线路", "Route"), route_label(self.route).into()),
+            (tr!("接收分辨率", "Video resolution"), resolution),
+            (tr!("接收帧率", "Video frame rate"), format!("{} FPS", self.fps)),
+            (tr!("当前码率", "Live bitrate"), bitrate),
             (
-                "往返延迟",
+                tr!("往返延迟", "Round-trip latency"),
                 self.rtt
                     .map_or_else(|| "—".into(), |rtt| format!("{rtt} ms")),
             ),
             (
-                "目标帧率",
+                tr!("目标帧率", "Target frame rate"),
                 format!("{} FPS", self.target_fps),
             ),
-            ("画面", format!("{screen} / {color}")),
-            ("操作", operation.into()),
+            (tr!("画面", "Display"), format!("{screen} / {color}")),
+            (tr!("操作", "Controls"), operation.into()),
         ];
         let (screen_w, screen_h) = self.screen_size;
         if screen_w > 0 && screen_h > 0 && self.screen_size != self.size {
-            rows.insert(2, ("远端屏幕", format!("{screen_w} × {screen_h}")));
+            rows.insert(2, (tr!("远端屏幕", "Remote display"), format!("{screen_w} × {screen_h}")));
         }
         if self.route == TransportKind::Relay {
-            rows.push(("已选上限", preset_label(self.bitrate_cap)));
+            rows.push((tr!("已选上限", "Selected limit"), preset_label(self.bitrate_cap)));
             if let Some(cap) = self.allocated_bitrate_cap.filter(|&cap| cap > 0) {
-                rows.push(("中继额度", preset_label(cap)));
+                rows.push((tr!("中继额度", "Relay allocation"), preset_label(cap)));
             }
             if let Some(cap) = self.effective_bitrate_cap {
-                rows.push(("生效上限", preset_label(cap)));
+                rows.push((tr!("生效上限", "Effective limit"), preset_label(cap)));
             }
         }
         if let Some(peer) = self.peer {
-            rows.push(("被控端", crate::connection::peer_line("", peer, true)));
+            rows.push((tr!("被控端", "Remote device"), crate::connection::peer_line("", peer, true)));
         }
         rows
     }

@@ -1,5 +1,6 @@
 //! Connection input parsing and read-only previews shared by the desktop apps.
 
+use crate::tr;
 use rcremote::net::Conn;
 use rcremote::peer::PeerInfo;
 use rcremote::quic::{self, relay as udp_relay};
@@ -22,7 +23,7 @@ pub fn parse_target(input: &str) -> Result<(String, String), String> {
     }) {
         build_endpoints(addr)?;
         if !relay::valid_secret(token) {
-            return Err("中继连接码不完整，请重新复制".into());
+            return Err(tr!("中继连接码不完整，请重新复制", "The relay code is incomplete. Copy the full code.").into());
         }
         return Ok((addr.into(), token.into()));
     }
@@ -30,13 +31,13 @@ pub fn parse_target(input: &str) -> Result<(String, String), String> {
     {
         let mut words = raw.split_whitespace();
         let addr = words.next().unwrap();
-        let token = words.next().ok_or("在中继地址后输入空格和连接令牌")?;
+        let token = words.next().ok_or(tr!("在中继地址后输入空格和连接令牌", "Enter a space and the connection token after the relay address."))?;
         if words.next().is_some() {
-            return Err("连接令牌不能含空格".into());
+            return Err(tr!("连接令牌不能含空格", "The connection token cannot contain spaces.").into());
         }
         build_endpoints(addr)?;
         if addr.starts_with("rcr-relay://") && !rcremote::relay::valid_secret(token) {
-            return Err("中继连接码不完整，请重新复制".into());
+            return Err(tr!("中继连接码不完整，请重新复制", "The relay code is incomplete. Copy the full code.").into());
         }
         return Ok((addr.into(), token.into()));
     }
@@ -46,13 +47,13 @@ pub fn parse_target(input: &str) -> Result<(String, String), String> {
         let dst = rcremote::conncode::decode(addr)?;
         let token = token.trim();
         if !dst.plain_addr || token.is_empty() || token.contains(char::is_whitespace) {
-            return Err("请输入连接码，或输入 地址:端口 令牌".into());
+            return Err(tr!("请输入连接码，或输入 地址:端口 令牌", "Enter a connection code, or address:port token.").into());
         }
         return Ok((format!("{}:{}", dst.host, dst.port), token.into()));
     }
     let info = rcremote::conncode::decode(&compact)?;
     if info.plain_addr {
-        return Err("仅输入地址不能鉴权；请在地址后加空格和令牌".into());
+        return Err(tr!("仅输入地址不能鉴权；请在地址后加空格和令牌", "Add a space and the connection token after the address.").into());
     }
     let addr = if info.host.is_empty() {
         "127.0.0.1:9000".into()
@@ -66,7 +67,7 @@ pub(crate) fn build_endpoints(addr: &str) -> Result<Vec<rcremote::transport::End
     use rcremote::transport::Endpoint;
     let relay = |a: &str, room: &str| {
         if a.is_empty() || room.is_empty() || room.len() > 63 || room.contains('/') {
-            return Err("中继格式：relay://地址:端口/房间 令牌".to_string());
+            return Err(tr!("中继格式：relay://地址:端口/房间 令牌", "Relay format: relay://address:port/room token").to_string());
         }
         Ok(Endpoint::Relay {
             addr: a.into(),
@@ -74,10 +75,10 @@ pub(crate) fn build_endpoints(addr: &str) -> Result<Vec<rcremote::transport::End
         })
     };
     if let Some(rest) = addr.strip_prefix("rcr-relay://") {
-        let (address, room) = rest.split_once('/').ok_or("中继连接码不完整")?;
+        let (address, room) = rest.split_once('/').ok_or(tr!("中继连接码不完整", "The relay code is incomplete"))?;
         rcremote::relay::validate_address(address)?;
         if !rcremote::relay::valid_secret(room) {
-            return Err("中继连接码不完整，请重新复制".into());
+            return Err(tr!("中继连接码不完整，请重新复制", "The relay code is incomplete. Copy the full code.").into());
         }
         return Ok(vec![Endpoint::PrivateRelay {
             addr: address.into(),
@@ -88,7 +89,7 @@ pub(crate) fn build_endpoints(addr: &str) -> Result<Vec<rcremote::transport::End
         if let Some((a, room)) = rest.split_once('/') {
             return Ok(vec![relay(a, room)?]);
         }
-        return Err("中继格式：relay://地址:端口/房间 令牌".into());
+        return Err(tr!("中继格式：relay://地址:端口/房间 令牌", "Relay format: relay://address:port/room token").into());
     }
     if let Some(rest) = addr.strip_prefix("auto://") {
         let parts: Vec<_> = rest.split('/').collect();
@@ -97,7 +98,7 @@ pub(crate) fn build_endpoints(addr: &str) -> Result<Vec<rcremote::transport::End
                 return Ok(vec![Endpoint::Direct((*direct).into()), relay(a, room)?]);
             }
         }
-        return Err("自动格式：auto://中继地址:端口/房间/直连地址:端口 令牌".into());
+        return Err(tr!("自动格式：auto://中继地址:端口/房间/直连地址:端口 令牌", "Automatic format: auto://relay:port/room/direct:port token").into());
     }
     Ok(vec![Endpoint::Direct(addr.into())])
 }
@@ -285,11 +286,11 @@ enum Status {
 impl Status {
     fn text(&self, role: &str) -> String {
         match self {
-            Self::Unavailable => format!("未收到{role}的 UDP 响应"),
-            Self::NotWaiting => format!("{role}暂未等待连接"),
-            Self::Unknown => format!("无法确认{role}状态"),
-            Self::LegacyNode => format!("{role}已响应 / 版本与兼容性未知"),
-            Self::Present => format!("已检测到{role} / 版本与兼容性未知"),
+            Self::Unavailable => tr!(format!("未收到{role}的 UDP 响应"), format!("No UDP response from {role}")),
+            Self::NotWaiting => tr!(format!("{role}暂未等待连接"), format!("{role} is not waiting for a connection")),
+            Self::Unknown => tr!(format!("无法确认{role}状态"), format!("Could not verify {role}")),
+            Self::LegacyNode => tr!(format!("{role}已响应 / 版本与兼容性未知"), format!("{role} responded / version and compatibility unknown")),
+            Self::Present => tr!(format!("已检测到{role} / 版本与兼容性未知"), format!("Detected {role} / version and compatibility unknown")),
             Self::Detected { peer, compatible } => peer_line(role, peer, *compatible),
         }
     }
@@ -299,8 +300,8 @@ pub fn peer_line(role: &str, peer: &PeerInfo, compatible: bool) -> String {
     let version = peer
         .version
         .as_deref()
-        .map_or_else(|| "版本未知".into(), |v| format!("v{v}"));
-    let compatibility = if compatible { "兼容" } else { "不兼容" };
+        .map_or_else(|| tr!("版本未知", "Version unknown").into(), |v| format!("v{v}"));
+    let compatibility = if compatible { tr!("兼容", "Compatible") } else { tr!("不兼容", "Incompatible") };
     let role = if role.is_empty() {
         String::new()
     } else {
@@ -312,11 +313,11 @@ pub fn peer_line(role: &str, peer: &PeerInfo, compatible: bool) -> String {
 pub fn registered_node_line(inspection: Option<RelayInspection>) -> String {
     match inspection {
         Some(RelayInspection::Detected { node, .. }) => peer_line(
-            "中继",
+            tr!("中继", "Relay"),
             &node,
             node.compatible_with(udp_relay::VERSION),
         ),
-        _ => "中继已接入 / 版本与兼容性未知".into(),
+        _ => tr!("中继已接入 / 版本与兼容性未知", "Relay connected / version and compatibility unknown").into(),
     }
 }
 
@@ -397,16 +398,16 @@ impl Preview {
             return report
                 .host
                 .iter()
-                .map(|s| s.text("被控端"))
-                .chain(report.node.iter().map(|s| s.text("中继")))
+                .map(|s| s.text(tr!("被控端", "Remote device")))
+                .chain(report.node.iter().map(|s| s.text(tr!("中继", "Relay"))))
                 .collect();
         }
         match (&self.target, &self.inspection) {
             (Some(PreviewTarget::Device(_)), Some(job)) if !job.attempt.is_cancelled() => {
-                vec!["正在检测被控端".into()]
+                vec![tr!("正在检测被控端", "Checking remote device…").into()]
             }
             (Some(PreviewTarget::Node(_)), Some(job)) if !job.attempt.is_cancelled() => {
-                vec!["正在检测中继".into()]
+                vec![tr!("正在检测中继", "Checking relay…").into()]
             }
             _ => Vec::new(),
         }

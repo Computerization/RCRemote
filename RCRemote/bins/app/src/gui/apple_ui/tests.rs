@@ -2,6 +2,7 @@ use super::super::{Layout, Motion, NoBackend, Snapshot};
 use super::*;
 use crate::account::Account;
 use crate::hub::Agent;
+use crate::locale::{with_language, Language};
 use egui::{accesskit, Event, Key, Modifiers, Pos2, RawInput, Rect};
 
 struct Window {
@@ -50,8 +51,13 @@ impl Window {
         }
     }
     fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
+        self.frame_at(None, events)
+    }
+
+    fn frame_at(&mut self, time: Option<f64>, events: Vec<Event>) -> egui::FullOutput {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            time,
             events,
             ..Default::default()
         };
@@ -70,6 +76,211 @@ impl Window {
             },
         ])
     }
+}
+
+fn text_bounds(out: &egui::FullOutput, label: &str) -> Rect {
+    out.shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.visual_bounding_rect())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing text: {label}"))
+}
+
+fn control_center(out: &egui::FullOutput, label: &str) -> Pos2 {
+    let r = node(out, label).bounds().unwrap();
+    egui::pos2((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0)
+}
+
+#[test]
+fn switching_to_english_preserves_the_connection_editor_and_localizes_navigation() {
+    for width in [560.0, 980.0] {
+        let mut w = Window::new(width, 480.0);
+        w.frame(vec![]);
+        let old = w.frame(vec![]);
+        node(&old, "粘贴");
+
+        let id = egui::Id::new(("connection-field", FIELD_CODE));
+        w.ctx.memory_mut(|m| m.request_focus(id));
+        w.frame(vec![Event::Text("123".into())]);
+        with_language(Language::English, || {
+            let edited = w.frame(vec![Event::Text("4".into())]);
+            assert_eq!(w.app.fields[FIELD_CODE], "1234");
+            assert!(w.ctx.read_response(id).unwrap().has_focus());
+            for label in ["My Devices", "Connect", "This Device", "Paste"] {
+                node(&edited, label);
+            }
+            text_bounds(&edited, "Device Connection Code");
+            let local = control_center(&edited, "This Device");
+            w.point(local, true);
+            let local = w.point(local, false);
+            text_bounds(&local, "Remote Access");
+            node(&local, "Open Received Files");
+        });
+    }
+}
+
+#[test]
+fn apple_settings_show_both_languages_and_put_appearance_last() {
+    with_language(Language::English, || {
+        let mut w = Window::new(560.0, 900.0);
+        w.app.set_page(Page::Settings);
+        w.frame(vec![]);
+        let out = w.frame(vec![]);
+        for pair in [
+            "Startup & Closing",
+            "Software Update",
+            "Relay Node",
+            "Language",
+            "Appearance",
+        ]
+        .windows(2)
+        {
+            assert!(text_bounds(&out, pair[0]).bottom() < text_bounds(&out, pair[1]).top());
+        }
+        for label in ["简体中文", "English", "System", "Light", "Dark"] {
+            node(&out, label);
+        }
+    });
+}
+
+#[test]
+fn apple_language_picker_requests_the_new_language_in_one_click() {
+    for (current, label, expected) in [
+        (Language::Chinese, "English", 1),
+        (Language::English, "简体中文", 0),
+    ] {
+        with_language(current, || {
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            theme::load_fonts(&ctx);
+            let render = |events| {
+                let mut choice = None;
+                let out = ctx.run(
+                    RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            choice = settings::language_row(ui);
+                        });
+                    },
+                );
+                (out, choice)
+            };
+            render(vec![]);
+            let pos = control_center(&render(vec![]).0, label);
+            for pressed in [true, false] {
+                let (_, choice) = render(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+                assert_eq!(choice, (!pressed).then_some(expected));
+            }
+        });
+    }
+}
+
+#[test]
+fn english_account_menu_tooltip_and_profile_are_readable_in_a_compact_window() {
+    with_language(Language::English, || {
+        let mut w = Window::new(560.0, 640.0);
+        w.frame_at(Some(0.0), vec![]);
+        let out = w.frame_at(Some(0.1), vec![]);
+        node(&out, "Sign In");
+        let pos = control_center(&out, "Organization and Settings");
+        w.frame_at(Some(0.2), vec![Event::PointerMoved(pos)]);
+        w.frame_at(Some(1.2), vec![]);
+        let tooltip = w.frame_at(Some(1.3), vec![]);
+        text_bounds(&tooltip, "Organization and Settings");
+        w.point(pos, true);
+        w.point(pos, false);
+        let out = w.frame(vec![]);
+        for label in ["Join Organization", "Settings"] {
+            let r = text_bounds(&out, label);
+            assert!(r.left() >= 0.0 && r.right() <= w.size.x);
+            node(&out, label);
+        }
+
+        w.ctx.memory_mut(|memory| memory.close_popup());
+        w.app.set_page(Page::Organization);
+        let out = w.frame(vec![]);
+        text_bounds(&out, "Organization Join Code");
+        node(&out, "Join Organization");
+
+        let state = &mut w.app.organization.state;
+        state.signed_in = true;
+        state.online = true;
+        state.status = "组织接入设置已保存".into();
+        state.account = "fixture-user".into();
+        state.service_version = "1.8.9".into();
+        w.frame(vec![]);
+        let out = w.frame(vec![]);
+        for label in [
+            "Current Organization",
+            "Organization settings saved",
+            "Service Version  v1.8.9",
+            "Device Name",
+        ] {
+            text_bounds(&out, label);
+        }
+        node(&out, "Save Device Profile");
+        // The profile is scrollable and the access tree can name controls
+        // below the visible pane. Scroll down before using pointer coordinates.
+        w.frame(vec![
+            Event::PointerMoved(Pos2::new(w.size.x / 2.0, w.size.y / 2.0)),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Page,
+                delta: vec2(0.0, -1.0),
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let out = w.frame(vec![]);
+        let leave = control_center(&out, "Leave Organization");
+        let tabs = node(&out, "This Device").bounds().unwrap();
+        assert!(
+            leave.y < tabs.y0 as f32,
+            "leave button is below the fold: {leave:?}"
+        );
+        w.point(leave, true);
+        w.point(leave, false);
+        assert!(w.app.apple_navigation.leave_organization);
+        let out = w.frame(vec![]);
+        text_bounds(&out, "Leave this organization?");
+        node(&out, "Cancel");
+        node(&out, "Leave");
+    });
+}
+
+#[test]
+fn english_github_sign_in_preserves_the_code_and_localizes_queued_status() {
+    with_language(Language::English, || {
+        let mut w = Window::new(560.0, 480.0);
+        w.app.set_page(Page::Account);
+        w.app.account.code = Some("WXYZ-1234".into());
+        w.app.account.status = "验证码已复制，等待 GitHub 授权".into();
+        w.frame(vec![]);
+        let out = w.frame(vec![]);
+        for label in [
+            "GitHub Sign-In",
+            "Verification code copied. Waiting for GitHub authorization.",
+            "WXYZ-1234",
+        ] {
+            text_bounds(&out, label);
+        }
+        for label in ["Open GitHub", "Copy Code", "Cancel Sign-In"] {
+            node(&out, label);
+        }
+    });
 }
 
 fn node<'a>(out: &'a egui::FullOutput, label: &str) -> &'a accesskit::Node {
@@ -95,7 +306,9 @@ fn opening_a_second_test_window_does_not_inherit_either_identity() {
         name: None,
     });
     signed_in.frame(vec![]);
-    assert!(node(&signed_in.frame(vec![]), "fixture-user").bounds().is_some());
+    assert!(node(&signed_in.frame(vec![]), "fixture-user")
+        .bounds()
+        .is_some());
 
     let mut anonymous = Window::new(980.0, 610.0);
     assert!(!anonymous.app.organization.state.signed_in);
@@ -116,7 +329,10 @@ fn apple_toolbar_draws_the_bundled_application_icon() {
     // The header artwork is the only texture-backed shape on the page.
     let icon = icon.expect("Apple toolbar must draw the bundled application icon");
     assert!(icon.texture_id != egui::TextureId::default());
-    assert!(icon.vertices.iter().any(|vertex| vertex.pos.x >= 0.0 && vertex.pos.y >= 0.0));
+    assert!(icon
+        .vertices
+        .iter()
+        .any(|vertex| vertex.pos.x >= 0.0 && vertex.pos.y >= 0.0));
 }
 #[test]
 fn anonymous_and_joined_land_on_the_relevant_destination_and_keep_user_selection() {

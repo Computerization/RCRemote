@@ -9,11 +9,12 @@
 //! split sections instead of cards; every figure on screen is a real value.
 //! Explanations are hidden behind a disclosure, never set in small grey text.
 
-use super::layout::{scale, Action, Button, Kind, Layout, Page, BUTTON_H, FIELD_H};
+use super::layout::{scale, Action, Button, Kind, Layout, Page, SettingRow, BUTTON_H, FIELD_H};
 use super::motion::{progress, MotionFrame};
 use super::state::{Snapshot, HOST_KIND_LISTEN};
 use super::theme::*;
-use super::state::{PublicStatus, SettingsPlatform, Startup, UpdateStatus};
+use super::state::{PublicStatus, SettingsPlatform, UpdateStatus};
+use crate::tr;
 
 /// Draws the chrome for the current page. The remote picture itself is painted
 /// by the caller before this runs.
@@ -182,7 +183,7 @@ fn draw_home(
         );
         dc.type_line(
             rc(x, guest.top + p(46), end, guest.top + p(88)),
-            "连接远端设备",
+            tr!("连接远端设备", "Connect to a Device"),
             pal.ink,
             p(30),
             Face::Bold,
@@ -191,7 +192,7 @@ fn draw_home(
         // The field's own label, above the field.
         dc.type_line(
             rc(x, guest.top + p(98), end, guest.top + p(120)),
-            "对方的连接码",
+            tr!("对方的连接码", "Connection Code"),
             pal.ink,
             p(15),
             Face::Bold,
@@ -253,7 +254,7 @@ fn draw_home(
         }
         dc.type_line(
             rc(x, host.top + p(46), end, host.top + p(88)),
-            "本机远程访问",
+            tr!("本机远程访问", "Remote Access"),
             pal.ink,
             p(30),
             Face::Bold,
@@ -287,7 +288,7 @@ fn draw_home(
                 status,
                 pal.ink2,
                 p(14),
-                Face::Field,
+                tr!(Face::Field, Face::Note),
                 Face::Note,
                 0,
                 Align::Left,
@@ -296,32 +297,35 @@ fn draw_home(
         };
         let lan_live = state.host_kind == HOST_KIND_LISTEN;
         let lan_status = match (lan_live, port) {
-            (true, Some(port)) => format!("正在监听 UDP {port}"),
+            (true, Some(port)) => tr!(format!("正在监听 UDP {port}"), format!("Listening on UDP {port}")),
             _ => state.host_status.clone(),
         };
-        route(row_top, "局域网直连", &lan_status, lan_live);
+        route(row_top, tr!("局域网直连", "LAN Direct"), &lan_status, lan_live);
         let (label, live) = match &state.relay_registration {
-            Some(registration) if registration.code.is_some() => ("跨网已上线".to_string(), true),
-            Some(_) => ("正在接入".to_string(), false),
-            None => ("未接入".to_string(), false),
+            Some(registration) if registration.code.is_some() => (tr!("跨网已上线", "Online"), true),
+            Some(_) => (tr!("正在接入", "Connecting…"), false),
+            None => (tr!("未接入", "Offline"), false),
         };
         let row_step = super::layout::home_row_step(layout.dpi);
-        route(row_top + row_step, "跨网连接", &label, live);
+        route(row_top + row_step, tr!("跨网连接", "Relay Access"), label, live);
         let (public_label, public_live) = match (state.settings_platform, &state.public_status) {
             (SettingsPlatform::Linux | SettingsPlatform::MacOS, _) => {
-                ("此版本仅支持主控，无法接受公网直连".to_owned(), false)
+                (tr!("此版本仅支持主控，无法接受公网直连", "Controller only · cannot host").to_owned(), false)
             }
             (_, PublicStatus::Open) => {
-                let address = state.public_address.map_or(String::new(), |address| address.to_string());
-                (format!("已开放 · {address}"), true)
+                let address = state.public_address.map_or_else(
+                    || tr!("已开放", "Open").to_owned(),
+                    |address| tr!(format!("已开放 · {address}"), address.to_string()),
+                );
+                (address, true)
             }
-            (_, PublicStatus::Working) => ("正在请路由器开放端口".to_string(), false),
+            (_, PublicStatus::Working) => (tr!("正在请路由器开放端口", "Opening port…").to_owned(), false),
             (_, PublicStatus::Unavailable(_)) => {
-                ("路由器不支持自动开放".to_string(), false)
+                (tr!("路由器不支持自动开放", "Auto-forwarding failed").to_owned(), false)
             }
-            (_, PublicStatus::Closed) => ("未开启".to_string(), false),
+            (_, PublicStatus::Closed) => (tr!("未开启", "Off").to_owned(), false),
         };
-        route(row_top + 2 * row_step, "公网直连", &public_label, public_live);
+        route(row_top + 2 * row_step, tr!("公网直连", "Public Direct"), &public_label, public_live);
 
         if let (Some(text), Some(fill_amount)) = (state.host_notice, motion.notice_fill()) {
             let menu = layout.buttons.iter().find(|b| b.action == Action::LocalOptions).unwrap().rect;
@@ -371,7 +375,10 @@ fn draw_home(
                 panel.right - p(14),
                 panel.bottom - p(8),
             ),
-            &format!("路由器没有自动开放端口：{reason}。可在路由器里把公网 UDP 端口转发到本机监听端口，或改用中继。"),
+            &tr!(
+                format!("路由器没有自动开放端口：{reason}。可在路由器里把公网 UDP 端口转发到本机监听端口，或改用中继。"),
+                format!("Could not open a port automatically: {reason}. Forward a public UDP port to this device's listening port or use a relay."),
+            ),
             pal.ink,
             p(14),
             Face::Body,
@@ -435,75 +442,63 @@ fn draw_settings(
 ) {
     let p = |n| scale(n, layout.dpi);
     let t = motion.scene_ms;
-    let rows = layout.settings_rows;
-
-    let version = format!("软件更新 · V{}", rcremote::VERSION_STR);
-    let labels: [&str; 6] = [
-        "开机自启",
-        "自动检查更新",
+    let version = tr!(
+        format!("软件更新 · V{}", rcremote::VERSION_STR),
+        format!("App Update · v{}", rcremote::VERSION_STR),
+    );
+    let labels = [
+        tr!("开机自启", "Start at Login"),
+        tr!("自动检查更新", "Auto-check Updates"),
         &version,
-        "中继接入与节点",
-        "外观",
-        "关闭窗口时",
+        tr!("中继接入与节点", "Relay Access and Nodes"),
+        tr!("外观", "Appearance"),
+        tr!("关闭窗口时", "On Window Close"),
+        tr!("语言", "Language"),
     ];
-    let states: [String; 6] = [
-        match (state.settings_platform, state.startup) {
-            (SettingsPlatform::Windows, Startup::Off) => "已关闭".into(),
-            (SettingsPlatform::Windows, Startup::ThisCopy) => "已开启".into(),
-            (SettingsPlatform::Windows, Startup::OtherCopy) => "由另一份 RCRemote 自启".into(),
-            _ => "此版本不支持".into(),
-        },
-        if matches!(state.update_status, UpdateStatus::Unsupported) {
-            "此版本不支持".into()
-        } else if state.auto_update {
-            "已开启".into()
-        } else {
-            "已关闭".into()
-        },
-        match &state.update_status {
-            UpdateStatus::Idle => "尚未检查".into(),
-            UpdateStatus::Checking => "正在检查".into(),
-            UpdateStatus::Current => "已是最新版本".into(),
-            UpdateStatus::Available(v) => format!("发现新版本 {v}"),
-            UpdateStatus::Downloading(v) => format!("正在下载 {v}"),
-            UpdateStatus::Ready(v) => format!("{v} 已就绪"),
-            UpdateStatus::Failed => "更新失败".into(),
-            UpdateStatus::Unsupported => "需要手动下载".into(),
-        },
-        match &state.relay_registration {
-            Some(registration) if registration.code.is_some() => "已上线".into(),
-            Some(_) => "正在接入".into(),
-            None => "未接入".into(),
-        },
-        state.appearance.label().into(),
-        if state.settings_platform == SettingsPlatform::Windows {
-            state.close_behavior.label().into()
-        } else {
-            "直接退出 · 不可更改".into()
-        },
-    ];
+    let windows = state.settings_platform == SettingsPlatform::Windows;
+    let update_status = state.update_status.label();
 
-    for (index, row) in rows.iter().enumerate() {
-        let delay = 38 * index as u64;
-        dc.reveal(*row, progress(t, delay, 320), p(14), |dc| {
+    for (position, (setting, row)) in layout.settings_entries().enumerate() {
+        let title = labels[setting as usize];
+        let value = match setting {
+            SettingRow::Startup if windows => state.startup.label(),
+            SettingRow::Startup => tr!("此版本不支持", "Unavailable in this build"),
+            SettingRow::AutoUpdate if state.update_status == UpdateStatus::Unsupported => {
+                tr!("此版本不支持", "Unavailable in this build")
+            }
+            SettingRow::AutoUpdate if state.auto_update => tr!("已开启", "On"),
+            SettingRow::AutoUpdate => tr!("已关闭", "Off"),
+            SettingRow::Update => &update_status,
+            SettingRow::Relay => match &state.relay_registration {
+                Some(registration) if registration.code.is_some() => tr!("已上线", "Online"),
+                Some(_) => tr!("正在接入", "Connecting…"),
+                None => tr!("未接入", "Offline"),
+            },
+            SettingRow::Close if !windows => tr!("直接退出 · 不可更改", "Always Quit"),
+            SettingRow::Close | SettingRow::Appearance | SettingRow::Language => "",
+        };
+        let delay = 38 * position as u64;
+        dc.reveal(row, progress(t, delay, 320), p(14), |dc| {
+            let help = layout.buttons.iter().find(|b| b.kind == Kind::Help && b.group == setting as u8);
             if layout.style == ThemeStyle::Apple {
-                let end = layout.buttons.iter().find(|b| b.kind == Kind::Help && b.group as usize == index)
-                    .map_or(row.right, |b| b.rect.left - 4);
+                let end = help.map_or(row.right, |b| b.rect.left - 4);
                 let x = row.left + 8;
-                if index < 4 || (index == 5 && state.settings_platform != SettingsPlatform::Windows) {
+                if !value.is_empty() {
                     let mid = row.top + row.height() / 2;
-                    dc.type_line(rc(x, mid - 21, end, mid + 1), labels[index], pal.ink, 16, Face::Bold, Align::Left);
-                    dc.type_line(rc(x, mid + 1, end, mid + 21), &states[index], pal.ink2, 14, Face::Body, Align::Left);
+                    dc.type_line(rc(x, mid - 21, end, mid + 1), title, pal.ink, 16, Face::Bold, Align::Left);
+                    dc.type_line(rc(x, mid + 1, end, mid + 21), value, pal.ink2, 14, Face::Body, Align::Left);
                 } else {
-                    dc.type_line(rc(x, row.top, end, row.bottom), labels[index], pal.ink, 16, Face::Bold, Align::Left);
+                    dc.type_line(rc(x, row.top, end, row.bottom), title, pal.ink, 16, Face::Bold, Align::Left);
                 }
-                if index + 1 < rows.len() { dc.hline(x, row.right - 8, row.bottom - 1, pal.rule); }
+                if setting != SettingRow::Close {
+                    dc.hline(x, row.right - 8, row.bottom - 1, pal.rule);
+                }
                 return;
             }
             // The row number is a real index into the list.
             dc.type_tracked(
                 rc(row.left, row.top + p(22), row.left + p(44), row.top + p(44)),
-                &format!("{:02}", index + 1),
+                &format!("{:02}", position + 1),
                 pal.ink2,
                 p(14),
                 Face::Field,
@@ -511,22 +506,23 @@ fn draw_settings(
                 Align::Left,
             );
             let text_left = row.left + p(52);
-            let text_right = layout
-                .buttons
-                .iter()
-                .find(|button| button.kind == Kind::Help && usize::from(button.group) == index)
-                .map_or(row.right - p(20), |button| button.rect.left - p(12));
+            let text_right = help.map_or(row.right - p(20), |button| button.rect.left - p(12));
+            let title_bottom = if value.is_empty() {
+                row.bottom
+            } else {
+                row.top + row.height() / 2 + p(2)
+            };
             dc.type_line(
-                rc(text_left, row.top + p(12), text_right, row.top + p(36)),
-                labels[index],
+                rc(text_left, row.top + p(2), text_right, title_bottom),
+                title,
                 pal.ink,
                 p(17),
                 Face::Bold,
                 Align::Left,
             );
             dc.type_line(
-                rc(text_left, row.top + p(34), text_right, row.bottom - p(8)),
-                &states[index],
+                rc(text_left, title_bottom, text_right, row.bottom - p(3)),
+                value,
                 pal.ink,
                 p(15),
                 Face::Bold,
@@ -543,7 +539,7 @@ fn draw_settings(
     }
 
     if !state.status.is_empty() {
-        let row = rows[5];
+        let row = layout.settings_rows[5];
         let top = row.bottom + p(12);
         draw_status_line(dc, rc(row.left, top, row.right, top + p(36)), &state.status, pal, p(14));
     }
@@ -551,14 +547,14 @@ fn draw_settings(
     // The explanation appears as a floating panel while the pointer is on a
     // row's help button. No click is needed.
     if let Some((Action::ToggleNote, index)) = hover.or(focus) {
-        let title = labels.get(index as usize).copied().unwrap_or("说明");
-        if let Some(anchor) = layout
+        let anchor = layout
             .buttons
             .iter()
             .find(|b| b.kind == Kind::Help && b.group == index)
-            .map(|b| b.rect)
-        {
-            draw_tooltip(dc, anchor, title, setting_note(index, state), pal, layout);
+            .map(|b| b.rect);
+        let setting = layout.settings_entries().find(|(setting, _)| *setting as u8 == index);
+        if let (Some(anchor), Some((setting, _))) = (anchor, setting) {
+            draw_tooltip(dc, anchor, labels[index as usize], setting_note(setting, state), pal, layout);
         }
     }
 }
@@ -580,11 +576,7 @@ fn draw_tooltip(dc: &Canvas, anchor: RECT, title: &str, text: &str, pal: Palette
     } else {
         top
     };
-    let top = if apple {
-        top.min((layout.window.bottom - p(8) - height).max(p(8)))
-    } else {
-        top
-    };
+    let top = top.min((layout.window.bottom - p(8) - height).max(p(8)));
     let panel = rc(left, top, left + width, top + height);
     if layout.style == ThemeStyle::Apple {
         dc.clipped_corner(panel, 8, pal.panel);
@@ -636,29 +628,66 @@ fn draw_tooltip(dc: &Canvas, anchor: RECT, title: &str, text: &str, pal: Palette
 }
 
 /// The explanation shown for one settings row.
-fn setting_note(index: u8, state: &Snapshot) -> &'static str {
+fn setting_note(setting: SettingRow, state: &Snapshot) -> &'static str {
+    use SettingRow::*;
     if state.settings_platform != SettingsPlatform::Windows {
-        match index {
-            0 => return "此平台的 RCRemote 不支持设置开机自启。请手动打开应用。",
-            1 | 2 if state.update_status == UpdateStatus::Unsupported => {
-                return "此版本不支持在应用内检查或安装更新。请到 RCRemote 的 GitHub Releases 页面下载新版。";
+        match setting {
+            Startup => return tr!(
+                "此平台的 RCRemote 不支持设置开机自启。请手动打开应用。",
+                "Open RCRemote manually on this platform.",
+            ),
+            AutoUpdate | Update if state.update_status == UpdateStatus::Unsupported => {
+                return tr!(
+                    "此版本不支持在应用内检查或安装更新。请到 RCRemote 的 GitHub Releases 页面下载新版。",
+                    "Download updates for this build from the RCRemote GitHub Releases page.",
+                );
             }
-            4 if state.settings_platform == SettingsPlatform::MacOS => {
-                return "跟随系统时，外观随 macOS 的深浅色设置变化。也可以固定为浅色或深色。";
+            Appearance if state.settings_platform == SettingsPlatform::MacOS => {
+                return tr!(
+                    "跟随系统时，外观随 macOS 的深浅色设置变化。也可以固定为浅色或深色。",
+                    "System follows the macOS appearance. Choose Light or Dark to set it manually.",
+                );
             }
-            4 => return "跟随系统时，使用 Linux 桌面环境提供的深浅色设置。也可以固定为浅色或深色。",
-            5 => return "此平台关闭主窗口时会直接退出。此版本不支持更改关闭行为或最小化到托盘。",
+            Appearance => return tr!(
+                "跟随系统时，使用 Linux 桌面环境提供的深浅色设置。也可以固定为浅色或深色。",
+                "System follows the Linux desktop appearance. Choose Light or Dark to set it manually.",
+            ),
+            Close => return tr!(
+                "此平台关闭主窗口时会直接退出。此版本不支持更改关闭行为或最小化到托盘。",
+                "Closing the main window quits RCRemote on this platform.",
+            ),
             _ => {}
         }
     }
-    match index {
-        0 => "开启后，登录 Windows 时自动打开 RCRemote。关闭后需要手动打开。",
-        1 => "开启后，启动时及运行期间每隔 4 小时从 GitHub 检查更新。关闭后仍可手动检查。下载和安装重启前都需要你确认。",
-        2 => "发现新版本后可查看更新并确认下载。下载完成后，点击「安装并重启」应用新版。",
-        3 => "首页「本机远程访问」里的「接入中继」，可以把中继节点给出的接入信息粘贴进来，生成跨网连接码。中继节点可以在本机运行，也可以在另一台有公网地址的机器上运行。",
-        4 => "跟随系统时，外观随 Windows 的深浅色设置变化。也可以固定为浅色或深色。",
-        5 => "点 × 时：每次询问、缩到托盘继续接受连接，或者直接退出。",
-        _ => "",
+    match setting {
+        Startup => tr!(
+            "开启后，登录 Windows 时自动打开 RCRemote。关闭后需要手动打开。",
+            "Open RCRemote automatically when you sign in to Windows.",
+        ),
+        AutoUpdate => tr!(
+            "开启后，启动时及运行期间每隔 4 小时从 GitHub 检查更新。关闭后仍可手动检查。下载和安装重启前都需要你确认。",
+            "Check GitHub for updates at startup and every 4 hours. You can also check manually. RCRemote asks before downloading and before installing.",
+        ),
+        Update => tr!(
+            "发现新版本后可查看更新并确认下载。下载完成后，点击「安装并重启」应用新版。",
+            "Review the new release and confirm the download. When the download finishes, choose Install & Restart.",
+        ),
+        Relay => tr!(
+            "首页「本机远程访问」里的「接入中继」，可以把中继节点给出的接入信息粘贴进来，生成跨网连接码。中继节点可以在本机运行，也可以在另一台有公网地址的机器上运行。",
+            "Under Remote Access on the home screen, choose Join Relay and paste a relay invitation to get a connection code. Run a node here or on a device with a reachable public address.",
+        ),
+        Appearance => tr!(
+            "跟随系统时，外观随 Windows 的深浅色设置变化。也可以固定为浅色或深色。",
+            "System follows the Windows appearance. Choose Light or Dark to set it manually.",
+        ),
+        Close => tr!(
+            "点 × 时：每次询问、缩到托盘继续接受连接，或者直接退出。",
+            "When you close the window, ask what to do, keep accepting connections in the system tray, or quit.",
+        ),
+        Language => tr!(
+            "选择后立即切换界面语言。",
+            "Choose a language to apply it immediately.",
+        ),
     }
 }
 
@@ -669,13 +698,13 @@ pub(super) fn unsupported_setting_hints(ui: &eframe::egui::Ui, layout: &Layout, 
     }
     for b in layout.buttons.iter().filter(|b| !b.enabled) {
         let row = match b.action {
-            Action::ToggleStartup => 0,
-            Action::ToggleAutoUpdate => 1,
-            Action::CheckUpdate if state.update_status == UpdateStatus::Unsupported => 2,
-            Action::CloseBehavior => 5,
+            Action::ToggleStartup => SettingRow::Startup,
+            Action::ToggleAutoUpdate => SettingRow::AutoUpdate,
+            Action::CheckUpdate if state.update_status == UpdateStatus::Unsupported => SettingRow::Update,
+            Action::CloseBehavior => SettingRow::Close,
             _ => continue,
         };
-        ui.interact(b.rect.rect(), ui.id().with(("unsupported-setting", row, b.group)), eframe::egui::Sense::hover())
+        ui.interact(b.rect.rect(), ui.id().with(("unsupported-setting", row as u8, b.group)), eframe::egui::Sense::hover())
             .on_hover_text(setting_note(row, state));
     }
 }
@@ -712,9 +741,9 @@ fn draw_relay(
         dc.type_line(
             rc(left, top + p(20), title_right, top + p(58)),
             if node_page {
-                "在这台电脑上运行中继节点"
+                tr!("在这台电脑上运行中继节点", "Run a Relay Node on This Device")
             } else {
-                "让这台电脑通过中继节点跨网接入"
+                tr!("让这台电脑通过中继节点跨网接入", "Use a Relay for Remote Access")
             },
             pal.ink,
             p(26),
@@ -724,9 +753,9 @@ fn draw_relay(
     });
 
     let labels: [&str; 3] = if node_page {
-        ["监听端口", "公网地址和端口", ""]
+        [tr!("监听端口", "Listen Port"), tr!("公网地址和端口", "Public Address and Port"), ""]
     } else {
-        ["", "", "节点接入信息"]
+        ["", "", tr!("节点接入信息", "Relay Invitation")]
     };
     for (input, label) in layout.relay_inputs.iter().zip(labels) {
         let Some(input) = *input else { continue };
@@ -784,10 +813,11 @@ fn draw_relay(
             draw_status_line(dc, rc(left, y, right, y + p(34)), text, pal, p(15));
         }
     } else if state.relay_node_running {
-        let text = format!(
-            "本机中继 v{} / 协议 {}",
-            rcremote::VERSION_STR,
-            rcremote::quic::relay::VERSION
+        let version = rcremote::VERSION_STR;
+        let protocol = rcremote::quic::relay::VERSION;
+        let text = tr!(
+            format!("本机中继 v{version} / 协议 {protocol}"),
+            format!("Local relay v{version} / protocol {protocol}"),
         );
         let y = layout.relay_note.top + if layout.style == ThemeStyle::Apple { p(48) } else { p(90) };
         draw_status_line(dc, rc(left, y, right, y + p(34)), &text, pal, p(15));
@@ -801,9 +831,15 @@ fn draw_relay(
 
     if hover.or(focus) == Some((Action::ToggleNote, 9)) {
         let text = if node_page {
-            "在云服务器上放行中继的 UDP 端口。家用宽带可用路由器端口转发，也可选支持 UDP 的内网穿透服务。公网地址填实际可达的 IP 或域名和端口。"
+            tr!(
+                "在云服务器上放行中继的 UDP 端口。家用宽带可用路由器端口转发，也可选支持 UDP 的内网穿透服务。公网地址填实际可达的 IP 或域名和端口。",
+                "Allow the relay's UDP port on your cloud server. At home, forward the port on your router or use a service that tunnels UDP. Enter a reachable public IP address or hostname and port.",
+            )
         } else {
-            "把中继节点给出的整行接入信息粘贴到输入框，点「接入中继」。上线后复制生成的连接码，交给主控端。主控端只需要连接码。"
+            tr!(
+                "把中继节点给出的整行接入信息粘贴到输入框，点「接入中继」。上线后复制生成的连接码，交给主控端。主控端只需要连接码。",
+                "Paste the full invitation from the relay node and choose Join Relay. Once online, copy the connection code for use on the controlling device.",
+            )
         };
         if let Some(anchor) = layout
             .buttons
@@ -811,7 +847,7 @@ fn draw_relay(
             .find(|b| b.kind == Kind::Help && b.group == 9)
             .map(|b| b.rect)
         {
-            draw_tooltip(dc, anchor, "说明", text, pal, layout);
+            draw_tooltip(dc, anchor, tr!("说明", "Help"), text, pal, layout);
         }
     }
 }
@@ -898,7 +934,8 @@ fn draw_button(
             dc.fill(b.rect, if on { pal.ink } else if b.enabled { pal.panel } else { pal.chip });
             // The group's frame is drawn by its last segment, so the cut corner
             // belongs to the group rather than to each cell.
-            if b.group == 2 {
+            let last_group = if b.action == Action::Language { 1 } else { 2 };
+            if b.group == last_group {
                 dc.outline(b.rect, cut, border, 1);
             } else {
                 dc.vline(b.rect.right - 1, b.rect.top, b.rect.bottom, border);
@@ -1154,7 +1191,7 @@ pub fn disconnect_toast(dc: &Canvas, layout: &Layout) {
     );
     dc.type_line(
         rect,
-        "已断开",
+        tr!("已断开", "Disconnected"),
         on_ink(pal),
         scale(15, layout.dpi),
         Face::Bold,
@@ -1164,8 +1201,94 @@ pub fn disconnect_toast(dc: &Canvas, layout: &Layout) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::state::Startup;
     use super::*;
+    use crate::locale::{with_language, Language};
     use eframe::egui;
+
+    #[test]
+    fn language_segments_track_the_locale_and_keep_settings_in_order() {
+        let screen = rc(0, 0, 560, 400);
+        let state = Snapshot { page: Page::Settings, ..Default::default() };
+        for (selected, language) in [Language::Chinese, Language::English].into_iter().enumerate() {
+            with_language(language, || {
+                let layout = Layout::for_style(screen, 96, &state, ThemeStyle::Endfield);
+                assert!(layout.settings_entries().map(|(setting, _)| setting).eq([
+                    SettingRow::Startup,
+                    SettingRow::Close,
+                    SettingRow::AutoUpdate,
+                    SettingRow::Update,
+                    SettingRow::Relay,
+                    SettingRow::Language,
+                    SettingRow::Appearance,
+                ]));
+                for (index, label) in ["简体中文", "English"].into_iter().enumerate() {
+                    let group = index as u8;
+                    let point = layout.centre_of(Action::Language, group).expect("language segment");
+                    assert_eq!(layout.block_at(point), Some((Action::Language, group)));
+                    assert_eq!(layout.segment_of(Action::Language, point), group);
+                    let button = layout.buttons.iter().find(|b| b.action == Action::Language && b.group == group).unwrap();
+                    assert_eq!(button.label, label);
+                    assert_eq!(button.on, selected == index);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn english_endfield_canvas_fits_minimum_window() {
+        with_language(Language::English, || {
+            let ctx = egui::Context::default();
+            load_fonts(&ctx);
+            let screen = rc(0, 0, 560, 400);
+            let state = Snapshot {
+                settings_platform: SettingsPlatform::Windows,
+                startup: Startup::OtherCopy,
+                update_status: UpdateStatus::Ready("1.10.0".into()),
+                public_status: PublicStatus::Open,
+                public_address: Some("255.255.255.255:65535".parse().unwrap()),
+                relay_node_running: true,
+                relay_registration: Some(Default::default()),
+                ..Default::default()
+            };
+            for (page, label) in [
+                (Page::Home, "Connect to a Device"),
+                (Page::Settings, "On Window Close"),
+                (Page::RelayHost, "Use a Relay for Remote Access"),
+                (Page::RelayNode, "Run a Relay Node on This Device"),
+            ] {
+                let state = Snapshot { page, ..state.clone() };
+                let layout = Layout::for_style(screen, 96, &state, ThemeStyle::Endfield);
+                let hover = (page == Page::Settings).then_some((Action::ToggleNote, SettingRow::Language as u8));
+                let raw = egui::RawInput { screen_rect: Some(screen.rect()), ..Default::default() };
+                let output = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                        let canvas = Canvas::for_page(ui.painter().clone(), ctx, &layout, false);
+                        let motion = super::super::motion::Motion::new(false).sample();
+                        chrome(&canvas, &layout, &state, hover, None, motion, 420);
+                        if layout.settings() {
+                            style_picker(ui, &layout, false).unwrap();
+                        }
+                    });
+                });
+                let mut saw_title = false;
+                for shape in &output.shapes {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        let label_text = text.galley.text();
+                        if label_text.trim().is_empty() {
+                            continue;
+                        }
+                        saw_title |= label_text == label;
+                        let bounds = text.visual_bounding_rect();
+                        let visible = shape.clip_rect.intersect(screen.rect()).expand(1.5);
+                        assert!(visible.contains_rect(bounds),
+                            "{page:?}: {label_text:?} at {bounds:?} exceeds {visible:?}");
+                    }
+                }
+                assert!(saw_title, "{page:?} must render {label}");
+            }
+        });
+    }
 
     #[test]
     fn controller_only_home_explains_public_access_and_has_no_host_action() {
@@ -1230,6 +1353,7 @@ mod tests {
 
     #[test]
     fn settings_help_describes_the_platform() {
+        use SettingRow::*;
         for (platform, appearance) in [
             (SettingsPlatform::Windows, "随 Windows 的深浅色设置变化"),
             (SettingsPlatform::Linux, "Linux 桌面环境"),
@@ -1240,17 +1364,17 @@ mod tests {
             if !windows {
                 state.update_status = UpdateStatus::Unsupported;
             }
-            assert!(setting_note(4, &state).contains(appearance));
+            assert!(setting_note(Appearance, &state).contains(appearance));
             if windows {
-                assert!(setting_note(0, &state).contains("登录 Windows 时自动打开"));
-                assert!(setting_note(1, &state).contains("每隔 4 小时"));
-                assert!(setting_note(1, &state).contains("仍可手动检查"));
-                assert!(setting_note(2, &state).contains("安装并重启"));
-                assert!(setting_note(5, &state).contains("每次询问"));
+                assert!(setting_note(Startup, &state).contains("登录 Windows 时自动打开"));
+                assert!(setting_note(AutoUpdate, &state).contains("每隔 4 小时"));
+                assert!(setting_note(AutoUpdate, &state).contains("仍可手动检查"));
+                assert!(setting_note(Update, &state).contains("安装并重启"));
+                assert!(setting_note(Close, &state).contains("每次询问"));
             } else {
-                assert!(setting_note(0, &state).contains("不支持设置开机自启"));
-                assert!(setting_note(5, &state).contains("关闭主窗口时会直接退出"));
-                for row in [1, 2] {
+                assert!(setting_note(Startup, &state).contains("不支持设置开机自启"));
+                assert!(setting_note(Close, &state).contains("关闭主窗口时会直接退出"));
+                for row in [AutoUpdate, Update] {
                     let note = setting_note(row, &state);
                     assert!(note.contains("不支持在应用内检查或安装更新"));
                     assert!(note.contains("GitHub Releases"));
@@ -1277,9 +1401,12 @@ mod tests {
                 let ctx = egui::Context::default();
                 ctx.style_mut(|s| s.interaction.tooltip_delay = 0.0);
                 for (action, group, row) in [
-                    (Action::ToggleStartup, 0, 0), (Action::ToggleAutoUpdate, 0, 1),
-                    (Action::CheckUpdate, 0, 2), (Action::CloseBehavior, 0, 5),
-                    (Action::CloseBehavior, 1, 5), (Action::CloseBehavior, 2, 5),
+                    (Action::ToggleStartup, 0, SettingRow::Startup),
+                    (Action::ToggleAutoUpdate, 0, SettingRow::AutoUpdate),
+                    (Action::CheckUpdate, 0, SettingRow::Update),
+                    (Action::CloseBehavior, 0, SettingRow::Close),
+                    (Action::CloseBehavior, 1, SettingRow::Close),
+                    (Action::CloseBehavior, 2, SettingRow::Close),
                 ] {
                     let b = layout.buttons.iter().find(|b| b.action == action && b.group == group).unwrap();
                     let pos = b.rect.rect().center();

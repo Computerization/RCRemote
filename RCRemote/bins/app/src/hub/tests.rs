@@ -61,6 +61,7 @@ fn relay_roster_joins_loads_and_local_udp_samples_and_clears_when_the_hub_goes_o
         region: String::new(),
         country: String::new(),
         city: String::new(),
+        display: Default::default(),
     };
     let (probe_tx, probe_rx) = mpsc::channel();
     worker.probes = Some(probe_rx);

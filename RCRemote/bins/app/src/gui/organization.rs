@@ -2,8 +2,10 @@ use super::state::{PublicStatus, Snapshot};
 use super::theme::{self, Face};
 use crate::account::{Account, Identity, VERIFY_URL};
 use crate::hub::{Agent, Settings, State};
+use crate::tr;
 use eframe::egui::{self, Color32, RichText, Ui};
 use rcremote::hub::Device;
+use std::borrow::Cow;
 use std::io::Read;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -104,9 +106,13 @@ impl Page {
         } else {
             let (login, menu) = ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let login = control(ui, "登录", 64.0, false, !Self::menu_open(ui.ctx()), true, None);
+                let login = control(ui, tr!("登录", "Sign In"), 64.0, false, !Self::menu_open(ui.ctx()), true, None);
+                let menu_label = tr!("组织服务和设置", "Organization and Settings");
                 let menu = control(ui, "⋯", TOUCH, false, true, true, None)
-                    .on_hover_text("组织服务和设置");
+                    .on_hover_text(menu_label);
+                menu.widget_info(|| egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button, ui.is_enabled(), menu_label,
+                ));
                 (login, menu)
             }).inner;
             if login.clicked() {
@@ -149,23 +155,28 @@ impl Page {
                 if let Some((_, username, id)) = identity_label {
                     ui.label(text(format!("@{username}"), 15, true));
                     if state.signed_in && state.github_id != id {
-                        ui.label(text(format!("组织账号 @{}", state.account), 15, false));
+                        let account = &state.account;
+                        ui.label(text(
+                            tr!(format!("组织账号 @{account}"), format!("Organization account @{account}")),
+                            15,
+                            false,
+                        ));
                     }
                     ui.separator();
                 }
                 let label = if state.signed_in {
-                    "组织服务"
+                    tr!("组织服务", "Organization")
                 } else {
-                    "接入组织服务"
+                    tr!("接入组织服务", "Join Organization")
                 };
                 if button(ui, label, menu_width, !state.signed_in, true) {
                     action = Some(Action::Join);
                 }
-                if button(ui, "设置", menu_width, false, true) {
+                if button(ui, tr!("设置", "Settings"), menu_width, false, true) {
                     action = Some(Action::Settings);
                 }
                 if identity_label.is_some()
-                    && button(ui, "退出登录", menu_width, false, !state.busy)
+                    && button(ui, tr!("退出登录", "Sign Out"), menu_width, false, !state.busy)
                 {
                     self.sign_out = Some(SignOut::Account);
                 }
@@ -183,11 +194,11 @@ impl Page {
         configure(ui);
         let mut action = None;
         egui::ScrollArea::vertical().id_salt("github-login").show(ui, |ui| {
-            if button(ui, "返回", 84.0, false, true) {
+            if button(ui, tr!("返回", "Back"), 84.0, false, true) {
                 action = Some(Action::Back);
             }
             ui.add_space(12.0);
-            title(ui, "GITHUB", "GitHub 登录");
+            title(ui, "GITHUB", tr!("GitHub 登录", "GitHub Sign-In"));
             if !account.status.is_empty() {
                 status(ui, &account.status, !account.busy());
             }
@@ -195,7 +206,7 @@ impl Page {
                 if device_code(ui, code) {
                     action = Some(Action::Back);
                 }
-            } else if !account.busy() && button(ui, "使用 GitHub 登录", 190.0, true, true) {
+            } else if !account.busy() && button(ui, tr!("使用 GitHub 登录", "Sign In with GitHub"), 190.0, true, true) {
                 account.start(ui.ctx());
             }
         });
@@ -205,8 +216,8 @@ impl Page {
     pub fn confirm_logout(&mut self, ctx: &egui::Context, joined: bool) -> Option<Action> {
         let scope = self.sign_out?;
         let title = match scope {
-            SignOut::Account => "退出登录？",
-            SignOut::Organization => "退出组织服务？",
+            SignOut::Account => tr!("退出登录？", "Sign out?"),
+            SignOut::Organization => tr!("退出组织服务？", "Leave this organization?"),
         };
         let pal = theme::palette();
         let frame = egui::Frame::new()
@@ -222,12 +233,16 @@ impl Page {
                 configure(ui);
                 ui.label(text(title, 20, true));
                 if joined {
-                    ui.label(text("本机将从组织设备列表下线。", 15, false));
+                    ui.label(text(tr!("本机将从组织设备列表下线。", "This device will go offline in the organization’s device list."), 15, false));
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let cancel = button(ui, "取消", 84.0, false, true);
-                    let confirm = button(ui, "确认退出", 112.0, true, true);
+                    let cancel = button(ui, tr!("取消", "Cancel"), 84.0, false, true);
+                    let label = match scope {
+                        SignOut::Account => tr!("确认退出", "Sign Out"),
+                        SignOut::Organization => tr!("确认退出", "Leave"),
+                    };
+                    let confirm = button(ui, label, 112.0, true, true);
                     (cancel, confirm)
                 }).inner
             });
@@ -246,11 +261,11 @@ impl Page {
         configure(ui);
         let mut action = None;
         egui::ScrollArea::vertical().id_salt("organization-join").show(ui, |ui| {
-            if button(ui, "返回", 84.0, false, true) {
+            if button(ui, tr!("返回", "Back"), 84.0, false, true) {
                 action = Some(Action::Back);
             }
             ui.add_space(12.0);
-            title(ui, "ORGANIZATION", "组织服务");
+            title(ui, "ORGANIZATION", tr!("组织服务", "Organization"));
             if !agent.state.status.is_empty() {
                 status(ui, &agent.state.status, !agent.state.online);
             }
@@ -259,11 +274,16 @@ impl Page {
                 ui.label(text(account_name(&agent.state), 20, true));
                 ui.label(text(&agent.state.settings.url, 15, false));
                 if !agent.state.service_version.is_empty() {
-                    ui.label(text(format!("服务版本 v{}", agent.state.service_version), 15, false));
+                    let version = &agent.state.service_version;
+                    ui.label(text(
+                        tr!(format!("服务版本 v{version}"), format!("Service Version v{version}")),
+                        15,
+                        false,
+                    ));
                 }
                 ui.separator();
                 self.device_profile(ui, agent);
-                if button(ui, "退出组织服务", 144.0, false, !agent.state.busy) {
+                if button(ui, tr!("退出组织服务", "Leave Organization"), 144.0, false, !agent.state.busy) {
                     self.sign_out = Some(SignOut::Organization);
                 }
             } else if let Some(challenge) = agent.state.challenge.as_ref() {
@@ -273,13 +293,13 @@ impl Page {
                 }
             } else {
                 ui.horizontal(|ui| {
-                    ui.label(text("组织接入码", 16, true));
-                    help(ui, "接入码由组织管理员提供。GitHub 登录后，同一账号的设备会自动出现在首页。");
+                    ui.label(text(tr!("组织接入码", "Organization Join Code"), 16, true));
+                    help(ui, tr!("接入码由组织管理员提供。GitHub 登录后，同一账号的设备会自动出现在首页。", "Get a join code from your organization administrator. Devices signed in with the same GitHub account appear on the home page."));
                 });
                 let width = ui.available_width().min(520.0);
-                let field = paste_field(ui, "join-code", &mut self.code, "粘贴组织接入码", width, !agent.state.busy);
+                let field = paste_field(ui, "join-code", &mut self.code, tr!("粘贴组织接入码", "Paste the organization join code"), width, !agent.state.busy);
                 let ready = !agent.state.busy && (!self.code.is_empty() || !agent.state.settings.url.is_empty());
-                if button(ui, "接入组织服务", 190.0, true, ready)
+                if button(ui, tr!("接入组织服务", "Join Organization"), 190.0, true, ready)
                     || ready && submitted(ui, &field)
                 {
                     agent.login(&self.code);
@@ -298,36 +318,49 @@ impl Page {
             *original = settings.clone();
             *draft = settings.clone();
         }
-        egui::CollapsingHeader::new(text("本机资料", 17, true)).show(ui, |ui| {
-            for (label, field, limit) in [
-                ("设备名称", &mut draft.name, 64),
-                ("设备地区（可选）", &mut draft.region, 32),
-            ] {
-                ui.label(text(label, 15, true));
-                ui.add(
-                    egui::TextEdit::singleline(field)
-                        .font(Face::Body.id(16))
-                        .char_limit(limit)
-                        .desired_width(ui.available_width().min(390.0)),
-                );
-            }
-            #[cfg(windows)]
-            if draft.can_host {
-                ui.checkbox(
-                    &mut draft.allow_cross_account,
-                    "允许管理员授权的其他账号访问",
-                );
-            }
-            if button(
-                ui,
-                "保存本机资料",
-                140.0,
-                true,
-                draft != original && !agent.state.busy,
-            ) {
-                agent.apply(draft.clone());
-            }
-        });
+        egui::CollapsingHeader::new(text(tr!("本机资料", "This Device’s Profile"), 17, true))
+            .id_salt("device-profile")
+            .show(ui, |ui| {
+                for (id, label, field, limit) in [
+                    ("profile-name", tr!("设备名称", "Device Name"), &mut draft.name, 64),
+                    (
+                        "profile-region",
+                        tr!("设备地区（可选）", "Device Region (Optional)"),
+                        &mut draft.region,
+                        32,
+                    ),
+                ] {
+                    let caption = ui.label(text(label, 15, true));
+                    let id = ui.id().with(id);
+                    ui.add(
+                        egui::TextEdit::singleline(field)
+                            .id(id)
+                            .font(Face::Body.id(16))
+                            .char_limit(limit)
+                            .desired_width(ui.available_width().min(390.0)),
+                    )
+                    .labelled_by(caption.id);
+                }
+                #[cfg(windows)]
+                if draft.can_host {
+                    ui.checkbox(
+                        &mut draft.allow_cross_account,
+                        tr!(
+                            "允许管理员授权的其他账号访问",
+                            "Allow access from other accounts authorized by an administrator"
+                        ),
+                    );
+                }
+                if button(
+                    ui,
+                    tr!("保存本机资料", "Save Device Profile"),
+                    140.0,
+                    true,
+                    draft != original && !agent.state.busy,
+                ) {
+                    agent.apply(draft.clone());
+                }
+            });
     }
 
     fn update_avatar(&mut self, ctx: &egui::Context, id: u64) {
@@ -353,6 +386,88 @@ impl Page {
     }
 }
 
+pub(super) fn connection_status(online: bool) -> &'static str {
+    if online {
+        tr!("组织服务在线", "Organization online")
+    } else {
+        tr!("正在重新连接组织服务", "Reconnecting to the organization")
+    }
+}
+
+/// Account and organization events are queued as strings. Translate known
+/// messages when drawn so a language change also updates notices already visible.
+pub(super) fn localize_status(message: &str) -> Cow<'_, str> {
+    if crate::locale::language() == crate::locale::Language::Chinese {
+        return Cow::Borrowed(message);
+    }
+    let translated = match message {
+        "无法读取本机 GitHub 账号，请重新登录" => "Could not read the saved GitHub account. Sign in again.",
+        "此版本的 GitHub 登录尚未配置" => "GitHub sign-in is unavailable in this build.",
+        "正在向 GitHub 请求验证码" => "Requesting a verification code from GitHub",
+        "验证码已复制，等待 GitHub 授权" => "Verification code copied. Waiting for GitHub authorization.",
+        "无法保存本机 GitHub 账号" => "Could not save the GitHub account on this device.",
+        "GitHub 登录已中断，请重试" => "GitHub sign-in was interrupted. Try again.",
+        "无法清除本机 GitHub 登录记录" => "Could not clear the saved GitHub sign-in.",
+        "无法完成 GitHub 请求，请检查网络后重试" => "Could not reach GitHub. Check your connection and try again.",
+        "GitHub 验证码已过期，请重新登录" => "The GitHub verification code expired. Sign in again.",
+        "GitHub 返回了无效的验证码" => "GitHub returned an invalid verification code.",
+        "GitHub 返回了无效的账号信息" => "GitHub returned invalid account details.",
+        "已拒绝 GitHub 授权" => "GitHub authorization was denied.",
+        "GitHub 登录失败，请重新尝试" => "GitHub sign-in failed. Try again.",
+        "正在连接组织服务" => "Connecting to the organization",
+        "无法初始化组织服务的 HTTPS 客户端" => "Could not initialize HTTPS for the organization service.",
+        "正在连接设备" => "Connecting to device",
+        "组织接入设置已保存" => "Organization settings saved",
+        "已取消登录" => "Sign-in canceled",
+        "已退出组织服务" => "Left the organization",
+        "已取消连接" => "Connection canceled",
+        "已接入组织服务" => "Joined the organization",
+        "已断开远程会话" => "Remote session disconnected",
+        "组织服务尚未连接" => "The organization service is disconnected.",
+        "原连接已结束" => "The previous connection has ended.",
+        "当前组织服务版本仅支持一个远程会话" => "This version of the organization service supports one remote session.",
+        "远程会话数已达到上限" => "The remote session limit has been reached.",
+        "更换组织服务前请先退出当前账号" | "切换组织服务前请先退出当前账号" => "Sign out before switching organizations.",
+        "请输入管理员提供的组织接入码" => "Enter the join code provided by your organization administrator.",
+        "无法连接组织服务，请核对组织接入码" => "Could not reach the organization service. Check the join code.",
+        "组织接入码已失效或不匹配，请向管理员获取新码" => "The organization join code is invalid. Ask your administrator for a new one.",
+        "组织服务返回了无效的 GitHub 登录地址" => "The organization service returned an invalid GitHub sign-in URL.",
+        "等待 GitHub 授权" => "Waiting for GitHub authorization",
+        "已登录，正在同步设备" => "Signed in. Syncing devices.",
+        "登录已失效，请重新登录" => "The sign-in expired. Sign in again.",
+        "无法连接组织服务" => "Could not connect to the organization service.",
+        "连接超时" | "设备连接超时" => "Connection timed out",
+        "设备授权已到期或已被撤销" => "Device authorization expired or was revoked.",
+        "组织服务暂不可达，正在重试" => "Organization service unavailable. Retrying…",
+        "组织服务失去连接" => "Connection to the organization service was lost.",
+        "当前组织服务版本不支持切换连接方式" => "This version of the organization service does not support switching connection methods.",
+        "组织服务已切换至仅支持单会话的版本" => "The organization service switched to a version that supports a single session.",
+        "组织服务返回的线路与所选连接方式不符" => "The organization service returned a different connection method.",
+        "组织服务返回的中继节点与所选节点不符" => "The organization service returned a different relay node.",
+        "组织连接已结束" => "The organization connection has ended.",
+        "无法连接组织服务，请核对地址和 HTTPS 证书" => "Could not reach the organization service. Check its address and HTTPS certificate.",
+        "组织服务返回了无效响应，请核对客户端和服务端版本" => "The organization service returned an invalid response. Check the app and server versions.",
+        "此 GitHub 账号没有组织接入权限" => "This GitHub account cannot join the organization.",
+        "登录请求过多，请稍后重试" => "Too many sign-in requests. Try again later.",
+        "组织服务暂时无法完成 GitHub 授权" => "The organization service could not complete GitHub authorization. Try again later.",
+        _ => {
+            if let Some((summary, detail)) = message.split_once(" / ") {
+                let heading = match summary {
+                    "无法读取组织接入配置" => "Could not read the organization settings",
+                    "无法保存组织设置" => "Could not save organization settings",
+                    "无法保存登录凭据" => "Could not save sign-in credentials",
+                    "无法更新本机登录记录" => "Could not update the saved sign-in",
+                    "组织服务请求失败" => "Organization service request failed",
+                    _ => return Cow::Borrowed(message),
+                };
+                return Cow::Owned(format!("{heading} / {detail}"));
+            }
+            return Cow::Borrowed(message);
+        }
+    };
+    Cow::Borrowed(translated)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeviceSession {
     Idle,
@@ -374,9 +489,9 @@ impl DeviceSession {
     pub fn status(self) -> Option<&'static str> {
         match self {
             Self::Idle => None,
-            Self::Connecting => Some("正在建立远程连接"),
-            Self::Connected => Some("已建立远程连接"),
-            Self::Recovering => Some("正在恢复远程连接"),
+            Self::Connecting => Some(tr!("正在建立远程连接", "Connecting to device")),
+            Self::Connected => Some(tr!("已建立远程连接", "Connected")),
+            Self::Recovering => Some(tr!("正在恢复远程连接", "Reconnecting to device")),
         }
     }
 
@@ -395,11 +510,11 @@ pub struct ListedDevice<'a> {
 impl ListedDevice<'_> {
     pub fn availability(&self, online: bool) -> (&'static str, bool) {
         match self.device {
-            None => ("等待设备同步", false),
-            Some(device) if device.protocol != rcremote::quic::VERSION => ("协议不兼容", false),
-            Some(device) if !device.can_host => ("仅主控", false),
-            Some(_) if !online => ("等待组织服务", false),
-            Some(_) => ("在线", true),
+            None => (tr!("等待设备同步", "Waiting for device sync"), false),
+            Some(device) if device.protocol != rcremote::quic::VERSION => (tr!("协议不兼容", "Incompatible protocol"), false),
+            Some(device) if !device.can_host => (tr!("仅主控", "Control only"), false),
+            Some(_) if !online => (tr!("等待组织服务", "Waiting for organization"), false),
+            Some(_) => (tr!("在线", "Online"), true),
         }
     }
 
@@ -432,29 +547,24 @@ pub fn dashboard(
         egui::Stroke::new(1.0_f32, theme::color(theme::palette().rule)),
     );
     column(ui, left, "organization-devices", |ui| {
-        dashboard_title(ui, "MY DEVICES", "我的设备");
-        let connection = if state.online {
-            "组织服务在线"
-        } else {
-            "正在重新连接组织服务"
-        };
-        status(ui, connection, !state.online);
+        dashboard_title(ui, "MY DEVICES", tr!("我的设备", "My Devices"));
+        status(ui, connection_status(state.online), !state.online);
         if devices.is_empty() && state.online {
             ui.label(text(
-                "使用同一 GitHub 账号接入的其他设备会显示在这里。",
+                tr!("使用同一 GitHub 账号接入的其他设备会显示在这里。", "Other devices signed in with the same GitHub account appear here."),
                 15,
                 false,
             ));
         }
         for row in devices {
             let (availability, can_connect) = row.availability(state.online);
-            if device_row(ui, row, availability, can_connect) {
+            if ui.push_id(row.id, |ui| device_row(ui, row, availability, can_connect)).inner {
                 action = Some(Action::OpenDevice(row.id.to_owned()));
             }
         }
     });
     column(ui, right, "organization-connect", |ui| {
-        dashboard_title(ui, "LOCAL ACCESS", "本机远程访问");
+        dashboard_title(ui, "LOCAL ACCESS", tr!("本机远程访问", "This Device’s Remote Access"));
         let width = ui.available_width();
         if cfg!(windows) {
             let can_copy = !snapshot.host_code.is_empty()
@@ -465,20 +575,20 @@ pub fn dashboard(
                     .is_some_and(|relay| relay.code.is_some());
             let short = width < 380.0;
             let copy_label = if short {
-                "复制码"
+                tr!("复制码", "Copy Code")
             } else {
-                "复制本机连接码"
+                tr!("复制本机连接码", "Copy Device Code")
             };
             let relay_label = match (short, snapshot.relay_registration.is_some()) {
-                (false, true) => "管理中继接入",
-                (false, false) => "接入独立中继",
-                (true, true) => "已接入",
-                (true, false) => "接入中继",
+                (false, true) => tr!("管理中继接入", "Relay Access"),
+                (false, false) => tr!("接入独立中继", "Join Relay"),
+                (true, true) => tr!("已接入", "Relay Joined"),
+                (true, false) => tr!("接入中继", "Join Relay"),
             };
             let node_label = match (short, snapshot.relay_node_running) {
-                (false, true) => "管理中继节点",
-                (false, false) => "运行中继节点",
-                (true, _) => "中继节点",
+                (false, true) => tr!("管理中继节点", "Relay Node"),
+                (false, false) => tr!("运行中继节点", "Run Relay"),
+                (true, _) => tr!("中继节点", "Relay Node"),
             };
             let width = (width - 2.0 * ui.spacing().item_spacing.x) / 3.0;
             ui.horizontal(|ui| {
@@ -500,21 +610,21 @@ pub fn dashboard(
         }
         ui.add_space(12.0);
         ui.separator();
-        dashboard_title(ui, "CONNECT", "通过连接码连接");
+        dashboard_title(ui, "CONNECT", tr!("通过连接码连接", "Connect with a Code"));
         let field = paste_field(
             ui,
             "dashboard-code",
             code,
-            "粘贴设备连接码",
+            tr!("粘贴设备连接码", "Paste a device connection code"),
             width,
             !snapshot.connecting,
         );
         let mut input_type = None;
         let trimmed = code.trim();
         if trimmed.starts_with(rcremote::hub::JOIN_PREFIX) {
-            input_type = Some("组织接入码");
+            input_type = Some(tr!("组织接入码", "Organization Join Code"));
         } else if rcremote::relay::is_invitation(trimmed) {
-            input_type = Some("中继接入码");
+            input_type = Some(tr!("中继接入码", "Relay Join Code"));
         }
         if let Some(label) = input_type {
             ui.label(text(label, 15, true));
@@ -524,11 +634,11 @@ pub fn dashboard(
             }
         }
         if snapshot.connecting {
-            if button(ui, "取消连接", 125.0, true, true) {
+            if button(ui, tr!("取消连接", "Cancel Connection"), 125.0, true, true) {
                 action = Some(Action::Cancel);
             }
         } else {
-            let label = if input_type.is_some() { "接入" } else { "连接" };
+            let label = if input_type.is_some() { tr!("接入", "Join") } else { tr!("连接", "Connect") };
             let ready = !trimmed.is_empty();
             if button(ui, label, 92.0, true, ready) || ready && submitted(ui, &field) {
                 action = Some(Action::Connect);
@@ -578,9 +688,9 @@ fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, availability: &str, can_conne
             let session = row.session;
             if let Some(message) = session.status() {
                 status(ui, message, session != DeviceSession::Connected);
-                session.can_focus() && button(ui, "打开会话", 96.0, false, true)
+                session.can_focus() && button(ui, tr!("打开会话", "Open Session"), 96.0, false, true)
             } else {
-                button(ui, "连接", 84.0, false, can_connect)
+                button(ui, tr!("连接", "Connect"), 84.0, false, can_connect)
             }
         })
         .inner
@@ -592,7 +702,7 @@ fn account_name(state: &State) -> &str {
     } else if !state.account.is_empty() {
         &state.account
     } else {
-        "GitHub 账号"
+        tr!("GitHub 账号", "GitHub Account")
     }
 }
 
@@ -880,16 +990,16 @@ mod tests {
 }
 
 fn device_code(ui: &mut Ui, code: &str) -> bool {
-    ui.label(text("在 GitHub 粘贴验证码", 16, true));
+    ui.label(text(tr!("在 GitHub 粘贴验证码", "Paste the verification code on GitHub"), 16, true));
     ui.label(RichText::new(code).font(Face::Field.id(29)));
     ui.horizontal_wrapped(|ui| {
-        if button(ui, "打开 GitHub", 140.0, true, true) {
+        if button(ui, tr!("打开 GitHub", "Open GitHub"), 140.0, true, true) {
             open_github(ui.ctx(), code);
         }
-        if button(ui, "复制验证码", 130.0, false, true) {
+        if button(ui, tr!("复制验证码", "Copy Code"), 130.0, false, true) {
             ui.ctx().copy_text(code.to_owned());
         }
-        button(ui, "取消登录", 116.0, false, true)
+        button(ui, tr!("取消登录", "Cancel Sign-In"), 116.0, false, true)
     }).inner
 }
 
@@ -918,7 +1028,7 @@ fn title(ui: &mut Ui, label: &str, title: &str) {
 fn help(ui: &mut Ui, message: &str) {
     if apple() {
         let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(TOUCH), egui::Sense::click());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "组织接入码说明"));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr!("组织接入码说明", "About organization join codes")));
         let pal = theme::palette();
         let active = response.hovered() || response.has_focus() || response.is_pointer_button_down_on();
         let circle = egui::Rect::from_center_size(
@@ -968,6 +1078,7 @@ fn status(ui: &mut Ui, message: &str, highlighted: bool) {
     let progress = if apple() { 1.0 } else { ui
         .ctx()
         .animate_bool_with_time(ui.id().with(("status", message)), true, 0.18) };
+    let message = localize_status(message);
     egui::Frame::NONE
         .corner_radius(if apple() { 8 } else { 0 })
         .fill(
@@ -1036,7 +1147,7 @@ fn paste_field(
 ) -> egui::Response {
     ui.horizontal(|ui| {
         let field = code_field(ui, id, code, hint, (width - 80.0).max(72.0), enabled);
-        if button(ui, "粘贴", 72.0, false, enabled) {
+        if button(ui, tr!("粘贴", "Paste"), 72.0, false, enabled) {
             field.request_focus();
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
