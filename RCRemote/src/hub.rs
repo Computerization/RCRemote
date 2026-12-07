@@ -281,6 +281,56 @@ pub struct SyncReply {
     pub outgoing_many: BTreeMap<String, Outgoing>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_presets: Option<RelayPresets>,
+    /// Optional presentation hint for the device making this HTTP request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_location: Option<EgressLocation>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct EgressLocation {
+    /// ISO 3166-1 alpha-2 country code.
+    pub country: String,
+    /// Optional ISO 3166-2 subdivision, including the country prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+}
+
+impl EgressLocation {
+    pub fn from_iso_codes(country: &str, subdivision: Option<&str>) -> Option<Self> {
+        if !Self::valid_country(country) {
+            return None;
+        }
+        let region = subdivision
+            .filter(|code| Self::valid_subdivision(code))
+            .map(|code| format!("{country}-{code}"));
+        Some(Self {
+            country: country.into(),
+            region,
+        })
+    }
+
+    pub fn relay_region_hint(&self) -> &str {
+        if !Self::valid_country(&self.country) {
+            return "";
+        }
+        self.region
+            .as_deref()
+            .filter(|region| {
+                region.split_once('-').is_some_and(|(country, code)| {
+                    country == self.country && Self::valid_subdivision(code)
+                })
+            })
+            .unwrap_or(&self.country)
+    }
+
+    fn valid_country(code: &str) -> bool {
+        code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_uppercase())
+    }
+
+    fn valid_subdivision(code: &str) -> bool {
+        (1..=3).contains(&code.len())
+            && code.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]

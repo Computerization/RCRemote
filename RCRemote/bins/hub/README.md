@@ -41,9 +41,32 @@ rcrrelay --managed --port 9100 --public-address relay.example.org:9100 \
 
 从 Hub v1.8.8 起，管理员可以打开组织 HTTPS 地址下的 `/api/v1/admin/console`，例如 `https://remote.example.org/api/v1/admin/console`。使用 `admin_key_file` 内容解锁。页面关闭或主动锁定后需要重新解锁。Hub 直接提供页面和接口。
 
-- **中继节点**显示机房、在线状态、可接入状态、带宽预留和会话容量。占用率按预留额度计算。可按节点安排和取消托管更新，查看最近的结果。
-- **设备与审计**显示已登记设备及当前在线状态，可撤销单台设备的组织授权，查看最近 200 条审计记录。
-- **组织策略**显示普通成员和 VIP 码率上限、Owner、VIP 名单及节点准入阈值。调整这些设置仍通过 `hub.json`。
+- **中继节点**显示机房、在线状态、预留带宽、可用房间和最近的更新结果。可暂停分配新会话、恢复接入、修改带宽与地区。选择版本时直接查看 GitHub 正式发行列表，最新版展开，较早版本可按需展开。点击版本即可排队安装。
+- **会话与设备**显示组织会话的两端、线路、码率和连接时长。可断开单个会话或某台设备的全部组织会话。设备授权可单独撤销，操作可在最近 200 条审计中查看。
+- **组织策略**可修改带宽准入阈值、预留余量、码率预设和 VIP 名单。新的带宽申请使用新配置。Owner 与普通成员的组织级码率上限由 `hub.json` 设置。
+
+节点和策略编辑保存为 SQLite 中的覆盖项，Hub 重启后继续生效。新增节点的地址、独立密钥、OAuth 和代理配置从 `hub.json` 与部署环境设置。
+
+## 出口地区识别
+
+桌面客户端和中继对组织 Hub 的请求跳过系统 HTTP 代理。远程会话和节点探测使用 UDP。启用出口地区识别后，Hub 使用 HTTPS 入口观察到的公网出口 IP，在本地 MMDB 查询国家或地区。手动配置的设备地区优先，缺少可用地区时按实测延迟排序。全局 VPN 或透明代理可能改变可见的出口地区。
+
+在 Hub 配置中加入以下可选配置，并把数据库放入 Hub 可读的目录。支持 MaxMind GeoIP2、GeoLite2 及 DB-IP Lite 的 Country 和 City MMDB。使用 DB-IP Lite 时，数据来源为 [IP Geolocation by DB-IP](https://db-ip.com/)。
+
+```json
+"egress_location": {
+  "database": "geoip/country.mmdb",
+  "trust_loopback_proxy": true
+}
+```
+
+由直接接收客户端连接的同机 HTTPS 代理覆盖请求头。Caddy 示例中的 `remote_host` 是当前连接的对端地址。启用前执行 `rcrhub --config hub.json --check`。
+
+```caddyfile
+reverse_proxy 127.0.0.1:9800 {
+    header_up X-RCRemote-Client-IP {remote_host}
+}
+```
 
 ## 中继节点配置
 
@@ -63,7 +86,7 @@ rcrrelay --managed --port 9100 --public-address relay.example.org:9100 \
 
 节点默认显示城市加编号，例如「上海1」或「Shanghai 1」。组内优先使用显式编号，其次采用节点 ID 末尾的正整数。同城节点没有编号或编号相同时，客户端按稳定 ID 顺序分配可用编号。建议为同一城市的每个节点指定不同的 `sequence`，以便增减节点时保持名称稳定。旧配置仍可使用。常见城市自带中英文名称，其他城市可填写 `city_en`。
 
-手动选点先按大区、再按国家或地区分组。省略大区时，客户端按常见国家代码匹配大区。可在客户端组织资料里填写设备所在的地区代码，例如 `CN-EAST`，或 ISO 两字母代码，例如 `CN`。列表按同地区、同国家或地区、同大区的顺序优先显示，之后比较当前设备测到的中继往返延迟。地区留空时优先显示延迟低的分组。地理排序只使用设备配置和节点目录。
+手动选点先按大区、再按国家或地区分组。省略大区时，客户端按常见国家代码匹配大区。可在客户端组织资料里填写设备所在的地区代码，例如 `CN-EAST`，或 ISO 两字母代码，例如 `CN`。列表按同地区、同国家或地区、同大区的顺序优先显示，之后比较当前设备测到的中继往返延迟。设备地区留空时，优先使用 Hub 提供的出口地区，随后使用实测延迟。
 
 调度先尝试被控端公布的局域网地址和已有公网映射的地址。直连不可用时，筛掉不健康、任一端探测不可达或带宽与会话数不足的节点。剩余节点按两端探测耗时和占用率排序。缺少测量时优先同地区，其次同国家。公网直连需要被控端具备可达公网地址或端口映射。
 
@@ -89,6 +112,7 @@ rcrhub --config hub.json --cancel-relay-update shanghai-1
 
 | 请求 | 用途 |
 | --- | --- |
+| `GET /api/v1/admin/relay-versions` | 读取 GitHub 正式版本目录，包含托管更新所需的发行包和校验清单。 |
 | `POST /api/v1/admin/relay-updates/{node}` | 以 `application/json` 提交 `{"version":"X.Y.Z"}`，返回排队记录。 |
 | `GET /api/v1/admin/relay-updates` | 列出各节点最近一次更新及最后上报的已安装版本。 |
 | `DELETE /api/v1/admin/relay-updates/{node}` | 取消尚在排队或等待空闲的更新，成功时返回 HTTP 204。 |

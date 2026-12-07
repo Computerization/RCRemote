@@ -42,13 +42,12 @@ impl Updater {
             ("windows", "x86_64") => RelayPlatform::WindowsX64,
             _ => return Err("当前平台没有托管中继更新包".into()),
         };
-        let mut control = Client::builder()
+        let control = Client::builder()
+            .no_proxy()
             .redirect(redirect::Policy::none())
-            .timeout(Duration::from_secs(8));
-        if endpoint.scheme() == "http" {
-            control = control.no_proxy();
-        }
-        let control = control.build().map_err(|e| e.to_string())?;
+            .timeout(Duration::from_secs(8))
+            .build()
+            .map_err(|e| e.to_string())?;
         let downloads = Client::builder()
             .https_only(true)
             .redirect(redirect::Policy::custom(|attempt| {

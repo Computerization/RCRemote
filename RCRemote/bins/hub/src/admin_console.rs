@@ -1,10 +1,12 @@
+use crate::directory::{PolicyPatch, PolicyPatchError, RelayPatch, RelayPatchError};
 use crate::{database_error, require_admin, App};
-use axum::extract::{Path, State};
+use axum::extract::{rejection::JsonRejection, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{delete, get};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde::Serialize;
+use std::time::Instant;
 
 #[cfg(test)]
 mod tests;
@@ -16,6 +18,10 @@ pub(crate) fn routes() -> Router<App> {
         .route("/console/panel.js", get(script))
         .route("/overview", get(overview))
         .route("/devices/{device}", delete(revoke_device))
+        .route("/devices/{device}/disconnect", post(disconnect_device))
+        .route("/sessions/{id}", delete(terminate_session))
+        .route("/relays/{node}", patch(patch_relay))
+        .route("/policy", patch(patch_policy))
 }
 
 async fn index(State(app): State<App>) -> impl IntoResponse {
@@ -57,8 +63,10 @@ struct Overview<'a> {
     version: &'static str,
     #[serde(flatten)]
     policy: crate::directory::AdminPolicy,
+    presets_kbps: &'a [u32],
     relays: Vec<crate::directory::NodeStatus<'a>>,
     devices: Vec<crate::directory::AdminDevice>,
+    sessions: Vec<crate::directory::AdminSession<'a>>,
     audit: Vec<serde_json::Value>,
 }
 
@@ -71,11 +79,16 @@ async fn overview(
     let snapshot = Overview {
         version: rcremote::VERSION_STR,
         policy: directory.admin_policy(),
+        presets_kbps: directory.policy_presets_kbps(),
         relays: directory.node_status(),
         devices: directory.admin_devices().map_err(database_error)?,
+        sessions: directory.admin_sessions(Instant::now()),
         audit: directory.store.recent_audit().map_err(database_error)?,
     };
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(snapshot).into_response()))
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(snapshot).into_response(),
+    ))
 }
 
 async fn revoke_device(
@@ -84,19 +97,95 @@ async fn revoke_device(
     Path(device): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
     require_admin(&app, &headers)?;
-    if !rcremote::relay::valid_secret(&device) {
-        return Err(StatusCode::BAD_REQUEST);
+    validate_id(&device)?;
+    mutation_result(
+        app.directory
+            .lock()
+            .unwrap()
+            .revoke_device(&device, Instant::now()),
+    )
+}
+
+async fn disconnect_device(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(device): Path<String>,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&app, &headers)?;
+    validate_id(&device)?;
+    mutation_result(
+        app.directory
+            .lock()
+            .unwrap()
+            .disconnect_device(&device, Instant::now()),
+    )
+}
+
+async fn terminate_session(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&app, &headers)?;
+    validate_id(&id)?;
+    mutation_result(
+        app.directory
+            .lock()
+            .unwrap()
+            .terminate_session(&id, Instant::now()),
+    )
+}
+
+fn validate_id(id: &str) -> Result<(), StatusCode> {
+    if rcremote::relay::valid_secret(id) {
+        Ok(())
+    } else {
+        Err(StatusCode::BAD_REQUEST)
     }
-    let revoked = app
-        .directory
-        .lock()
-        .unwrap()
-        .store
-        .revoke(&device, "device_revoked")
-        .map_err(database_error)?;
-    if revoked {
+}
+
+fn mutation_result(changed: rusqlite::Result<bool>) -> Result<StatusCode, StatusCode> {
+    if changed.map_err(database_error)? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(StatusCode::NOT_FOUND)
     }
+}
+
+async fn patch_relay(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(node): Path<String>,
+    request: Result<Json<RelayPatch>, JsonRejection>,
+) -> Result<StatusCode, (StatusCode, &'static str)> {
+    require_admin(&app, &headers).map_err(|status| (status, "需要组织管理员密钥"))?;
+    let Json(patch) = request.map_err(|error| (error.status(), "中继配置格式无效"))?;
+    app.directory
+        .lock()
+        .unwrap()
+        .patch_relay(&node, patch)
+        .map_err(|error| match error {
+            RelayPatchError::NotFound => (StatusCode::NOT_FOUND, "找不到该中继节点"),
+            RelayPatchError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
+            RelayPatchError::Database(error) => (database_error(error), "无法保存中继配置"),
+        })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn patch_policy(
+    State(app): State<App>,
+    headers: HeaderMap,
+    request: Result<Json<PolicyPatch>, JsonRejection>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    require_admin(&app, &headers).map_err(|status| (status, "需要组织管理员密钥".into()))?;
+    let Json(patch) = request.map_err(|error| (error.status(), "组织策略格式无效".into()))?;
+    app.directory
+        .lock()
+        .unwrap()
+        .patch_policy(patch)
+        .map_err(|error| match error {
+            PolicyPatchError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
+            PolicyPatchError::Database(error) => (database_error(error), "无法保存组织策略".into()),
+        })?;
+    Ok(StatusCode::NO_CONTENT)
 }

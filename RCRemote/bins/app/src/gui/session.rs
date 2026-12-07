@@ -307,7 +307,7 @@ impl Session {
 
     pub fn update_switch_availability(&mut self, agent: &Agent) {
         self.relay_nodes.clone_from(&agent.relay_nodes);
-        self.device_region.clone_from(&agent.state.settings.region);
+        agent.relay_region().clone_into(&mut self.device_region);
         let blocked = if !agent.state.online {
             Some(tr!("等待组织服务恢复连接后可切换。", "Routing can change when the organization service reconnects."))
         } else if !self.connected() {
@@ -1697,6 +1697,47 @@ pub(super) mod tests {
             load: RelayLoad { percent, online, accepting },
             latency,
         }
+    }
+
+    #[test]
+    fn relay_groups_use_configured_region_then_egress_then_probes() {
+        use rcremote::hub::EgressLocation;
+
+        let relay = |id, country: &str, region: &str, rtt| {
+            let mut relay = relay_node(id, 0, true, true, RelayLatency::Measured(rtt));
+            relay.node.country = country.into();
+            relay.node.region = region.into();
+            relay
+        };
+        let mut hub = Agent::isolated();
+        hub.relay_nodes = Some(
+            vec![
+                relay("tokyo", "JP", "JP-13", 166),
+                relay("shanghai", "CN", "CN-EAST", 120),
+                relay("frankfurt", "DE", "DE-HE", 13),
+            ]
+            .into(),
+        );
+        let mut session = Session::new(4, "pc".into());
+        let first = |session: &mut Session, hub: &Agent| {
+            session.update_switch_availability(hub);
+            let groups = relay_catalog::groups(
+                session.relay_nodes.as_deref().unwrap(),
+                &session.device_region,
+                false,
+            );
+            groups[0].countries[0].nodes[0].status.node.id.clone()
+        };
+        assert_eq!(first(&mut session, &hub), "frankfurt");
+        hub.egress_location = EgressLocation::from_iso_codes("JP", Some("13"));
+        assert_eq!(first(&mut session, &hub), "tokyo");
+        hub.egress_location = EgressLocation::from_iso_codes("JP", None);
+        assert_eq!(first(&mut session, &hub), "tokyo");
+        hub.state.settings.region = " CN-EAST ".into();
+        assert_eq!(first(&mut session, &hub), "shanghai");
+        hub.state.settings.region = " ".into();
+        hub.egress_location = None;
+        assert_eq!(first(&mut session, &hub), "frankfurt");
     }
 
     #[test]

@@ -33,6 +33,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.11
+
+- 管理面板从 GitHub 读取可用于托管中继更新的正式版本，展开最新版本和发行说明，旧版本可按需展开。选择版本即可安排空闲时更新。 The admin console lists stable releases available for managed relays, shows the latest release and its notes, and folds earlier releases. Select a version to schedule installation when the relay is idle.
+- 可查看并断开组织会话、筛选设备、暂停或恢复节点接入，并在面板中调整节点配置和组织带宽策略。 View and end organization sessions, filter devices, pause or resume relay admission, and edit relay settings and bandwidth policies in the console.
+- 组织连接使用直接网络请求。启用出口地区识别后，Hub 可用本地 IP 数据库辅助中继排序。 Organization connections use direct network requests. With egress lookup enabled, the Hub can use a local IP database to help rank relays. [部署指南 / Deployment guide](RCRemote/bins/hub/README.md#出口地区识别)
+
 ### v1.8.10
 
 - 桌面设置可即时切换简体中文和 English，主题及配色设置移到靠下位置。 Desktop settings switch between Simplified Chinese and English immediately and place theme controls below functional settings.
@@ -93,7 +99,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.10**。 The table describes **v1.8.10**.
+下表对应 **v1.8.11**。 The table describes **v1.8.11**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

@@ -18,9 +18,9 @@ pub type PlatformHost = ();
 
 use profile::{normalize_url, Profile};
 use rcremote::hub::{
-    switch_slot, ConnectRequest, ConnectionMethod, Device, Dial, LoginChallenge, LoginPoll,
-    LoginReply, Outgoing, Path, Phase, RelayLoad, RelayNode, RelayPresets, Report, SessionKey,
-    SyncReply, SyncRequest, API, MAX_OUTGOING_SESSIONS, MAX_SYNC_REPORTS,
+    switch_slot, ConnectRequest, ConnectionMethod, Device, Dial, EgressLocation, LoginChallenge,
+    LoginPoll, LoginReply, Outgoing, Path, Phase, RelayLoad, RelayNode, RelayPresets, Report,
+    SessionKey, SyncReply, SyncRequest, API, MAX_OUTGOING_SESSIONS, MAX_SYNC_REPORTS,
 };
 use reqwest::blocking::{Client, RequestBuilder};
 use std::collections::{BTreeMap, BTreeSet};
@@ -170,6 +170,7 @@ pub(crate) struct RelayStatus {
 enum Update {
     RouteSupport(bool),
     RelayNodes(Option<Vec<RelayStatus>>),
+    EgressLocation(Option<EgressLocation>),
     State(Box<State>),
     Event(Event),
 }
@@ -178,6 +179,7 @@ pub(crate) struct Agent {
     pub state: State,
     pub supports_route_switch: bool,
     pub relay_nodes: Option<Arc<[RelayStatus]>>,
+    pub egress_location: Option<EgressLocation>,
     commands: Sender<Command>,
     updates: Receiver<Update>,
     #[cfg(windows)]
@@ -204,6 +206,7 @@ impl Agent {
         };
         let mut state = State::new(&profile, status.clone());
         let sender = tx.clone();
+        // All requests to the configured Hub, including pre-authentication, use this client.
         match Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -222,6 +225,7 @@ impl Agent {
         Self {
             supports_route_switch: false,
             relay_nodes: None,
+            egress_location: None,
             commands: tx,
             updates,
             state,
@@ -236,6 +240,7 @@ impl Agent {
             state: State::new(&Profile::default(), String::new()),
             supports_route_switch: true,
             relay_nodes: None,
+            egress_location: None,
             commands: mpsc::channel().0,
             updates: mpsc::channel().1,
             #[cfg(windows)]
@@ -249,11 +254,23 @@ impl Agent {
             match update {
                 Update::RouteSupport(supported) => self.supports_route_switch = supported,
                 Update::RelayNodes(nodes) => self.relay_nodes = nodes.map(Arc::from),
+                Update::EgressLocation(location) => self.egress_location = location,
                 Update::State(state) => self.state = *state,
                 Update::Event(event) => events.push(event),
             }
         }
         events
+    }
+
+    pub fn relay_region(&self) -> &str {
+        let configured = self.state.settings.region.trim();
+        if configured.is_empty() {
+            self.egress_location
+                .as_ref()
+                .map_or("", EgressLocation::relay_region_hint)
+        } else {
+            configured
+        }
     }
 
     pub fn apply(&mut self, settings: Settings) {
@@ -940,6 +957,7 @@ impl Worker {
         self.state.relay_presets = None;
         self.state.multi_session = false;
         let _ = self.output.send(Update::RelayNodes(None));
+        let _ = self.output.send(Update::EgressLocation(None));
         self.reports.clear();
         self.relay_samples.clear();
         self.probes = None;
@@ -1087,6 +1105,7 @@ impl Worker {
             self.state.online = false;
             self.state.devices.clear();
             let _ = self.output.send(Update::RelayNodes(None));
+            let _ = self.output.send(Update::EgressLocation(None));
             self.state.status = tr!("组织服务暂不可达，正在重试", "Organization service unreachable. Retrying…").into();
             if self.last_sync.is_none_or(|last| last.elapsed() >= LEASE) {
                 self.set_offers(Vec::new());
@@ -1132,6 +1151,7 @@ impl Worker {
         self.state.service_version = reply.version;
         self.state.devices = reply.devices;
         self.state.relay_presets = reply.relay_presets;
+        let _ = self.output.send(Update::EgressLocation(reply.egress_location));
         self.reports.drain(..request.reports.len());
         if request.can_host {
             self.set_offers(reply.offers);
@@ -1424,6 +1444,30 @@ fn http_message(status: reqwest::StatusCode) -> String {
 #[cfg(test)]
 mod route_tests {
     use super::*;
+
+    #[test]
+    fn egress_location_is_optional_on_sync_reply() {
+        let legacy = serde_json::json!({
+            "account": "alice", "devices": [], "relays": [], "offers": [], "outgoing": null
+        });
+        let mut response: SyncReply = serde_json::from_value(legacy).unwrap();
+        assert_eq!(response.account, "alice");
+        assert_eq!(response.egress_location, None);
+        let value = serde_json::to_value(&response).unwrap();
+        assert!(value.get("egress_location").is_none());
+
+        response.egress_location = EgressLocation::from_iso_codes("JP", Some("13"));
+        let value = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            value["egress_location"],
+            serde_json::json!({ "country": "JP", "region": "JP-13" })
+        );
+        let decoded: SyncReply = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            decoded.egress_location.unwrap().relay_region_hint(),
+            "JP-13"
+        );
+    }
 
     fn fixture() -> (Worker, Receiver<Update>) {
         let (out, rx) = mpsc::channel();

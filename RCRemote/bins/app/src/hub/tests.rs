@@ -176,6 +176,68 @@ fn legacy_hub_keeps_one_job_and_old_direct_offer_has_no_local_limit() {
 }
 
 #[test]
+fn terminal_hub_failure_stops_an_active_session_or_its_pending_reconnect() {
+    const DISCONNECTED: &str = "已断开远程会话";
+    for reconnect_first in [false, true] {
+        let (mut worker, updates) = worker();
+        worker.state.multi_session = true;
+        connect(&mut worker, "pc");
+        worker.sync_routes(
+            worker.sync_request(),
+            true,
+            None,
+            BTreeMap::from([("pc".into(), direct("original"))]),
+        );
+        assert!(matches!(
+            updates.try_recv().unwrap(),
+            Update::Event(Event::Dial(..))
+        ));
+        worker.command(Command::Report {
+            target: "pc".into(),
+            route_id: Some("original".into()),
+            phase: Phase::Active,
+        });
+        if reconnect_first {
+            worker.command(Command::Report {
+                target: "pc".into(),
+                route_id: Some("original".into()),
+                phase: Phase::Finished,
+            });
+            worker.command(Command::Select {
+                target: "pc".into(),
+                kbps: 20_000,
+                method: ConnectionMethod::Auto,
+                relay_only: true,
+                relay_node: None,
+                purpose: JobPurpose::Reconnect,
+            });
+        }
+        let request = worker.sync_request();
+        assert_eq!(request.connect_many.len(), usize::from(reconnect_first));
+        let terminal: Outgoing = serde_json::from_value(serde_json::json!({
+            "status": "failed",
+            "message": DISCONNECTED,
+        }))
+        .unwrap();
+        worker.sync_routes(
+            request,
+            true,
+            None,
+            BTreeMap::from([("pc".into(), terminal)]),
+        );
+        assert!(matches!(
+            updates.try_recv().unwrap(),
+            Update::Event(Event::Stop(target, reason))
+                if target == "pc" && reason == DISCONNECTED
+        ));
+        assert_eq!(worker.state.status, DISCONNECTED);
+        assert!(worker.jobs.is_empty());
+        assert!(worker.sync_request().connect_many.is_empty());
+        assert!(updates.try_recv().is_err());
+    }
+}
+
+#[test]
 fn each_target_dials_and_reports_its_current_route_only() {
     let (mut worker, updates) = worker();
     worker.sync_routes(worker.sync_request(), true, None, BTreeMap::new());

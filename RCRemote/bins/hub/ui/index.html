@@ -1,7 +1,7 @@
 <!doctype html>
 <!--
-  首要信息是接入状态、预留带宽和房间数，其次是更新与设备操作，审计用于追溯。
-  登录是锁定页的主操作，刷新是控制台的主操作。间距以 4px 为步长，正文 14px，数据主值 24px。
+  优先展示运行状态、带宽和活跃会话。配置与历史通过详情展开，最新可用版本占第一位。
+  使用现有曲面、边框和语义颜色，16px 正文，24px 数据主值，间距以 4px 为步长。
 -->
 <html lang="zh-CN">
 <head>
@@ -17,8 +17,9 @@
       <div class="brand"><span class="brand-mark" aria-hidden="true"></span>RCRemote <span>Hub</span></div>
       <nav id="navigation" aria-label="控制台导航" hidden>
         <a href="#relays">中继</a>
-        <a href="#organization">组织</a>
+        <a href="#sessions">会话</a>
         <a href="#devices">设备</a>
+        <a href="#organization">组织</a>
         <a href="#audit">审计</a>
       </nav>
       <div id="toolbar" class="toolbar" hidden>
@@ -35,13 +36,12 @@
   <main class="shell">
     <section id="login" class="login surface" aria-labelledby="login-title">
       <h1 id="login-title">管理员控制台</h1>
-      <p class="muted">使用组织管理员密钥解锁控制台。</p>
       <form id="unlock-form" novalidate>
         <div class="field">
           <label for="admin-key">管理员密钥</label>
           <input id="admin-key" type="password" autocomplete="off" spellcheck="false"
                  autocapitalize="off" required aria-describedby="key-hint">
-          <p id="key-hint" class="muted">32 位十六进制字符</p>
+          <details class="help" id="key-hint"><summary>密钥格式</summary><p>32 位十六进制字符。</p></details>
         </div>
         <button id="unlock" class="primary" type="submit" disabled>解锁控制台</button>
       </form>
@@ -54,17 +54,17 @@
         <div class="overview-heading">
           <div>
             <h1 id="overview-heading" tabindex="-1">运行概览</h1>
-            <p class="muted">Hub 版本 <span id="hub-version" class="mono"></span></p>
+            <p>Hub <span id="hub-version" class="mono"></span></p>
           </div>
           <div class="sync">
             <span id="sync-state" class="badge" role="status"></span>
-            <span id="last-refresh" class="muted"></span>
+            <time id="last-refresh"></time>
           </div>
         </div>
         <dl class="summary surface">
           <div><dt>可接入中继 / 在线中继</dt><dd id="summary-relays"></dd></div>
           <div><dt>中继预留带宽</dt><dd id="summary-reserved"></dd></div>
-          <div><dt>待执行更新</dt><dd id="summary-updates"></dd></div>
+          <div><dt>活跃会话</dt><dd id="summary-sessions"></dd></div>
           <div><dt>登记设备</dt><dd id="summary-devices"></dd></div>
         </dl>
       </section>
@@ -72,24 +72,47 @@
       <section id="relays" class="section" aria-labelledby="relays-heading">
         <div class="section-heading">
           <h2 id="relays-heading">中继节点</h2>
-          <p id="admission-policy" class="muted"></p>
+          <details class="help"><summary>准入规则</summary><p id="admission-policy"></p></details>
         </div>
         <div id="relay-list" class="relay-grid"></div>
         <p id="relay-empty" class="empty surface" hidden>尚未配置中继节点。</p>
       </section>
 
+      <section id="sessions" class="section" aria-labelledby="sessions-heading">
+        <div class="section-heading"><h2 id="sessions-heading">远程会话</h2></div>
+        <ul id="session-list" class="device-list surface" aria-label="远程会话" hidden></ul>
+        <p id="session-empty" class="empty surface">当前没有远程会话。</p>
+      </section>
+
+      <section id="devices" class="section" aria-labelledby="devices-heading">
+        <div class="section-heading"><h2 id="devices-heading">设备授权</h2></div>
+        <div class="device-filter">
+          <input id="device-search" type="search" placeholder="搜索设备或账号" aria-label="搜索设备或账号">
+          <select id="device-status" aria-label="设备在线状态">
+            <option value="all">全部状态</option>
+            <option value="online">在线</option>
+            <option value="offline">离线</option>
+          </select>
+        </div>
+        <ul id="device-list" class="device-list surface" aria-label="登记设备"></ul>
+        <p id="device-empty" class="empty surface" hidden></p>
+      </section>
+
       <section id="organization" class="section" aria-labelledby="organization-heading">
-        <div class="section-heading"><h2 id="organization-heading">组织权限</h2></div>
+        <div class="section-heading">
+          <h2 id="organization-heading">组织权限</h2>
+          <button id="edit-policy" type="button">编辑策略</button>
+        </div>
         <dl class="tiers surface">
           <div>
             <dt>普通成员</dt>
-            <dd><span id="member-max" class="tier-value"></span> <span class="muted">码率上限</span></dd>
+            <dd><span id="member-max" class="tier-value"></span> 上限</dd>
           </div>
           <div>
             <dt>VIP</dt>
-            <dd><span id="vip-max" class="tier-value"></span> <span class="muted">码率上限</span></dd>
+            <dd><span id="vip-max" class="tier-value"></span> 上限</dd>
             <dd><ul id="vip-users" class="ids" aria-label="VIP GitHub ID"></ul></dd>
-            <dd id="vip-empty" class="muted" hidden>尚未配置 VIP 账号</dd>
+            <dd id="vip-empty" hidden>尚未配置 VIP 账号</dd>
           </div>
           <div>
             <dt>组织所有者</dt>
@@ -98,20 +121,13 @@
         </dl>
       </section>
 
-      <section id="devices" class="section" aria-labelledby="devices-heading">
-        <div class="section-heading"><h2 id="devices-heading">设备授权</h2></div>
-        <ul id="device-list" class="device-list surface" aria-label="登记设备"></ul>
-        <p id="device-empty" class="empty surface" hidden>暂无有效的设备授权。</p>
-      </section>
-
       <section id="audit" class="section" aria-labelledby="audit-heading">
         <div class="section-heading">
           <h2 id="audit-heading">近期审计</h2>
-          <p class="muted">时间按浏览器本地时区显示</p>
         </div>
         <div id="audit-scroll" class="table-scroll surface" tabindex="0" role="region" aria-labelledby="audit-heading">
           <table>
-            <thead><tr><th scope="col">时间</th><th scope="col">事件</th><th scope="col">发起方</th><th scope="col">目标</th><th scope="col">节点</th></tr></thead>
+            <thead><tr><th scope="col">本地时间</th><th scope="col">事件</th><th scope="col">发起方</th><th scope="col">目标</th><th scope="col">节点</th></tr></thead>
             <tbody id="audit-body"></tbody>
           </table>
         </div>
@@ -122,13 +138,45 @@
 
   <dialog id="action-dialog" aria-labelledby="action-title" aria-describedby="action-description">
     <h2 id="action-title"></h2>
-    <p id="action-description" class="muted"></p>
+    <p id="action-description"></p>
     <form id="action-form" novalidate>
-      <div id="version-field" class="field" hidden>
-        <label for="target-version">目标版本</label>
-        <input id="target-version" type="text" autocomplete="off" spellcheck="false"
-               placeholder="1.8.4" aria-describedby="version-hint">
-        <p id="version-hint" class="muted">输入正式版本号，例如 1.8.4。节点空闲时安装。</p>
+      <div id="version-picker" hidden>
+        <div id="latest-release"></div>
+        <details id="older-releases" hidden>
+          <summary id="older-summary">其他版本</summary><div id="older-release-list"></div>
+        </details>
+      </div>
+      <div id="relay-editor" hidden>
+        <fieldset class="editor-fields">
+          <legend>容量</legend>
+          <label>上行 Mbps<input type="number" name="egress_mbps" min="1" max="100000"></label>
+          <label>下行 Mbps<input type="number" name="ingress_mbps" min="1" max="100000"></label>
+          <label>房间上限<input type="number" name="capacity" min="1" max="100000"></label>
+        </fieldset>
+        <label class="check"><input type="checkbox" name="allow_updates"> 允许托管更新</label>
+        <details class="help">
+          <summary>节点名称、地区和优先级</summary>
+          <div class="editor-fields">
+            <label>节点优先级<input type="number" name="priority" min="0" max="65535"></label>
+            <label>城市<input name="city" maxlength="64" required></label>
+            <label>国家或地区<input name="country" maxlength="2" pattern="[A-Z]{2}" required></label>
+            <label>地区代码<input name="region" maxlength="32" required></label>
+            <label>中文名称<input name="name_zh" maxlength="64"></label>
+            <label>英文名称<input name="name_en" maxlength="64"></label>
+            <label>英文城市名<input name="city_en" maxlength="64"></label>
+            <label>大区代码<input name="large_region" maxlength="32" pattern="[A-Za-z0-9]+(-[A-Za-z0-9]+)*"></label>
+            <label>节点编号<input type="number" name="sequence" min="1" max="65535"></label>
+          </div>
+        </details>
+      </div>
+      <div id="policy-editor" hidden>
+        <div class="editor-fields">
+          <label>带宽准入上限 (%)<input type="number" name="admission_percent" min="1" max="100" required></label>
+          <label>预留余量 (%)<input type="number" name="headroom_percent" min="0" max="100" required></label>
+          <label>码率预设 (Mbps)<input name="presets_kbps" aria-describedby="policy-help"></label>
+          <label>VIP GitHub ID<input name="vip_github_users" aria-describedby="policy-help"></label>
+        </div>
+        <details class="help" id="policy-help"><summary>输入格式</summary><p>用逗号或空格分隔多个码率档位或 GitHub 数字 ID。</p></details>
       </div>
       <p id="action-error" class="feedback error" role="alert" hidden></p>
       <div class="dialog-buttons">
@@ -143,8 +191,7 @@
       <header class="relay-heading">
         <div>
           <h3 data-field="name"></h3>
-          <p class="muted relay-location" data-field="location"></p>
-          <p class="muted mono" data-field="address"></p>
+          <p class="relay-location" data-field="location"></p>
         </div>
         <span class="badge" data-field="availability"></span>
       </header>
@@ -155,40 +202,57 @@
         <progress max="100" aria-label="预留带宽占比" data-field="meter"></progress>
       </div>
       <dl class="relay-metrics">
-        <div><dt>配置带宽（入 / 出）</dt><dd data-field="capacity"></dd></div>
         <div><dt>已预留 / 准入上限</dt><dd data-field="reserved"></dd></div>
-        <div><dt>可预留带宽</dt><dd data-field="available"></dd></div>
-        <div><dt>房间占用 / 上限</dt><dd data-field="rooms"></dd></div>
-        <div><dt>节点转发 / 等待</dt><dd data-field="traffic"></dd></div>
-        <div><dt>Hub 预留会话</dt><dd data-field="sessions"></dd></div>
+        <div><dt>占用房间</dt><dd data-field="rooms"></dd></div>
       </dl>
-      <div class="update">
-        <div class="update-heading"><h4>节点更新</h4><span class="badge" data-field="update-state"></span></div>
-        <p class="muted" data-field="versions"></p>
-        <p class="muted" data-field="update-at" hidden></p>
-        <p class="update-detail" data-field="update-detail" hidden></p>
-        <div class="relay-actions" data-field="actions" hidden>
-          <button data-field="queue" type="button">排队更新</button>
+      <div class="relay-footer">
+        <div class="update-heading"><p data-field="versions"></p><span class="badge" data-field="update-state"></span></div>
+        <div class="relay-actions">
+          <button data-field="queue" type="button">选择版本</button>
           <button data-field="cancel" type="button" class="danger-text" hidden>取消更新</button>
+          <button data-field="edit" type="button">节点设置</button>
+          <button data-field="toggle" type="button"></button>
         </div>
       </div>
+      <details class="detail">
+        <summary>运行详情</summary>
+        <dl class="relay-metrics runtime">
+          <div><dt>节点 ID</dt><dd data-field="id"></dd></div>
+          <div><dt>地址</dt><dd data-field="address"></dd></div>
+          <div><dt>配置带宽（入 / 出）</dt><dd data-field="capacity"></dd></div>
+          <div><dt>可预留带宽</dt><dd data-field="available"></dd></div>
+          <div><dt>节点转发 / 等待</dt><dd data-field="traffic"></dd></div>
+          <div><dt>Hub 预留房间</dt><dd data-field="sessions"></dd></div>
+          <div data-field="update-details" hidden><dt>更新详情</dt><dd><time data-field="update-at"></time><p data-field="update-detail"></p></dd></div>
+        </dl>
+      </details>
     </article>
   </template>
   <template id="device-template">
     <li class="device">
       <div>
         <h3 data-field="name"></h3>
-        <p class="muted mono" data-field="id"></p>
+        <details class="detail"><summary>设备详情</summary><p class="mono" data-field="id"></p><p data-field="account-id"></p><p data-field="version" hidden></p><p data-field="expiration"></p></details>
       </div>
       <div>
         <p data-field="account"></p>
-        <p class="muted mono" data-field="account-id"></p>
       </div>
       <div>
         <span class="badge" data-field="online" hidden></span>
-        <p class="muted" data-field="expiration"></p>
+        <p data-field="session-count"></p>
       </div>
-      <button type="button" class="danger-text" data-field="revoke">撤销授权</button>
+      <div class="row-actions">
+        <button type="button" data-field="disconnect" hidden>断开会话</button>
+        <button type="button" class="danger-text" data-field="revoke">撤销授权</button>
+      </div>
+    </li>
+  </template>
+  <template id="session-template">
+    <li class="device connection">
+      <div><h3 data-field="name"></h3><p data-field="route"></p></div>
+      <div><span class="badge" data-field="state"></span><p data-field="duration"></p></div>
+      <div><p data-field="bandwidth"></p></div>
+      <div class="row-actions"><button type="button" class="danger-text" data-field="disconnect">断开</button></div>
     </li>
   </template>
 </body>

@@ -1,4 +1,4 @@
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::{
     routing::{get, post},
@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 mod admin_console;
 mod directory;
+mod location;
 mod oauth;
 mod relay_updates;
 mod store;
@@ -44,6 +45,7 @@ struct Config {
     max_session_mbps: u32,
     #[serde(default)]
     relay_policy: RelayPolicy,
+    egress_location: Option<location::Config>,
     relays: Vec<NodeConfig>,
 }
 
@@ -59,6 +61,7 @@ struct App {
     allow_any_github_user: bool,
     admin_hash: Option<[u8; 32]>,
     join_hash: Option<[u8; 32]>,
+    geoip: Option<Arc<location::GeoIp>>,
 }
 
 impl App {
@@ -113,6 +116,7 @@ async fn main() -> Result<(), String> {
         (Some("--check"), None, None)
     ) {
         load_nodes(root, &config)?;
+        location::GeoIp::load(root, config.egress_location.as_ref())?;
         println!("组织服务配置有效");
         return Ok(());
     }
@@ -143,7 +147,9 @@ async fn main() -> Result<(), String> {
             return Ok(());
         }
         (Some("--relay-update"), Some(id), Some(version)) => {
-            relay_updates::require_opt_in(&load_nodes(root, &config)?, &id)
+            let mut nodes = load_nodes(root, &config)?;
+            Directory::restore_node_overrides(&store, &mut nodes)?;
+            relay_updates::require_opt_in(&nodes, &id)
                 .map_err(|(_, message)| message.to_string())?;
             let version = Catalog::target_version(&version).map_err(|error| error.message())?;
             store
@@ -190,15 +196,19 @@ async fn main() -> Result<(), String> {
         .map_err(|error| format!("无法锁定组织服务数据库 / {error}"))?;
     let admin_hash = admin_key.as_deref().map(store::token_hash);
     let join_hash = join_key.as_deref().map(store::token_hash);
+    let geoip = location::GeoIp::load(root, config.egress_location.as_ref())?.map(Arc::new);
+    let mut directory = Directory::new(
+        store,
+        nodes,
+        config.access_rules,
+        config.same_account_connections,
+        config.max_session_mbps * 1000,
+        config.relay_policy,
+    );
+    directory.load_relay_overrides()?;
+    directory.load_policy_override()?;
     let app = App {
-        directory: Arc::new(Mutex::new(Directory::new(
-            store,
-            nodes,
-            config.access_rules,
-            config.same_account_connections,
-            config.max_session_mbps * 1000,
-            config.relay_policy,
-        ))),
+        directory: Arc::new(Mutex::new(directory)),
         pending: Arc::default(),
         oauth_requests: Arc::new(tokio::sync::Semaphore::new(8)),
         http: reqwest::Client::builder()
@@ -213,6 +223,7 @@ async fn main() -> Result<(), String> {
         allow_any_github_user: config.allow_any_github_user,
         admin_hash,
         join_hash,
+        geoip,
     };
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
@@ -224,7 +235,7 @@ async fn main() -> Result<(), String> {
         rcremote::VERSION_STR,
         listener.local_addr().map_err(|error| error.to_string())?
     );
-    axum::serve(listener, router(app))
+    axum::serve(listener, router(app).into_make_service_with_connect_info::<SocketAddr>())
         .await
         .map_err(|error| error.to_string())
 }
@@ -237,6 +248,7 @@ fn router(app: App) -> Router {
         .route("/sync", post(sync))
         .route("/logout", post(logout))
         .route("/admin/relays", get(relay_status))
+        .route("/admin/relay-versions", get(relay_updates::versions))
         .route("/relay/update/{node}", post(relay_updates::poll))
         .route("/admin/relay-updates", get(relay_updates::list))
         .route(
@@ -340,19 +352,27 @@ fn read_key(path: &Path) -> Result<String, String> {
 
 async fn sync(
     State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(request): Json<SyncRequest>,
+    Json(mut request): Json<SyncRequest>,
 ) -> Result<Json<SyncReply>, StatusCode> {
     let token = bearer(&headers)?;
-    app.directory
+    let egress = app.geoip.as_ref().and_then(|geoip| geoip.locate(peer, &headers));
+    if request.region.trim().is_empty() {
+        if let Some(location) = &egress {
+            request.region = location.relay_region_hint().into();
+        }
+    }
+    let mut reply = app.directory
         .lock()
         .unwrap()
         .sync(token, request, Instant::now(), |account| {
             app.admits(account)
         })
         .map_err(database_error)?
-        .map(Json)
-        .ok_or(StatusCode::UNAUTHORIZED)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    reply.egress_location = egress;
+    Ok(Json(reply))
 }
 
 async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<StatusCode, StatusCode> {

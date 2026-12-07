@@ -10,9 +10,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddrV4;
 use std::time::{Duration, Instant};
 
+mod admin;
 mod policy;
+mod policy_override;
+mod relay_overrides;
+pub(crate) use admin::AdminSession;
+use admin::ADMIN_DISCONNECT_MESSAGE;
 pub use policy::RelayPolicy;
 pub(crate) use policy::AdminPolicy;
+pub(crate) use policy_override::{PolicyPatch, PolicyPatchError};
+pub(crate) use relay_overrides::{RelayPatch, RelayPatchError};
 
 #[cfg(test)]
 mod tests;
@@ -67,7 +74,8 @@ struct Session {
     direct_addresses: Vec<SocketAddrV4>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum State {
     Offering,
     Ready,
@@ -80,6 +88,8 @@ struct Link {
     // A handover temporarily owns a second offer for the same device pair.
     // Only the controller can promote it after end-to-end authentication.
     slot: String,
+    admin_id: String,
+    active_since: Option<Instant>,
     direct_checked: bool,
     controller: String,
     host: String,
@@ -279,6 +289,7 @@ pub struct Directory {
     sessions: HashMap<String, Session>,
     links: Vec<Link>,
     notices: HashMap<String, BTreeMap<String, Notice>>,
+    admin_disconnects: HashMap<String, HashMap<String, Instant>>,
     rules: Vec<AccessRule>,
     same_account: bool,
     max_session_kbps: u32,
@@ -293,6 +304,9 @@ pub struct AdminDevice {
     name: String,
     expires_at: u64,
     online: bool,
+    version: Option<String>,
+    protocol: Option<u16>,
+    can_host: Option<bool>,
 }
 
 impl Directory {
@@ -314,6 +328,7 @@ impl Directory {
             sessions: HashMap::new(),
             links: Vec::new(),
             notices: HashMap::new(),
+            admin_disconnects: HashMap::new(),
         }
     }
 
@@ -526,6 +541,7 @@ impl Directory {
                 self.relay_policy
                     .presets(user.account, self.max_session_kbps),
             ),
+            egress_location: None,
         }))
     }
 
@@ -616,9 +632,11 @@ impl Directory {
         {
             let old_slot = std::mem::replace(&mut link.slot, link.host.clone());
             link.state = State::Active;
+            let started = *link.active_since.get_or_insert(now);
             if let Some(i) = self.links.iter().position(|previous| {
                 previous.controller == id && switch_slot(&previous.offer.id) == old_slot
             }) {
+                self.links[index].active_since = Some(self.links[i].active_since.unwrap_or(started));
                 // Let the controller flush key releases, the lock flag, and its
                 // graceful disconnect before the host revokes the old grant.
                 self.links[i].state = State::Retiring;
@@ -644,6 +662,7 @@ impl Directory {
             }
             Phase::Active if link.host == id && link.state == State::Dialing => {
                 link.state = State::Active;
+                link.active_since = Some(now);
                 self.store.audit(
                     "connection_started",
                     &link.controller,
@@ -698,6 +717,10 @@ impl Directory {
         self.notices.retain(|id, notices| {
             notices.retain(|_, notice| now < notice.expires);
             self.sessions.contains_key(id) && !notices.is_empty()
+        });
+        self.admin_disconnects.retain(|_, targets| {
+            targets.retain(|_, expires| now < *expires);
+            !targets.is_empty()
         });
         let mut index = 0;
         while index < self.links.len() {
@@ -873,12 +896,15 @@ impl Directory {
             .devices()?
             .into_iter()
             .map(|device| {
-                let online = self
+                let live = self
                     .sessions
                     .get(&device.id)
-                    .is_some_and(|session| session.updated.elapsed() < OFFLINE_AFTER);
+                    .filter(|session| session.updated.elapsed() < OFFLINE_AFTER);
                 AdminDevice {
-                    online,
+                    online: live.is_some(),
+                    version: live.map(|session| session.device.version.clone()),
+                    protocol: live.map(|session| session.device.protocol),
+                    can_host: live.map(|session| session.device.can_host),
                     id: device.id,
                     account: device.account.to_string(),
                     login: device.login,
@@ -976,6 +1002,14 @@ impl Directory {
         mut tried: Vec<String>,
         now: Instant,
     ) {
+        if self
+            .admin_disconnects
+            .get(controller)
+            .is_some_and(|targets| targets.contains_key(&request.target))
+        {
+            self.notice(controller, &slot, &request, ADMIN_DISCONNECT_MESSAGE, now);
+            return;
+        }
         if request.relay_node.is_some() && request.connection_method != ConnectionMethod::Relay {
             self.notice(
                 controller,
@@ -1136,7 +1170,9 @@ impl Directory {
                     None if relay.region.eq_ignore_ascii_case(&session.region) => {
                         Some(scheduling.same_region_rtt_ms)
                     }
-                    None if relay.country.eq_ignore_ascii_case(&session.region) => {
+                    None if relay.country.eq_ignore_ascii_case(
+                        session.region.split('-').next().unwrap_or_default(),
+                    ) => {
                         Some(scheduling.same_country_rtt_ms)
                     }
                     None => Some(scheduling.unknown_rtt_ms),
@@ -1225,8 +1261,14 @@ impl Directory {
             .map(|allocation| allocation.media_kbps);
         let bitrate_kbps = initial_bitrate_kbps.unwrap_or(0);
         let reserved_kbps = relay_limits.map_or(0, |allocation| allocation.reserved_kbps);
+        let admin_id = slot
+            .strip_prefix("switch:")
+            .and_then(|id| self.switch_original(controller, &request.target, id))
+            .map_or_else(random_secret, |link| link.admin_id.clone());
         self.links.push(Link {
             slot,
+            admin_id,
+            active_since: None,
             direct_checked: false,
             controller: controller.into(),
             host: request.target.clone(),

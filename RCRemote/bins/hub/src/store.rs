@@ -4,6 +4,8 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod policy_override;
+mod relay_overrides;
 mod relay_updates;
 pub use relay_updates::{QueueError, RelayUpdate};
 
@@ -45,6 +47,12 @@ impl Store {
                 seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, action TEXT NOT NULL,
                 actor TEXT NOT NULL, target TEXT NOT NULL, node TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS relay_overrides (
+                node TEXT PRIMARY KEY, settings TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS relay_policy_override (
+                id INTEGER PRIMARY KEY CHECK (id=1), settings TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS relay_update_nodes (
                 node TEXT PRIMARY KEY, asset TEXT NOT NULL, installed_version TEXT NOT NULL
              );
@@ -72,6 +80,14 @@ impl Store {
         )?;
         let records = statement.query_map([unix_time()], Self::identity)?;
         records.collect()
+    }
+
+    pub(crate) fn device_exists(&self, id: &str) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE id=? AND expires_at>?)",
+            params![id, unix_time()],
+            |row| row.get(0),
+        )
     }
 
     pub fn recent_audit(&self) -> rusqlite::Result<Vec<serde_json::Value>> {
@@ -133,13 +149,31 @@ impl Store {
     }
 
     pub fn revoke(&mut self, id: &str, action: &str) -> rusqlite::Result<bool> {
+        self.revoke_as(id, action, "")
+    }
+
+    pub(crate) fn revoke_as(
+        &mut self,
+        id: &str,
+        action: &str,
+        actor: &str,
+    ) -> rusqlite::Result<bool> {
         let tx = self.0.transaction()?;
         let removed = tx.execute("DELETE FROM devices WHERE id=?", [id])? != 0;
         if removed {
-            Self::record(&tx, action, "", id, "")?;
+            Self::record(&tx, action, actor, id, "")?;
         }
         tx.commit()?;
         Ok(removed)
+    }
+
+    pub(crate) fn record_admin(
+        &self,
+        action: &str,
+        target: &str,
+        node: &str,
+    ) -> rusqlite::Result<()> {
+        Self::record(&self.0, action, "admin", target, node)
     }
 
     pub fn audit(&self, action: &str, actor: &str, target: &str, node: &str) {

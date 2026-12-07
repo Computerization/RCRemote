@@ -2,7 +2,9 @@ use super::catalog::{Catalog, CatalogError};
 use crate::directory::{Directory, Node, RelayPolicy};
 use crate::store::{token_hash, QueueError, Store};
 use crate::{router, App, Config};
-use axum::http::StatusCode;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::IntoResponse;
 use rcremote::relay::random_secret;
 use rcremote::relay_update::{
     stable_version, RelayPlatform, RelayUpdateCommand, RelayUpdateReport, RelayUpdateRequest,
@@ -249,7 +251,25 @@ async fn update_routes_check_node_key_admin_key_and_opt_in() {
         allow_any_github_user: false,
         admin_hash: Some(token_hash(&admin)),
         join_hash: None,
+        geoip: None,
     };
+    let mut headers = HeaderMap::new();
+    for key in [None, Some(&node_key)] {
+        if let Some(key) = key {
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {key}").parse().unwrap(),
+            );
+        }
+        let response = super::versions(State(app.clone()), headers.clone())
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router(app)).await.unwrap() });

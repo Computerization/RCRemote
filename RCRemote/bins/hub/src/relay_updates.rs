@@ -2,7 +2,8 @@ use crate::directory::Node;
 use crate::store::{QueueError, RelayUpdate};
 use crate::{bearer, database_error, require_admin, App};
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::IntoResponse;
 use axum::Json;
 use catalog::{Catalog, CatalogError};
 use rcremote::crypto::ct_eq;
@@ -14,6 +15,23 @@ pub mod catalog;
 mod tests;
 
 type AdminError = (StatusCode, &'static str);
+
+pub async fn versions(State(app): State<App>, headers: HeaderMap) -> impl IntoResponse {
+    let result = match require_admin(&app, &headers) {
+        Ok(()) => catalog::release_versions(&app.relay_catalog)
+            .await
+            .map(Json)
+            .map_err(|error| {
+                let status = match error {
+                    catalog::ReleaseVersionsError::RateLimited => StatusCode::SERVICE_UNAVAILABLE,
+                    _ => StatusCode::BAD_GATEWAY,
+                };
+                (status, error.message())
+            }),
+        Err(status) => Err((status, "需要组织管理员密钥")),
+    };
+    ([(header::CACHE_CONTROL, "private, no-store")], result)
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,9 +94,9 @@ pub async fn queue(
     let catalog = Catalog::fetch(&app.relay_catalog, version)
         .await
         .map_err(catalog_error)?;
-    app.directory
-        .lock()
-        .unwrap()
+    let mut directory = app.directory.lock().unwrap();
+    require_opt_in(&directory.nodes, &node)?;
+    directory
         .store
         .queue_relay_update(&node, &catalog)
         .map(Json)
