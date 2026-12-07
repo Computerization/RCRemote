@@ -1,5 +1,5 @@
 use rcremote::hub::RelayPresets;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 // Managed room tokens encode a bandwidth allowance in 100 kbps units.
@@ -23,6 +23,16 @@ pub struct AccountPolicy {
     pub owner_github_user: Option<u64>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct AdminPolicy {
+    admission_percent: u32,
+    headroom_percent: u32,
+    member_max_kbps: u32,
+    vip_max_kbps: u32,
+    owner_github_user: Option<String>,
+    vip_github_users: Vec<String>,
+}
+
 impl Default for AccountPolicy {
     fn default() -> Self {
         Self {
@@ -34,6 +44,26 @@ impl Default for AccountPolicy {
 }
 
 impl RelayPolicy {
+    pub(crate) fn admin_policy(&self, configured_member_max: u32) -> AdminPolicy {
+        let owner = self.accounts.owner_github_user;
+        let mut vip_github_users: Vec<_> = self
+            .accounts
+            .vip_github_users
+            .iter()
+            .copied()
+            .filter(|user| Some(*user) != owner)
+            .collect();
+        vip_github_users.sort_unstable();
+        AdminPolicy {
+            admission_percent: self.scheduling.admission_percent,
+            headroom_percent: self.scheduling.headroom_percent,
+            member_max_kbps: configured_member_max.min(MEMBER_MAX_KBPS),
+            vip_max_kbps: VIP_MAX_KBPS,
+            owner_github_user: owner.map(|id| id.to_string()),
+            vip_github_users: vip_github_users.into_iter().map(|id| id.to_string()).collect(),
+        }
+    }
+
     pub fn presets(&self, github_id: u64, configured_member_max: u32) -> RelayPresets {
         let owner = self.accounts.owner_github_user == Some(github_id);
         let max_kbps = if owner {

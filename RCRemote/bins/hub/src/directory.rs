@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 mod policy;
 pub use policy::RelayPolicy;
+pub(crate) use policy::AdminPolicy;
 
 #[cfg(test)]
 mod tests;
@@ -281,6 +282,16 @@ pub struct Directory {
     same_account: bool,
     max_session_kbps: u32,
     relay_policy: RelayPolicy,
+}
+
+#[derive(Serialize)]
+pub struct AdminDevice {
+    id: String,
+    account: String,
+    login: String,
+    name: String,
+    expires_at: u64,
+    online: bool,
 }
 
 impl Directory {
@@ -855,6 +866,32 @@ impl Directory {
                 }
             })
             .collect()
+    }
+
+    pub(crate) fn admin_policy(&self) -> AdminPolicy {
+        self.relay_policy.admin_policy(self.max_session_kbps)
+    }
+
+    pub(crate) fn admin_devices(&self) -> rusqlite::Result<Vec<AdminDevice>> {
+        Ok(self
+            .store
+            .devices()?
+            .into_iter()
+            .map(|device| {
+                let online = self
+                    .sessions
+                    .get(&device.id)
+                    .is_some_and(|session| session.updated.elapsed() < OFFLINE_AFTER);
+                AdminDevice {
+                    online,
+                    id: device.id,
+                    account: device.account.to_string(),
+                    login: device.login,
+                    name: device.name,
+                    expires_at: device.expires_at,
+                }
+            })
+            .collect())
     }
 
     fn relay_admission(&self, node: &Node) -> RelayAdmission {

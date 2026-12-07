@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod admin_console;
 mod directory;
 mod oauth;
 mod relay_updates;
@@ -242,6 +243,7 @@ fn router(app: App) -> Router {
             "/admin/relay-updates/{node}",
             post(relay_updates::queue).delete(relay_updates::cancel),
         )
+        .nest("/admin", admin_console::routes())
         .layer(DefaultBodyLimit::max(16 * 1024));
     Router::new().nest(API, api).with_state(app)
 }
