@@ -345,12 +345,7 @@ impl Controller {
                 }
                 hub::Event::Dial(id, route, token) => {
                     if let Some(session) = self.sessions.get_mut(&Target::Organization(id)) {
-                        let (tx, rx) = mpsc::channel();
-                        let cap = matches!(route.path, rcremote::hub::Path::Relay { .. })
-                            .then_some(route.bitrate_kbps);
-                        let route_id = route.id.clone();
-                        session.attach(client::start_organization(route, token, tx), rx, cap);
-                        session.set_route_id(route_id);
+                        session.dial(route, token);
                     }
                 }
                 hub::Event::SwitchDial(id, switch, route, token) => {
@@ -520,7 +515,7 @@ impl Controller {
                         session.report(organization, id, rcremote::hub::Phase::Finished);
                     }
                     if let Some(id) = managed.filter(|_| organization.state.online && session.retry()) {
-                        organization.reconnect(id, session.requested_bitrate(), session.method(), session.prefer_relay());
+                        session.reconnect(organization, id);
                     } else {
                         disconnected |= session.opened();
                         return false;
@@ -535,18 +530,16 @@ impl Controller {
                     unlimited: policy.allow_unlimited,
                     custom_max: policy.custom_max_kbps.unwrap_or(rcremote::rate::BITRATE_MAX_KBPS),
                 });
-                if session.show(ctx, policy, backend) {
+                let relay_nodes = managed.and(organization.relay_nodes.as_deref());
+                if session.show(ctx, policy, relay_nodes, backend) {
                     if let Some(id) = managed {
                         organization.cancel(id);
                     }
                     disconnected = true;
                     return false;
                 }
-                if let Some(id) = managed.filter(|_| organization.state.online) {
-                    if session.take_reallocation() {
-                        organization.cancel(id);
-                        organization.reconnect(id, session.requested_bitrate(), session.method(), true);
-                    }
+                if let Some(id) = managed {
+                    session.update_reallocation(organization, id);
                 }
             } else if managed.is_none() && !session.status().is_empty() && status != session.status() {
                 *status = session.status().into();

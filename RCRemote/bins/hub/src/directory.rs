@@ -1,7 +1,7 @@
 use crate::store::{token_hash, Store};
 use rcremote::hub::{
     switch_slot, ConnectRequest, ConnectionMethod, Device, Dial, HostOffer, Outgoing, Path, Phase,
-    RelayNode, Report, SyncReply, SyncRequest, MAX_OUTGOING_SESSIONS, MAX_SYNC_REPORTS,
+    RelayLoad, RelayNode, Report, SyncReply, SyncRequest, MAX_OUTGOING_SESSIONS, MAX_SYNC_REPORTS,
 };
 use rcremote::relay::{random_secret, reserve_room};
 use serde::{Deserialize, Serialize};
@@ -125,7 +125,7 @@ impl Link {
 }
 
 struct Notice {
-    request_key: [u8; 32],
+    request_key: RequestKey,
     message: String,
     expires: Instant,
 }
@@ -134,6 +134,28 @@ impl Notice {
     fn outgoing(&self) -> Outgoing {
         Outgoing::Failed {
             message: self.message.clone(),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct RequestKey {
+    public_key: [u8; 32],
+    target: [u8; 32],
+    bitrate_kbps: u32,
+    method: ConnectionMethod,
+    relay_node: Option<[u8; 32]>,
+}
+
+impl From<&ConnectRequest> for RequestKey {
+    fn from(request: &ConnectRequest) -> Self {
+        // Keep failure notices bounded. The hub can change relay_only on retry.
+        Self {
+            public_key: request.public_key,
+            target: token_hash(&request.target),
+            bitrate_kbps: request.bitrate_kbps,
+            method: request.connection_method,
+            relay_node: request.relay_node.as_deref().map(token_hash),
         }
     }
 }
@@ -151,10 +173,28 @@ pub struct NodeStatus<'a> {
     capacity: usize,
     node_capacity: Option<usize>,
     priority: u16,
-    reserved_sessions: usize,
-    reserved_kbps: u64,
+    #[serde(flatten)]
+    admission: RelayAdmission,
     node_active: Option<usize>,
     node_waiting: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct RelayAdmission {
+    #[serde(flatten)]
+    load: RelayLoad,
+    bandwidth_kbps: u64,
+    admission_limit_kbps: u64,
+    effective_room_capacity: usize,
+    occupied_rooms: usize,
+    reserved_sessions: usize,
+    reserved_kbps: u64,
+}
+
+impl RelayAdmission {
+    fn available_kbps(&self) -> u64 {
+        self.admission_limit_kbps.saturating_sub(self.reserved_kbps)
+    }
 }
 
 pub struct Directory {
@@ -372,12 +412,18 @@ impl Directory {
                     .map(|(_, notice)| notice.outgoing())
             })
         };
-        let relays = self
+        let (relays, relay_loads) = self
             .nodes
             .iter()
             .filter(|node| node.config.enabled)
-            .map(|node| node.config.public.clone())
-            .collect();
+            .map(|node| {
+                let relay = &node.config.public;
+                (
+                    relay.clone(),
+                    (relay.id.clone(), self.relay_admission(node).load),
+                )
+            })
+            .unzip();
         Ok(Some(SyncReply {
             account: user.login,
             github_id: user.account,
@@ -389,6 +435,7 @@ impl Directory {
             supports_multi_session: true,
             supports_route_switch: true,
             outgoing_many,
+            relay_loads: Some(relay_loads),
             relay_presets: Some(
                 self.relay_policy
                     .accounts
@@ -435,24 +482,24 @@ impl Directory {
             .iter()
             .take(MAX_OUTGOING_SESSIONS)
             .filter(|(id, _)| rcremote::relay::valid_secret(id))
-            .map(|(id, req)| (switch_slot(id), (id, req)))
+            .map(|(id, req)| (switch_slot(id), (id, req, RequestKey::from(req))))
             .collect();
         self.links.retain(|link| {
             link.controller != controller
                 || link.slot == link.host
-                || wanted.get(&link.slot).is_some_and(|(_, req)| {
-                    req.public_key == link.request.public_key && req.target == link.host
-                })
+                || wanted
+                    .get(&link.slot)
+                    .is_some_and(|(_, _, key)| *key == RequestKey::from(&link.request))
         });
         if let Some(notices) = self.notices.get_mut(controller) {
             notices.retain(|slot, notice| {
                 !slot.starts_with("switch:")
                     || wanted
                         .get(slot)
-                        .is_some_and(|(_, req)| req.public_key == notice.request_key)
+                        .is_some_and(|(_, _, key)| *key == notice.request_key)
             });
         }
-        for (slot, (id, req)) in wanted {
+        for (slot, (id, req, _)) in wanted {
             if self.has_request(controller, &slot, req) {
                 continue;
             }
@@ -525,7 +572,11 @@ impl Directory {
                     link.offer.path.node_id(),
                 );
             }
-            Phase::Failed if link.state != State::Active || link.controller == id => {
+            Phase::Failed
+                if link.state != State::Active
+                    || link.slot != link.host
+                    || link.controller == id =>
+            {
                 self.fail_link(index, now);
             }
             Phase::Finished if link.slot != link.host => {
@@ -588,7 +639,9 @@ impl Directory {
                         now,
                     );
                 }
-            } else if link.state != State::Active && now >= link.deadline {
+            } else if (link.state != State::Active || link.slot != link.host)
+                && now >= link.deadline
+            {
                 self.fail_link(index, now);
             } else {
                 index += 1;
@@ -631,15 +684,16 @@ impl Directory {
     }
 
     fn has_request(&self, controller: &str, slot: &str, request: &ConnectRequest) -> bool {
+        let key = RequestKey::from(request);
         self.links.iter().any(|link| {
             link.controller == controller
                 && link.slot == slot
-                && link.request.public_key == request.public_key
+                && RequestKey::from(&link.request) == key
         }) || self
             .notices
             .get(controller)
             .and_then(|notices| notices.get(slot))
-            .is_some_and(|notice| notice.request_key == request.public_key)
+            .is_some_and(|notice| notice.request_key == key)
     }
 
     fn notice(
@@ -663,7 +717,7 @@ impl Directory {
         notices.insert(
             slot.into(),
             Notice {
-                request_key: request.public_key,
+                request_key: RequestKey::from(request),
                 message: message.into(),
                 expires: now + DIAL_TIMEOUT,
             },
@@ -678,6 +732,16 @@ impl Directory {
                 &link.slot,
                 &link.request,
                 "直连失败，双方之间没有可用的直连线路",
+                now,
+            );
+        } else if (link.state != State::Active || link.slot != link.host)
+            && link.request.relay_node.is_some()
+        {
+            self.notice(
+                &link.controller,
+                &link.slot,
+                &link.request,
+                "选定的中继节点连接失败，请检查网络或选择其他节点",
                 now,
             );
         } else if link.state != State::Active {
@@ -700,18 +764,17 @@ impl Directory {
             .map(|node| {
                 let config = &node.config;
                 let health = node.health.as_ref();
-                let (reserved_sessions, reserved_kbps) = self.reserved(&config.public.id);
+                let admission = self.relay_admission(node);
                 NodeStatus {
                     relay: &config.public,
                     enabled: config.enabled,
                     allow_updates: config.allow_updates,
-                    healthy: health.is_some(),
+                    healthy: admission.load.online,
                     version: health.map(|value| value.version.as_str()),
                     ingress_mbps: config.ingress_mbps,
                     egress_mbps: config.egress_mbps,
                     capacity: config.capacity,
-                    reserved_sessions,
-                    reserved_kbps,
+                    admission,
                     node_capacity: health.map(|value| value.capacity),
                     priority: config.priority,
                     node_active: health.map(|value| value.active),
@@ -719,6 +782,44 @@ impl Directory {
                 }
             })
             .collect()
+    }
+
+    fn relay_admission(&self, node: &Node) -> RelayAdmission {
+        let config = &node.config;
+        let (reserved_sessions, reserved_kbps) = self.reserved(&config.public.id);
+        let bandwidth_kbps = 1_000 * u64::from(config.ingress_mbps.min(config.egress_mbps));
+        let admission_limit_kbps = policy::admission_limit_kbps(bandwidth_kbps);
+        let (effective_room_capacity, occupied_rooms) =
+            node.health
+                .as_ref()
+                .map_or((config.capacity, reserved_sessions), |health| {
+                    // The relay's sample can include rooms already counted by the hub.
+                    (
+                        config.capacity.min(health.capacity),
+                        reserved_sessions.max(health.active.saturating_add(health.waiting)),
+                    )
+                });
+        let online = node.health.is_some();
+        let accepting = config.enabled
+            && online
+            && occupied_rooms < effective_room_capacity
+            && self
+                .relay_policy
+                .scheduling
+                .has_bandwidth(admission_limit_kbps.saturating_sub(reserved_kbps));
+        RelayAdmission {
+            load: RelayLoad {
+                percent: (reserved_kbps * 100 / bandwidth_kbps).min(100) as u8,
+                online,
+                accepting,
+            },
+            bandwidth_kbps,
+            admission_limit_kbps,
+            effective_room_capacity,
+            occupied_rooms,
+            reserved_sessions,
+            reserved_kbps,
+        }
     }
 
     fn reserved(&self, node: &str) -> (usize, u64) {
@@ -738,6 +839,16 @@ impl Directory {
         mut tried: Vec<String>,
         now: Instant,
     ) {
+        if request.relay_node.is_some() && request.connection_method != ConnectionMethod::Relay {
+            self.notice(
+                controller,
+                &slot,
+                &request,
+                "请在使用中继连接方式时选择中继节点",
+                now,
+            );
+            return;
+        }
         let Some((from, to)) = self.authorized_pair(controller, &request.target) else {
             self.notice(
                 controller,
@@ -823,24 +934,41 @@ impl Directory {
                     .unwrap_or(max_kbps),
             ),
             rate => Some(rate),
-        }
-        .map(|rate| rate.clamp(self.relay_policy.scheduling.min_session_kbps, max_kbps));
+        };
         let scheduling = &self.relay_policy.scheduling;
+        if !scheduling.allow_reduced_bitrate && requested.is_some_and(|rate| rate > max_kbps) {
+            self.notice(
+                controller,
+                &slot,
+                &request,
+                "所选码率超出当前账号的中继码率上限",
+                now,
+            );
+            return;
+        }
         let selected = self
             .nodes
             .iter()
             .filter_map(|node| {
-                let health = node.health.as_ref()?;
                 let relay = &node.config.public;
-                let (count, used) = self.reserved(&relay.id);
-                let capacity = node.config.capacity.min(health.capacity);
-                let occupied = count.max(health.active.saturating_add(health.waiting));
-                let budget =
-                    1_000 * u64::from(node.config.ingress_mbps.min(node.config.egress_mbps));
-                if !node.config.enabled || occupied >= capacity || tried.contains(&relay.id) {
+                if request
+                    .relay_node
+                    .as_ref()
+                    .is_some_and(|id| id != &relay.id)
+                    || tried.contains(&relay.id)
+                {
                     return None;
                 }
-                let allocation = scheduling.grant(requested, max_kbps, budget, used)?;
+                let admission = self.relay_admission(node);
+                if !admission.load.accepting {
+                    return None;
+                }
+                let allocation = scheduling.grant(
+                    requested,
+                    max_kbps,
+                    admission.bandwidth_kbps,
+                    admission.available_kbps(),
+                )?;
                 let latency = |session: &Session| match session.latency.get(&relay.id) {
                     Some(sample) => *sample,
                     None if relay.region.eq_ignore_ascii_case(&session.region) => {
@@ -853,12 +981,15 @@ impl Directory {
                 };
                 let delay = latency(from)? + latency(to)?;
                 let weight = u64::from(scheduling.load_weight_ms);
-                let load = (occupied as u64 * weight / capacity as u64).max(used * weight / budget);
+                let room_load = admission.occupied_rooms as u64 * weight
+                    / admission.effective_room_capacity as u64;
+                let bandwidth_load = admission.reserved_kbps * weight / admission.bandwidth_kbps;
+                let load = room_load.max(bandwidth_load);
                 let score = u64::from(delay) + load;
                 let rank = (
-                    requested.is_some_and(|rate| allocation.initial < rate),
+                    requested.is_some_and(|rate| allocation.media_kbps < rate),
                     score,
-                    Reverse(allocation.initial),
+                    Reverse(allocation.media_kbps),
                     node.config.priority,
                     &relay.id,
                 );
@@ -866,18 +997,17 @@ impl Directory {
             })
             .min_by(|a, b| a.0.cmp(&b.0));
         let Some((_, allocation, node)) = selected else {
-            self.notice(
-                controller,
-                &slot,
-                &request,
-                "没有双方可达且有带宽与会话余量的中继节点",
-                now,
-            );
+            let message = if request.relay_node.is_some() {
+                "选定的中继节点不可用或余量不足，请选择其他节点或降低码率"
+            } else {
+                "没有双方可达且有带宽与会话余量的中继节点"
+            };
+            self.notice(controller, &slot, &request, message, now);
             self.store
                 .audit("connection_no_capacity", controller, &request.target, "");
             return;
         };
-        let (room, registration_key) = reserve_room(&node.root_key, allocation.reserved);
+        let (room, registration_key) = reserve_room(&node.root_key, allocation.reserved_kbps);
         let relay = node.config.public.clone();
         tried.push(relay.id.clone());
         self.offer(
@@ -916,11 +1046,11 @@ impl Directory {
             .as_ref()
             .and(self.relay_policy.media.as_ref())
             .cloned();
-        let bitrate_kbps = relay_limits
+        let initial_bitrate_kbps = relay_limits
             .as_ref()
-            .map_or(0, |allocation| allocation.ceiling);
-        let initial_bitrate_kbps = relay_limits.as_ref().map(|allocation| allocation.initial);
-        let reserved_kbps = relay_limits.map_or(0, |allocation| allocation.reserved);
+            .map(|allocation| allocation.media_kbps);
+        let bitrate_kbps = initial_bitrate_kbps.unwrap_or(0);
+        let reserved_kbps = relay_limits.map_or(0, |allocation| allocation.reserved_kbps);
         self.links.push(Link {
             slot,
             direct_checked: false,

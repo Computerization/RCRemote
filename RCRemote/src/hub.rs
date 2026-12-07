@@ -147,6 +147,13 @@ pub struct RelayNode {
     pub city: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RelayLoad {
+    pub percent: u8,
+    pub online: bool,
+    pub accepting: bool,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Device {
     pub id: String,
@@ -224,6 +231,8 @@ pub struct ConnectRequest {
     pub relay_only: bool,
     #[serde(default, skip_serializing_if = "ConnectionMethod::is_auto")]
     pub connection_method: ConnectionMethod,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_node: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -235,6 +244,8 @@ pub struct SyncReply {
     pub version: String,
     pub devices: Vec<Device>,
     pub relays: Vec<RelayNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_loads: Option<BTreeMap<String, RelayLoad>>,
     pub offers: Vec<HostOffer>,
     pub outgoing: Option<Outgoing>,
     #[serde(default)]

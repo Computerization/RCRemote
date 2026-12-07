@@ -51,6 +51,66 @@ fn direct(id: &str) -> Outgoing {
 }
 
 #[test]
+fn relay_roster_joins_loads_by_id_and_clears_when_the_hub_goes_offline() {
+    let (mut worker, updates) = worker();
+    let mut agent = Agent::isolated();
+    agent.updates = updates;
+    let relay = |id: &str| RelayNode {
+        id: id.into(),
+        address: "127.0.0.1:9000".into(),
+        region: String::new(),
+        country: String::new(),
+        city: String::new(),
+    };
+    let (probe_tx, probe_rx) = mpsc::channel();
+    worker.probes = Some(probe_rx);
+    let online = RelayLoad {
+        percent: 60,
+        online: true,
+        accepting: false,
+    };
+    let offline = RelayLoad {
+        percent: 0,
+        online: false,
+        accepting: false,
+    };
+    worker.sync_relays(
+        vec![relay("second"), relay("first")],
+        Some(BTreeMap::from([
+            ("first".into(), online),
+            ("second".into(), offline),
+        ])),
+    );
+    agent.poll();
+    let nodes = agent.relay_nodes.as_ref().unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0].0.id, "second");
+    assert!(!nodes[0].1.online);
+    assert_eq!(nodes[1].0.id, "first");
+    assert_eq!(nodes[1].1.percent, 60);
+    assert!(nodes[1].1.online);
+    assert!(!nodes[1].1.accepting);
+
+    worker.sync_relays(vec![relay("first")], None);
+    agent.poll();
+    assert!(agent.relay_nodes.is_none());
+
+    worker.sync_relays(Vec::new(), Some(BTreeMap::new()));
+    agent.poll();
+    assert!(agent.relay_nodes.as_ref().unwrap().is_empty());
+    probe_tx
+        .send(BTreeMap::from([("first".into(), Some(42))]))
+        .unwrap();
+    worker.profile.url = "invalid URL".into();
+    worker.sync();
+    worker.publish();
+    agent.poll();
+    assert_eq!(worker.latency.get("first"), Some(&Some(42)));
+    assert!(!agent.state.online);
+    assert!(agent.relay_nodes.is_none());
+}
+
+#[test]
 fn legacy_hub_keeps_one_job_and_old_direct_offer_has_no_local_limit() {
     let (mut worker, updates) = worker();
     let legacy: SyncReply = serde_json::from_str(

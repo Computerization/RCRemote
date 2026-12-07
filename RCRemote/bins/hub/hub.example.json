@@ -19,8 +19,9 @@
       "same_region_rtt_ms": 130,
       "same_country_rtt_ms": 200,
       "unknown_rtt_ms": 350,
-      "allow_reduced_bitrate": true,
-      "min_session_kbps": 500
+      "allow_reduced_bitrate": false,
+      "min_session_kbps": 500,
+      "unlimited_share_percent": 50
     },
     "media": {
       "enabled": true,

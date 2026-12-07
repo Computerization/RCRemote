@@ -18,8 +18,8 @@ pub type PlatformHost = ();
 use profile::{normalize_url, Profile};
 use rcremote::hub::{
     switch_slot, ConnectRequest, ConnectionMethod, Device, Dial, LoginChallenge, LoginPoll,
-    LoginReply, Outgoing, Path, Phase, RelayNode, RelayPresets, Report, SessionKey, SyncReply,
-    SyncRequest, API, MAX_OUTGOING_SESSIONS, MAX_SYNC_REPORTS,
+    LoginReply, Outgoing, Path, Phase, RelayLoad, RelayNode, RelayPresets, Report, SessionKey,
+    SyncReply, SyncRequest, API, MAX_OUTGOING_SESSIONS, MAX_SYNC_REPORTS,
 };
 use reqwest::blocking::{Client, RequestBuilder};
 use std::collections::{BTreeMap, BTreeSet};
@@ -107,12 +107,14 @@ enum Command {
         kbps: u32,
         method: ConnectionMethod,
         relay_only: bool,
+        relay_node: Option<String>,
         purpose: JobPurpose,
     },
     SetRouteMethod {
         target: String,
         route_id: String,
         method: ConnectionMethod,
+        relay_node: Option<String>,
     },
     CancelSwitch(Switch),
     AcceptSwitch(Switch, String),
@@ -151,6 +153,7 @@ pub(crate) enum Event {
 
 enum Update {
     RouteSupport(bool),
+    RelayNodes(Option<Vec<(RelayNode, RelayLoad)>>),
     State(Box<State>),
     Event(Event),
 }
@@ -158,6 +161,7 @@ enum Update {
 pub(crate) struct Agent {
     pub state: State,
     pub supports_route_switch: bool,
+    pub relay_nodes: Option<Vec<(RelayNode, RelayLoad)>>,
     commands: Sender<Command>,
     updates: Receiver<Update>,
     #[cfg(windows)]
@@ -201,6 +205,7 @@ impl Agent {
         }
         Self {
             supports_route_switch: false,
+            relay_nodes: None,
             commands: tx,
             updates,
             state,
@@ -214,6 +219,7 @@ impl Agent {
         Self {
             state: State::new(&Profile::default(), String::new()),
             supports_route_switch: true,
+            relay_nodes: None,
             commands: mpsc::channel().0,
             updates: mpsc::channel().1,
             #[cfg(windows)]
@@ -226,6 +232,7 @@ impl Agent {
         while let Ok(update) = self.updates.try_recv() {
             match update {
                 Update::RouteSupport(supported) => self.supports_route_switch = supported,
+                Update::RelayNodes(nodes) => self.relay_nodes = nodes,
                 Update::State(state) => self.state = *state,
                 Update::Event(event) => events.push(event),
             }
@@ -274,37 +281,55 @@ impl Agent {
         });
     }
 
-    pub fn select(
+    pub fn switch_route_via(
         &self,
+        current: Switch,
         target: &str,
         kbps: u32,
         method: ConnectionMethod,
-        switch: Switch,
+        node: Option<String>,
     ) {
         self.send(Command::Select {
             target: target.into(),
             kbps,
             method,
             relay_only: method == ConnectionMethod::Relay,
-            purpose: JobPurpose::Switch(switch),
+            relay_node: node,
+            purpose: JobPurpose::Switch(current),
         });
     }
 
-    pub fn reconnect(&self, target: &str, kbps: u32, method: ConnectionMethod, prefer_relay: bool) {
+    pub fn reconnect_via(
+        &self,
+        target: &str,
+        kbps: u32,
+        method: ConnectionMethod,
+        prefer_relay: bool,
+        node: Option<String>,
+    ) {
         self.send(Command::Select {
             target: target.into(),
             kbps,
             method,
-            relay_only: method == ConnectionMethod::Relay || (method == ConnectionMethod::Auto && prefer_relay),
+            relay_only: method == ConnectionMethod::Relay
+                || (method == ConnectionMethod::Auto && prefer_relay),
+            relay_node: node,
             purpose: JobPurpose::Reconnect,
         });
     }
 
-    pub fn set_route_method(&self, target: &str, route_id: &str, method: ConnectionMethod) {
+    pub fn set_route_method(
+        &self,
+        target: &str,
+        route_id: &str,
+        method: ConnectionMethod,
+        relay_node: Option<String>,
+    ) {
         self.send(Command::SetRouteMethod {
             target: target.into(),
             route_id: route_id.into(),
             method,
+            relay_node,
         });
     }
 
@@ -396,6 +421,7 @@ impl Drop for DirectCheck {
 struct Job {
     target: String,
     method: ConnectionMethod,
+    relay_node: Option<String>,
     switch: Option<Switch>,
     check: Option<DirectCheck>,
     request: Option<ConnectRequest>,
@@ -524,21 +550,35 @@ impl Worker {
                 kbps,
                 relay_only,
             } => {
-                self.start_job(target, kbps, ConnectionMethod::Auto, relay_only, JobPurpose::Open);
+                self.start_job(
+                    target,
+                    kbps,
+                    ConnectionMethod::Auto,
+                    relay_only,
+                    None,
+                    JobPurpose::Open,
+                );
             }
             Command::Select {
                 target,
                 kbps,
                 method,
                 relay_only,
+                relay_node,
                 purpose,
             } => {
-                self.start_job(target, kbps, method, relay_only, purpose);
+                self.start_job(target, kbps, method, relay_only, relay_node, purpose);
             }
-            Command::SetRouteMethod { target, route_id, method } => {
+            Command::SetRouteMethod {
+                target,
+                route_id,
+                method,
+                relay_node,
+            } => {
                 if let Some(job) = self.jobs.get_mut(&target) {
                     if job.active && job.id.as_deref() == Some(&route_id) {
                         job.method = method;
+                        job.relay_node = relay_node.filter(|_| method == ConnectionMethod::Relay);
                     }
                 }
             }
@@ -636,6 +676,7 @@ impl Worker {
         kbps: u32,
         method: ConnectionMethod,
         relay_only: bool,
+        relay_node: Option<String>,
         purpose: JobPurpose,
     ) {
         let opening = matches!(purpose, JobPurpose::Open);
@@ -675,18 +716,25 @@ impl Worker {
             return;
         }
         let key = SessionKey::new();
+        let relay_node = if method == ConnectionMethod::Relay {
+            relay_node
+        } else {
+            None
+        };
         let request = ConnectRequest {
             target: target.clone(),
             bitrate_kbps: kbps,
             relay_only,
             public_key: key.public_key(),
             connection_method: method,
+            relay_node: relay_node.clone(),
         };
         self.jobs.insert(
             slot,
             Job {
                 target,
                 method,
+                relay_node,
                 switch,
                 check: None,
                 request: Some(request),
@@ -869,6 +917,7 @@ impl Worker {
         self.state.online = false;
         self.state.relay_presets = None;
         self.state.multi_session = false;
+        let _ = self.output.send(Update::RelayNodes(None));
         self.reports.clear();
         self.latency.clear();
         self.probes = None;
@@ -1011,6 +1060,7 @@ impl Worker {
         let Some(reply) = reply else {
             self.state.online = false;
             self.state.devices.clear();
+            let _ = self.output.send(Update::RelayNodes(None));
             self.state.status = "组织服务暂不可达，正在重试".into();
             if self.last_sync.is_none_or(|last| last.elapsed() >= LEASE) {
                 self.set_offers(Vec::new());
@@ -1066,7 +1116,7 @@ impl Worker {
             reply.outgoing,
             reply.outgoing_many,
         );
-        self.start_probes(reply.relays);
+        self.sync_relays(reply.relays, reply.relay_loads);
     }
 
     fn sync_routes(
@@ -1159,11 +1209,22 @@ impl Worker {
             }
             Some(Outgoing::Ready { mut route }) if job.id.as_ref() != Some(&route.id) => {
                 job.check = None;
-                if !job.method.allows(&route.path) {
+                let error = if !job.method.allows(&route.path) {
+                    Some("组织服务返回的线路与所选连接方式不符")
+                } else if job
+                    .relay_node
+                    .as_deref()
+                    .is_some_and(|node| route.path.node_id() != node)
+                {
+                    Some("组织服务返回的中继节点与所选节点不符")
+                } else {
+                    None
+                };
+                if let Some(error) = error {
                     if job.switch.is_none() {
                         self.cancels.insert(target.into());
                     }
-                    self.failed(target, "组织服务返回的线路与所选连接方式不符".into());
+                    self.failed(target, error.into());
                     return;
                 }
                 match job.key.derive(route.peer_key, &route.id) {
@@ -1224,6 +1285,17 @@ impl Worker {
         self.hosting.reconcile(offers, &self.sender);
         #[cfg(not(windows))]
         let _ = offers;
+    }
+
+    fn sync_relays(&mut self, relays: Vec<RelayNode>, loads: Option<BTreeMap<String, RelayLoad>>) {
+        let nodes = loads.map(|mut loads| {
+            relays
+                .iter()
+                .filter_map(|node| loads.remove(&node.id).map(|load| (node.clone(), load)))
+                .collect()
+        });
+        let _ = self.output.send(Update::RelayNodes(nodes));
+        self.start_probes(relays);
     }
 
     fn start_probes(&mut self, relays: Vec<RelayNode>) {
@@ -1316,7 +1388,14 @@ mod route_tests {
             Default::default(),
             mpsc::channel().0,
         );
-        worker.start_job("pc".into(), 20_000, ConnectionMethod::Auto, false, JobPurpose::Open);
+        worker.start_job(
+            "pc".into(),
+            20_000,
+            ConnectionMethod::Auto,
+            false,
+            None,
+            JobPurpose::Open,
+        );
         assert_eq!(worker.state.status, "正在连接设备");
         let old = worker.jobs.get_mut("pc").unwrap();
         old.request = None;
@@ -1341,15 +1420,33 @@ mod route_tests {
         }
     }
 
+    fn relay_offer(id: &str, node: &str) -> Outgoing {
+        offer(
+            id,
+            Path::Relay {
+                relay: RelayNode {
+                    id: node.into(),
+                    address: "127.0.0.1:9000".into(),
+                    region: String::new(),
+                    country: String::new(),
+                    city: String::new(),
+                },
+                room: "room".into(),
+            },
+        )
+    }
+
     #[test]
     fn changing_policy_on_an_active_route_keeps_its_grant_and_ignores_stale_ids() {
         let (mut worker, _) = fixture();
         for (route_id, method) in [("old", ConnectionMethod::Relay), ("stale", ConnectionMethod::Direct)] {
             worker.command(Command::SetRouteMethod {
                 target: "pc".into(), route_id: route_id.into(), method,
+                relay_node: Some("east".into()),
             });
             assert_eq!(worker.jobs.len(), 1);
             assert_eq!(worker.jobs["pc"].method, ConnectionMethod::Relay);
+            assert_eq!(worker.jobs["pc"].relay_node.as_deref(), Some("east"));
             assert_eq!(worker.jobs["pc"].id.as_deref(), Some("old"));
             let heartbeat = worker.sync_request();
             assert!(heartbeat.connect_many.is_empty() && heartbeat.route_switches.is_empty());
@@ -1369,17 +1466,108 @@ mod route_tests {
             (ConnectionMethod::Auto, false, false),
         ] {
             worker.jobs.remove("pc");
-            agent.reconnect("pc", 30_000, method, prefer_relay);
+            agent.reconnect_via("pc", 30_000, method, prefer_relay, None);
             worker.command(rx.try_recv().unwrap());
             worker.publish();
             let request = worker.sync_request();
             let [route] = request.connect_many.as_slice() else { panic!("expected one reconnect") };
             assert_eq!(route.connection_method, method);
             assert_eq!(route.relay_only, relay_only);
+            assert!(route.relay_node.is_none());
             assert_eq!(route.bitrate_kbps, 30_000);
             assert!(request.route_switches.is_empty());
             assert!(!worker.state.connecting);
             assert_eq!(worker.state.status, "已接入组织服务");
+        }
+    }
+
+    #[test]
+    fn pinned_reconnect_rejects_legacy_hub_that_ignores_the_node() {
+        let (mut worker, updates) = fixture();
+        worker.jobs.remove("pc");
+        worker.state.multi_session = false;
+        let mut agent = Agent::isolated();
+        let (tx, rx) = mpsc::channel();
+        agent.commands = tx;
+
+        agent.reconnect_via("pc", 30_000, ConnectionMethod::Relay, false, Some("manual".into()));
+        worker.command(rx.try_recv().unwrap());
+        let request = worker.sync_request();
+        let connect = request.connect_to.as_ref().unwrap();
+        assert_eq!(connect.connection_method, ConnectionMethod::Relay);
+        assert!(connect.relay_only);
+        assert_eq!(connect.relay_node.as_deref(), Some("manual"));
+
+        let legacy: SyncReply = serde_json::from_value(serde_json::json!({
+            "account": "u",
+            "devices": [],
+            "relays": [],
+            "offers": [],
+            "outgoing": relay_offer("wrong", "automatic"),
+        }))
+        .unwrap();
+        assert!(legacy.relay_loads.is_none());
+        worker.sync_routes(
+            request,
+            legacy.supports_multi_session,
+            legacy.outgoing,
+            legacy.outgoing_many,
+        );
+        assert!(
+            matches!(updates.try_recv(), Ok(Update::Event(Event::Stop(target, reason)))
+                if target == "pc" && reason.contains("中继节点"))
+        );
+        assert!(worker.sync_request().cancel);
+    }
+
+    #[test]
+    fn pinned_switch_accepts_only_the_selected_relay_and_keeps_the_original_on_failure() {
+        let (mut worker, updates) = fixture();
+        let mut agent = Agent::isolated();
+        let (tx, rx) = mpsc::channel();
+        agent.commands = tx;
+        let slot = switch_slot("old");
+
+        for (generation, node) in [(1, "automatic"), (2, "manual")] {
+            let current = Switch {
+                current_id: "old".into(),
+                generation,
+            };
+            agent.switch_route_via(
+                current.clone(),
+                "pc",
+                20_000,
+                ConnectionMethod::Relay,
+                Some("manual".into()),
+            );
+            worker.command(rx.try_recv().unwrap());
+            let request = worker.sync_request();
+            assert_eq!(
+                request.route_switches["old"].relay_node.as_deref(),
+                Some("manual")
+            );
+            worker.sync_routes(
+                request,
+                true,
+                None,
+                BTreeMap::from([(slot.clone(), relay_offer("candidate", node))]),
+            );
+            let event = updates.try_recv().unwrap();
+            if node == "manual" {
+                assert!(
+                    matches!(event, Update::Event(Event::SwitchDial(target, switch, route, _))
+                        if target == "pc" && switch == current && route.path.node_id() == "manual")
+                );
+            } else {
+                assert!(
+                    matches!(event, Update::Event(Event::SwitchFailed(target, switch, reason))
+                        if target == "pc" && switch == current && reason.contains("中继节点"))
+                );
+                assert!(worker.sync_request().route_switches.is_empty());
+            }
+            assert_eq!(worker.jobs["pc"].id.as_deref(), Some("old"));
+            assert!(worker.jobs["pc"].active);
+            assert!(worker.sync_request().cancel_targets.is_empty());
         }
     }
 
@@ -1397,6 +1585,7 @@ mod route_tests {
                 20_000,
                 ConnectionMethod::Relay,
                 true,
+                None,
                 JobPurpose::Switch(s.clone()),
             )
         };
@@ -1451,6 +1640,7 @@ mod route_tests {
             20_000,
             ConnectionMethod::Direct,
             false,
+            None,
             JobPurpose::Switch(s.clone()),
         );
         let req = w.sync_request();
@@ -1513,7 +1703,14 @@ mod route_tests {
             generation: 3,
         };
         let slot = switch_slot(&s.current_id);
-        w.start_job("pc".into(), 0, ConnectionMethod::Direct, false, JobPurpose::Switch(s));
+        w.start_job(
+            "pc".into(),
+            0,
+            ConnectionMethod::Direct,
+            false,
+            None,
+            JobPurpose::Switch(s),
+        );
         w.handle_route(
             &slot,
             Some(Outgoing::CheckDirect {

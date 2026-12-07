@@ -6,11 +6,12 @@ use crate::{
     client::{ClientHandle, FrameInfo, NetEvent},
     display::DisplayModes,
     frontend::{SessionStats, FRAME_RATES, RATE_LIMITED, STATS_LABEL},
+    hub::{Agent, Switch},
     telemetry::Timing,
 };
 use eframe::egui::{self, Color32, Context, RichText, Ui, ViewportId};
 use rcremote::{
-    hub::ConnectionMethod,
+    hub::{ConnectionMethod, Dial, Path, RelayLoad, RelayNode},
     peer::PeerInfo,
     rate::{self, adaptive::Profile},
     transport::TransportKind,
@@ -19,6 +20,9 @@ use std::{
     sync::mpsc::Receiver,
     time::{Duration, Instant},
 };
+
+const RELAY_LOAD_HINT: &str =
+    "百分比为已预留带宽占节点配置带宽的比例。实时传输码率可在连接参数浮层查看。";
 
 pub enum Lifecycle {
     Connected,
@@ -65,16 +69,62 @@ fn method_label(method: ConnectionMethod) -> &'static str {
     }
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+struct RouteChoice {
+    method: ConnectionMethod,
+    relay_node: Option<String>,
+}
+
+impl From<ConnectionMethod> for RouteChoice {
+    fn from(method: ConnectionMethod) -> Self {
+        Self { method, relay_node: None }
+    }
+}
+
+impl RouteChoice {
+    fn label(&self) -> String {
+        let method = method_label(self.method);
+        self.relay_node.as_ref().map_or_else(|| method.into(), |node| format!("{method} · {node}"))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReservationRefresh {
+    Unavailable,
+    Reconnect,
+    Handover { can_reduce: bool },
+}
+
 struct Candidate {
     id: String,
+    relay_node: Option<String>,
     handle: ClientHandle,
     events: Receiver<NetEvent>,
     cap: Option<u32>,
 }
 
+impl Candidate {
+    fn start(route: Dial, token: String) -> Self {
+        let (tx, events) = std::sync::mpsc::channel();
+        let relay_node = match &route.path {
+            Path::Relay { relay, .. } => Some(relay.id.clone()),
+            Path::Direct { .. } => None,
+        };
+        Self {
+            id: route.id.clone(),
+            cap: relay_node.as_ref().map(|_| route.bitrate_kbps),
+            relay_node,
+            events,
+            handle: crate::client::start_organization(route, token, tx),
+        }
+    }
+}
+
 struct Handover {
-    switch: crate::hub::Switch,
-    method: ConnectionMethod,
+    switch: Switch,
+    choice: RouteChoice,
+    bitrate: u32,
+    refresh_reservation: bool,
     progress: String,
     dial_error: Option<String>,
     candidate: Option<Candidate>,
@@ -89,10 +139,11 @@ impl Drop for Handover {
 }
 
 pub struct Session {
-    method: ConnectionMethod,
+    choice: RouteChoice,
     switch_unavailable: Option<&'static str>,
+    reservation_refresh: ReservationRefresh,
     handover: Option<Handover>,
-    switch_requested: Option<ConnectionMethod>,
+    switch_requested: Option<RouteChoice>,
     cancel_requested: bool,
     switch_result: String,
     id: ViewportId,
@@ -105,6 +156,7 @@ pub struct Session {
     promoted_events: std::vec::IntoIter<NetEvent>,
     route: Option<TransportKind>,
     route_id: Option<String>,
+    current_relay: Option<String>,
     can_retry: bool,
     last_route: Option<TransportKind>,
     peer: Option<PeerInfo>,
@@ -125,6 +177,7 @@ pub struct Session {
     goal: u32,
     bitrate: u32,
     allocated_cap: Option<u32>,
+    allocated_request: Option<u32>,
     effective_cap: Option<u32>,
     reallocate: bool,
     profile: Profile,
@@ -136,14 +189,16 @@ pub struct Session {
     #[cfg(windows)]
     audio: bool,
     menu: Option<Section>,
+    relay_menu_open: bool,
     overlay: bool,
 }
 
 impl Session {
     pub fn new(index: u64, title: String) -> Self {
         Self {
-            method: ConnectionMethod::Auto,
+            choice: RouteChoice::default(),
             switch_unavailable: Some("连接码会话使用自动选路，无法手动切换。"),
+            reservation_refresh: ReservationRefresh::Unavailable,
             handover: None,
             switch_requested: None,
             cancel_requested: false,
@@ -157,6 +212,7 @@ impl Session {
             promoted_events: Default::default(),
             route: None,
             route_id: None,
+            current_relay: None,
             can_retry: true,
             last_route: None,
             peer: None,
@@ -177,6 +233,7 @@ impl Session {
             goal: 30,
             bitrate: 20_000,
             allocated_cap: None,
+            allocated_request: None,
             effective_cap: None,
             reallocate: false,
             profile: Profile::Balanced,
@@ -188,6 +245,7 @@ impl Session {
             #[cfg(windows)]
             audio: false,
             menu: None,
+            relay_menu_open: false,
             overlay: false,
         }
     }
@@ -197,7 +255,19 @@ impl Session {
         self.handle = Some(handle);
         self.events = Some(events);
         self.allocated_cap = cap;
+        self.allocated_request = None;
         self.effective_cap = None;
+    }
+
+    pub fn dial(&mut self, route: Dial, token: String) {
+        self.attach_dial(Candidate::start(route, token), self.bitrate);
+    }
+
+    fn attach_dial(&mut self, candidate: Candidate, bitrate: u32) {
+        self.attach(candidate.handle, candidate.events, candidate.cap);
+        self.route_id = Some(candidate.id);
+        self.current_relay = candidate.relay_node;
+        self.allocated_request = candidate.cap.map(|_| bitrate);
     }
 
     pub fn opened(&self) -> bool {
@@ -208,11 +278,7 @@ impl Session {
         &self.title
     }
 
-    pub fn set_route_id(&mut self, id: String) {
-        self.route_id = Some(id);
-    }
-
-    pub fn report(&self, agent: &crate::hub::Agent, target: &str, phase: rcremote::hub::Phase) {
+    pub fn report(&self, agent: &Agent, target: &str, phase: rcremote::hub::Phase) {
         if let Some(id) = &self.route_id {
             agent.report_route(target, id, phase);
         } else {
@@ -229,18 +295,16 @@ impl Session {
     }
 
     pub fn method(&self) -> ConnectionMethod {
-        self.method
+        self.choice.method
     }
 
     pub fn connected(&self) -> bool {
         self.route.is_some()
     }
 
-    pub fn update_switch_availability(&mut self, agent: &crate::hub::Agent) {
-        self.switch_unavailable = if !agent.state.online {
+    pub fn update_switch_availability(&mut self, agent: &Agent) {
+        let blocked = if !agent.state.online {
             Some("等待组织服务恢复连接后可切换。")
-        } else if !agent.supports_route_switch {
-            Some("当前组织服务仅支持自动选路，升级组织服务后可切换。")
         } else if !self.connected() {
             Some("等待远程连接建立后可切换。")
         } else if self.handle.as_ref().is_some_and(|h| h.transferring()) {
@@ -248,48 +312,77 @@ impl Session {
         } else {
             None
         };
+        self.switch_unavailable = blocked.or_else(|| {
+            (!agent.supports_route_switch)
+                .then_some("当前组织服务仅支持自动选路，升级组织服务后可切换。")
+        });
+        self.reservation_refresh = match (blocked, agent.supports_route_switch) {
+            (Some(_), _) => ReservationRefresh::Unavailable,
+            (None, false) => ReservationRefresh::Reconnect,
+            (None, true) => ReservationRefresh::Handover { can_reduce: agent.relay_nodes.is_some() },
+        };
     }
 
-    fn begin_switch(&mut self, method: ConnectionMethod) -> Option<crate::hub::Switch> {
-        static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        if self.handover.is_some() || self.switch_unavailable.is_some() || self.method == method {
+    fn begin_switch(&mut self, choice: RouteChoice) -> Option<Switch> {
+        if self.handover.is_some() || self.switch_unavailable.is_some() || self.choice == choice {
             return None;
         }
         let route = self.route?;
-        if method == ConnectionMethod::Auto
-            || matches!((method, route),
-                (ConnectionMethod::Direct, TransportKind::Direct | TransportKind::UdpPunch)
-                | (ConnectionMethod::Relay, TransportKind::Relay))
-        {
-            self.method = method;
+        let use_current = match choice.method {
+            ConnectionMethod::Auto => true,
+            ConnectionMethod::Direct => matches!(route, TransportKind::Direct | TransportKind::UdpPunch),
+            ConnectionMethod::Relay => {
+                route == TransportKind::Relay
+                    && match &choice.relay_node {
+                        Some(node) => self.current_relay.as_ref() == Some(node),
+                        None => self.choice.relay_node.is_none(),
+                    }
+            }
+        };
+        if use_current {
+            self.choice = choice;
             if self.status == self.switch_result {
                 self.status.clear();
             }
-            self.switch_result = format!("已使用{}线路，重连方式已设为{}", route.label(), method_label(method));
+            self.switch_result = format!("已使用{}线路，重连方式已设为{}", route.label(), self.choice.label());
             return None;
         }
-        let switch = crate::hub::Switch {
+        self.start_handover(choice, false)
+    }
+
+    fn start_handover(&mut self, choice: RouteChoice, refresh_reservation: bool) -> Option<Switch> {
+        static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let switch = Switch {
             current_id: self.route_id.clone()?,
             generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        };
+        let progress = if refresh_reservation {
+            "正在重新申请中继额度".into()
+        } else if let Some(node) = &choice.relay_node {
+            format!("正在申请中继节点 {node}")
+        } else {
+            match choice.method {
+                ConnectionMethod::Direct => "正在检查主控端可达的直连地址",
+                ConnectionMethod::Relay => "正在由组织服务选择中继节点",
+                ConnectionMethod::Auto => "正在自动选择线路",
+            }
+            .into()
         };
         self.switch_result.clear();
         self.status.clear();
         self.handover = Some(Handover {
             switch: switch.clone(),
-            method,
-            progress: match method {
-                ConnectionMethod::Direct => "正在检查主控端可达的直连地址",
-                ConnectionMethod::Relay => "正在由组织服务选择中继节点",
-                ConnectionMethod::Auto => "正在自动选择线路",
-            }
-            .into(),
+            choice,
+            bitrate: self.bitrate,
+            refresh_reservation,
+            progress,
             dial_error: None,
             candidate: None,
         });
         Some(switch)
     }
 
-    fn end_switch(&mut self, switch: &crate::hub::Switch, reason: Option<String>) {
+    fn end_switch(&mut self, switch: &Switch, reason: Option<String>) {
         if !self.handover.as_ref().is_some_and(|h| &h.switch == switch) {
             return;
         }
@@ -298,58 +391,56 @@ impl Session {
             if let Some(detail) = &handover.dial_error {
                 message.push_str(&format!(" · {detail}"));
             }
-            format!("切换到{}失败 · {message}", method_label(handover.method))
+            if handover.refresh_reservation {
+                format!("中继额度申请失败 · {message}")
+            } else {
+                format!("切换到{}失败 · {message}", handover.choice.label())
+            }
         } else {
             "已取消切换".into()
         };
         self.status = self.switch_result.clone();
     }
 
-    pub fn switch_failed(&mut self, switch: &crate::hub::Switch, reason: String) {
+    pub fn switch_failed(&mut self, switch: &Switch, reason: String) {
         self.end_switch(switch, Some(reason));
     }
 
-    pub fn dial_switch(&mut self, switch: &crate::hub::Switch, route: rcremote::hub::Dial, token: String) {
+    pub fn dial_switch(&mut self, switch: &Switch, route: Dial, token: String) {
         let Some(h) = self.handover.as_mut().filter(|h| &h.switch == switch) else {
             return;
         };
         if let Some(prev) = h.candidate.take() {
             prev.handle.cancel_connection();
         }
-        let (tx, events) = std::sync::mpsc::channel();
-        let cap = matches!(route.path, rcremote::hub::Path::Relay { .. }).then_some(route.bitrate_kbps);
-        h.progress = if cap.is_some() {
+        let candidate = Candidate::start(route, token);
+        h.progress = if candidate.cap.is_some() {
             "正在建立中继连接"
         } else {
             "正在验证直连连接"
         }
         .into();
-        h.candidate = Some(Candidate {
-            id: route.id.clone(),
-            cap,
-            events,
-            handle: crate::client::start_organization(route, token, tx),
-        });
+        h.candidate = Some(candidate);
     }
 
-    pub fn cancel_switch(&mut self, agent: &crate::hub::Agent) {
+    pub fn cancel_switch(&mut self, agent: &Agent) {
         if let Some(switch) = self.handover.as_ref().map(|h| h.switch.clone()) {
             self.end_switch(&switch, None);
             agent.cancel_switch(switch);
         }
     }
 
-    pub fn update_handover(&mut self, agent: &crate::hub::Agent, target: &str) {
+    pub fn update_handover(&mut self, agent: &Agent, target: &str) {
         if std::mem::take(&mut self.cancel_requested) {
             self.cancel_switch(agent);
         }
-        if let Some(method) = self.switch_requested.take() {
-            let previous = self.method;
-            if let Some(switch) = self.begin_switch(method) {
-                agent.select(target, self.bitrate, method, switch);
-            } else if self.method != previous {
+        if let Some(choice) = self.switch_requested.take() {
+            let previous = self.choice.clone();
+            if let Some(switch) = self.begin_switch(choice.clone()) {
+                agent.switch_route_via(switch, target, self.bitrate, choice.method, choice.relay_node);
+            } else if self.choice != previous {
                 if let Some(id) = &self.route_id {
-                    agent.set_route_method(target, id, self.method);
+                    agent.set_route_method(target, id, self.method(), self.choice.relay_node.clone());
                 }
             }
         }
@@ -391,37 +482,91 @@ impl Session {
             self.tune_lock(false);
         }
         let last_frame = self.texture.take();
-        self.attach(next.handle, next.events, next.cap);
+        let id = next.id.clone();
+        self.attach_dial(next, handover.bitrate);
         self.promoted_events = queued.into_iter();
         self.texture = last_frame;
         self.rtt = None;
         self.kbps = 0;
         self.fps = 0;
         self.limited = false;
-        self.route_id = Some(next.id.clone());
-        self.method = handover.method;
+        self.choice = handover.choice.clone();
         self.on_connected(route, peer);
-        self.switch_result = format!("已切换 · {}", route.label());
-        agent.accept_switch(handover.switch.clone(), next.id);
-    }
-
-    pub fn prefer_relay(&self) -> bool {
-        matches!(self.last_route, Some(TransportKind::Direct | TransportKind::UdpPunch))
-    }
-
-    pub fn take_reallocation(&mut self) -> bool {
-        if self.handover.is_none() && std::mem::take(&mut self.reallocate) && self.needs_reallocation() {
-            self.detach();
-            self.menu = None;
-            self.status = "正在重新申请中继额度".into();
-            return true;
+        self.switch_result = match self.allocated_cap.filter(|_| handover.refresh_reservation) {
+            Some(cap) => format!("已更新中继额度 · {}", rate::preset_label(cap)),
+            None => format!("已切换 · {}", route.label()),
+        };
+        agent.accept_switch(handover.switch.clone(), id.clone());
+        if handover.refresh_reservation && self.method() != ConnectionMethod::Relay {
+            agent.set_route_method(target, &id, self.method(), None);
         }
-        false
+    }
+
+    pub fn reconnect(&self, agent: &Agent, target: &str) {
+        let prefer_relay = matches!(self.last_route, Some(TransportKind::Direct | TransportKind::UdpPunch));
+        agent.reconnect_via(
+            target,
+            self.bitrate,
+            self.method(),
+            prefer_relay,
+            self.choice.relay_node.clone(),
+        );
+    }
+
+    pub fn update_reallocation(&mut self, agent: &Agent, target: &str) {
+        if !std::mem::take(&mut self.reallocate)
+            || self.handover.is_some()
+            || self.switch_requested.is_some()
+            || !self.needs_reallocation()
+        {
+            return;
+        }
+        match self.reservation_refresh {
+            ReservationRefresh::Unavailable => {}
+            ReservationRefresh::Reconnect => {
+                self.detach();
+                self.menu = None;
+                self.status = "正在重新申请中继额度".into();
+                agent.cancel(target);
+                agent.reconnect_via(
+                    target,
+                    self.bitrate,
+                    self.method(),
+                    true,
+                    self.choice.relay_node.clone(),
+                );
+            }
+            ReservationRefresh::Handover { .. } => {
+                let choice = self.choice.clone();
+                if let Some(switch) = self.start_handover(choice, true) {
+                    agent.switch_route_via(
+                        switch,
+                        target,
+                        self.bitrate,
+                        ConnectionMethod::Relay,
+                        self.choice.relay_node.clone(),
+                    );
+                }
+            }
+        }
     }
 
     fn needs_reallocation(&self) -> bool {
         self.route == Some(TransportKind::Relay)
-            && self.allocated_cap.is_some_and(|cap| cap > 0 && (cap < self.bitrate || self.bitrate == 0))
+            && self.allocated_cap.is_some_and(|cap| {
+                cap > 0
+                    && match self.bitrate {
+                        0 => self.allocated_request != Some(0),
+                        rate => {
+                            rate > cap
+                                || (rate < cap
+                                    && matches!(
+                                        self.reservation_refresh,
+                                        ReservationRefresh::Handover { can_reduce: true }
+                                    ))
+                        }
+                    }
+            })
     }
 
     pub fn focus(&mut self) {
@@ -464,6 +609,7 @@ impl Session {
             }
         }
         self.route = None;
+        self.current_relay = None;
         self.events = None;
         self.promoted_events = Default::default();
         self.texture = None;
@@ -590,7 +736,13 @@ impl Session {
 
     /// The root passes in platform services without moving their state to
     /// another window. The viewport closes when the root stops showing it.
-    pub fn show(&mut self, ctx: &Context, rates: Option<RelayRates<'_>>, backend: &mut dyn Backend) -> bool {
+    pub fn show(
+        &mut self,
+        ctx: &Context,
+        rates: Option<RelayRates<'_>>,
+        relay_nodes: Option<&[(RelayNode, RelayLoad)]>,
+        backend: &mut dyn Backend,
+    ) -> bool {
         let builder = egui::ViewportBuilder::default()
             .with_title(format!("{} · RCRemote", self.title))
             .with_icon(super::window_icon())
@@ -611,11 +763,17 @@ impl Session {
             if std::mem::take(&mut self.focus_requested) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
-            self.draw(ctx, rates, backend)
+            self.draw(ctx, rates, relay_nodes, backend)
         })
     }
 
-    fn draw(&mut self, ctx: &Context, rates: Option<RelayRates<'_>>, backend: &mut dyn Backend) -> bool {
+    fn draw(
+        &mut self,
+        ctx: &Context,
+        rates: Option<RelayRates<'_>>,
+        relay_nodes: Option<&[(RelayNode, RelayLoad)]>,
+        backend: &mut dyn Backend,
+    ) -> bool {
         let pal = theme::palette();
         track_menu_navigation(ctx);
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -681,7 +839,7 @@ impl Session {
                         .stroke(egui::Stroke::new(1.0_f32, theme::color(pal.rule)))
                         .inner_margin(8)
                         .show(ui, |ui| {
-                            self.controls(ui, bounds.size() - egui::Vec2::splat(18.0), rates, backend)
+                            self.controls(ui, bounds.size() - egui::Vec2::splat(18.0), rates, relay_nodes, backend)
                         })
                 })
                 .response;
@@ -746,6 +904,7 @@ impl Session {
         ui: &mut Ui,
         available: egui::Vec2,
         rates: Option<RelayRates<'_>>,
+        relay_nodes: Option<&[(RelayNode, RelayLoad)]>,
         backend: &mut dyn Backend,
     ) {
         let pal = theme::palette();
@@ -767,14 +926,15 @@ impl Session {
             if let Some(section) = self.menu {
                 ui.vertical(|ui| {
                     ui.set_width(ui.available_width());
-                    egui::ScrollArea::vertical().id_salt(section).max_height(height).show(ui, |ui| {
+                    let relay_submenu = section == Section::Advanced && self.relay_menu_open;
+                    egui::ScrollArea::vertical().id_salt((section, relay_submenu)).max_height(height).show(ui, |ui| {
                         ui.push_id(section, |ui| match section {
                             Section::Display => self.display_controls(ui),
                             Section::FrameRate => self.fps_controls(ui),
                             Section::Quality => self.quality_controls(ui),
                             Section::Bitrate => self.bitrate_controls(ui, rates),
                             Section::Controls => self.operation_controls(ui),
-                            Section::Advanced => self.route_controls(ui),
+                            Section::Advanced => self.route_controls(ui, relay_nodes),
                             Section::Files => self.file_controls(ui, backend),
                         });
                     });
@@ -783,45 +943,146 @@ impl Session {
         });
     }
 
-    fn route_controls(&mut self, ui: &mut Ui) {
-        ui.heading("连接方式");
-        ui.label(format!(
-            "当前线路 · {}",
-            self.route.map_or("连接中", |r| r.label())
+    fn route_controls(&mut self, ui: &mut Ui, relay_nodes: Option<&[(RelayNode, RelayLoad)]>) {
+        ui.heading(if self.relay_menu_open { "连接方式 · 中继" } else { "连接方式" });
+        let route = self.route.map_or("连接中", |r| r.label());
+        ui.label(self.current_relay.as_ref().map_or_else(
+            || format!("当前线路 · {route}"),
+            |node| format!("当前线路 · {route} · {node}"),
         ));
         if let Some(h) = &self.handover {
-            ui.label(format!("目标方式 · {}", method_label(h.method)));
-            ui.horizontal_wrapped(|ui| {
-                ui.spinner();
-                ui.label(&h.progress);
-            });
-            if row(ui, "取消切换", "保留当前连接并释放候选线路。", false, true) {
-                self.cancel_requested = true;
-            }
+            ui.label(format!("目标方式 · {}", h.choice.label()));
+            self.handover_controls(ui);
             return;
         }
-        ui.label(format!("目标方式 · {}", method_label(self.method)));
+        ui.label(format!("目标方式 · {}", self.choice.label()));
         if let Some(reason) = self.switch_unavailable {
             ui.label(reason);
         }
         if !self.switch_result.is_empty() {
             ui.label(&self.switch_result);
         }
+        if self.relay_menu_open {
+            if row(ui, "返回连接方式", "查看自动、直连和中继连接方式。", false, true) {
+                self.relay_menu_open = false;
+                return;
+            }
+            self.relay_controls(ui, relay_nodes);
+            return;
+        }
         for (method, hint) in [
             (ConnectionMethod::Auto, "先尝试直连，必要时由组织服务分配中继。"),
             (ConnectionMethod::Direct, "仅通过双方可达的直连地址连接。"),
-            (ConnectionMethod::Relay, "由组织服务选择双方可达且有余量的中继。"),
         ] {
             if row(
                 ui,
                 method_label(method),
                 self.switch_unavailable.unwrap_or(hint),
-                self.method == method,
+                self.method() == method,
                 self.switch_unavailable.is_none(),
-            ) && self.method != method
+            ) && self.method() != method
             {
-                self.switch_requested = Some(method);
+                self.switch_requested = Some(method.into());
             }
+        }
+        if row(
+            ui,
+            "中继 ▸",
+            "查看自动选路和各个中继节点。",
+            self.method() == ConnectionMethod::Relay,
+            self.route_id.is_some(),
+        ) {
+            self.relay_menu_open = true;
+        }
+    }
+
+    fn handover_controls(&mut self, ui: &mut Ui) {
+        let Some(h) = &self.handover else { return };
+        ui.horizontal_wrapped(|ui| {
+            ui.spinner();
+            ui.label(&h.progress);
+        });
+        let action = if h.refresh_reservation { "取消申请" } else { "取消切换" };
+        if row(ui, action, "保留当前连接并释放候选线路。", false, true) {
+            self.cancel_requested = true;
+        }
+    }
+
+    fn relay_controls(&mut self, ui: &mut Ui, nodes: Option<&[(RelayNode, RelayLoad)]>) {
+        let automatic = RouteChoice::from(ConnectionMethod::Relay);
+        if row(
+            ui,
+            "自动最优",
+            self.switch_unavailable.unwrap_or("由组织服务选择双方可达且有余量的中继。"),
+            self.choice == automatic,
+            self.switch_unavailable.is_none(),
+        ) && self.choice != automatic
+        {
+            self.switch_requested = Some(automatic);
+        }
+        let Some(nodes) = nodes else {
+            ui.label("手动选择节点需要较新版本的组织服务。");
+            return;
+        };
+        if nodes.is_empty() {
+            ui.label("组织服务暂无中继节点。");
+            return;
+        }
+        // Keep the node IDs actionable and the load details below each one in the session theme.
+        for (node, load) in nodes {
+            let current = self.current_relay.as_deref() == Some(node.id.as_str());
+            let selected = self.choice.relay_node.as_deref() == Some(node.id.as_str());
+            let marker = match (current, selected) {
+                (true, true) => " · 当前 · 已选",
+                (true, false) => " · 当前",
+                (false, true) => " · 已选",
+                (false, false) => "",
+            };
+            let percent = load.percent.min(100);
+            let (status, color, unavailable) = if !load.online {
+                ("离线", Color32::from_gray(128), Some("中继节点当前离线。"))
+            } else if !load.accepting || percent >= 90 {
+                ("已满", Color32::from_rgb(192, 95, 88), Some("中继节点当前无法接入新会话。"))
+            } else if percent >= 70 {
+                ("拥挤", Color32::from_rgb(162, 112, 23), None)
+            } else if percent >= 30 {
+                ("可用", Color32::from_rgb(38, 126, 158), None)
+            } else {
+                ("空闲", Color32::from_rgb(44, 131, 87), None)
+            };
+            let detail = [node.city.as_str(), node.region.as_str(), node.address.as_str()]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let unavailable = self.switch_unavailable.or(unavailable);
+            ui.push_id(&node.id, |ui| {
+                if row(
+                    ui,
+                    &format!("{}{marker}", node.id),
+                    unavailable.unwrap_or(&detail),
+                    selected,
+                    unavailable.is_none(),
+                ) && !selected
+                {
+                    self.switch_requested = Some(RouteChoice {
+                        method: ConnectionMethod::Relay,
+                        relay_node: Some(node.id.clone()),
+                    });
+                }
+                let meter = ui.horizontal(|ui| {
+                    ui.label(format!("{status} {percent}%"));
+                    let width = ui.available_width();
+                    ui.add(
+                        egui::ProgressBar::new(f32::from(percent) / 100.0)
+                            .desired_width(width)
+                            .desired_height(8.0)
+                            .fill(color),
+                    );
+                });
+                hint(meter.response, RELAY_LOAD_HINT);
+                ui.add_space(4.0);
+            });
         }
     }
 
@@ -983,18 +1244,39 @@ impl Session {
             self.bitrate = rate::snap_kbps((custom * 1000.0).round() as u32).min(rates.custom_max);
             self.tune();
         }
+        if self.handover.as_ref().is_some_and(|h| h.refresh_reservation) {
+            self.handover_controls(ui);
+            return;
+        }
         let switching = self.handover.is_some() || self.switch_requested.is_some();
+        let (label, caption, enabled) = match self.reservation_refresh {
+            ReservationRefresh::Unavailable => (
+                "重新申请所选码率",
+                self.switch_unavailable.unwrap_or("等待远程连接建立后可重新申请。"),
+                false,
+            ),
+            ReservationRefresh::Reconnect => (
+                "重新连接并申请所选码率",
+                "暂时断开本次连接，向组织服务端重新申请所选额度。",
+                true,
+            ),
+            ReservationRefresh::Handover { .. } => (
+                "重新申请所选码率",
+                "向组织服务申请所选额度，新线路建立后再切换。",
+                true,
+            ),
+        };
         if self.needs_reallocation()
             && row(
                 ui,
-                "重新连接并申请所选码率",
+                label,
                 if switching {
                     "正在切换连接方式，切换结束后可重新申请中继额度。"
                 } else {
-                    "暂时断开本次连接，向组织服务端重新申请所选额度。"
+                    caption
                 },
                 false,
-                !switching,
+                enabled && !switching,
             )
         {
             self.reallocate = true;
@@ -1345,6 +1627,101 @@ pub(super) mod tests {
         }
     }
 
+    fn relay_node(id: &str, percent: u8, online: bool, accepting: bool) -> (RelayNode, RelayLoad) {
+        (
+            RelayNode {
+                id: id.into(),
+                address: "127.0.0.1:9100".into(),
+                region: String::new(),
+                country: String::new(),
+                city: String::new(),
+            },
+            RelayLoad { percent, online, accepting },
+        )
+    }
+
+    #[test]
+    fn relay_submenu_at_minimum_window_size_shows_load_help_and_scrolls_to_manual_nodes() {
+        let ctx = Context::default();
+        theme::load_fonts(&ctx);
+        let mut s = Session::new(4, "pc".into());
+        s.route = Some(TransportKind::Relay);
+        s.route_id = Some("active".into());
+        s.current_relay = Some("active-node".into());
+        s.menu = Some(Section::Advanced);
+        s.relay_menu_open = true;
+        let mut hub = Agent::isolated();
+        hub.state.online = true;
+        hub.relay_nodes = Some(vec![
+            relay_node("active-node", 22, true, true),
+            relay_node("full-node", 90, true, true),
+            relay_node("closed-node", 45, true, false),
+            relay_node("offline-node", 0, false, true),
+            relay_node("busy-node", 75, true, true),
+            relay_node("last-node", 45, true, true),
+        ]);
+        s.update_switch_availability(&hub);
+        let draw = |s: &mut Session, time, events| {
+            frame(&ctx, time, events, |ctx| {
+                assert!(!s.draw(ctx, None, hub.relay_nodes.as_deref(), &mut NoBackend));
+            })
+        };
+        draw(&mut s, 0.0, vec![]);
+        let first = draw(&mut s, 0.2, vec![]);
+        assert!(visible_text(&first, "当前线路 · 中继 · active-node").is_some());
+        assert!(visible_text(&first, "自动最优").is_some());
+        assert!(visible_text(&first, "active-node · 当前").is_some());
+        let load = visible_text(&first, "空闲 22%").unwrap().center();
+        draw(&mut s, 0.3, vec![Event::PointerMoved(load)]);
+        draw(&mut s, 1.2, vec![]);
+        let hover = draw(&mut s, 1.4, vec![]);
+        assert!(visible_text(&hover, RELAY_LOAD_HINT).is_some());
+
+        let wheel = || Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -28.0),
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut output = hover;
+        let mut time = 1.4;
+        let mut step = |s: &mut Session, events| {
+            time += 0.1;
+            draw(s, time, events)
+        };
+        for (label, click) in [
+            ("full-node", true),
+            ("已满 90%", false),
+            ("closed-node", true),
+            ("已满 45%", false),
+            ("offline-node", true),
+            ("离线 0%", false),
+            ("拥挤 75%", false),
+            ("last-node", true),
+            ("可用 45%", false),
+        ] {
+            let mut rect = visible_text(&output, label);
+            for _ in 0..24 {
+                if rect.is_some_and(|r| r.height() >= 8.0) {
+                    break;
+                }
+                step(&mut s, vec![Event::PointerMoved(load), wheel()]);
+                output = step(&mut s, vec![]);
+                rect = visible_text(&output, label);
+            }
+            let pos = rect.unwrap_or_else(|| panic!("{label} should be visible when scrolled")).center();
+            if click {
+                step(&mut s, vec![Event::PointerMoved(pos), pointer(pos, true)]);
+                output = step(&mut s, vec![pointer(pos, false)]);
+                assert_eq!(s.switch_requested.is_some(), label == "last-node");
+            }
+        }
+        s.update_handover(&hub, "pc");
+        let h = s.handover.as_ref().unwrap();
+        assert_eq!(h.choice.relay_node.as_deref(), Some("last-node"));
+        assert_eq!(s.current_relay.as_deref(), Some("active-node"));
+        assert!(s.choice.relay_node.is_none());
+    }
+
     #[test]
     fn advanced_controls_explain_code_sessions_and_can_cancel_a_managed_switch() {
         let ctx = Context::default();
@@ -1353,7 +1730,7 @@ pub(super) mod tests {
         session.route = Some(TransportKind::Direct);
         let draw = |s: &mut Session, time, events| {
             frame(&ctx, time, events, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| s.route_controls(ui));
+                egui::CentralPanel::default().show(ctx, |ui| s.route_controls(ui, None));
             })
         };
         let click = |s: &mut Session, time, pos| {
@@ -1367,18 +1744,25 @@ pub(super) mod tests {
         click(
             &mut session,
             0.1,
-            visible_text(&initial, "中继").unwrap().center(),
+            visible_text(&initial, "中继 ▸").unwrap().center(),
         );
         assert!(session.switch_requested.is_none());
         let mut hub = crate::hub::Agent::isolated();
         hub.state.online = true;
-        session.set_route_id("active".into());
+        session.route_id = Some("active".into());
         session.update_switch_availability(&hub);
         let managed = draw(&mut session, 0.3, vec![]);
         click(
             &mut session,
             0.4,
-            visible_text(&managed, "中继").unwrap().center(),
+            visible_text(&managed, "中继 ▸").unwrap().center(),
+        );
+        let relay = draw(&mut session, 0.45, vec![]);
+        assert!(visible_text(&relay, "手动选择节点需要较新版本的组织服务。").is_some());
+        click(
+            &mut session,
+            0.46,
+            visible_text(&relay, "自动最优").unwrap().center(),
         );
         session.update_handover(&hub, "pc");
         let pending = draw(&mut session, 0.5, vec![]);
@@ -1401,20 +1785,20 @@ pub(super) mod tests {
         session.route = Some(TransportKind::Direct);
         session.opened = true;
         assert_eq!(session.method(), ConnectionMethod::Auto);
-        assert!(session.begin_switch(ConnectionMethod::Relay).is_none());
+        assert!(session.begin_switch(ConnectionMethod::Relay.into()).is_none());
         session.route_id = Some("live".into());
         let mut hub = crate::hub::Agent::isolated();
         hub.state.online = true;
         hub.supports_route_switch = false;
         session.update_switch_availability(&hub);
-        assert!(session.begin_switch(ConnectionMethod::Relay).is_none());
+        assert!(session.begin_switch(ConnectionMethod::Relay.into()).is_none());
         hub.supports_route_switch = true;
         session.update_switch_availability(&hub);
-        let first = session.begin_switch(ConnectionMethod::Relay).unwrap();
-        assert!(session.begin_switch(ConnectionMethod::Direct).is_none());
+        let first = session.begin_switch(ConnectionMethod::Relay.into()).unwrap();
+        assert!(session.begin_switch(ConnectionMethod::Direct.into()).is_none());
         session.cancel_switch(&hub);
         assert!(session.handover.is_none() && session.status.contains("取消"));
-        let second = session.begin_switch(ConnectionMethod::Relay).unwrap();
+        let second = session.begin_switch(ConnectionMethod::Relay.into()).unwrap();
         session.switch_failed(&first, "迟到".into());
         assert_eq!(session.handover.as_ref().unwrap().switch, second);
         session.switch_failed(&second, "没有可用节点".into());
@@ -1475,14 +1859,8 @@ pub(super) mod tests {
             peer_key: [0; 32],
             bitrate_kbps: 30_000,
         };
-        let (tx, rx) = std::sync::mpsc::channel();
-        session.attach(
-            crate::client::start_organization(old, "old-token".into(), tx),
-            rx,
-            Some(30_000),
-        );
-        session.route_id = Some("old".into());
-        session.method = ConnectionMethod::Relay;
+        session.dial(old, "old-token".into());
+        session.choice = ConnectionMethod::Relay.into();
         session.lock_after_disconnect = true;
         let old_conn = host.join().unwrap();
         let deadline = Instant::now() + timeout;
@@ -1521,7 +1899,7 @@ pub(super) mod tests {
         let mut hub = crate::hub::Agent::isolated();
         hub.state.online = true;
         session.update_switch_availability(&hub);
-        let switch = session.begin_switch(ConnectionMethod::Direct).unwrap();
+        let switch = session.begin_switch(ConnectionMethod::Direct.into()).unwrap();
         let (_, mut peer) = direct_candidate(&mut session, &switch);
         rcremote::session::authenticate_host(&mut peer, &std::sync::Mutex::new("test".into()), true).unwrap();
 
@@ -1587,7 +1965,7 @@ pub(super) mod tests {
             session.route_id = Some("original".into());
             session.update_switch_availability(&hub);
             for choice in [method, ConnectionMethod::Auto, method] {
-                session.switch_requested = Some(choice);
+                session.switch_requested = Some(choice.into());
                 session.update_handover(&hub, "pc");
                 assert_eq!(session.method(), choice);
                 assert_eq!(session.route, Some(route));
@@ -1601,19 +1979,51 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn bitrate_reallocation_explains_pending_switch_and_recovers_in_the_same_window() {
+    fn pinning_the_authenticated_relay_reuses_it_and_failed_refreshes_keep_the_pin() {
+        let (mut session, _peer, _relay) = live_relay_session();
+        let active = session.handle.as_ref().unwrap().session;
+        let mut hub = Agent::isolated();
+        hub.state.online = true;
+        hub.relay_nodes = Some(vec![relay_node("test", 20, true, true)]);
+        session.update_switch_availability(&hub);
+        let choice = RouteChoice { method: ConnectionMethod::Relay, relay_node: Some("test".into()) };
+        session.switch_requested = Some(choice.clone());
+        session.update_handover(&hub, "pc");
+        assert!(session.handover.is_none());
+        assert!(session.choice == choice);
+        assert_eq!(session.handle.as_ref().unwrap().session, active);
+
+        for rate in [10_000, 40_000] {
+            session.bitrate = rate;
+            session.reallocate = true;
+            session.update_reallocation(&hub, "pc");
+            let h = session.handover.as_ref().unwrap();
+            assert!(h.refresh_reservation && h.choice == choice);
+            assert_eq!(h.bitrate, rate);
+            let switch = h.switch.clone();
+            session.switch_failed(&switch, "测试申请失败".into());
+            assert_eq!(session.handle.as_ref().unwrap().session, active);
+            assert_eq!(session.route_id.as_deref(), Some("old"));
+            assert_eq!(session.allocated_cap, Some(30_000));
+            assert!(session.choice == choice);
+        }
+    }
+
+    #[test]
+    fn bitrate_reallocation_explains_pending_switch_and_keeps_the_current_line() {
         use super::super::organization::DeviceSession;
         let ctx = Context::default();
         theme::load_fonts(&ctx);
         let mut hub = crate::hub::Agent::isolated();
         hub.state.online = true;
+        hub.relay_nodes = Some(Vec::new());
         let mut s = Session::new(5, "pc".into());
         assert_eq!(DeviceSession::from_session(Some(&s)), DeviceSession::Connecting);
         s.on_connected(TransportKind::Relay, PeerInfo::local(rcremote::quic::VERSION));
         s.route_id = Some("old".into());
-        s.allocated_cap = Some(10_000);
+        s.allocated_cap = Some(30_000);
         s.update_switch_availability(&hub);
-        s.begin_switch(ConnectionMethod::Direct).unwrap();
+        s.begin_switch(ConnectionMethod::Direct.into()).unwrap();
         let draw = |s: &mut Session, time, events| {
             frame(&ctx, time, events, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
@@ -1624,7 +2034,7 @@ pub(super) mod tests {
             })
         };
         let output = draw(&mut s, 0., vec![]);
-        let pos = visible_text(&output, "重新连接并申请所选码率").unwrap().center();
+        let pos = visible_text(&output, "重新申请所选码率").unwrap().center();
         draw(&mut s, 0.1, vec![Event::PointerMoved(pos)]);
         let hover = draw(&mut s, 1.0, vec![]);
         assert!(visible_text(&hover, "正在切换连接方式，切换结束后可重新申请中继额度。").is_some());
@@ -1633,11 +2043,17 @@ pub(super) mod tests {
         assert!(!s.reallocate);
         s.cancel_switch(&hub);
         let enabled = draw(&mut s, 1.25, vec![]);
-        let pos = visible_text(&enabled, "重新连接并申请所选码率").unwrap().center();
+        let pos = visible_text(&enabled, "重新申请所选码率").unwrap().center();
         draw(&mut s, 1.3, vec![pointer(pos, true)]);
         draw(&mut s, 1.4, vec![pointer(pos, false)]);
-        assert!(s.take_reallocation());
-        assert_eq!(DeviceSession::from_session(Some(&s)), DeviceSession::Recovering);
+        s.update_reallocation(&hub, "pc");
+        let h = s.handover.as_ref().unwrap();
+        assert!(h.refresh_reservation);
+        assert_eq!(h.bitrate, 20_000);
+        assert_eq!(h.choice.method, ConnectionMethod::Auto);
+        assert_eq!(s.route_id.as_deref(), Some("old"));
+        assert_eq!(s.allocated_cap, Some(30_000));
+        assert_eq!(DeviceSession::from_session(Some(&s)), DeviceSession::Connected);
         s.focus_requested = false;
         s.focus();
         assert!(s.focus_requested);
@@ -1666,7 +2082,7 @@ pub(super) mod tests {
         let mut hub = crate::hub::Agent::isolated();
         hub.state.online = true;
         session.update_switch_availability(&hub);
-        let switch = session.begin_switch(ConnectionMethod::Direct).unwrap();
+        let switch = session.begin_switch(ConnectionMethod::Direct.into()).unwrap();
         let (id, mut conn) = direct_candidate(&mut session, &switch);
         session.update_handover(&hub, "pc");
         assert_eq!(session.route, Some(TransportKind::Relay));
@@ -1723,7 +2139,7 @@ pub(super) mod tests {
         session.menu = Some(Section::Quality);
         let draw = |s: &mut Session, time, events| {
             frame(&ctx, time, events, |ctx| {
-                assert!(!s.draw(ctx, None, &mut NoBackend));
+                assert!(!s.draw(ctx, None, None, &mut NoBackend));
             })
         };
         draw(&mut session, 0.0, vec![]);

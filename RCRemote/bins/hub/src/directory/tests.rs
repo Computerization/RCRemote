@@ -10,11 +10,19 @@ use std::sync::{mpsc, Mutex};
 fn node(id: &str, port: u16, key: String, egress_mbps: u32) -> Node {
     let address = format!("127.0.0.1:{port}");
     let health = probe_managed(&address, &key, Duration::from_secs(2)).unwrap();
+    let mut node = available_node(id, egress_mbps);
+    node.config.public.address = address;
+    node.root_key = key;
+    node.health = Some(health);
+    node
+}
+
+fn available_node(id: &str, egress_mbps: u32) -> Node {
     Node {
         config: NodeConfig {
             public: RelayNode {
                 id: id.into(),
-                address,
+                address: format!("{id}.example.org:9100"),
                 region: id.into(),
                 country: "CN".into(),
                 city: if id == "east" { "Shanghai" } else { "Beijing" }.into(),
@@ -28,8 +36,13 @@ fn node(id: &str, port: u16, key: String, egress_mbps: u32) -> Node {
             enabled: true,
             allow_updates: false,
         },
-        root_key: key,
-        health: Some(health),
+        root_key: random_secret(),
+        health: Some(rcremote::relay::ManagedHealth {
+            capacity: 4,
+            active: 0,
+            waiting: 0,
+            version: rcremote::VERSION_STR.into(),
+        }),
     }
 }
 
@@ -66,6 +79,15 @@ fn request(target: String, keys: &SessionKey, bitrate_kbps: u32) -> ConnectReque
         bitrate_kbps,
         relay_only: false,
         connection_method: ConnectionMethod::Auto,
+        relay_node: None,
+    }
+}
+
+fn manual_relay(target: &str, id: &str, bitrate_kbps: u32) -> ConnectRequest {
+    ConnectRequest {
+        connection_method: ConnectionMethod::Relay,
+        relay_node: Some(id.into()),
+        ..request(target.into(), &SessionKey::new(), bitrate_kbps)
     }
 }
 
@@ -80,6 +102,18 @@ fn host(direct: bool, reports: Vec<Report>) -> SyncRequest {
             .collect(),
         ..Default::default()
     }
+}
+
+fn enroll_host(directory: &mut Directory, account: u64, direct: bool) -> (String, String) {
+    let token = token(directory, account);
+    sync(directory, &token, host(direct, Vec::new()));
+    let id = directory
+        .store
+        .user(&token_hash(&token))
+        .unwrap()
+        .unwrap()
+        .id;
+    (token, id)
 }
 
 #[test]
@@ -224,7 +258,7 @@ fn capacity_reachability_cross_account_and_revocation() {
     let key = random_secret();
     let relay = Service::start_with_options(0, Some(key.clone()), 4, true).unwrap();
     let mut directory = directory(
-        vec![node("east", relay.port(), key, 25)],
+        vec![node("east", relay.port(), key, 27)],
         vec![AccessRule {
             controller: 42,
             host_owner: 7,
@@ -232,7 +266,6 @@ fn capacity_reachability_cross_account_and_revocation() {
             host_device: None,
         }],
     );
-    directory.relay_policy.scheduling.allow_reduced_bitrate = false;
     let controller = token(&mut directory, 42);
     let controlled = token(&mut directory, 7);
     let forbidden = token(&mut directory, 11);
@@ -299,6 +332,7 @@ fn relay_can_offer_a_smaller_cap_and_applies_configured_headroom_and_media() {
     let relay = Service::start_with_options(0, Some(key.clone()), 4, true).unwrap();
     let mut directory = directory(vec![node("east", relay.port(), key, 5)], Vec::new());
     directory.relay_policy.scheduling.headroom_percent = 25;
+    directory.relay_policy.scheduling.allow_reduced_bitrate = true;
     directory.relay_policy.media = Some(rcremote::rate::adaptive::Policy {
         max_frame_age_ms: 150,
         ..Default::default()
@@ -320,9 +354,10 @@ fn relay_can_offer_a_smaller_cap_and_applies_configured_headroom_and_media() {
     let offer = sync(&mut directory, &controlled, host(false, Vec::new()))
         .offers
         .remove(0);
-    assert_eq!(offer.bitrate_kbps, 4_000);
+    assert_eq!(offer.bitrate_kbps, 3_600);
+    assert_eq!(offer.initial_bitrate_kbps, Some(3_600));
     assert_eq!(offer.media_policy.unwrap().max_frame_age_ms, 150);
-    assert_eq!(directory.reserved("east"), (1, 5_000));
+    assert_eq!(directory.reserved("east"), (1, 4_500));
     assert_eq!(directory.links[0].request.bitrate_kbps, 20_000);
 }
 
@@ -491,48 +526,226 @@ fn a_retried_target_replacement_keeps_the_same_session_after_a_lost_response() {
 
 #[test]
 fn relay_presets_and_room_budget_depend_on_account_policy_and_capacity() {
-    let key = random_secret();
-    let relay = Service::start_with_options(0, Some(key.clone()), 4, true).unwrap();
-    let mut directory = directory(vec![node("east", relay.port(), key, 100)], Vec::new());
+    let mut directory = directory(vec![available_node("east", 100)], Vec::new());
     directory.max_session_kbps = 30_000;
     directory.relay_policy.accounts.vip_github_users.insert(7);
-    let default = token(&mut directory, 42);
-    let default_host = token(&mut directory, 42);
-    let vip = token(&mut directory, 7);
-    let vip_host = token(&mut directory, 7);
-    for (controller, controlled, vip) in [(&default, &default_host, false), (&vip, &vip_host, true)]
-    {
-        sync(&mut directory, controlled, host(false, Vec::new()));
-        let reply = sync(&mut directory, controller, SyncRequest::default());
+    directory.relay_policy.scheduling.unlimited_share_percent = 60;
+    for (account, vip) in [(42, false), (7, true)] {
+        let controller = token(&mut directory, account);
+        let (controlled, target) = enroll_host(&mut directory, account, false);
+        let reply = sync(&mut directory, &controller, SyncRequest::default());
         let rates = reply.relay_presets.unwrap();
         assert_eq!(rates.presets_kbps, vec![30_000, 20_000, 10_000]);
         assert_eq!(rates.allow_unlimited, vip);
         assert_eq!(rates.custom_max_kbps, (!vip).then_some(30_000));
-        let desired = if vip { 0 } else { 10_000 };
-        sync(
-            &mut directory,
-            controller,
-            SyncRequest {
-                connect_to: Some(request(
-                    reply.devices[0].id.clone(),
-                    &SessionKey::new(),
-                    desired,
-                )),
-                ..SyncRequest::default()
-            },
-        );
-        let offer = sync(&mut directory, controlled, host(false, Vec::new()))
-            .offers
-            .remove(0);
-        if vip {
-            assert_eq!(offer.bitrate_kbps, 41_666);
-            assert_eq!(offer.initial_bitrate_kbps, Some(41_666));
-        } else {
-            assert_eq!(offer.bitrate_kbps, 30_000);
-            assert_eq!(offer.initial_bitrate_kbps, Some(10_000));
+        for (desired, media, wire) in [
+            (10_000, 10_000, 12_000),
+            (10_001, 10_001, 12_100),
+            (20_000, 20_000, 24_000),
+            (30_000, 30_000, 36_000),
+            (
+                0,
+                if vip { 50_000 } else { 30_000 },
+                if vip { 60_000 } else { 36_000 },
+            ),
+            (35_000, if vip { 35_000 } else { 0 }, 42_000),
+        ] {
+            let reply = sync(
+                &mut directory,
+                &controller,
+                SyncRequest {
+                    connect_to: Some(manual_relay(&target, "east", desired)),
+                    cancel: true,
+                    ..SyncRequest::default()
+                },
+            );
+            if media == 0 {
+                assert!(
+                    matches!(reply.outgoing, Some(Outgoing::Failed { message }) if message.contains("账号"))
+                );
+                assert_eq!(directory.reserved("east"), (0, 0));
+                continue;
+            }
+            assert!(matches!(reply.outgoing, Some(Outgoing::Waiting)));
+            let offer = sync(&mut directory, &controlled, host(false, Vec::new()))
+                .offers
+                .remove(0);
+            assert_eq!(offer.bitrate_kbps, media);
+            assert_eq!(offer.initial_bitrate_kbps, Some(media));
+            assert_eq!(directory.reserved("east"), (1, wire));
+            let Path::Relay { room, .. } = offer.path else {
+                panic!("expected relay token");
+            };
+            assert_eq!(u64::from_str_radix(&room[8..11], 16).unwrap() * 100, wire);
         }
     }
-    assert_eq!(directory.reserved("east"), (2, 86_000));
+}
+
+#[test]
+fn old_scheduling_config_loads_and_reduction_is_opt_in() {
+    let default: RelayPolicy = serde_json::from_str("{}").unwrap();
+    assert!(!default.scheduling.allow_reduced_bitrate);
+    assert!(default
+        .scheduling
+        .grant(Some(10_000), 30_000, 100_000, 11_900)
+        .is_none());
+
+    let legacy: RelayPolicy = serde_json::from_str(
+        r#"{"scheduling":{"live_bitrate_floor_kbps":30000,"allow_reduced_bitrate":true}}"#,
+    )
+    .unwrap();
+    legacy.validate(30_000).unwrap();
+    assert!(legacy.scheduling.allow_reduced_bitrate);
+    let exact = legacy
+        .scheduling
+        .grant(Some(10_000), 30_000, 100_000, 90_000)
+        .unwrap();
+    assert_eq!((exact.media_kbps, exact.reserved_kbps), (10_000, 12_000));
+    let reduced = legacy
+        .scheduling
+        .grant(Some(10_000), 30_000, 100_000, 11_900)
+        .unwrap();
+    assert_eq!((reduced.media_kbps, reduced.reserved_kbps), (9_916, 11_900));
+}
+
+#[test]
+fn reservations_can_reach_the_bandwidth_ceiling_and_disconnect_reopens_admission() {
+    let mut east = available_node("east", 100);
+    east.config.ingress_mbps = 40;
+    let mut dir = directory(vec![east], vec![]);
+    let ctl = token(&mut dir, 1);
+    let (_, first) = enroll_host(&mut dir, 1, false);
+    let (_, crossing) = enroll_host(&mut dir, 1, false);
+    let (filling_host, filling) = enroll_host(&mut dir, 1, false);
+    let (_, blocked) = enroll_host(&mut dir, 1, false);
+    let connect = |connect_many| SyncRequest {
+        multi_session: true,
+        connect_many,
+        ..Default::default()
+    };
+
+    let initial = sync(
+        &mut dir,
+        &ctl,
+        connect(vec![manual_relay(&first, "east", 20_000)]),
+    );
+    let load = &initial.relay_loads.as_ref().unwrap()["east"];
+    assert_eq!(load.percent, 60);
+    assert!(load.online && load.accepting);
+    let full = sync(
+        &mut dir,
+        &ctl,
+        connect(vec![
+            manual_relay(&crossing, "east", 10_001),
+            manual_relay(&filling, "east", 10_000),
+            manual_relay(&blocked, "east", 500),
+        ]),
+    );
+    let load = &full.relay_loads.as_ref().unwrap()["east"];
+    assert_eq!(load.percent, 90);
+    assert!(load.online && !load.accepting);
+    assert!(matches!(
+        full.outgoing_many[&crossing],
+        Outgoing::Failed { .. }
+    ));
+    assert!(matches!(full.outgoing_many[&filling], Outgoing::Waiting));
+    assert!(matches!(
+        full.outgoing_many[&blocked],
+        Outgoing::Failed { .. }
+    ));
+    let status = serde_json::to_value(&dir.node_status()[0]).unwrap();
+    assert_eq!(status["percent"], load.percent);
+    assert_eq!(status["accepting"], load.accepting);
+    assert_eq!(status["bandwidth_kbps"], 40_000);
+    assert_eq!(status["admission_limit_kbps"], 36_000);
+    assert_eq!(status["reserved_kbps"], 36_000);
+    assert_eq!(status["occupied_rooms"], 2);
+
+    let offer = sync(&mut dir, &filling_host, host(false, vec![]))
+        .offers
+        .remove(0);
+    let refilled = sync(
+        &mut dir,
+        &ctl,
+        SyncRequest {
+            reports: vec![Report {
+                offer_id: offer.id,
+                phase: Phase::Finished,
+                public_key: None,
+            }],
+            ..connect(vec![manual_relay(&blocked, "east", 500)])
+        },
+    );
+    assert!(matches!(refilled.outgoing_many[&first], Outgoing::Waiting));
+    assert!(!refilled.outgoing_many.contains_key(&filling));
+    assert!(matches!(
+        refilled.outgoing_many[&blocked],
+        Outgoing::Waiting
+    ));
+    assert!(refilled.relay_loads.unwrap()["east"].accepting);
+    assert_eq!(dir.reserved("east"), (2, 24_600));
+}
+
+#[test]
+fn visible_telemetry_and_admission_use_health_and_room_capacity() {
+    let mut offline = available_node("offline", 100);
+    offline.health = None;
+    let mut room_full = available_node("full", 100);
+    let health = room_full.health.as_mut().unwrap();
+    health.capacity = 2;
+    health.active = 1;
+    health.waiting = 1;
+    let mut disabled = available_node("disabled", 100);
+    disabled.config.enabled = false;
+    let mut dir = directory(
+        vec![offline, room_full, disabled, available_node("east", 100)],
+        vec![],
+    );
+    let ctl = token(&mut dir, 1);
+    let (_, target) = enroll_host(&mut dir, 1, true);
+    let reply = sync(&mut dir, &ctl, SyncRequest::default());
+    assert_eq!(
+        reply
+            .relays
+            .iter()
+            .map(|node| node.id.as_str())
+            .collect::<Vec<_>>(),
+        ["offline", "full", "east"]
+    );
+    let loads = reply.relay_loads.unwrap();
+    assert_eq!(loads.len(), reply.relays.len());
+    assert!(!loads.contains_key("disabled"));
+    for (node, online, accepting) in [
+        ("offline", false, false),
+        ("full", true, false),
+        ("east", true, true),
+    ] {
+        assert_eq!(loads[node].percent, 0);
+        assert_eq!(loads[node].online, online);
+        assert_eq!(loads[node].accepting, accepting);
+    }
+    let statuses = serde_json::to_value(dir.node_status()).unwrap();
+    assert_eq!(statuses[1]["effective_room_capacity"], 2);
+    assert_eq!(statuses[1]["occupied_rooms"], 2);
+    assert_eq!(statuses[1]["online"], true);
+    assert_eq!(statuses[1]["accepting"], false);
+    assert_eq!(statuses[2]["enabled"], false);
+    assert_eq!(statuses[2]["accepting"], false);
+
+    for node in ["offline", "full", "disabled", "unknown"] {
+        let response = sync(
+            &mut dir,
+            &ctl,
+            SyncRequest {
+                connect_to: Some(manual_relay(&target, node, 10_000)),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(response.outgoing, Some(Outgoing::Failed { message }) if message.contains("选定的中继"))
+        );
+        assert!(dir.links.is_empty());
+    }
 }
 
 #[test]
@@ -610,7 +823,65 @@ fn forced_direct_returns_only_confirmed_addresses_and_never_falls_back() {
 }
 
 #[test]
-fn handover_reserves_best_relay_and_preserves_live_route_until_controller_commits() {
+fn manual_first_connection_bypasses_direct_and_ranking_and_cannot_fall_back() {
+    let mut dir = directory(
+        vec![available_node("east", 100), available_node("north", 100)],
+        vec![],
+    );
+    let ctl = token(&mut dir, 1);
+    let (pc, target) = enroll_host(&mut dir, 1, true);
+    let manual = manual_relay(&target, "north", 10_000);
+    let connect = |request| SyncRequest {
+        multi_session: true,
+        latency: BTreeMap::from([("east".into(), Some(3)), ("north".into(), Some(90))]),
+        connect_many: vec![request],
+        ..Default::default()
+    };
+    for connection_method in [ConnectionMethod::Auto, ConnectionMethod::Direct] {
+        let invalid = ConnectRequest {
+            connection_method,
+            ..manual.clone()
+        };
+        let reply = sync(&mut dir, &ctl, connect(invalid));
+        assert!(
+            matches!(&reply.outgoing_many[&target], Outgoing::Failed { message } if message.contains("连接方式"))
+        );
+        assert!(dir.links.is_empty());
+    }
+    sync(&mut dir, &ctl, connect(manual.clone()));
+    let offer = sync(&mut dir, &pc, host(true, vec![])).offers.remove(0);
+    assert_eq!(offer.path.node_id(), "north");
+    let reply = sync(
+        &mut dir,
+        &pc,
+        host(
+            true,
+            vec![Report {
+                offer_id: offer.id,
+                phase: Phase::Failed,
+                public_key: None,
+            }],
+        ),
+    );
+    assert!(reply.offers.is_empty());
+    let reply = sync(&mut dir, &ctl, connect(manual.clone()));
+    assert!(
+        matches!(&reply.outgoing_many[&target], Outgoing::Failed { message } if message.contains("选定的中继"))
+    );
+    assert_eq!(dir.reserved("north"), (0, 0));
+    assert_eq!(dir.reserved("east"), (0, 0));
+
+    let different_node = ConnectRequest {
+        relay_node: Some("east".into()),
+        ..manual
+    };
+    let reply = sync(&mut dir, &ctl, connect(different_node));
+    assert!(matches!(reply.outgoing_many[&target], Outgoing::Waiting));
+    assert_eq!(dir.reserved("east"), (1, 12_000));
+}
+
+#[test]
+fn handover_preserves_the_old_relay_and_honors_a_selected_node_until_commit() {
     let east = random_secret();
     let west = random_secret();
     let local = Service::start_with_options(0, Some(east.clone()), 4, true).unwrap();
@@ -644,7 +915,7 @@ fn handover_reserves_best_relay_and_preserves_live_route_until_controller_commit
         &mut dir,
         &ctl,
         SyncRequest {
-            connect_many: vec![request(target.clone(), &SessionKey::new(), 10_000)],
+            connect_many: vec![manual_relay(&target, "local", 10_000)],
             ..poll()
         },
     );
@@ -661,48 +932,98 @@ fn handover_reserves_best_relay_and_preserves_live_route_until_controller_commit
         &pc,
         host(true, vec![report(&original, Phase::Active)]),
     );
-    let proposal = ConnectRequest {
+    let auto_relay = ConnectRequest {
         connection_method: ConnectionMethod::Relay,
         ..request(target.clone(), &SessionKey::new(), 10_000)
     };
-    let propose = || SyncRequest {
+    let manual = ConnectRequest {
+        relay_node: Some("far".into()),
+        ..auto_relay.clone()
+    };
+    let propose = |proposal: &ConnectRequest| SyncRequest {
         route_switches: BTreeMap::from([(original.clone(), proposal.clone())]),
         ..poll()
     };
     let slot = switch_slot(&original);
-    let unauthorized = sync(&mut dir, &other, propose());
+    let unauthorized = sync(&mut dir, &other, propose(&manual));
     assert!(matches!(
         unauthorized.outgoing_many[&slot],
         Outgoing::Failed { .. }
     ));
     // Simulate allocation failure and a lost reply; neither retires the live connection.
     let failed = || SyncRequest {
-        latency: BTreeMap::from([("local".into(), None), ("far".into(), None)]),
-        ..propose()
+        latency: BTreeMap::from([("local".into(), Some(5)), ("far".into(), None)]),
+        ..propose(&manual)
     };
     for _ in 0..2 {
         let reply = sync(&mut dir, &ctl, failed());
         assert!(
-            matches!(&reply.outgoing_many[&slot], Outgoing::Failed {message} if message.contains("中继"))
+            matches!(&reply.outgoing_many[&slot], Outgoing::Failed {message} if message.contains("选定的中继"))
         );
         assert!(matches!(&reply.outgoing_many[&target], Outgoing::Active {id} if id == &original));
+        assert_eq!(dir.reserved("local"), (1, 12_000));
+        assert_eq!(dir.reserved("far"), (0, 0));
     }
-    sync(&mut dir, &ctl, poll());
-    for cancel in [true, false] {
-        sync(&mut dir, &ctl, propose());
-        sync(&mut dir, &ctl, propose());
-        let offers = sync(&mut dir, &pc, host(true, vec![])).offers;
-        assert_eq!(offers.len(), 2);
-        let candidate = offers.iter().find(|o| o.id != original).unwrap();
-        assert_eq!(candidate.path.node_id(), "local");
-        assert!(candidate.bitrate_kbps >= 10_000);
-        assert_eq!(dir.reserved("local").0, 1);
+    for expire in [false, true] {
+        let proposal = manual_relay(&target, "far", 10_000);
+        sync(&mut dir, &ctl, propose(&proposal));
+        let candidate = sync(&mut dir, &pc, host(true, vec![]))
+            .offers
+            .into_iter()
+            .find(|offer| offer.id != original)
+            .unwrap();
         sync(
             &mut dir,
             &pc,
             host(true, vec![report(&candidate.id, Phase::Ready)]),
         );
-        let reply = sync(&mut dir, &ctl, propose());
+        sync(&mut dir, &ctl, propose(&proposal));
+        sync(
+            &mut dir,
+            &pc,
+            host(true, vec![report(&candidate.id, Phase::Active)]),
+        );
+        assert_eq!(dir.reserved("far"), (1, 12_000));
+        if expire {
+            let pending = dir
+                .links
+                .iter_mut()
+                .find(|link| link.offer.id == candidate.id)
+                .unwrap();
+            pending.deadline = Instant::now();
+        } else {
+            sync(
+                &mut dir,
+                &pc,
+                host(true, vec![report(&candidate.id, Phase::Failed)]),
+            );
+        }
+        let reply = sync(&mut dir, &ctl, propose(&proposal));
+        assert!(
+            matches!(&reply.outgoing_many[&slot], Outgoing::Failed { message } if message.contains("选定的中继"))
+        );
+        assert!(
+            matches!(&reply.outgoing_many[&target], Outgoing::Active { id } if id == &original)
+        );
+        assert_eq!(dir.reserved("local"), (1, 12_000));
+        assert_eq!(dir.reserved("far"), (0, 0));
+    }
+    for (cancel, proposal, node) in [(true, &auto_relay, "local"), (false, &manual, "far")] {
+        sync(&mut dir, &ctl, propose(proposal));
+        sync(&mut dir, &ctl, propose(proposal));
+        let offers = sync(&mut dir, &pc, host(true, vec![])).offers;
+        assert_eq!(offers.len(), 2);
+        let candidate = offers.iter().find(|o| o.id != original).unwrap();
+        assert_eq!(candidate.path.node_id(), node);
+        assert_eq!(candidate.bitrate_kbps, 10_000);
+        assert_eq!(dir.reserved("local").0, if cancel { 2 } else { 1 });
+        assert_eq!(dir.reserved("far").0, usize::from(!cancel));
+        sync(
+            &mut dir,
+            &pc,
+            host(true, vec![report(&candidate.id, Phase::Ready)]),
+        );
+        let reply = sync(&mut dir, &ctl, propose(proposal));
         assert!(
             matches!(&reply.outgoing_many[&slot], Outgoing::Ready {route} if route.id == candidate.id)
         );
@@ -716,7 +1037,7 @@ fn handover_reserves_best_relay_and_preserves_live_route_until_controller_commit
             assert!(
                 matches!(&reply.outgoing_many[&target], Outgoing::Active {id} if id == &original)
             );
-            assert_eq!(dir.reserved("local").0, 0);
+            assert_eq!(dir.reserved("local"), (1, 12_000));
         } else {
             for _ in 0..2 {
                 let reply = sync(
@@ -738,11 +1059,14 @@ fn handover_reserves_best_relay_and_preserves_live_route_until_controller_commit
                 .links
                 .iter()
                 .any(|l| l.offer.id == original && l.state == State::Retiring));
+            assert_eq!(dir.reserved("local"), (1, 12_000));
             sync(
                 &mut dir,
                 &pc,
                 host(true, vec![report(&original, Phase::Finished)]),
             );
+            assert_eq!(dir.reserved("local"), (0, 0));
+            assert_eq!(dir.reserved("far"), (1, 12_000));
         }
         assert_eq!(dir.links.len(), 1);
     }
