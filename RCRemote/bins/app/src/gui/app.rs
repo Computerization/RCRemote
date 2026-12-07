@@ -284,6 +284,7 @@ impl Controller {
         let (tx, rx) = mpsc::channel();
         let number = self.next_session + 1;
         let mut session = self.new_session(tr!(format!("远程会话 {number}"), format!("Remote session {number}")));
+        session.remember_code(&address, &token);
         session.attach(client::start(address, token, true, tx), rx, None);
         self.sessions.insert(target, session);
         self.status = tr!("正在连接", "Connecting…").into();
@@ -307,7 +308,12 @@ impl Controller {
         let Some(device) = self.organization.state.devices.iter().find(|device| device.id == id) else {
             return;
         };
-        let session = self.new_session(device.name.clone());
+        let mut session = self.new_session(device.name.clone());
+        session.remember_organization(
+            &self.organization.state.settings.url,
+            &id,
+            self.organization.state.relay_presets.as_ref(),
+        );
         self.organization.connect(id, session.requested_bitrate(), false);
         self.sessions.insert(target, session);
     }
@@ -527,11 +533,7 @@ impl Controller {
             }
 
             if session.opened() {
-                let policy = managed.and(organization.state.relay_presets.as_ref()).map(|policy| RelayRates {
-                    presets: &policy.presets_kbps,
-                    unlimited: policy.allow_unlimited,
-                    custom_max: policy.custom_max_kbps.unwrap_or(rcremote::rate::BITRATE_MAX_KBPS),
-                });
+                let policy = managed.map(|_| RelayRates::organization(organization.state.relay_presets.as_ref()));
                 if session.show(ctx, policy, backend) {
                     if let Some(id) = managed {
                         organization.cancel(id);
@@ -539,7 +541,6 @@ impl Controller {
                     disconnected = true;
                     return false;
                 }
-                session.apply_bitrate_edit();
                 if let Some(id) = managed {
                     session.update_reallocation(organization, id);
                 }

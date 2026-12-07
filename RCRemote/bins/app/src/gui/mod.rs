@@ -17,6 +17,7 @@ mod input;
 mod organization;
 mod relay_catalog;
 mod session;
+mod session_preferences;
 #[cfg(windows)]
 mod windows;
 

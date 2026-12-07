@@ -33,6 +33,10 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.14
+
+- 主控端按被控设备记住上次的显示器、分辨率、帧率、画质、码率和会话操作偏好。再次连接会自动恢复，组织中继码率仍按当前账号权限申请。 The controller remembers the last display, resolution, frame rate, quality, bitrate, and session controls for each remote device. Reconnecting restores those preferences, with managed relay bitrate requests subject to current account limits.
+
 ### v1.8.13
 
 - 组织管理面板支持用户与设备的服务端分页、按名称或 ID 搜索、在线状态和角色筛选。可查看某位用户的设备、调整 VIP、停用或恢复访问，也可断开设备会话和撤销授权。 The organization console adds server-side pagination, search by name or ID, and presence and role filters. Administrators can inspect a user's devices, manage VIP access, suspend or restore access, disconnect device sessions, and revoke device authorization.
@@ -109,7 +113,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.13**。 The table describes **v1.8.13**.
+下表对应 **v1.8.14**。 The table describes **v1.8.14**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

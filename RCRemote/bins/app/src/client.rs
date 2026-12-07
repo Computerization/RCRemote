@@ -15,6 +15,7 @@ use rcremote::filetx::RecvState;
 use rcremote::net::{Conn, ConnWriter};
 use rcremote::proto::*;
 use rcremote::quic::video;
+use rcremote::session::DeviceId;
 use rcremote::transport::ConnectAttempt;
 use rcremote::util;
 use std::collections::VecDeque;
@@ -41,6 +42,8 @@ pub struct FrameInfo {
 pub type LatestFrame = Arc<Mutex<Option<Arc<FrameInfo>>>>;
 
 pub enum NetEvent {
+    /// Verified peer identity for the following `Connected` event.
+    DeviceIdentified(DeviceId),
     Connected(rcremote::transport::TransportKind, rcremote::peer::PeerInfo),
     Connecting(String),
     DisplayModes(crate::display::DisplayModes),
@@ -887,19 +890,19 @@ pub(crate) fn start_organization(
     })
 }
 
-type Established = (Conn, rcremote::peer::PeerInfo, Option<SessionLease>);
+type Established = (Conn, rcremote::peer::PeerInfo, Option<(DeviceId, SessionLease)>);
 
 fn authenticate(mut conn: Conn, token: &str, encrypt: bool) -> Result<Established, String> {
-    let (version, lease) = rcremote::session::authenticate_client_with_identity(
+    let (version, identity) = rcremote::session::authenticate_client_with_identity(
         &mut conn,
         "RCRemote",
         token,
         encrypt,
         device::key,
-        |peer| device::register(peer, Direction::Outbound),
+        |peer| device::register(peer, Direction::Outbound).map(|lease| (peer, lease)),
     )?;
     let peer = rcremote::peer::PeerInfo::new(version, conn.wire_protocol());
-    Ok((conn, peer, lease))
+    Ok((conn, peer, identity))
 }
 
 fn start_with(
@@ -934,7 +937,11 @@ fn start_with(
             return;
         }
         let event = match connection {
-            Ok((conn, peer, _lease)) => {
+            Ok((conn, peer, identity)) => {
+                if let Some((id, _)) = &identity {
+                    // Queue both events before waking the GUI.
+                    let _ = events.send(NetEvent::DeviceIdentified(*id));
+                }
                 emit(&events, NetEvent::Connected(conn.kind, peer));
                 NetEvent::Disconnected(receive(
                     conn,
@@ -1020,7 +1027,7 @@ fn connect(
     let transport_ms = start.elapsed().as_millis();
     let conn = Conn::new(transport).map_err(|e| e.to_string())?;
     let auth = Instant::now();
-    let (conn, peer, lease) = authenticate(conn, token, encrypt).inspect_err(|_| {
+    let (conn, peer, identity) = authenticate(conn, token, encrypt).inspect_err(|_| {
         rcremote::warn2!(
             "[client] authentication_failed elapsed_ms={}",
             auth.elapsed().as_millis()
@@ -1029,7 +1036,7 @@ fn connect(
     let version = peer.version.as_deref().unwrap_or("unknown");
     rcremote::info!("[client:{:016x}] connected transport={:?} host_version={version} encrypted={encrypt} attempts={attempts} transport_ms={transport_ms} auth_ms={}",
         conn.session_id, conn.kind, auth.elapsed().as_millis());
-    Ok((conn, peer, lease))
+    Ok((conn, peer, identity))
 }
 
 #[derive(Default)]
@@ -1448,6 +1455,43 @@ mod tests {
     use rcremote::quic::Listener;
     use rcremote::transport::TransportKind;
     use std::{net::UdpSocket, sync::mpsc};
+
+    #[test]
+    fn verified_device_identity_precedes_connected_and_keeps_its_lease() {
+        use rcremote::session::{authenticate_host_with_identity, DeviceKey};
+
+        let listener = Listener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = "LOCAL-TEST-TOKEN";
+        let timeout = Duration::from_secs(5);
+        let key = DeviceKey::from_seed(&[42; 32]).unwrap();
+        let (events_tx, events_rx) = mpsc::channel();
+        let handle = start(addr.to_string(), token.into(), true, events_tx);
+        let (transport, _) = listener.accept(timeout).unwrap().establish(TransportKind::Direct).unwrap();
+        let mut host = Conn::new(Box::new(transport)).unwrap();
+        assert!(matches!(events_rx.recv_timeout(timeout).unwrap(), NetEvent::Connecting(_)));
+
+        authenticate_host_with_identity(&mut host, &Mutex::new(token.into()), true, || Ok(&key), |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        let expected = key.public_key();
+        assert!(matches!(
+            events_rx.recv_timeout(timeout).unwrap(),
+            NetEvent::DeviceIdentified(id) if id == expected
+        ));
+        assert!(matches!(
+            events_rx.recv_timeout(timeout).unwrap(),
+            NetEvent::Connected(TransportKind::Direct, _)
+        ));
+        assert!(super::device::register(expected, super::Direction::Inbound).is_err());
+
+        handle.disconnect();
+        wait_event(&events_rx, timeout, |event| {
+            assert!(!matches!(event, NetEvent::DeviceIdentified(_)));
+            matches!(event, NetEvent::Disconnected(_))
+        });
+        assert!(super::device::register(expected, super::Direction::Inbound).is_ok());
+    }
 
     #[test]
     fn local_disconnect_completes_while_peer_remains_open() {

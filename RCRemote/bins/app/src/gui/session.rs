@@ -1,6 +1,8 @@
 //! A controller connection and its native window. Each window owns its
 //! input focus, video texture, and stream preferences.
 
+mod remember;
+
 use crate::tr;
 use super::{app::Backend, input::RemoteInput, relay_catalog, theme};
 use crate::{
@@ -12,9 +14,10 @@ use crate::{
 };
 use eframe::egui::{self, Color32, Context, RichText, Ui, ViewportId};
 use rcremote::{
-    hub::{ConnectionMethod, Dial, Path, RelayNode},
+    hub::{ConnectionMethod, Dial, Path, RelayNode, RelayPresets},
     peer::PeerInfo,
     rate::{self, adaptive::Profile},
+    session::DeviceId,
     transport::TransportKind,
 };
 use std::{
@@ -38,6 +41,19 @@ pub struct RelayRates<'a> {
     pub presets: &'a [u32],
     pub unlimited: bool,
     pub custom_max: u32,
+}
+
+impl RelayRates<'_> {
+    pub(super) fn organization(presets: Option<&RelayPresets>) -> RelayRates<'_> {
+        match presets {
+            Some(policy) => RelayRates {
+                presets: &policy.presets_kbps,
+                unlimited: policy.allow_unlimited,
+                custom_max: policy.custom_max_kbps.unwrap_or(rate::BITRATE_MAX_KBPS),
+            },
+            None => RelayRates { presets: &[30_000, 20_000, 10_000], unlimited: false, custom_max: 30_000 },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -125,6 +141,7 @@ struct Handover {
     progress: String,
     dial_error: Option<String>,
     candidate: Option<Candidate>,
+    device: Option<DeviceId>,
 }
 
 impl Drop for Handover {
@@ -145,6 +162,8 @@ pub struct Session {
     switch_result: String,
     id: ViewportId,
     title: String,
+    remembered: Option<remember::Remembered>,
+    pending_device: Option<DeviceId>,
     opened: bool,
     focus_requested: bool,
     handle: Option<ClientHandle>,
@@ -205,6 +224,8 @@ impl Session {
             switch_result: String::new(),
             id: ViewportId::from_hash_of(("remote-session", index)),
             title,
+            remembered: None,
+            pending_device: None,
             opened: false,
             focus_requested: false,
             handle: None,
@@ -306,6 +327,7 @@ impl Session {
     }
 
     pub fn update_switch_availability(&mut self, agent: &Agent) {
+        self.update_preference_limits(agent.state.relay_presets.as_ref());
         self.relay_nodes.clone_from(&agent.relay_nodes);
         agent.relay_region().clone_into(&mut self.device_region);
         let blocked = if !agent.state.online {
@@ -403,6 +425,7 @@ impl Session {
             progress,
             dial_error: None,
             candidate: None,
+            device: None,
         });
         Some(switch)
     }
@@ -439,6 +462,7 @@ impl Session {
         if let Some(prev) = h.candidate.take() {
             prev.handle.cancel_connection();
         }
+        h.device = None;
         let candidate = Candidate::start(route, token);
         h.progress = if candidate.cap.is_some() {
             tr!("正在建立中继连接", "Connecting to relay…")
@@ -495,6 +519,7 @@ impl Session {
                     h.candidate = None;
                     return;
                 }
+                NetEvent::DeviceIdentified(device) => h.device = Some(device),
                 NetEvent::Connected(route, peer) => authenticated = Some((route, peer)),
                 event if authenticated.is_some() => queued.push(event),
                 _ => {}
@@ -517,6 +542,7 @@ impl Session {
         self.fps = 0;
         self.limited = false;
         self.choice = handover.choice.clone();
+        self.pending_device = handover.device;
         self.on_connected(route, peer);
         self.switch_result = match self.allocated_cap.filter(|_| handover.refresh_reservation) {
             Some(cap) => {
@@ -616,6 +642,9 @@ impl Session {
 
     fn set_bitrate(&mut self, rate: u32) {
         self.bitrate_edit = None;
+        if let Some(saved) = &mut self.remembered {
+            saved.select_bitrate(rate);
+        }
         self.reallocate = true;
         if self.bitrate != rate {
             self.bitrate = rate;
@@ -623,7 +652,7 @@ impl Session {
         }
     }
 
-    pub fn apply_bitrate_edit(&mut self) {
+    fn apply_bitrate_edit(&mut self) {
         if let Some((rate, _)) = self.bitrate_edit.filter(|(_, deadline)| Instant::now() >= *deadline) {
             self.set_bitrate(rate);
         }
@@ -652,6 +681,14 @@ impl Session {
     }
 
     fn detach(&mut self) {
+        if let Some((rate, _)) = self.bitrate_edit.take() {
+            let previous = self.current_preferences();
+            self.bitrate = rate;
+            if let Some(saved) = &mut self.remembered {
+                saved.select_bitrate(rate);
+            }
+            self.save_changed_preferences(previous);
+        }
         if let Some(handle) = self.handle.take() {
             self.input.release(&handle);
             if self.route.is_some() {
@@ -661,6 +698,7 @@ impl Session {
             }
         }
         self.route = None;
+        self.pending_device = None;
         self.current_relay = None;
         self.events = None;
         self.promoted_events = Default::default();
@@ -676,6 +714,7 @@ impl Session {
             .or_else(|| self.events.as_ref().and_then(|rx| rx.try_recv().ok()))
         {
             match event {
+                NetEvent::DeviceIdentified(device) => self.pending_device = Some(device),
                 NetEvent::Connected(route, peer) => {
                     self.on_connected(route, peer);
                     lifecycle = Some(Lifecycle::Connected);
@@ -733,6 +772,7 @@ impl Session {
         if let Some(frame) = frame {
             self.present(ctx, &frame);
         }
+        self.restore_display();
         lifecycle
     }
 
@@ -745,9 +785,11 @@ impl Session {
         self.last_route = Some(route);
         self.peer = Some(peer);
         self.status.clear();
+        let device = self.pending_device.take();
+        self.restore_preferences(device);
         self.tune();
         if let Some(handle) = &self.handle {
-            if self.monitor != 0 {
+            if self.remembered.is_none() && self.monitor != 0 {
                 handle.select_monitor(self.monitor);
             }
             #[cfg(windows)]
@@ -794,12 +836,13 @@ impl Session {
         rates: Option<RelayRates<'_>>,
         backend: &mut dyn Backend,
     ) -> bool {
+        let previous = self.current_preferences();
         let builder = egui::ViewportBuilder::default()
             .with_title(format!("{} · RCRemote", self.title))
             .with_icon(super::window_icon())
             .with_inner_size([1080.0, 680.0])
             .with_min_inner_size([450.0, 320.0]);
-        ctx.show_viewport_immediate(self.id, builder, |ctx, class| {
+        let closed = ctx.show_viewport_immediate(self.id, builder, |ctx, class| {
             if class == egui::ViewportClass::Embedded {
                 let mut open = true;
                 egui::Window::new(self.title.clone())
@@ -815,7 +858,12 @@ impl Session {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             self.draw(ctx, rates, backend)
-        })
+        });
+        if !closed {
+            self.apply_bitrate_edit();
+        }
+        self.save_changed_preferences(previous);
+        closed
     }
 
     fn draw(
@@ -1170,6 +1218,9 @@ impl Session {
                 };
                 if row(ui, &label, hint, self.monitor == monitor, true) {
                     handle.select_monitor(monitor);
+                    if let Some(saved) = &mut self.remembered {
+                        saved.select_monitor(monitor);
+                    }
                 }
             }
             ui.separator();
@@ -1184,10 +1235,13 @@ impl Session {
                 } else {
                     tr!("将远端屏幕切换到这个分辨率，被控端本机也会随之改变。", "Set this resolution on the remote device.")
                 };
-                if row(ui, &format!("{} × {}", mode.0, mode.1), hint, current, current || !self.view_only)
-                    && !current
-                {
-                    handle.set_display_mode(display.monitor, mode);
+                if row(ui, &format!("{} × {}", mode.0, mode.1), hint, current, !self.view_only) {
+                    if !current {
+                        handle.set_display_mode(display.monitor, mode);
+                    }
+                    if let Some(saved) = &mut self.remembered {
+                        saved.select_resolution(display.monitor, mode);
+                    }
                 }
             }
         } else {
@@ -1261,7 +1315,7 @@ impl Session {
         }
         let rates = rates.unwrap_or_else(|| {
             if self.allocated_cap.is_some() {
-                RelayRates { presets: &[30_000, 20_000, 10_000], unlimited: false, custom_max: 30_000 }
+                RelayRates::organization(None)
             } else {
                 RelayRates {
                     presets: &rate::BITRATE_PRESETS_KBPS[1..],
@@ -1374,7 +1428,7 @@ impl Session {
         if row(
             ui,
             tr!("断开时锁定被控端", "Lock remote device on disconnect"),
-            tr!("本次连接结束时，请求锁定被控端的系统桌面。", "Ask the remote device to lock its desktop when the session ends."),
+            tr!("与这台设备断开时，请求锁定它的系统桌面。", "Ask this device to lock its desktop when the session ends."),
             self.lock_after_disconnect,
             true,
         ) {
