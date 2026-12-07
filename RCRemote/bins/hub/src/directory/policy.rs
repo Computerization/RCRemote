@@ -4,11 +4,8 @@ use std::collections::HashSet;
 
 // Managed room tokens encode a bandwidth allowance in 100 kbps units.
 const MAX_ROOM_KBPS: u64 = 0xfff * 100;
-const ADMISSION_PERCENT: u64 = 90;
-
-pub fn admission_limit_kbps(bandwidth_kbps: u64) -> u64 {
-    bandwidth_kbps * ADMISSION_PERCENT / 100
-}
+const MEMBER_MAX_KBPS: u32 = 30_000;
+const VIP_MAX_KBPS: u32 = 100_000;
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -23,32 +20,42 @@ pub struct RelayPolicy {
 pub struct AccountPolicy {
     pub presets_kbps: Vec<u32>,
     pub vip_github_users: HashSet<u64>,
+    pub owner_github_user: Option<u64>,
 }
 
 impl Default for AccountPolicy {
     fn default() -> Self {
         Self {
-            presets_kbps: vec![30_000, 20_000, 10_000],
+            presets_kbps: vec![100_000, 30_000, 20_000, 10_000],
             vip_github_users: HashSet::new(),
+            owner_github_user: None,
         }
     }
 }
 
-impl AccountPolicy {
-    pub fn presets(&self, github_id: u64, default_max_kbps: u32) -> RelayPresets {
-        let vip = self.vip_github_users.contains(&github_id);
+impl RelayPolicy {
+    pub fn presets(&self, github_id: u64, configured_member_max: u32) -> RelayPresets {
+        let owner = self.accounts.owner_github_user == Some(github_id);
+        let max_kbps = if owner {
+            self.scheduling.media_kbps(MAX_ROOM_KBPS)
+        } else if self.accounts.vip_github_users.contains(&github_id) {
+            VIP_MAX_KBPS
+        } else {
+            configured_member_max.min(MEMBER_MAX_KBPS)
+        };
         let mut presets_kbps: Vec<_> = self
+            .accounts
             .presets_kbps
             .iter()
             .copied()
-            .filter(|rate| vip || *rate <= default_max_kbps)
+            .filter(|rate| *rate <= max_kbps)
             .collect();
         presets_kbps.sort_unstable_by(|a, b| b.cmp(a));
         presets_kbps.dedup();
         RelayPresets {
             presets_kbps,
-            custom_max_kbps: (!vip).then_some(default_max_kbps),
-            allow_unlimited: vip,
+            custom_max_kbps: Some(max_kbps),
+            allow_unlimited: owner,
         }
     }
 }
@@ -56,6 +63,7 @@ impl AccountPolicy {
 #[derive(Deserialize)]
 #[serde(default)]
 pub struct Scheduling {
+    pub admission_percent: u32,
     pub headroom_percent: u32,
     pub load_weight_ms: u32,
     pub same_region_rtt_ms: u32,
@@ -69,6 +77,7 @@ pub struct Scheduling {
 impl Default for Scheduling {
     fn default() -> Self {
         Self {
+            admission_percent: 95,
             headroom_percent: 20,
             load_weight_ms: 100,
             same_region_rtt_ms: 130,
@@ -84,12 +93,13 @@ impl Default for Scheduling {
 impl RelayPolicy {
     pub fn validate(&self, max_session_kbps: u32) -> Result<(), String> {
         let s = &self.scheduling;
-        if s.headroom_percent > 100
+        if !(1..=100).contains(&s.admission_percent)
+            || s.headroom_percent > 100
             || s.load_weight_ms > 5_000
             || !(1..=s.same_country_rtt_ms).contains(&s.same_region_rtt_ms)
             || !(s.same_region_rtt_ms..=s.unknown_rtt_ms).contains(&s.same_country_rtt_ms)
             || s.unknown_rtt_ms > 5_000
-            || !(500..=max_session_kbps).contains(&s.min_session_kbps)
+            || !(500..=max_session_kbps.min(MEMBER_MAX_KBPS)).contains(&s.min_session_kbps)
             || !(1..=100).contains(&s.unlimited_share_percent)
         {
             return Err("relay_policy.scheduling 参数超出范围".into());
@@ -101,6 +111,7 @@ impl RelayPolicy {
                 .iter()
                 .any(|rate| !(10_000..=MAX_ROOM_KBPS).contains(&u64::from(*rate)))
             || self.accounts.vip_github_users.contains(&0)
+            || self.accounts.owner_github_user == Some(0)
         {
             return Err("relay_policy.accounts 参数超出范围".into());
         }
@@ -114,6 +125,10 @@ impl RelayPolicy {
 }
 
 impl Scheduling {
+    pub fn admission_limit_kbps(&self, bandwidth_kbps: u64) -> u64 {
+        bandwidth_kbps * u64::from(self.admission_percent) / 100
+    }
+
     fn wire_kbps(&self, media_kbps: u32) -> u64 {
         let factor = 100 + u64::from(self.headroom_percent);
         (u64::from(media_kbps) * factor).div_ceil(10_000) * 100

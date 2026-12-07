@@ -53,7 +53,7 @@ rcrrelay --managed --port 9100 --public-address relay.example.org:9100 \
 
 调度先尝试被控端公布的局域网地址和已有公网映射的地址。直连不可用时，筛掉不健康、任一端探测不可达或带宽与会话数不足的节点。剩余节点按两端探测耗时和占用率排序。缺少测量时优先同地区，其次同国家。公网直连需要被控端具备可达公网地址或端口映射。
 
-直连不限码率。组织中继按会话所选码率预留额度，额外计入 `headroom_percent` 指定的流量余量。节点占用率以预留带宽除以上下行带宽中的较小值计算。等待建立和正在转发的会话均计入。达到 90% 或新申请会使其超过 90% 时停止分配，也会检查节点的会话数上限。断开后额度释放。带宽不足时，默认拒绝本次申请。管理员可启用 `allow_reduced_bitrate` 来允许降档。VIP 选择「不限」时，`unlimited_share_percent` 决定目标预留份额。
+直连不限码率。组织中继按会话所选码率预留额度，额外计入 `headroom_percent` 指定的流量余量。节点占用率以预留带宽除以上下行带宽中的较小值计算。等待建立和正在转发的会话均计入。达到 `admission_percent` 或本次预留会使占用超过该阈值时，停止分配新会话。阈值默认 95%。Hub 同时检查节点的会话数上限，断开后释放额度。带宽不足时，默认拒绝本次申请。管理员可启用 `allow_reduced_bitrate` 来允许降档。Owner 选择「不限」时，`unlimited_share_percent` 决定目标预留份额。
 
 会话菜单可以自动选中继，也可以按节点选择。自动选点在可选节点中综合两端延迟和负载。手动选点列表显示节点占用率和当前客户端到节点的 UDP 往返延迟（ms）。v1.8.5 Hub 会说明手动选点失败的原因。v1.8.5 客户端在码率改动后自动申请所需额度。切换线路或额度时为候选线路预留带宽，验证通过后才释放原线路。服务端签发限时、房间专用的登记凭据。自动模式下，建立会话失败时继续尝试其他节点。已连接会话意外中断时，客户端尝试重连一次。
 
@@ -85,9 +85,9 @@ rcrhub --config hub.json --cancel-relay-update shanghai-1
 
 ## 带宽与画质策略
 
-普通成员默认可选 30、20、10 Mbps 或自定义。管理员在配置顶层将 `max_session_mbps` 设为 `100`，即可开放普通成员的 100 Mbps 自定义选项。如需显示 100 Mbps 的快捷档位，在 `relay_policy.accounts.presets_kbps` 加入 `100000`。通过 `relay_policy.accounts.vip_github_users` 填写 VIP 的 GitHub 数字 ID，开放「不限码率」。VIP 同样受节点为会话分配的额度约束。客户端调整数值后立即发送新设置，需要更换中继额度时自动申请。
+普通成员的中继码率最多 30 Mbps。顶层 `max_session_mbps` 可进一步降低该限额，旧配置超过 30 的值按 30 处理。把 VIP 的 GitHub 数字 ID 加入 `relay_policy.accounts.vip_github_users`，即可开放最高 100 Mbps。把唯一 Owner 的 GitHub 数字 ID 写入 `relay_policy.accounts.owner_github_user`，即可开放「不限码率」和协议范围内的自定义。所有会话仍按节点余量分配。客户端根据账户权限显示 `relay_policy.accounts.presets_kbps` 中适用的档位，调整数值后自动应用。
 
-在 `relay_policy.scheduling` 中配置预留余量 `headroom_percent`、VIP 不限档默认申请的节点带宽占比 `unlimited_share_percent`、负载权重 `load_weight_ms` 以及缺少实测时的估计延迟。`allow_reduced_bitrate` 默认关闭。开启后，节点可按剩余容量分配较低的额度，下限为 `min_session_kbps`。修改后重启服务。
+在 `relay_policy.scheduling` 中可配置节点准入阈值 `admission_percent`、预留余量 `headroom_percent`、Owner 不限档默认申请的节点带宽占比 `unlimited_share_percent`、负载权重 `load_weight_ms` 以及缺少实测时的估计延迟。`allow_reduced_bitrate` 默认关闭。开启后，节点可按剩余容量分配较低的额度，下限为 `min_session_kbps`。修改后重启服务。
 
 「控制中心 → 画质」提供均衡、省流和清晰优先。发送端按带宽、排队和发送耗时调整更新频率、色彩和压缩。静止画面沿用差分检测。拥塞时保留当前分辨率，未发送的旧帧可被更新帧替换。主控可在「屏幕与分辨率」手动切换被控屏幕的分辨率。
 

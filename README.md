@@ -33,6 +33,11 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.6
+
+- 组织中继的自定义码率上限为普通成员 30 Mbps、VIP 100 Mbps。组织可指定一位 Owner 使用「不限码率」，仍按节点容量分配。节点准入阈值默认 95%，客户端显示服务端实时准入状态。 Managed relays cap ordinary members at 30 Mbps and VIPs at 100 Mbps. A single configured Owner can select Unlimited, subject to relay capacity. The default admission threshold is 95%, and the client follows the server's reported availability. [组织配置 / Organization settings](RCRemote/bins/hub/README.md#带宽与画质策略)
+- Linux x64 Hub 发行包改为静态 musl 构建，可在 glibc 较旧的系统上运行。 The Linux x64 Hub release is statically linked with musl for systems with older glibc.
+
 ### v1.8.5
 
 - 调整中继码率后自动应用。组织会话需要新额度时会自动申请，候选线路就绪后在原窗口切换。参数浮层分别显示当前码率、已选上限、中继额度与生效上限。 Relay bitrate changes apply automatically. When the session needs a new reservation, it requests one and switches in the same window once the replacement route is ready. The overlay separates measured throughput, selected cap, relay grant and effective cap.
@@ -74,7 +79,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.5**。 The table describes **v1.8.5**.
+下表对应 **v1.8.6**。 The table describes **v1.8.6**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

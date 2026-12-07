@@ -1062,7 +1062,7 @@ impl Session {
             let percent = load.percent.min(100);
             let (status, color, unavailable) = if !load.online {
                 ("离线", Color32::from_gray(128), Some("中继节点当前离线。"))
-            } else if !load.accepting || percent >= 90 {
+            } else if !load.accepting {
                 ("已满", Color32::from_rgb(192, 95, 88), Some("中继节点当前无法接入新会话。"))
             } else if percent >= 70 {
                 ("拥挤", Color32::from_rgb(162, 112, 23), None)
@@ -1258,16 +1258,23 @@ impl Session {
         }
         ui.separator();
         let min = f64::from(rate::BITRATE_MIN_KBPS) / 1000.0;
-        let max = f64::from(rates.custom_max.max(rate::BITRATE_MIN_KBPS)) / 1000.0;
+        let max_kbps = rates.custom_max.max(rate::BITRATE_MIN_KBPS);
+        let max = f64::from(max_kbps) / 1000.0;
+        let step = if max_kbps % 500 == 0 { 0.5 } else { 0.001 };
         let selected = self.bitrate_edit.map_or(self.bitrate, |(rate, _)| rate);
-        let mut custom = if selected == 0 { max } else { f64::from(selected) / 1000.0 };
+        let mut custom = if selected == 0 { max } else { (f64::from(selected) / 1000.0).clamp(min, max) };
         let custom_hint = "拖动滑块或编辑数值，调整中继画面的发送上限。单位为兆比特每秒。";
         hint(ui.label("自定义码率"), custom_hint);
         ui.style_mut().explanation_tooltips = false;
         ui.spacing_mut().slider_width = (ui.available_width() - 88.0).clamp(16.0, 140.0);
-        let slider = hint(ui.add(egui::Slider::new(&mut custom, min..=max).step_by(0.5).suffix(" Mbps")), custom_hint);
+        let widget = egui::Slider::new(&mut custom, min..=max)
+            .clamping(egui::SliderClamping::Edits)
+            .step_by(step)
+            .max_decimals(3)
+            .suffix(" Mbps");
+        let slider = hint(ui.add(widget), custom_hint);
         if slider.changed() || (slider.dragged() && self.bitrate_edit.is_some()) {
-            let value = rate::snap_kbps((custom * 1000.0).round() as u32).min(rates.custom_max);
+            let value = ((custom * 1000.0).round() as u32).min(rates.custom_max);
             self.bitrate_edit = Some((value, Instant::now() + BITRATE_EDIT_DELAY));
             ui.ctx().request_repaint_after(BITRATE_EDIT_DELAY);
         }
@@ -1599,7 +1606,7 @@ impl PresentationStats {
 pub(super) mod tests {
     use super::super::app::NoBackend;
     use super::*;
-    use egui::{Event, FullOutput, Pos2, RawInput, Rect};
+    use egui::{accesskit, Event, FullOutput, Pos2, RawInput, Rect};
     use rcremote::hub::{RelayLoad, RelayNode};
 
     fn frame(ctx: &Context, time: f64, events: Vec<Event>, draw: impl FnMut(&Context)) -> FullOutput {
@@ -1661,11 +1668,11 @@ pub(super) mod tests {
         hub.state.online = true;
         hub.relay_nodes = Some(vec![
             relay_node("active-node", 22, true, true, RelayLatency::Measured(42)),
-            relay_node("full-node", 90, true, true, RelayLatency::Measured(78)),
+            relay_node("full-node", 95, true, false, RelayLatency::Measured(78)),
             relay_node("closed-node", 45, true, false, RelayLatency::Unavailable),
             relay_node("offline-node", 0, false, true, RelayLatency::Unavailable),
             relay_node("busy-node", 75, true, true, RelayLatency::Unmeasured),
-            relay_node("last-node", 45, true, true, RelayLatency::Measured(13)),
+            relay_node("last-node", 94, true, true, RelayLatency::Measured(13)),
         ]);
         s.update_switch_availability(&hub);
         let draw = |s: &mut Session, time, events| {
@@ -1697,14 +1704,14 @@ pub(super) mod tests {
         };
         for (label, click) in [
             ("full-node", true),
-            ("已满 90% · 78 ms", false),
+            ("已满 95% · 78 ms", false),
             ("closed-node", true),
             ("已满 45% · 延迟不可用", false),
             ("offline-node", true),
             ("离线 0% · 延迟不可用", false),
             ("拥挤 75% · 延迟未测", false),
             ("last-node", true),
-            ("可用 45% · 13 ms", false),
+            ("拥挤 94% · 13 ms", false),
         ] {
             let mut rect = visible_text(&output, label);
             for _ in 0..24 {
@@ -2013,6 +2020,63 @@ pub(super) mod tests {
             assert_eq!(session.route_id.as_deref(), Some("old"));
             assert_eq!(session.allocated_cap, Some(30_000));
             assert!(session.choice == choice);
+        }
+    }
+
+    #[test]
+    fn relay_bitrate_slider_respects_account_limits_including_an_off_step_owner_cap() {
+        let owner_cap = 344_117;
+        for (rates, max, unlimited) in [
+            (Some(RelayRates { presets: &[], unlimited: false, custom_max: 30_000 }), 30_000, false),
+            (Some(RelayRates { presets: &[], unlimited: false, custom_max: 100_000 }), 100_000, false),
+            (Some(RelayRates { presets: &[], unlimited: true, custom_max: owner_cap }), owner_cap, true),
+            (None, rate::BITRATE_MAX_KBPS, true),
+        ] {
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            theme::load_fonts(&ctx);
+            let mut s = Session::new(5, "pc".into());
+            s.route = Some(TransportKind::Relay);
+            let draw = |s: &mut Session, time, events| {
+                ctx.run(
+                    RawInput {
+                        time: Some(time),
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(450.0, 520.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| { egui::CentralPanel::default().show(ctx, |ui| s.bitrate_controls(ui, rates)); },
+                )
+            };
+            let bounds = |output: &FullOutput, role| {
+                output.platform_output.accesskit_update.as_ref().unwrap().nodes.iter()
+                    .find(|(_, node)| node.role() == role)
+                    .and_then(|(_, node)| node.bounds()).unwrap()
+            };
+            let output = draw(&mut s, 0.0, vec![]);
+            assert_eq!(visible_text(&output, "不限码率").is_some(), unlimited);
+            let rect = bounds(&output, accesskit::Role::Slider);
+            let end = egui::pos2(rect.x1 as f32 - 1.0, ((rect.y0 + rect.y1) / 2.0) as f32);
+            draw(&mut s, 0.1, vec![Event::PointerMoved(end), pointer(end, true)]);
+            draw(&mut s, 0.2, vec![pointer(end, false)]);
+            assert_eq!(s.requested_bitrate(), max);
+            draw(&mut s, 0.3, vec![]);
+            assert!(s.bitrate_edit.is_none());
+
+            s.set_bitrate(20_000);
+            let rect = bounds(&draw(&mut s, 0.4, vec![]), accesskit::Role::SpinButton);
+            let editor = egui::pos2(((rect.x0 + rect.x1) / 2.0) as f32, ((rect.y0 + rect.y1) / 2.0) as f32);
+            draw(&mut s, 0.5, vec![Event::PointerMoved(editor), pointer(editor, true)]);
+            draw(&mut s, 0.6, vec![pointer(editor, false)]);
+            draw(&mut s, 0.7, vec![Event::Text(format!("{}", f64::from(max) / 1000.0))]);
+            draw(&mut s, 0.8, vec![Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            assert_eq!(s.requested_bitrate(), max);
         }
     }
 

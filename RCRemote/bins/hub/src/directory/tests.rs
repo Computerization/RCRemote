@@ -354,10 +354,10 @@ fn relay_can_offer_a_smaller_cap_and_applies_configured_headroom_and_media() {
     let offer = sync(&mut directory, &controlled, host(false, Vec::new()))
         .offers
         .remove(0);
-    assert_eq!(offer.bitrate_kbps, 3_600);
-    assert_eq!(offer.initial_bitrate_kbps, Some(3_600));
+    assert_eq!(offer.bitrate_kbps, 3_760);
+    assert_eq!(offer.initial_bitrate_kbps, Some(3_760));
     assert_eq!(offer.media_policy.unwrap().max_frame_age_ms, 150);
-    assert_eq!(directory.reserved("east"), (1, 4_500));
+    assert_eq!(directory.reserved("east"), (1, 4_700));
     assert_eq!(directory.links[0].request.bitrate_kbps, 20_000);
 }
 
@@ -525,31 +525,31 @@ fn a_retried_target_replacement_keeps_the_same_session_after_a_lost_response() {
 }
 
 #[test]
-fn relay_presets_and_room_budget_depend_on_account_policy_and_capacity() {
-    let mut directory = directory(vec![available_node("east", 100)], Vec::new());
-    directory.max_session_kbps = 30_000;
-    directory.relay_policy.accounts.vip_github_users.insert(7);
-    directory.relay_policy.scheduling.unlimited_share_percent = 60;
-    for (account, vip) in [(42, false), (7, true)] {
+fn relay_presets_and_reservations_enforce_member_vip_and_unique_owner_limits() {
+    for (account, limit, unlimited, allowed, too_high, default_rate) in [
+        (42, 30_000, false, 30_000, Some(30_001), 30_000),
+        (7, 100_000, false, 100_000, Some(100_001), 100_000),
+        (1, 341_250, true, 160_000, None, 125_000),
+    ] {
+        let mut east = available_node("east", 250);
+        east.config.ingress_mbps = 250;
+        let mut directory = directory(vec![east], Vec::new());
+        // Old configurations with higher values still clamp ordinary members.
+        directory.max_session_kbps = 100_000;
+        directory.relay_policy.accounts.vip_github_users.extend([1, 7]);
+        directory.relay_policy.accounts.owner_github_user = Some(1);
+        directory.relay_policy.scheduling.unlimited_share_percent = 60;
         let controller = token(&mut directory, account);
         let (controlled, target) = enroll_host(&mut directory, account, false);
         let reply = sync(&mut directory, &controller, SyncRequest::default());
         let rates = reply.relay_presets.unwrap();
-        assert_eq!(rates.presets_kbps, vec![30_000, 20_000, 10_000]);
-        assert_eq!(rates.allow_unlimited, vip);
-        assert_eq!(rates.custom_max_kbps, (!vip).then_some(30_000));
-        for (desired, media, wire) in [
-            (10_000, 10_000, 12_000),
-            (10_001, 10_001, 12_100),
-            (20_000, 20_000, 24_000),
-            (30_000, 30_000, 36_000),
-            (
-                0,
-                if vip { 50_000 } else { 30_000 },
-                if vip { 60_000 } else { 36_000 },
-            ),
-            (35_000, if vip { 35_000 } else { 0 }, 42_000),
-        ] {
+        assert_eq!(rates.presets_kbps.contains(&100_000), account != 42);
+        assert_eq!(rates.allow_unlimited, unlimited);
+        assert_eq!(rates.custom_max_kbps, Some(limit));
+        let requests = [(10_001, Some(10_001)), (allowed, Some(allowed)), (0, Some(default_rate))]
+            .into_iter()
+            .chain(too_high.map(|desired| (desired, None)));
+        for (desired, media) in requests {
             let reply = sync(
                 &mut directory,
                 &controller,
@@ -559,13 +559,14 @@ fn relay_presets_and_room_budget_depend_on_account_policy_and_capacity() {
                     ..SyncRequest::default()
                 },
             );
-            if media == 0 {
+            let Some(media) = media else {
                 assert!(
-                    matches!(reply.outgoing, Some(Outgoing::Failed { message }) if message == "请求码率 35 Mbps 超出当前账号的中继码率上限 30 Mbps")
+                    matches!(reply.outgoing, Some(Outgoing::Failed { message }) if message.contains(&format!("超出当前账号的中继码率上限 {}", mbps(limit))))
                 );
                 assert_eq!(directory.reserved("east"), (0, 0));
                 continue;
-            }
+            };
+            let wire = (u64::from(media) * 12).div_ceil(1000) * 100;
             assert!(matches!(reply.outgoing, Some(Outgoing::Waiting)));
             let offer = sync(&mut directory, &controlled, host(false, Vec::new()))
                 .offers
@@ -585,17 +586,19 @@ fn relay_presets_and_room_budget_depend_on_account_policy_and_capacity() {
 fn old_scheduling_config_loads_and_reduction_is_opt_in() {
     let default: RelayPolicy = serde_json::from_str("{}").unwrap();
     assert!(!default.scheduling.allow_reduced_bitrate);
+    assert_eq!(default.scheduling.admission_limit_kbps(128_000), 121_600);
     assert!(default
         .scheduling
         .grant(Some(10_000), 30_000, 100_000, 11_900)
         .is_err());
 
     let legacy: RelayPolicy = serde_json::from_str(
-        r#"{"scheduling":{"live_bitrate_floor_kbps":30000,"allow_reduced_bitrate":true}}"#,
+        r#"{"scheduling":{"admission_percent":92,"live_bitrate_floor_kbps":30000,"allow_reduced_bitrate":true}}"#,
     )
     .unwrap();
     legacy.validate(30_000).unwrap();
     assert!(legacy.scheduling.allow_reduced_bitrate);
+    assert_eq!(legacy.scheduling.admission_limit_kbps(100_000), 92_000);
     let exact = legacy
         .scheduling
         .grant(Some(10_000), 30_000, 100_000, 90_000)
@@ -636,17 +639,17 @@ fn reservations_can_reach_the_bandwidth_ceiling_and_disconnect_reopens_admission
         &mut dir,
         &ctl,
         connect(vec![
-            manual_relay(&crossing, "east", 10_001),
-            manual_relay(&filling, "east", 10_000),
+            manual_relay(&crossing, "east", 11_667),
+            manual_relay(&filling, "east", 11_666),
             manual_relay(&blocked, "east", 500),
         ]),
     );
     let load = &full.relay_loads.as_ref().unwrap()["east"];
-    assert_eq!(load.percent, 90);
+    assert_eq!(load.percent, 95);
     assert!(load.online && !load.accepting);
     assert!(matches!(
         &full.outgoing_many[&crossing],
-        Outgoing::Failed { message } if message.contains("请求码率 10.001 Mbps，计入余量至少需预留 12.1 Mbps，当前可预留 12 Mbps")
+        Outgoing::Failed { message } if message.contains("请求码率 11.667 Mbps，计入余量至少需预留 14.1 Mbps，当前可预留 14 Mbps")
     ));
     assert!(matches!(full.outgoing_many[&filling], Outgoing::Waiting));
     assert!(matches!(
@@ -657,8 +660,8 @@ fn reservations_can_reach_the_bandwidth_ceiling_and_disconnect_reopens_admission
     assert_eq!(status["percent"], load.percent);
     assert_eq!(status["accepting"], load.accepting);
     assert_eq!(status["bandwidth_kbps"], 40_000);
-    assert_eq!(status["admission_limit_kbps"], 36_000);
-    assert_eq!(status["reserved_kbps"], 36_000);
+    assert_eq!(status["admission_limit_kbps"], 38_000);
+    assert_eq!(status["reserved_kbps"], 38_000);
     assert_eq!(status["occupied_rooms"], 2);
 
     let offer = sync(&mut dir, &filling_host, host(false, vec![]))
@@ -693,7 +696,7 @@ fn manual_seoul_admission_reports_request_and_budget_at_zero_load() {
     let mut east = available_node("east", 160);
     east.config.ingress_mbps = 160;
     let mut dir = directory(vec![seoul, east], vec![]);
-    dir.max_session_kbps = 100_000;
+    dir.relay_policy.accounts.owner_github_user = Some(1);
     let ctl = token(&mut dir, 1);
     let (_, target) = enroll_host(&mut dir, 1, false);
     let connect = |bitrate_kbps| SyncRequest {
@@ -702,20 +705,20 @@ fn manual_seoul_admission_reports_request_and_budget_at_zero_load() {
         ..Default::default()
     };
 
-    let reply = sync(&mut dir, &ctl, connect(100_000));
+    let reply = sync(&mut dir, &ctl, connect(102_000));
     let load = &reply.relay_loads.as_ref().unwrap()["seoul"];
     assert_eq!(load.percent, 0);
     assert!(load.online && load.accepting);
     assert!(matches!(
         &reply.outgoing_many[&target],
         Outgoing::Failed { message }
-            if message == "选定的中继节点带宽不足（请求码率 100 Mbps，计入余量至少需预留 120 Mbps，当前可预留 115.2 Mbps，最高可用码率 96 Mbps）"
+            if message == "选定的中继节点带宽不足（请求码率 102 Mbps，计入余量至少需预留 122.4 Mbps，当前可预留 121.6 Mbps，最高可用码率 101.333 Mbps）"
     ));
     assert!(dir.links.is_empty());
 
-    let reply = sync(&mut dir, &ctl, connect(96_000));
+    let reply = sync(&mut dir, &ctl, connect(100_000));
     assert!(matches!(reply.outgoing_many[&target], Outgoing::Waiting));
-    assert_eq!(dir.reserved("seoul"), (1, 115_200));
+    assert_eq!(dir.reserved("seoul"), (1, 120_000));
 }
 
 #[test]

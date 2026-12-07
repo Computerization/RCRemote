@@ -512,7 +512,6 @@ impl Directory {
             relay_loads: Some(relay_loads),
             relay_presets: Some(
                 self.relay_policy
-                    .accounts
                     .presets(user.account, self.max_session_kbps),
             ),
         }))
@@ -862,7 +861,10 @@ impl Directory {
         let config = &node.config;
         let (reserved_sessions, reserved_kbps) = self.reserved(&config.public.id);
         let bandwidth_kbps = 1_000 * u64::from(config.ingress_mbps.min(config.egress_mbps));
-        let admission_limit_kbps = policy::admission_limit_kbps(bandwidth_kbps);
+        let admission_limit_kbps = self
+            .relay_policy
+            .scheduling
+            .admission_limit_kbps(bandwidth_kbps);
         let (effective_room_capacity, occupied_rooms) =
             node.health
                 .as_ref()
@@ -1006,9 +1008,11 @@ impl Directory {
         }
         let rate_policy = self
             .relay_policy
-            .accounts
             .presets(from.owner, self.max_session_kbps);
-        let max_kbps = rate_policy.custom_max_kbps.unwrap_or(u32::MAX);
+        let max_kbps = rate_policy
+            .custom_max_kbps
+            .filter(|_| !rate_policy.allow_unlimited)
+            .unwrap_or(u32::MAX);
         let requested = match request.bitrate_kbps {
             0 if rate_policy.allow_unlimited => None,
             0 => Some(
