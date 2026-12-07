@@ -1093,8 +1093,11 @@ fn handover_preserves_the_old_relay_and_honors_a_selected_node_until_commit() {
         let candidate = offers.iter().find(|o| o.id != original).unwrap();
         assert_eq!(candidate.path.node_id(), node);
         assert_eq!(candidate.bitrate_kbps, 10_000);
-        assert_eq!(dir.reserved("local").0, if cancel { 2 } else { 1 });
-        assert_eq!(dir.reserved("far").0, usize::from(!cancel));
+        assert_eq!(dir.reserved("local"), (if cancel { 2 } else { 1 }, 12_000));
+        assert_eq!(
+            dir.reserved("far"),
+            if cancel { (0, 0) } else { (1, 12_000) }
+        );
         sync(
             &mut dir,
             &pc,
@@ -1146,6 +1149,138 @@ fn handover_preserves_the_old_relay_and_honors_a_selected_node_until_commit() {
             assert_eq!(dir.reserved("far"), (1, 12_000));
         }
         assert_eq!(dir.links.len(), 1);
+    }
+}
+
+#[test]
+fn same_node_handover_shares_bandwidth_but_not_room_slots() {
+    let mut shanghai = available_node("east", 200);
+    shanghai.config.ingress_mbps = 200;
+    let mut dir = directory(vec![shanghai], vec![]);
+    dir.relay_policy.accounts.owner_github_user = Some(1);
+    dir.relay_policy.scheduling.admission_percent = 95;
+    dir.relay_policy.scheduling.headroom_percent = 20;
+    let ctl = token(&mut dir, 1);
+    let (pc, target) = enroll_host(&mut dir, 1, false);
+    let (_, other_target) = enroll_host(&mut dir, 1, false);
+    let poll = || SyncRequest {
+        multi_session: true,
+        ..Default::default()
+    };
+    let report = |id: &str, phase| Report {
+        offer_id: id.into(),
+        phase,
+        public_key: (phase == Phase::Ready).then(|| SessionKey::new().public_key()),
+    };
+    let host_report = |id: &str, phase| host(false, vec![report(id, phase)]);
+
+    sync(
+        &mut dir,
+        &ctl,
+        SyncRequest {
+            connect_many: vec![manual_relay(&target, "east", 100_000)],
+            ..poll()
+        },
+    );
+    let original = sync(&mut dir, &pc, host(false, vec![])).offers.remove(0).id;
+    sync(&mut dir, &pc, host_report(&original, Phase::Ready));
+    sync(&mut dir, &ctl, poll());
+    sync(&mut dir, &pc, host_report(&original, Phase::Active));
+    assert_eq!(dir.reserved("east"), (1, 120_000));
+    let slot = switch_slot(&original);
+
+    for (bitrate, reserved, phase) in [
+        (150_000, 180_000, None),
+        (80_000, 120_000, None),
+        (150_000, 180_000, Some(Phase::Failed)),
+        (150_000, 180_000, Some(Phase::Active)),
+    ] {
+        let proposal = manual_relay(&target, "east", bitrate);
+        let propose = || SyncRequest {
+            route_switches: BTreeMap::from([(original.clone(), proposal.clone())]),
+            ..poll()
+        };
+        let reply = sync(&mut dir, &ctl, propose());
+        assert!(matches!(
+            reply.outgoing_many.get(&slot),
+            Some(Outgoing::Waiting)
+        ));
+        assert_eq!(dir.reserved("east"), (2, reserved));
+        let candidate = sync(&mut dir, &pc, host(false, vec![]))
+            .offers
+            .into_iter()
+            .find(|offer| offer.id != original)
+            .unwrap();
+        assert_eq!(candidate.bitrate_kbps, bitrate);
+
+        if phase == Some(Phase::Active) {
+            // A different device pair can use only the remaining 10 Mbps of wire bandwidth.
+            for (requested, fits) in [(8_334, false), (8_333, true)] {
+                let reply = sync(
+                    &mut dir,
+                    &ctl,
+                    SyncRequest {
+                        connect_many: vec![manual_relay(&other_target, "east", requested)],
+                        ..propose()
+                    },
+                );
+                let outgoing = &reply.outgoing_many[&other_target];
+                if fits {
+                    assert!(matches!(outgoing, Outgoing::Waiting));
+                    assert_eq!(dir.reserved("east"), (3, 190_000));
+                    let load = &reply.relay_loads.unwrap()["east"];
+                    assert_eq!(load.percent, 95);
+                    assert!(!load.accepting);
+                } else {
+                    assert!(
+                        matches!(outgoing, Outgoing::Failed { message } if message.contains("当前可预留 10 Mbps"))
+                    );
+                    assert_eq!(dir.reserved("east"), (2, 180_000));
+                }
+            }
+            sync(&mut dir, &pc, host_report(&candidate.id, Phase::Ready));
+            let ready = sync(
+                &mut dir,
+                &ctl,
+                SyncRequest {
+                    cancel_targets: vec![other_target.clone()],
+                    ..propose()
+                },
+            );
+            assert!(
+                matches!(&ready.outgoing_many[&slot], Outgoing::Ready { route } if route.id == candidate.id)
+            );
+            sync(&mut dir, &pc, host_report(&candidate.id, Phase::Active));
+            let committed = sync(
+                &mut dir,
+                &ctl,
+                SyncRequest {
+                    reports: vec![report(&candidate.id, Phase::Active)],
+                    ..poll()
+                },
+            );
+            assert!(
+                matches!(&committed.outgoing_many[&target], Outgoing::Active { id } if id == &candidate.id)
+            );
+            assert_eq!(dir.reserved("east"), (2, 180_000));
+            sync(&mut dir, &pc, host_report(&original, Phase::Finished));
+            assert_eq!(dir.reserved("east"), (1, 180_000));
+        } else {
+            if phase == Some(Phase::Failed) {
+                sync(&mut dir, &pc, host_report(&candidate.id, Phase::Failed));
+                let rejected = sync(&mut dir, &ctl, propose());
+                assert!(matches!(
+                    rejected.outgoing_many[&slot],
+                    Outgoing::Failed { .. }
+                ));
+                assert_eq!(dir.reserved("east"), (1, 120_000));
+            }
+            let rolled_back = sync(&mut dir, &ctl, poll());
+            assert!(
+                matches!(&rolled_back.outgoing_many[&target], Outgoing::Active { id } if id == &original)
+            );
+            assert_eq!(dir.reserved("east"), (1, 120_000));
+        }
     }
 }
 

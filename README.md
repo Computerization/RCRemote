@@ -33,6 +33,10 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.9
+
+- 同节点调整组织中继码率时，Hub 按旧线路与候选线路中较大的额度预留带宽。两条线路仍各占一个房间，候选失败时保留原连接。 When a managed session changes bitrate on the same relay, Hub reserves the larger of the two bandwidth grants. Each route still takes a room, and a failed candidate leaves the original connection active.
+
 ### v1.8.8
 
 - 组织 Hub 内置浏览器管理面板。管理员可查看节点健康、预留带宽和设备在线状态，安排中继更新，撤销设备授权并查阅审计记录。 The organization Hub includes a browser console for relay health and bandwidth reservations, device presence, relay updates, device revocation and audit history. [管理面板 / Admin console](RCRemote/bins/hub/README.md#浏览器管理面板)
@@ -84,7 +88,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.8**。 The table describes **v1.8.8**.
+下表对应 **v1.8.9**。 The table describes **v1.8.9**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

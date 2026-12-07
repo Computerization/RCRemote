@@ -195,8 +195,9 @@ struct RelayAdmission {
 }
 
 impl RelayAdmission {
-    fn available_kbps(&self) -> u64 {
-        self.admission_limit_kbps.saturating_sub(self.reserved_kbps)
+    fn available_kbps(&self, replaced_kbps: u32) -> u64 {
+        let other_reservations = self.reserved_kbps.saturating_sub(u64::from(replaced_kbps));
+        self.admission_limit_kbps.saturating_sub(other_reservations)
     }
 }
 
@@ -587,13 +588,7 @@ impl Directory {
             if self.has_request(controller, &slot, req) {
                 continue;
             }
-            if self.links.iter().any(|l| {
-                l.offer.id == *id
-                    && l.controller == controller
-                    && l.slot == req.target
-                    && l.host == req.target
-                    && matches!(l.state, State::Dialing | State::Active)
-            }) {
+            if self.switch_original(controller, &req.target, id).is_some() {
                 self.allocate(controller, slot, req.clone(), Vec::new(), now);
             } else {
                 self.notice(controller, &slot, req, "原连接已结束，请重新连接设备", now);
@@ -947,12 +942,30 @@ impl Directory {
     }
 
     fn reserved(&self, node: &str) -> (usize, u64) {
-        self.links
+        let mut rooms = 0;
+        let mut bandwidth = HashMap::<(&str, &str), u32>::new();
+        for link in self
+            .links
             .iter()
             .filter(|link| link.offer.path.node_id() == node)
-            .fold((0, 0), |(count, used), link| {
-                (count + 1, used + u64::from(link.reserved_kbps))
-            })
+        {
+            // A handover can keep two rooms open for the same session. Each room
+            // still takes a room slot, while the session holds the larger grant.
+            rooms += 1;
+            let peak = bandwidth.entry((&link.controller, &link.host)).or_default();
+            *peak = (*peak).max(link.reserved_kbps);
+        }
+        (rooms, bandwidth.into_values().map(u64::from).sum())
+    }
+
+    fn switch_original(&self, controller: &str, target: &str, id: &str) -> Option<&Link> {
+        self.links.iter().find(|link| {
+            link.offer.id == id
+                && link.controller == controller
+                && link.slot == target
+                && link.host == target
+                && matches!(link.state, State::Dialing | State::Active)
+        })
     }
 
     fn allocate(
@@ -1078,6 +1091,9 @@ impl Directory {
             return;
         }
         let manual = request.relay_node.as_deref();
+        let original = slot
+            .strip_prefix("switch:")
+            .and_then(|id| self.switch_original(controller, &request.target, id));
         let mut rejection = RelayRejection::UnknownNode;
         let selected = self
             .nodes
@@ -1092,13 +1108,27 @@ impl Directory {
                 if let Some(blocker) = admission.blocker {
                     return Err(blocker);
                 }
+                let replaced_kbps = original
+                    .filter(|link| link.offer.path.node_id() == relay.id)
+                    .map_or(0, |link| {
+                        self.links
+                            .iter()
+                            .filter(|other| {
+                                other.controller == link.controller
+                                    && other.host == link.host
+                                    && other.offer.path.node_id() == relay.id
+                            })
+                            .map(|other| other.reserved_kbps)
+                            .max()
+                            .unwrap_or(link.reserved_kbps)
+                    });
                 // The grant checks the bandwidth floor used by relay telemetry as well as this request.
                 let allocation = scheduling
                     .grant(
                         requested,
                         max_kbps,
                         admission.bandwidth_kbps,
-                        admission.available_kbps(),
+                        admission.available_kbps(replaced_kbps),
                     )
                     .map_err(RelayRejection::Bitrate)?;
                 let latency = |session: &Session| match session.latency.get(&relay.id) {
