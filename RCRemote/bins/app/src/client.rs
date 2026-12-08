@@ -73,6 +73,7 @@ pub enum NetEvent {
     Connecting(String),
     DisplayModes(crate::display::DisplayModes),
     HardwareVideo { available: bool },
+    DesktopAvailable(bool),
     ConnectionFailed(String),
     ScreenInfo {
         w: u32,
@@ -1505,6 +1506,11 @@ fn receive(
             Some(MsgType::Stat) => {
                 if let Some(event) = parse_server_stat(&f.payload) {
                     emit(events, event);
+                }
+            }
+            Some(MsgType::DesktopAvailable) => {
+                if let [available @ 0..=1] = f.payload.as_slice() {
+                    emit(events, NetEvent::DesktopAvailable(*available == 1));
                 }
             }
             Some(MsgType::Error) => {

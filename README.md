@@ -33,6 +33,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.23
+
+- 控制中心展开时，点远端画面即可关闭面板并把同一次点击传给被控端。 Click the remote picture to close Control Center and send that same click to the host.
+- Windows 直连按选定的帧率为目标，日志分别记录目标、采集和发送帧率。 Windows direct sessions keep the selected target, with separate logs for target, capture and send rates.
+- Windows 切到安全桌面时，会话显示暂停并等待普通桌面恢复。UAC 仍需在被控设备上处理。 Windows sessions show a pause while the secure desktop is active and resume on the regular desktop. Handle UAC prompts on the remote device.
+
 ### v1.8.22
 
 - Windows 在小范围桌面变化时只复制对应的 DXGI 区域，采集端仍输出完整画面。 Windows copies a smaller DXGI region for localized desktop changes while keeping the captured frame complete.
@@ -159,7 +165,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.22**。 The table describes **v1.8.22**.
+下表对应 **v1.8.23**。 The table describes **v1.8.23**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

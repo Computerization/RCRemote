@@ -175,9 +175,7 @@ impl DxgiCapturer {
 
             let desktop_updated = frame_info.LastPresentTime != 0;
             if self.have_frame && !desktop_updated {
-                if self.dupl.ReleaseFrame().is_err() {
-                    self.damage_base_valid = false;
-                }
+                self.release_frame()?;
                 return Ok(false);
             }
             // DXGI 元数据以此前获取的桌面为基准。拿到新桌面后，只有成功读回
@@ -186,14 +184,14 @@ impl DxgiCapturer {
             let res = match resource {
                 Some(r) => r,
                 None => {
-                    let _ = self.dupl.ReleaseFrame();
+                    self.release_frame()?;
                     return Ok(false);
                 }
             };
             let texture: ID3D11Texture2D = match res.cast() {
                 Ok(t) => t,
                 Err(e) => {
-                    let _ = self.dupl.ReleaseFrame();
+                    self.release_frame()?;
                     return Err(format!("cast texture: {e}"));
                 }
             };
@@ -225,16 +223,25 @@ impl DxgiCapturer {
                 self.context.CopyResource(&self.staging, &texture);
             }
             let ok = self.readback();
-            let released = self.dupl.ReleaseFrame().is_ok();
-            if !known_damage || !ok || !released {
+            self.release_frame()?;
+            if !known_damage || !ok {
                 self.damage.clear();
             }
             if ok {
                 self.have_frame = true;
-                self.damage_base_valid = released && desktop_updated;
+                self.damage_base_valid = desktop_updated;
             }
             Ok(ok)
         }
+    }
+
+    unsafe fn release_frame(&mut self) -> Result<(), String> {
+        self.dupl.ReleaseFrame().map_err(|error| {
+            self.damage.clear();
+            self.damage_base_valid = false;
+            self.lost = error.code() == DXGI_ERROR_ACCESS_LOST;
+            format!("ReleaseFrame: {error}")
+        })
     }
 
     pub fn damage(&self) -> Option<&[[i32; 4]]> {

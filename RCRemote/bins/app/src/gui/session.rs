@@ -5,7 +5,11 @@ mod remember;
 mod video_texture;
 
 use crate::tr;
-use super::{app::Backend, input::RemoteInput, relay_catalog, theme};
+use super::{
+    app::Backend,
+    input::{CanvasInput, RemoteInput},
+    relay_catalog, theme,
+};
 use crate::{
     client::{ClientHandle, FrameInfo, LatestFrame, NetEvent},
     display::DisplayModes,
@@ -182,6 +186,7 @@ pub struct Session {
     // Events read after candidate authentication during the pre-commit drain.
     promoted_events: std::vec::IntoIter<NetEvent>,
     pending_frame: Option<LatestFrame>,
+    desktop_available: bool,
     route: Option<TransportKind>,
     route_id: Option<String>,
     current_relay: Option<RelayNode>,
@@ -252,6 +257,7 @@ impl Session {
             events: None,
             promoted_events: Default::default(),
             pending_frame: None,
+            desktop_available: true,
             route: None,
             route_id: None,
             current_relay: None,
@@ -733,6 +739,7 @@ impl Session {
         self.events = None;
         self.promoted_events = Default::default();
         self.pending_frame = None;
+        self.desktop_available = true;
         self.texture = VideoTexture::default();
         self.input = RemoteInput::default();
         self.presentation = PresentationStats::default();
@@ -782,6 +789,17 @@ impl Session {
                     }
                 }
                 NetEvent::Frame(latest) => self.pending_frame = Some(latest),
+                NetEvent::DesktopAvailable(available) => {
+                    self.desktop_available = available;
+                    if !available {
+                        self.pending_frame = None;
+                        self.texture.invalidate();
+                        self.texture.handle = None;
+                        if let Some(handle) = &self.handle {
+                            self.input.release(handle);
+                        }
+                    }
+                }
                 NetEvent::HardwareVideo { available } => {
                     #[cfg(windows)]
                     self.on_hardware_video(available);
@@ -876,6 +894,9 @@ impl Session {
     }
 
     fn present_pending_frame(&mut self, ctx: &Context) {
+        if !self.desktop_available {
+            return;
+        }
         // Leave the slot with the decoder until the session window is ready to draw.
         let frame = self
             .pending_frame
@@ -913,7 +934,7 @@ impl Session {
                 egui::Window::new(self.title.clone())
                     .id(self.id.0)
                     .open(&mut open)
-                    .show(ctx, |ui| self.picture(ui, true));
+                    .show(ctx, |ui| self.picture(ui, CanvasInput::Enabled));
                 return !open;
             }
             if std::mem::take(&mut self.focus_requested) {
@@ -937,10 +958,10 @@ impl Session {
         let pal = theme::palette();
         track_menu_navigation(ctx);
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        let menu_was_open = self.menu.is_some();
         let escape = ctx.input_mut(|i| {
-            (self.menu.is_some() || fullscreen) && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+            (menu_was_open || fullscreen) && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
         });
-        let mut block_input = self.menu.is_some();
         if escape && self.menu.take().is_none() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
@@ -985,8 +1006,20 @@ impl Session {
             return true;
         }
 
+        let input = if toggled || (menu_was_open && escape) {
+            CanvasInput::Blocked
+        } else if self.menu.is_some() {
+            CanvasInput::PressToFocus
+        } else {
+            CanvasInput::Enabled
+        };
+        // egui hit-tests the panel from the previous pass. Let a press on
+        // the exposed picture dismiss it before drawing it again.
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(Color32::from_rgb(16, 17, 19)))
+            .show(ctx, |ui| self.picture(ui, input));
+
         if self.menu.is_some() {
-            block_input = true;
             let origin = menu_anchor + egui::vec2(0.0, 6.0);
             let bounds = egui::Rect::from_min_max(origin, ctx.screen_rect().max - egui::vec2(6.0, 6.0));
             let panel = egui::Area::new(self.id.0.with("session-controls"))
@@ -1005,12 +1038,9 @@ impl Session {
                 .response;
             if panel.clicked_elsewhere() && !toggled {
                 self.menu = None;
+                ctx.request_repaint();
             }
         }
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(Color32::from_rgb(16, 17, 19)))
-            .show(ctx, |ui| self.picture(ui, !block_input));
 
         if self.overlay {
             self.draw_overlay(ctx);
@@ -1039,7 +1069,16 @@ impl Session {
         false
     }
 
-    fn picture(&mut self, ui: &mut Ui, input_enabled: bool) {
+    fn picture(&mut self, ui: &mut Ui, input: CanvasInput) {
+        if !self.desktop_available {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new(tr!(
+                    "Windows 桌面已暂停，请在被控设备上处理系统提示。",
+                    "Windows desktop paused. Handle the system prompt on the remote device."
+                )).size(18.0).color(Color32::WHITE));
+            });
+            return;
+        }
         let Some(texture) = self.texture.handle.as_ref() else {
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new(tr!("正在等待画面", "Waiting for the remote screen…")).color(Color32::WHITE));
@@ -1059,7 +1098,12 @@ impl Session {
         );
         if let Some(handle) = &self.handle {
             let size = if self.screen_size.contains(&0) { self.size } else { self.screen_size };
-            self.input.forward(ui, &response, handle, size, self.view_only || !input_enabled);
+            let input = if self.view_only { CanvasInput::Blocked } else { input };
+            if self.input.forward(ui, &response, handle, size, input)
+                && input == CanvasInput::PressToFocus
+            {
+                self.menu = None;
+            }
         }
     }
 
@@ -2638,6 +2682,150 @@ pub(super) mod tests {
             }
             assert!(Instant::now() < deadline);
         }
+    }
+
+    #[test]
+    fn desktop_pause_notice_follows_the_remote_state_without_disconnecting() {
+        use rcremote::proto::{Frame, MsgType};
+
+        let (mut session, mut peer, _relay) = live_relay_session();
+        let ctx = Context::default();
+        theme::load_fonts(&ctx);
+        let paused = "Windows 桌面已暂停，请在被控设备上处理系统提示。";
+        for available in [false, true] {
+            peer.send(&Frame::new(MsgType::DesktopAvailable, 0, vec![u8::from(available)])).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while session.desktop_available != available {
+                session.poll();
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let out = ctx.run(RawInput::default(), |ctx| {
+                assert!(!session.draw(ctx, None, &mut NoBackend));
+            });
+            assert_eq!(visible_text(&out, paused).is_some(), !available);
+            assert!(session.connected());
+        }
+    }
+
+    #[test]
+    fn controls_dismiss_into_the_same_picture_gesture() {
+        use rcremote::proto::{MsgType, Reader};
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum PointerInput {
+            Move(i32, i32),
+            Button(bool),
+        }
+        use PointerInput::{Button, Move};
+
+        let (mut session, mut peer, _relay) = live_relay_session();
+        let ctx = Context::default();
+        theme::load_fonts(&ctx);
+        let texture = ctx.load_texture(
+            "remote-picture",
+            egui::ColorImage::new([1, 1], Color32::WHITE),
+            egui::TextureOptions::NEAREST,
+        );
+        let texture_id = texture.id();
+        session.texture.handle = Some(texture);
+        session.size = [100, 100];
+        session.screen_size = [1601, 901];
+        let draw = |s: &mut Session, time, events| {
+            ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1080.0, 680.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| assert!(!s.draw(ctx, None, &mut NoBackend)),
+            )
+        };
+        let output = draw(&mut session, 0.0, vec![]);
+        let canvas = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == texture_id => Some(mesh.calc_bounds()),
+                _ => None,
+            })
+            .unwrap();
+        let controls = visible_text(&output, "控制中心").unwrap().center();
+        let fullscreen = visible_text(&output, "全屏").unwrap().center();
+        let click = |pos| vec![pointer(pos, true), pointer(pos, false)];
+        let open = |s: &mut Session, time| {
+            draw(s, time, click(controls));
+            assert_eq!(s.menu, Some(Section::Display));
+            draw(s, time + 0.01, vec![])
+        };
+        let mut read_input = |s: &Session| {
+            // A marker on the same stream lets us check that nothing was sent before it.
+            s.handle.as_ref().unwrap().select_monitor(u8::MAX);
+            let mut input = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while let Some(packet) = peer
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+            {
+                if packet.msg_type == MsgType::SelectMonitor as u16 && packet.payload == [u8::MAX] {
+                    return input;
+                }
+                if packet.msg_type == MsgType::MouseMove as u16 {
+                    let mut reader = Reader::new(&packet.payload);
+                    input.push(Move(reader.i32().unwrap(), reader.i32().unwrap()));
+                } else if packet.msg_type == MsgType::MouseButton as u16 {
+                    assert_eq!(packet.payload[0], egui::PointerButton::Primary as u8);
+                    input.push(Button(packet.payload[1] != 0));
+                }
+            }
+            panic!("input marker did not reach the loopback peer");
+        };
+
+        let menu = open(&mut session, 0.1);
+        let section = visible_text(&menu, "帧率").unwrap().center();
+        let target = egui::pos2(canvas.left() + 0.75 * canvas.width(), canvas.center().y);
+        let margin = egui::pos2(canvas.right() + 20.0, target.y);
+        draw(&mut session, 0.2, vec![pointer(section, true)]);
+        draw(&mut session, 0.3, vec![Event::PointerMoved(target), pointer(target, false)]);
+        assert_eq!(session.menu, Some(Section::Display));
+        assert!(read_input(&session).is_empty(), "a menu drag belongs to the menu");
+
+        draw(&mut session, 0.4, vec![pointer(target, true)]);
+        assert_eq!(session.menu, None);
+        assert_eq!(read_input(&session), [Move(1200, 450), Button(true)]);
+        draw(&mut session, 0.5, vec![Event::PointerMoved(margin)]);
+        assert_eq!(read_input(&session), [Move(1600, 450)]);
+        draw(&mut session, 0.6, vec![pointer(margin, false)]);
+        assert_eq!(read_input(&session), [Move(1600, 450), Button(false)]);
+
+        open(&mut session, 0.7);
+        draw(&mut session, 0.8, click(target));
+        assert_eq!(session.menu, None);
+        assert_eq!(
+            read_input(&session),
+            [Move(1200, 450), Button(true), Move(1200, 450), Button(false)]
+        );
+
+        open(&mut session, 0.9);
+        draw(&mut session, 1.0, click(margin));
+        assert_eq!(session.menu, None);
+        assert!(read_input(&session).is_empty(), "the letterbox is outside the picture");
+
+        session.view_only = true;
+        open(&mut session, 1.1);
+        draw(&mut session, 1.2, click(target));
+        assert_eq!(session.menu, None);
+        assert!(read_input(&session).is_empty(), "view only blocks remote input");
+
+        session.view_only = false;
+        open(&mut session, 1.3);
+        let output = draw(&mut session, 1.4, click(fullscreen));
+        assert_eq!(session.menu, None);
+        assert!(output.viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Fullscreen(true)));
+        assert!(read_input(&session).is_empty(), "full screen is a local button");
     }
 
     #[test]

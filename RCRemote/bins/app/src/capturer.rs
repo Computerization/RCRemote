@@ -3,24 +3,23 @@
 //! 重要经验（实测踩坑）：
 //!   1. 一旦 DXGI Desktop Duplication 成功激活，同进程再对屏幕 DC 做 GDI BitBlt
 //!      会返回失败（`BitBlt failed`）。因此"A 失败就切 B"的朴素回退是错的。
-//!   2. `DuplicateOutput` 返回 `E_ACCESSDENIED (0x80070005)` 的常见原因是
-//!      **另一个进程正持有桌面复制**（模拟器、录屏软件、上一个没退干净的自己）。
-//!      这属于"稍后就好"的临时状态，重试能成功，不该立刻降级 GDI。
+//!   2. 桌面切换会使 DXGI 复制失效。当前线程的桌面恢复接收输入前，
+//!      暂停读取屏幕并释放两个后端的捕获资源。
 //!   3. 采集连续失败时必须做两件事：日志限流（否则一秒刷十几行把日志打爆）
 //!      和向调用方暴露失败次数（让上层能通知客户端，而不是让用户对着黑屏猜）。
 
 #![cfg(windows)]
 
-use crate::capture::GdiCapturer;
+use crate::capture::{is_input_desktop, GdiCapturer};
 use crate::dxgi::DxgiCapturer;
 use std::time::{Duration, Instant};
 
 const DXGI_RETRY: u32 = 8;
 const LOG_INTERVAL: Duration = Duration::from_secs(2);
 
-pub enum Backend {
+enum Backend {
     Dxgi(Option<DxgiCapturer>),
-    Gdi(GdiCapturer),
+    Gdi(Option<GdiCapturer>),
 }
 
 pub struct Capturer {
@@ -40,34 +39,55 @@ pub struct Capturer {
     /// 必须明显小于帧间隔，否则一次超时直接吃掉两帧。
     grab_timeout_ms: u32,
     last_log: Instant,
+    desktop_unavailable: bool,
+    desktop_interrupted: bool,
+    recovering: bool,
+    recover_retry_at: Instant,
 }
 
 impl Capturer {
+    fn uninitialized(monitor: usize, force_gdi: bool) -> Self {
+        Self {
+            inner: if force_gdi || monitor == usize::from(rcremote::proto::ALL_MONITORS) {
+                Backend::Gdi(None)
+            } else {
+                Backend::Dxgi(None)
+            },
+            width: 0,
+            height: 0,
+            stride: 0,
+            origin: (0, 0),
+            monitor_index: monitor,
+            needs_keyframe: false,
+            dxgi_failures: 0,
+            force_gdi,
+            consecutive_failures: 0,
+            grab_timeout_ms: 30,
+            last_log: Instant::now(),
+            desktop_unavailable: false,
+            desktop_interrupted: false,
+            recovering: false,
+            recover_retry_at: Instant::now(),
+        }
+    }
+
     pub fn new_with(monitor: usize, force_gdi: bool) -> Result<Self, String> {
-        if !force_gdi {
-            // 桌面复制被他人占用是暂时的，启动阶段也重试几轮再决定降级
+        let mut cap = Self::uninitialized(monitor, force_gdi);
+        if !cap.poll_desktop() {
+            return Ok(cap);
+        }
+        if matches!(cap.inner, Backend::Dxgi(_)) {
             for attempt in 1..=3 {
                 match DxgiCapturer::new(monitor) {
                     Ok(d) => {
-                        let (w, h, stride, origin, mi) =
-                            (d.width, d.height, d.stride, d.origin, d.monitor_index);
-                        rcremote::info!("采集后端: DXGI Desktop Duplication ({w}x{h})");
-                        return Ok(Capturer {
-                            inner: Backend::Dxgi(Some(d)),
-                            width: w,
-                            height: h,
-                            stride,
-                            origin,
-                            monitor_index: mi,
-                            needs_keyframe: true,
-                            dxgi_failures: 0,
-                            force_gdi: false,
-                            consecutive_failures: 0,
-                            grab_timeout_ms: 30,
-                            last_log: Instant::now(),
-                        });
+                        rcremote::info!("采集后端: DXGI Desktop Duplication ({}x{})", d.width, d.height);
+                        cap.set_dxgi(d);
+                        return Ok(cap);
                     }
                     Err(e) => {
+                        if !cap.poll_desktop() {
+                            return Ok(cap);
+                        }
                         if attempt == 3 {
                             rcremote::warn2!("DXGI 不可用（{e}），改用 GDI 采集");
                         } else {
@@ -75,27 +95,84 @@ impl Capturer {
                         }
                     }
                 }
+                if !cap.poll_desktop() {
+                    return Ok(cap);
+                }
             }
-        } else {
+        } else if force_gdi {
             rcremote::info!("按启动参数强制使用 GDI 采集");
         }
-        let g = GdiCapturer::new(monitor)?;
-        let (w, h, stride, origin, mi) = (g.width, g.height, g.stride, g.origin, g.monitor_index);
-        rcremote::info!("采集后端: GDI BitBlt ({w}x{h})");
-        Ok(Capturer {
-            inner: Backend::Gdi(g),
-            width: w,
-            height: h,
-            stride,
-            origin,
-            monitor_index: mi,
-            needs_keyframe: true,
-            dxgi_failures: 0,
-            force_gdi: true,
-            consecutive_failures: 0,
-            grab_timeout_ms: 30,
-            last_log: Instant::now(),
-        })
+        match GdiCapturer::new(monitor) {
+            Ok(g) => {
+                rcremote::info!("采集后端: GDI BitBlt ({}x{})", g.width, g.height);
+                cap.set_gdi(g);
+            }
+            Err(e) => {
+                if cap.poll_desktop() {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(cap)
+    }
+
+    fn set_dxgi(&mut self, d: DxgiCapturer) {
+        (self.width, self.height, self.stride, self.origin, self.monitor_index) =
+            (d.width, d.height, d.stride, d.origin, d.monitor_index);
+        self.inner = Backend::Dxgi(Some(d));
+        self.needs_keyframe = true;
+        self.dxgi_failures = 0;
+    }
+
+    fn set_gdi(&mut self, g: GdiCapturer) {
+        (self.width, self.height, self.stride, self.origin, self.monitor_index) =
+            (g.width, g.height, g.stride, g.origin, g.monitor_index);
+        self.inner = Backend::Gdi(Some(g));
+        self.needs_keyframe = true;
+    }
+
+    pub fn poll_desktop(&mut self) -> bool {
+        let active = match is_input_desktop() {
+            Ok(active) => active,
+            Err(error) => {
+                Self::throttle(&mut self.last_log, format!("无法查询输入桌面: {error}"));
+                false
+            }
+        };
+        self.observe_desktop(active);
+        active
+    }
+
+    pub fn desktop_unavailable(&self) -> bool {
+        self.desktop_unavailable
+    }
+
+    pub fn take_desktop_interruption(&mut self) -> bool {
+        std::mem::take(&mut self.desktop_interrupted)
+    }
+
+    fn observe_desktop(&mut self, active: bool) {
+        let unavailable = !active;
+        if self.desktop_unavailable == unavailable {
+            return;
+        }
+        self.desktop_unavailable = unavailable;
+        if active {
+            self.recover_retry_at = Instant::now();
+            return;
+        }
+        self.inner = if !self.force_gdi
+            && self.monitor_index != usize::from(rcremote::proto::ALL_MONITORS)
+        {
+            Backend::Dxgi(None)
+        } else {
+            Backend::Gdi(None)
+        };
+        self.desktop_interrupted = true;
+        self.recovering = true;
+        self.needs_keyframe = false;
+        self.dxgi_failures = 0;
+        self.consecutive_failures = 0;
     }
 
     /// 日志限流：同一类错误 2 秒最多打一条，避免每秒十几行的刷屏
@@ -118,7 +195,25 @@ impl Capturer {
     /// 调用方用完再用 `recycle` 还回来。这样稳态下零分配、零拷贝，
     /// 而类型仍是 `Vec`，所有调用点都不用改。
     pub fn grab_with_damage(&mut self, collect_damage: bool) -> Result<Option<Vec<u8>>, String> {
+        if !self.poll_desktop() || (self.recovering && Instant::now() < self.recover_retry_at) {
+            return Ok(None);
+        }
         let r = self.grab_inner(collect_damage);
+        // The desktop may switch while an OS capture call is in progress.
+        if !self.poll_desktop() {
+            return Ok(None);
+        }
+        if self.recovering {
+            match &r {
+                Ok(Some(_)) => self.recovering = false,
+                Err(e) => {
+                    Self::throttle(&mut self.last_log, format!("桌面采集恢复中: {e}"));
+                    self.recover_retry_at = Instant::now() + Duration::from_millis(300);
+                    return Ok(None);
+                }
+                Ok(None) => {}
+            }
+        }
         match &r {
             Ok(Some(_)) => self.consecutive_failures = 0,
             Ok(None) if matches!(self.inner, Backend::Dxgi(Some(_))) => {
@@ -147,15 +242,20 @@ impl Capturer {
                     d.recycle(buf);
                 }
             }
-            Backend::Gdi(g) => {
+            Backend::Gdi(Some(g)) => {
                 if buf.len() == self.stride * self.height as usize {
                     g.buf = buf;
                 }
             }
+            Backend::Gdi(None) => {}
         }
     }
 
     fn grab_inner(&mut self, collect_damage: bool) -> Result<Option<Vec<u8>>, String> {
+        if matches!(self.inner, Backend::Gdi(None)) {
+            let g = GdiCapturer::new(self.monitor_index)?;
+            self.set_gdi(g);
+        }
         match &mut self.inner {
             Backend::Dxgi(slot) => {
                 if slot.is_none() {
@@ -171,6 +271,9 @@ impl Capturer {
                             rcremote::info!("DXGI 已重建");
                         }
                         Err(e) => {
+                            if !self.poll_desktop() {
+                                return Ok(None);
+                            }
                             self.dxgi_failures += 1;
                             if self.dxgi_failures >= DXGI_RETRY {
                                 Self::throttle(
@@ -201,7 +304,7 @@ impl Capturer {
                     }
                 }
             }
-            Backend::Gdi(g) => {
+            Backend::Gdi(Some(g)) => {
                 g.buf.resize(g.stride * g.height as usize, 0);
                 match g.grab() {
                     Ok(_) => Ok(Some(std::mem::take(&mut g.buf))),
@@ -235,44 +338,32 @@ impl Capturer {
                     }
                 }
             }
+            Backend::Gdi(None) => unreachable!("GDI initialized above"),
         }
     }
 
     fn fallback_to_gdi(&mut self) -> Result<Option<Vec<u8>>, String> {
         let g = GdiCapturer::new(self.monitor_index)?;
-        self.width = g.width;
-        self.height = g.height;
-        self.stride = g.stride;
-        self.origin = g.origin;
-        self.needs_keyframe = true;
-        self.force_gdi = true;
-        self.inner = Backend::Gdi(g);
+        self.set_gdi(g);
         rcremote::info!("已降级为 GDI 采集");
         Ok(None)
     }
 
     pub fn switch_monitor(&mut self, index: usize) -> Result<(), String> {
+        if !self.poll_desktop() {
+            return Ok(());
+        }
         if !self.force_gdi && index != usize::from(rcremote::proto::ALL_MONITORS) {
             if let Ok(d) = DxgiCapturer::new(index) {
-                self.width = d.width;
-                self.height = d.height;
-                self.stride = d.stride;
-                self.origin = d.origin;
-                self.monitor_index = d.monitor_index;
-                self.inner = Backend::Dxgi(Some(d));
-                self.needs_keyframe = true;
-                self.dxgi_failures = 0;
+                self.set_dxgi(d);
                 return Ok(());
             }
         }
+        if !self.poll_desktop() {
+            return Ok(());
+        }
         let g = GdiCapturer::new(index)?;
-        self.width = g.width;
-        self.height = g.height;
-        self.stride = g.stride;
-        self.origin = g.origin;
-        self.monitor_index = g.monitor_index;
-        self.inner = Backend::Gdi(g);
-        self.needs_keyframe = true;
+        self.set_gdi(g);
         Ok(())
     }
 
@@ -299,5 +390,49 @@ impl Capturer {
         let fps = fps.clamp(1, 240);
         let half_interval = 500 / fps;
         self.grab_timeout_ms = half_interval.clamp(2, 50);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_interruption_is_retained_even_if_the_desktop_returns_between_stream_ticks() {
+        let mut cap = Capturer::uninitialized(0, false);
+        cap.dxgi_failures = DXGI_RETRY - 1;
+        cap.consecutive_failures = 2;
+        cap.needs_keyframe = true;
+
+        cap.observe_desktop(false);
+        assert!(cap.desktop_unavailable());
+        assert!(matches!(cap.inner, Backend::Dxgi(None)));
+        assert_eq!(cap.dxgi_failures, 0);
+        assert_eq!(cap.consecutive_failures, 0);
+        assert!(!cap.needs_keyframe);
+
+        cap.recover_retry_at = Instant::now() + Duration::from_secs(60);
+        cap.observe_desktop(true);
+        assert!(!cap.desktop_unavailable());
+        assert!(cap.recovering);
+        assert!(cap.recover_retry_at <= Instant::now());
+        assert!(cap.take_desktop_interruption());
+        assert!(!cap.take_desktop_interruption());
+    }
+
+    #[test]
+    fn a_second_switch_during_gdi_recovery_is_reported_once() {
+        let mut cap = Capturer::uninitialized(0, true);
+        cap.observe_desktop(false);
+        assert!(cap.take_desktop_interruption());
+
+        cap.observe_desktop(false);
+        assert!(!cap.take_desktop_interruption());
+        cap.observe_desktop(true);
+        cap.observe_desktop(false);
+
+        assert!(cap.take_desktop_interruption());
+        assert!(cap.recovering);
+        assert!(matches!(cap.inner, Backend::Gdi(None)));
     }
 }

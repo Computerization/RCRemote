@@ -96,6 +96,8 @@ pub enum MsgType {
     ImeCaret = 52,
     /// [1] advertises or requests H.264. [0] selects or reports desktop mode.
     VideoCodec = 53,
+    /// Host to controller. [0] pauses the picture, [1] resumes it with a fresh baseline.
+    DesktopAvailable = 54,
 }
 
 pub const VIDEO_CODEC_DESKTOP: u8 = 0;
@@ -152,6 +154,7 @@ impl MsgType {
             51 => SetDisplayMode,
             52 => ImeCaret,
             53 => VideoCodec,
+            54 => DesktopAvailable,
             _ => return None,
         })
     }

@@ -1,6 +1,6 @@
 [package]
 name = "rcr"
-version = "1.8.22"
+version = "1.8.23"
 edition = "2021"
 build = "build.rs"
 description = "RCRemote 单一可执行文件（主控端 + 被控端 + 中继 + 诊断）"
@@ -44,6 +44,7 @@ windows = { version = "0.58", features = [
   "Win32_UI_Controls",
   "Win32_UI_Shell",
   "Win32_System_Threading",
+  "Win32_System_StationsAndDesktops",
   "Win32_System_Shutdown",
   "Win32_System_LibraryLoader",
   "Win32_System_DataExchange",

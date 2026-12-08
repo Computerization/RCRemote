@@ -23,10 +23,30 @@ pub fn virtual_bounds() -> (i32, i32, i32, i32) {
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::StationsAndDesktops::{
+    GetThreadDesktop, GetUserObjectInformationW, UOI_IO,
+};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
 };
+
+/// Check the thread's assigned desktop without opening the active desktop.
+pub(crate) fn is_input_desktop() -> windows::core::Result<bool> {
+    unsafe {
+        let desktop = GetThreadDesktop(GetCurrentThreadId())?;
+        let mut receiving_input = BOOL::default();
+        GetUserObjectInformationW(
+            HANDLE(desktop.0),
+            UOI_IO,
+            Some((&mut receiving_input as *mut BOOL).cast()),
+            std::mem::size_of::<BOOL>() as u32,
+            None,
+        )?;
+        Ok(receiving_input.as_bool())
+    }
+}
 
 pub struct MonitorInfo {
     pub name: String,

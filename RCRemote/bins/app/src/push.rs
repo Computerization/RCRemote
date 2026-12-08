@@ -23,6 +23,7 @@ pub struct PushCtx {
     pub writer: Arc<Mutex<ConnWriter>>,
     pub stats: Arc<crate::server::Stats>,
     pub session: u64,
+    pub relayed: bool,
 }
 
 #[derive(Default)]
@@ -55,8 +56,10 @@ impl StreamWindow {
 
     fn report(self, ctx: &PushCtx, elapsed: Duration, backend: &str, live_fps: u32) {
         let frames = self.frames;
-        let fps = (frames as f64 / elapsed.as_secs_f64()).round() as u64;
-        let kbps = (self.bytes as f64 * 0.008 / elapsed.as_secs_f64()).round() as u64;
+        let seconds = elapsed.as_secs_f64();
+        let fps = (frames as f64 / seconds).round() as u64;
+        let capture_fps = self.captured_frames.count() as f64 / seconds;
+        let kbps = (self.bytes as f64 * 0.008 / seconds).round() as u64;
         ctx.stats.real_fps.store(fps, Ordering::Relaxed);
         ctx.stats.real_kbps.store(kbps, Ordering::Relaxed);
         ctx.stats
@@ -70,12 +73,36 @@ impl StreamWindow {
         });
         let target_fps = ctx.state.lock().unwrap().fps;
         rcremote::info!(
-            "[host:{:016x}] stream window_ms={} backend={backend} target_fps={target_fps} adaptive_fps={live_fps} capture_ticks={} idle={} unchanged={} failures={} sent={} fps={fps} kbps={kbps} full={} rate_wait_ticks={} rate_debt_ticks={} network_wait_ticks={} replaced={} region_scans={} capture_ms={} encode_ms={} queue_ms={} confirm_ms={}",
-            ctx.session, elapsed.as_millis(), self.capture.count(), self.idle, self.unchanged,
+            "[host:{:016x}] stream window_ms={} backend={backend} target_fps={target_fps} effective_fps={live_fps} scheduler_ticks={} capture_ticks={} captured={} capture_fps={capture_fps:.1} idle={} unchanged={} failures={} sent={} fps={fps} kbps={kbps} full={} rate_wait_ticks={} rate_debt_ticks={} network_wait_ticks={} replaced={} region_scans={} capture_ms={} encode_ms={} queue_ms={} confirm_ms={}",
+            ctx.session, elapsed.as_millis(), self.ticks, self.capture.count(), self.captured_frames.count(), self.idle, self.unchanged,
             self.faults, frames, self.full, self.rate_waits, self.rate_debt_ticks, self.network_waits, self.replaced,
             self.region_scans, self.capture, self.encode, self.queue, self.confirm
         );
     }
+}
+
+fn stream_stage(stage: Stage, relayed: bool) -> Stage {
+    Stage {
+        // Keep the selected display geometry on all routes and the selected
+        // cadence on direct routes. Relay capacity can still constrain cadence.
+        max_edge: 0,
+        max_fps: if relayed { stage.max_fps } else { 0 },
+        min_kbps: 0,
+        ..stage
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn direct_stream_preserves_cadence_under_pressure_and_relay_keeps_its_limit() {
+    let policy = Policy::default();
+    let mut adaptive = Adaptation::default();
+    adaptive.configure(&policy, Some(rcremote::rate::adaptive::Profile::Balanced), 0);
+    adaptive.observe(&policy, policy.downgrade_percent, 30);
+    let stage = adaptive.stage(&policy);
+    assert_eq!(stream_stage(stage, false).max_fps, 0);
+    assert_eq!(stream_stage(stage, true).max_fps, 30);
+    assert_eq!(stream_stage(stage, true).max_edge, 0);
 }
 
 #[cfg(test)]
@@ -131,8 +158,10 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut need_keyframe = true;
     let mut encoding = None;
     let mut hardware = h264::HardwareStream::default();
+    let mut desktop_waiting = false;
 
     loop {
+        let desktop_active = cap.poll_desktop();
         let (
             alive,
             target_fps,
@@ -158,27 +187,40 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 s.hardware_video,
                 s.stream_profile,
                 std::mem::take(&mut s.want_keyframe),
-                s.display_request.take(),
+                if desktop_active { s.display_request.take() } else { None },
             )
         };
         if !alive || util::is_shutdown() {
             break;
         }
+        if cap.take_desktop_interruption() {
+            ctx.state.lock().unwrap().block_desktop_input();
+            previous = None;
+            latest = None;
+            pending = None;
+            latest_needs_encoding = false;
+            hardware = h264::HardwareStream::default();
+            need_keyframe = true;
+            if !desktop_waiting {
+                send_desktop_available(&ctx.writer, false)?;
+                rcremote::info!("[host:{:016x}] desktop_paused", ctx.session);
+                desktop_waiting = true;
+            }
+        }
+        if !desktop_active {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         adaptive.configure(&policy, profile, bitrate);
         let elapsed = last_report.elapsed();
         if elapsed >= report_interval {
-            if !paused {
+            if !paused && !desktop_waiting {
                 adaptive.observe(&policy, window.pressure(elapsed), window.frames);
             }
             std::mem::take(&mut window).report(&ctx, elapsed, cap.backend_name(), last_fps);
             last_report = Instant::now();
         }
-        // Preserve the selected display's pixels, including with older hub
-        // configurations whose congestion stages asked us to scale them.
-        let stage = Stage {
-            max_edge: 0,
-            ..adaptive.stage(&policy)
-        };
+        let stage = stream_stage(adaptive.stage(&policy), ctx.relayed);
         let fps = if stage.max_fps == 0 {
             target_fps
         } else {
@@ -303,7 +345,10 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             let capture_time = start.elapsed();
             window.capture.record(capture_time);
             capture_at = start;
-            if cap.needs_keyframe {
+            if cap.desktop_unavailable() {
+                continue;
+            }
+            if cap.needs_keyframe && (!desktop_waiting || matches!(&grabbed, Ok(Some(_)))) {
                 previous = None;
                 latest = None;
                 latest_needs_encoding = false;
@@ -436,6 +481,9 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         if !ctx.state.lock().unwrap().alive.load(Ordering::Acquire) {
             break;
         }
+        if !cap.poll_desktop() {
+            continue;
+        }
         let PreparedFrame {
             begin,
             tiles,
@@ -470,6 +518,11 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             frame_id = frame_id.wrapping_add(1);
             recycle(&mut cap, data);
             continue;
+        }
+        if desktop_waiting && cap.poll_desktop() && ctx.state.lock().unwrap().resume_desktop_input() {
+            send_desktop_available(&ctx.writer, true)?;
+            rcremote::info!("[host:{:016x}] desktop_resumed", ctx.session);
+            desktop_waiting = false;
         }
         if let Some((change, _)) = display_change.take() {
             change.confirm();
@@ -619,6 +672,11 @@ fn prepare_frame(
         data,
         picture,
     })
+}
+
+fn send_desktop_available(writer: &Mutex<ConnWriter>, available: bool) -> Result<(), String> {
+    writer.lock().unwrap().send(&Frame::new(MsgType::DesktopAvailable, 0, vec![u8::from(available)]))
+        .map_err(|error| error.to_string())
 }
 
 fn send_error(writer: &Mutex<ConnWriter>, error: &str) -> Result<(), String> {

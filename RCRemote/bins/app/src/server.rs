@@ -139,6 +139,7 @@ pub struct SessionState {
     pub want_keyframe: bool,
     pub paused: bool,
     pub injector: InputInjector,
+    desktop_input_blocked: bool,
     keys_down: BTreeSet<u16>,
     buttons_down: BTreeSet<u8>,
     pub origin: (i32, i32),
@@ -147,6 +148,35 @@ pub struct SessionState {
     /// 接收文件落地目录
     pub recv: rcremote::filetx::RecvState,
     receiving_file: Option<u32>,
+}
+
+impl SessionState {
+    pub(crate) fn block_desktop_input(&mut self) {
+        self.desktop_input_blocked = true;
+    }
+
+    pub(crate) fn resume_desktop_input(&mut self) -> bool {
+        if !crate::capture::is_input_desktop().unwrap_or(false) {
+            return false;
+        }
+        self.release_desktop_input();
+        self.desktop_input_blocked = false;
+        true
+    }
+
+    fn accepts_desktop_input(&self) -> bool {
+        !self.desktop_input_blocked && crate::capture::is_input_desktop().unwrap_or(false)
+    }
+
+    fn release_desktop_input(&mut self) {
+        for vk in std::mem::take(&mut self.keys_down) {
+            let (scancode, extended) = vk_to_scancode(vk);
+            self.injector.inject_key(KeyMsg::Up { vk, scancode, extended });
+        }
+        for button in std::mem::take(&mut self.buttons_down) {
+            self.injector.inject_mouse(MouseMsg::Button { button, down: false });
+        }
+    }
 }
 
 struct Download {
@@ -282,6 +312,7 @@ pub(crate) fn handle_client(
         want_keyframe: true,
         paused: false,
         injector: InputInjector::new(),
+        desktop_input_blocked: false,
         keys_down: BTreeSet::new(),
         buttons_down: BTreeSet::new(),
         origin: (0, 0),
@@ -301,6 +332,7 @@ pub(crate) fn handle_client(
         writer: writer.clone(),
         stats: stats.clone(),
         session,
+        relayed: relay,
     };
     let capture_alive = alive.clone();
     let cap_thread = std::thread::spawn(move || {
@@ -349,6 +381,9 @@ pub(crate) fn handle_client(
                             | MsgType::KeyEvent
                     )
                 );
+                if input && !state.lock().unwrap().accepts_desktop_input() {
+                    continue;
+                }
                 let started = Instant::now();
                 match MsgType::from_u16(frame.msg_type) {
                     Some(MsgType::ImeCaret) => {
@@ -507,22 +542,8 @@ pub(crate) fn handle_client(
         job.cancelled.store(true, Ordering::Release);
     }
     reader.shutdown();
-    {
-        let mut s = state.lock().unwrap();
-        for vk in std::mem::take(&mut s.keys_down) {
-            let (scancode, extended) = vk_to_scancode(vk);
-            s.injector.inject_key(KeyMsg::Up {
-                vk,
-                scancode,
-                extended,
-            });
-        }
-        for button in std::mem::take(&mut s.buttons_down) {
-            s.injector.inject_mouse(MouseMsg::Button {
-                button,
-                down: false,
-            });
-        }
+    if crate::capture::is_input_desktop().unwrap_or(false) {
+        state.lock().unwrap().release_desktop_input();
     }
     if state.lock().unwrap().lock_after_disconnect {
         let locked = unsafe { windows::Win32::System::Shutdown::LockWorkStation() }.is_ok();

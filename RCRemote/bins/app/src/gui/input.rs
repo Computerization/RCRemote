@@ -7,6 +7,13 @@ mod paste;
 #[cfg(windows)]
 mod windows;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CanvasInput {
+    Enabled,
+    Blocked,
+    PressToFocus,
+}
+
 #[derive(Default)]
 pub struct RemoteInput {
     keys: BTreeSet<u16>,
@@ -32,36 +39,36 @@ impl RemoteInput {
         self.cursor = None;
     }
 
-    /// Call in the viewport that owns the canvas. Pass `view_only` also while
-    /// a local menu or dialog has exclusive use of the keyboard.
-    pub fn forward(
+    /// Forward input in the canvas viewport and report whether it took input.
+    /// An open controls panel requires a fresh press on the visible canvas.
+    pub(super) fn forward(
         &mut self,
         ui: &egui::Ui,
         canvas: &egui::Response,
         handle: &ClientHandle,
         size: [u32; 2],
-        view_only: bool,
-    ) {
+        mode: CanvasInput,
+    ) -> bool {
         let ctx = ui.ctx();
         let to_viewport = ctx
             .layer_transform_to_global(canvas.layer_id)
             .unwrap_or_default();
         let area = to_viewport * canvas.rect;
         let visible = (to_viewport * canvas.interact_rect).intersect(ctx.screen_rect());
-        if view_only
+        if mode == CanvasInput::Blocked
             || !canvas.enabled()
             || !visible.is_positive()
             || !ui.memory(|memory| memory.allows_interaction(canvas.layer_id))
         {
             canvas.surrender_focus();
             self.release(handle);
-            return;
+            return false;
         }
         let (focused, modifiers, mut events) =
             ui.input(|i| (i.focused, i.modifiers, i.events.clone()));
         if !focused {
             self.release(handle);
-            return;
+            return false;
         }
         if let Some(index) = events
             .iter()
@@ -75,9 +82,9 @@ impl RemoteInput {
         let on_canvas = |pos: Pos2| {
             canvas_hit && visible.contains(pos) && ctx.layer_id_at(pos) == Some(canvas.layer_id)
         };
-        if !focus_canvas(canvas, &mut events, on_canvas) {
+        if !focus_canvas(canvas, &mut events, mode == CanvasInput::PressToFocus, on_canvas) {
             self.release(handle);
-            return;
+            return false;
         }
         #[cfg(windows)]
         self.window.watch();
@@ -194,6 +201,7 @@ impl RemoteInput {
             }
         }
         self.modifiers(handle, modifiers);
+        true
     }
 
     fn key(&mut self, handle: &ClientHandle, vk: u16, pressed: bool, repeat: bool) {
@@ -240,6 +248,7 @@ impl RemoteInput {
 fn focus_canvas(
     canvas: &egui::Response,
     events: &mut Vec<Event>,
+    require_press: bool,
     on_canvas: impl Fn(Pos2) -> bool,
 ) -> bool {
     if let Some((index, pos)) =
@@ -256,11 +265,13 @@ fn focus_canvas(
     {
         if !on_canvas(pos) {
             canvas.surrender_focus();
-        } else if !canvas.has_focus() {
+        } else if require_press || !canvas.has_focus() {
             canvas.request_focus();
             // The preceding key and IME events belonged to the previously focused widget.
             events.drain(..index);
         }
+    } else if require_press {
+        canvas.surrender_focus();
     }
     let focused = canvas.has_focus();
     if focused {
@@ -320,7 +331,7 @@ mod tests {
                             press(area.center()),
                             Event::Ime(ImeEvent::Commit("新".into())),
                         ];
-                        assert!(focus_canvas(&canvas, &mut events, |pos| area.contains(pos)));
+                        assert!(focus_canvas(&canvas, &mut events, false, |pos| area.contains(pos)));
                         assert_eq!(events.len(), 2);
                         assert!(
                             matches!(&events[1], Event::Ime(ImeEvent::Commit(text)) if text == "新")
@@ -329,6 +340,7 @@ mod tests {
                         assert!(!focus_canvas(
                             &canvas,
                             &mut vec![press(Pos2::ZERO)],
+                            false,
                             |pos| area.contains(pos)
                         ));
                     }
