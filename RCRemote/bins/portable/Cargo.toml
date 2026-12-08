@@ -1,6 +1,6 @@
 [package]
 name = "rcr-client"
-version = "1.8.27"
+version = "1.8.28"
 edition = "2021"
 description = "RCRemote graphical controller for Linux and macOS"
 

@@ -1,6 +1,6 @@
 [package]
 name = "rcr"
-version = "1.8.27"
+version = "1.8.28"
 edition = "2021"
 build = "build.rs"
 description = "RCRemote 单一可执行文件（主控端 + 被控端 + 中继 + 诊断）"

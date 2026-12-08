@@ -239,7 +239,7 @@ impl FileCredit {
         }
     }
 
-    fn close(&self) {
+    fn reset(&self) {
         *self.pending.lock().unwrap() = None;
         self.ready.notify_one();
     }
@@ -560,7 +560,7 @@ impl Outbox {
         let mut queue = self.queue.lock().unwrap();
         self.closed.store(true, Ordering::Release);
         queue.clear();
-        self.file_credit.close();
+        self.file_credit.reset();
         self.clipboard_ping.lock().unwrap().take();
         self.ready.notify_one();
     }
@@ -1621,7 +1621,13 @@ fn receive(
             Some(kind @ (MsgType::FileAccept | MsgType::FileResult)) => {
                 if let Some((id, tx)) = &*transfers.replies.lock().unwrap() {
                     if *id == f.seq {
-                        let _ = tx.send(crate::transfer::reply(kind, &f.payload));
+                        let reply = transfer::reply(kind, &f.payload);
+                        if matches!(reply, transfer::Reply::Accepted { .. }) {
+                            // The accepted offer follows the previous chunks on the same
+                            // ordered stream, even if their credit Pong never arrived.
+                            out.file_credit.reset();
+                        }
+                        let _ = tx.send(reply);
                     }
                 }
             }
@@ -2202,12 +2208,15 @@ mod tests {
         assert_ne!(offer.seq, cancelled.seq);
         host_receiver.begin(&offer.payload).unwrap();
         accept(&mut host, offer.seq);
-        // The cancelled job's outstanding window still counts until its pong.
-        host.send(&Frame::new(MsgType::Pong, window.seq, Vec::new())).unwrap();
+        // A new offer can be accepted without the cancelled upload's credit Pong.
         for index in 0..content.len().div_ceil(transfer::SEND_CHUNK) {
             if index == FILE_WINDOW_CHUNKS {
-                let window = receive(&mut host, MsgType::Ping);
+                let current = receive(&mut host, MsgType::Ping);
+                assert_ne!(current.seq, window.seq);
                 host.send(&Frame::new(MsgType::Pong, window.seq, Vec::new())).unwrap();
+                handle.send_key(0x42, true);
+                assert_eq!(receive(&mut host, MsgType::KeyEvent).payload, [0, 0x42, 0, 1]);
+                host.send(&Frame::new(MsgType::Pong, current.seq, Vec::new())).unwrap();
             }
             let chunk = receive(&mut host, MsgType::FileChunk);
             assert_eq!(chunk.seq, offer.seq);
