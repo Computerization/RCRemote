@@ -134,43 +134,10 @@ impl InputInjector {
     pub fn inject_key(&mut self, k: KeyMsg) {
         unsafe {
             match k {
-                KeyMsg::Down { vk, scancode, extended } => {
-                    let mut flags = KEYEVENTF_SCANCODE;
-                    if extended {
-                        flags |= KEYEVENTF_EXTENDEDKEY;
-                    }
-                    let input = INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(0),
-                                wScan: scancode,
-                                dwFlags: flags,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    };
-                    let _ = (vk, SendInput(&[input], std::mem::size_of::<INPUT>() as i32));
-                }
-                KeyMsg::Up { vk, scancode, extended } => {
-                    let mut flags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
-                    if extended {
-                        flags |= KEYEVENTF_EXTENDEDKEY;
-                    }
-                    let input = INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(0),
-                                wScan: scancode,
-                                dwFlags: flags,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    };
-                    let _ = (vk, SendInput(&[input], std::mem::size_of::<INPUT>() as i32));
+                KeyMsg::Down { vk, scancode, extended } | KeyMsg::Up { vk, scancode, extended } => {
+                    let down = matches!(k, KeyMsg::Down { .. });
+                    let input = keyboard_input(vk, scancode, extended, down);
+                    SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
                 }
                 KeyMsg::Unicode(units) => {
                     for u in units {
@@ -209,6 +176,33 @@ impl InputInjector {
     pub fn inject_key(&mut self, _k: KeyMsg) {}
 }
 
+#[cfg(windows)]
+fn keyboard_input(vk: u16, scancode: u16, extended: bool, down: bool) -> INPUT {
+    let mut flags = if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
+    let virtual_key = if vk == VK_PAUSE.0 && scancode == 0 {
+        // Pause uses an E1 prefix. KEYEVENTF_EXTENDEDKEY encodes E0.
+        VK_PAUSE
+    } else {
+        flags |= KEYEVENTF_SCANCODE;
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        VIRTUAL_KEY(0)
+    };
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: virtual_key,
+                wScan: scancode,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
 /// 常见 VK -> scancode 映射（部分，兜底用 MapVirtualKey）
 #[cfg(windows)]
 pub fn vk_to_scancode(vk: u16) -> (u16, bool) {
@@ -226,4 +220,37 @@ pub fn vk_to_scancode(vk: u16) -> (u16, bool) {
 #[cfg(not(windows))]
 pub fn vk_to_scancode(_vk: u16) -> (u16, bool) {
     (0, false)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_keys_use_extended_scan_codes_on_press_and_release() {
+        let scan_flags = KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY;
+        for (vk, expected_scan) in [(VK_LWIN, 0x5B), (VK_RWIN, 0x5C)] {
+            let (scancode, extended) = vk_to_scancode(vk.0);
+            for (down, flags) in [(true, scan_flags), (false, scan_flags | KEYEVENTF_KEYUP)] {
+                let input = keyboard_input(vk.0, scancode, extended, down);
+                assert_eq!(input.r#type, INPUT_KEYBOARD);
+                let key = unsafe { input.Anonymous.ki };
+                assert_eq!(key.wVk, VIRTUAL_KEY(0));
+                assert_eq!(key.wScan, expected_scan);
+                assert_eq!(key.dwFlags, flags);
+            }
+        }
+    }
+
+    #[test]
+    fn pause_without_a_scan_code_uses_the_virtual_key_on_press_and_release() {
+        for (down, flags) in [(true, KEYBD_EVENT_FLAGS(0)), (false, KEYEVENTF_KEYUP)] {
+            let input = keyboard_input(VK_PAUSE.0, 0, false, down);
+            assert_eq!(input.r#type, INPUT_KEYBOARD);
+            let key = unsafe { input.Anonymous.ki };
+            assert_eq!(key.wVk, VK_PAUSE);
+            assert_eq!(key.wScan, 0);
+            assert_eq!(key.dwFlags, flags);
+        }
+    }
 }

@@ -80,6 +80,11 @@ pub fn run(code: String, token: String) -> Result<(), String> {
     #[cfg(not(windows))]
     let _ = token;
     let options = eframe::NativeOptions {
+        // Glow swaps each immediate session surface and then the root surface
+        // on the same thread. A blocking swap can hold up the next video frame.
+        // Let the Windows compositor schedule display of submitted surfaces.
+        #[cfg(windows)]
+        vsync: false,
         viewport: egui::ViewportBuilder::default()
             .with_icon(window_icon())
             .with_inner_size([980.0, 610.0])

@@ -87,7 +87,8 @@ fn apply(assembler: &mut FrameAssembler, packet: &Packet) -> bool {
 
 #[test]
 fn paced_delta_expires_and_a_full_frame_restores_the_chain() {
-    let (host, client) = loopback();
+    let (host, mut client) = loopback();
+    client.set_read_timeout(Some(TIMEOUT)).unwrap();
     let connection = host.quic_connection().unwrap();
     let video = Sender::new(connection);
     let mut reader = Receiver::new(client.quic_connection().unwrap());
@@ -129,16 +130,14 @@ fn paced_delta_expires_and_a_full_frame_restores_the_chain() {
     // Complete the successor while the predecessor's tail is held. The timer
     // must declare the gap on its own, even when the consumer is idle.
     send_frame(&video, 2, std::slice::from_ref(&right), &small);
-    block(async {
-        tokio::time::timeout(Duration::from_millis(180), async {
-            while !reader.needs_keyframe() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
-    });
+    let started = Instant::now();
+    let wake = reader.with_control_wake(|| client.read(&mut [0])).unwrap_err();
+    assert_eq!(wake.kind(), io::ErrorKind::WouldBlock);
+    assert!(started.elapsed() < Duration::from_millis(180));
+    assert!(reader.needs_keyframe());
     assert!(reader.try_recv().is_none());
+    assert!(reader.take_recovery());
+    assert!(!reader.take_recovery());
     block(bounded(paced.write_all(&large[CHUNK..]), TIMEOUT)).unwrap();
     paced.finish().unwrap();
     assert!(block(complete(paced, TIMEOUT)));
@@ -212,7 +211,7 @@ fn full_receive_queue_keeps_stream_credit_and_control_moving() {
 }
 
 fn await_ready(reader: &Receiver) {
-    block(async { tokio::time::timeout(TIMEOUT, reader.state.packet_ready()).await }).unwrap();
+    block(async { tokio::time::timeout(TIMEOUT, reader.state.packet_or_recovery_ready()).await }).unwrap();
 }
 
 #[test]

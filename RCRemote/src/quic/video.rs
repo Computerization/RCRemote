@@ -219,12 +219,12 @@ pub(super) struct ReceiveState {
 }
 
 impl ReceiveState {
-    pub(super) async fn packet_ready(&self) {
+    pub(super) async fn packet_or_recovery_ready(&self) {
         loop {
             {
                 let mut queue = self.queue.lock().unwrap();
                 queue.expire(Instant::now());
-                if queue.has_ready() {
+                if queue.can_wake_reader() {
                     return;
                 }
             }
@@ -272,7 +272,11 @@ impl Receiver {
                             tokio::time::sleep_until(at.into()).await;
                         }
                     }, if deadline.is_some() => {
-                        incoming.queue.lock().unwrap().expire(Instant::now());
+                        let mut queue = incoming.queue.lock().unwrap();
+                        queue.expire(Instant::now());
+                        if queue.can_wake_reader() {
+                            incoming.ready.notify_one();
+                        }
                     }
                     result = connection.accept_uni(), if reading.len() < VIDEO_STREAMS as usize => {
                         let Ok(mut stream) = result else { break };
@@ -288,9 +292,9 @@ impl Receiver {
                         if let Some(Ok(Some(packet))) = result {
                             let became_ready = {
                                 let mut queue = incoming.queue.lock().unwrap();
-                                let was_empty = !queue.has_ready();
+                                let was_idle = !queue.can_wake_reader();
                                 queue.push(packet, Instant::now());
-                                was_empty && queue.has_ready()
+                                was_idle && queue.can_wake_reader()
                             };
                             if became_ready {
                                 incoming.ready.notify_one();
@@ -307,7 +311,7 @@ impl Receiver {
     }
 
     /// Also wake a synchronous control read for this QUIC connection when
-    /// a video packet can be dequeued. Use this only while consuming video.
+    /// a video packet can be dequeued or a gap requires a new keyframe.
     pub fn with_control_wake<T>(&self, read: impl FnOnce() -> T) -> T {
         CONTROL_WAKE.sync_scope(self.state.clone(), read)
     }
@@ -316,11 +320,15 @@ impl Receiver {
         self.state.queue.lock().unwrap().pop(Instant::now())
     }
 
-    /// A receive gap broke the delta chain. Poll this alongside `try_recv` and
-    /// request a keyframe on the reliable control channel. The flag stays set
-    /// until a newer independent frame is available or the screen epoch advances.
+    /// Whether a receive gap broke the delta chain. The flag stays set until
+    /// a newer independent frame is available or the screen epoch advances.
     pub fn needs_keyframe(&self) -> bool {
         self.state.queue.lock().unwrap().needs_keyframe()
+    }
+
+    /// Take one recovery request for this gap. Call after draining ready packets.
+    pub fn take_recovery(&self) -> bool {
+        self.state.queue.lock().unwrap().take_recovery()
     }
 }
 

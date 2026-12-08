@@ -33,6 +33,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.24
+
+- Windows 会话绘制由新画面驱动，减少主窗口同步等待造成的掉帧。 Windows submits new session frames without waiting for a synchronized swap of the main window.
+- QUIC 收帧发现画面缺口时立即唤醒主控，并请求新的关键帧恢复画面。组织直连日志记录同一会话的连接方式和被控端版本。 When the QUIC receiver detects a gap, it wakes the controller and requests a new keyframe. Managed direct connection logs identify the route and host version.
+- Windows 会话画面获得焦点时，将 Win 组合键、Alt+Tab、Ctrl+Esc 等组合转发给被控端。切到控制中心或其他窗口后恢复本机键盘操作。 A focused Windows session canvas forwards Windows-key shortcuts, Alt+Tab, and Ctrl+Esc to the host. Control Center and other windows use local keyboard input.
+
 ### v1.8.23
 
 - 控制中心展开时，点远端画面即可关闭面板并把同一次点击传给被控端。 Click the remote picture to close Control Center and send that same click to the host.
@@ -165,7 +171,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.23**。 The table describes **v1.8.23**.
+下表对应 **v1.8.24**。 The table describes **v1.8.24**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

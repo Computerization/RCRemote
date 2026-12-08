@@ -960,13 +960,10 @@ impl Session {
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let menu_was_open = self.menu.is_some();
         let escape = ctx.input_mut(|i| {
-            (menu_was_open || fullscreen) && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+            menu_was_open && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
         });
-        if escape && self.menu.take().is_none() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F3)) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+        if escape {
+            self.menu = None;
         }
 
         let mut close = false;
@@ -993,7 +990,7 @@ impl Session {
                             .clicked();
                         if ui.available_width() >= 95.0 {
                             let label = if fullscreen { tr!("退出全屏", "Exit full screen") } else { tr!("全屏", "Full screen") };
-                            if button(ui, label, tr!("切换此窗口的全屏显示，也可以按 F3。", "Toggle full screen with this button or F3."), true, false, true)
+                            if button(ui, label, tr!("切换此窗口的全屏显示。", "Toggle full screen for this window."), true, false, true)
                                 .clicked()
                             {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
@@ -2716,6 +2713,7 @@ pub(super) mod tests {
         enum PointerInput {
             Move(i32, i32),
             Button(bool),
+            Key(u16, bool),
         }
         use PointerInput::{Button, Move};
 
@@ -2777,10 +2775,33 @@ pub(super) mod tests {
                 } else if packet.msg_type == MsgType::MouseButton as u16 {
                     assert_eq!(packet.payload[0], egui::PointerButton::Primary as u8);
                     input.push(Button(packet.payload[1] != 0));
+                } else if packet.msg_type == MsgType::KeyEvent as u16 {
+                    let mut reader = Reader::new(&packet.payload);
+                    assert_eq!(reader.u8().unwrap(), 0);
+                    input.push(PointerInput::Key(reader.u16().unwrap(), reader.u8().unwrap() != 0));
                 }
             }
             panic!("input marker did not reach the loopback peer");
         };
+
+        draw(&mut session, 0.01, vec![]);
+        let mut full_screen = RawInput { time: Some(0.02), ..Default::default() };
+        full_screen.viewports.get_mut(&ViewportId::ROOT).unwrap().fullscreen = Some(true);
+        full_screen.events = [egui::Key::F3, egui::Key::Escape].into_iter().flat_map(|key| {
+            [true, false].map(|pressed| Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+        }).collect();
+        let output = ctx.run(full_screen, |ctx| assert!(!session.draw(ctx, None, &mut NoBackend)));
+        assert!(output.viewport_output[&ViewportId::ROOT].commands.is_empty());
+        assert_eq!(read_input(&session), [
+            PointerInput::Key(0x72, true), PointerInput::Key(0x72, false),
+            PointerInput::Key(0x1b, true), PointerInput::Key(0x1b, false),
+        ]);
 
         let menu = open(&mut session, 0.1);
         let section = visible_text(&menu, "帧率").unwrap().center();

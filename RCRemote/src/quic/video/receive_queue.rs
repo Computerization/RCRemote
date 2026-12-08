@@ -17,6 +17,7 @@ pub(super) struct ReceiveQueue {
     // Later arrivals share the first held packet's deadline.
     deadline: Option<Instant>,
     needs_keyframe: bool,
+    recovery_due: bool,
 }
 
 impl ReceiveQueue {
@@ -32,6 +33,7 @@ impl ReceiveQueue {
             self.pending.clear();
             self.deadline = None;
             self.needs_keyframe = false;
+            self.recovery_due = false;
         }
 
         let id = packet.begin.frame_id;
@@ -49,6 +51,7 @@ impl ReceiveQueue {
             self.ready.clear();
             self.pending.retain(|next| newer(next.begin.frame_id, id));
             self.needs_keyframe = false;
+            self.recovery_due = false;
             self.enqueue(packet);
             self.flush();
             return;
@@ -81,6 +84,14 @@ impl ReceiveQueue {
 
     pub(super) fn has_ready(&self) -> bool {
         !self.ready.is_empty()
+    }
+
+    pub(super) fn can_wake_reader(&self) -> bool {
+        self.has_ready() || self.recovery_due
+    }
+
+    pub(super) fn take_recovery(&mut self) -> bool {
+        std::mem::take(&mut self.recovery_due)
     }
 
     pub(super) fn expire(&mut self, now: Instant) {
@@ -129,6 +140,7 @@ impl ReceiveQueue {
         self.pending.clear();
         self.deadline = None;
         self.needs_keyframe = true;
+        self.recovery_due = true;
     }
 
     fn recover_from_backpressure(&mut self) {

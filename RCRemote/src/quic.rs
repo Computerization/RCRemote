@@ -413,7 +413,7 @@ impl Transport for QuicTransport {
                 tokio::select! {
                     biased;
                     result = read => result,
-                    _ = video.packet_ready() => Err(io::ErrorKind::WouldBlock.into()),
+                    _ = video.packet_or_recovery_ready() => Err(io::ErrorKind::WouldBlock.into()),
                 }
             }),
             None => block(read),

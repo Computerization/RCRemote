@@ -1,5 +1,6 @@
-use eframe::egui::Key;
-use std::cell::Cell;
+use eframe::egui::{Event, Key};
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::Threading::GetCurrentThreadId,
@@ -11,7 +12,7 @@ use windows::Win32::{
         },
         WindowsAndMessaging::{
             CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, MSG, PM_REMOVE,
-            WH_GETMESSAGE, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+            WH_GETMESSAGE, WM_KEYDOWN, WM_KEYUP, WM_NULL, WM_SYSKEYDOWN, WM_SYSKEYUP,
         },
     },
 };
@@ -20,6 +21,11 @@ use windows::Win32::{
 // This preserves its position in the event queue, including among mouse events.
 const MODIFIER_SCAN: isize = 0x64; // F13
 const CAPS_LOCK_SCAN: isize = 0x65; // F14
+const SYSTEM_SCAN: isize = 0x66; // F15
+
+mod system_keys;
+pub(super) use system_keys::physical_modifiers;
+use system_keys::Stroke;
 const SHORTCUT_KEYS: [(VIRTUAL_KEY, isize, Key); 5] = [
     (VK_C, 0x2e, Key::C),
     (VK_X, 0x2d, Key::X),
@@ -31,6 +37,7 @@ const SHORTCUT_KEYS: [(VIRTUAL_KEY, isize, Key); 5] = [
 pub(super) enum NativeKey {
     Modifiers,
     CapsLock,
+    System,
     Shortcut(Key),
 }
 
@@ -41,6 +48,7 @@ pub(super) fn decode(key: Key, physical_key: Option<Key>) -> Option<NativeKey> {
     match physical_key? {
         Key::F13 => Some(NativeKey::Modifiers),
         Key::F14 => Some(NativeKey::CapsLock),
+        Key::F15 => Some(NativeKey::System),
         key => SHORTCUT_KEYS
             .iter()
             .any(|&(_, _, physical)| physical == key)
@@ -51,6 +59,7 @@ pub(super) fn decode(key: Key, physical_key: Option<Key>) -> Option<NativeKey> {
 #[derive(Default)]
 pub(super) struct CanvasWindow {
     hook: usize,
+    system: usize,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -58,9 +67,25 @@ struct Listening {
     hook: usize,
     hwnd: usize,
     held: u8,
+    system: usize,
 }
 
-thread_local! { static CANVAS: Cell<Listening> = Cell::default(); }
+thread_local! {
+    static CANVAS: Cell<Listening> = Cell::default();
+    static STROKES: RefCell<VecDeque<Stroke>> = const { RefCell::new(VecDeque::new()) };
+}
+
+pub(super) fn is_system_marker(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key {
+            key: Key::F24,
+            physical_key: Some(Key::F15),
+            pressed: false,
+            ..
+        }
+    )
+}
 
 pub(super) fn is_watching() -> bool {
     CANVAS.with(|slot| slot.get().hook != 0)
@@ -71,7 +96,23 @@ unsafe extern "system" fn before_dispatch(code: i32, removed: WPARAM, payload: L
         let msg = &mut *(payload.0 as *mut MSG);
         CANVAS.with(|slot| {
             let mut active = slot.get();
-            if active.hook != 0 && active.hwnd == msg.hwnd.0 as usize {
+            if msg.message == system_keys::MESSAGE && active.hwnd == msg.hwnd.0 as usize {
+                msg.message = WM_NULL;
+                if active.system != 0
+                    && active.system == msg.wParam.0
+                    && active.hwnd == msg.hwnd.0 as usize
+                {
+                    STROKES.with(|queue| {
+                        queue
+                            .borrow_mut()
+                            .push_back(Stroke::from_message(msg.lParam))
+                    });
+                    // A release marker avoids egui commands and key-repeat handling.
+                    msg.message = WM_KEYUP;
+                    msg.wParam = WPARAM(VK_F24.0.into());
+                    msg.lParam = LPARAM((SYSTEM_SCAN << 16) | (0xc0000000_u32 as i32 as isize) | 1);
+                }
+            } else if active.hook != 0 && active.hwnd == msg.hwnd.0 as usize {
                 rewrite_key(msg, &mut active.held);
                 slot.set(active);
             }
@@ -127,6 +168,21 @@ impl CanvasWindow {
         self.watch_window(unsafe { GetFocus() });
     }
 
+    pub(super) fn take_strokes(&self, events: &[Event]) -> VecDeque<Stroke> {
+        if self.system == 0 || CANVAS.with(|slot| slot.get().system) != self.system {
+            return VecDeque::new();
+        }
+        let count = events
+            .iter()
+            .filter(|event| is_system_marker(event))
+            .count();
+        STROKES.with(|slot| {
+            let mut queue = slot.borrow_mut();
+            let count = count.min(queue.len());
+            queue.drain(..count).collect()
+        })
+    }
+
     fn watch_window(&mut self, hwnd: HWND) {
         CANVAS.with(|slot| unsafe {
             let active = slot.get();
@@ -146,11 +202,14 @@ impl CanvasWindow {
                 if active.hook != 0 {
                     let _ = UnhookWindowsHookEx(HHOOK(active.hook as _));
                 }
+                STROKES.with(|queue| queue.borrow_mut().clear());
                 self.hook = hook.0 as usize;
+                self.system = system_keys::attach(hwnd);
                 slot.set(Listening {
                     hook: self.hook,
                     hwnd: hwnd.0 as usize,
                     held: 0,
+                    system: self.system,
                 });
             }
         });
@@ -160,12 +219,15 @@ impl CanvasWindow {
         CANVAS.with(|slot| {
             if self.hook != 0 && slot.get().hook == self.hook {
                 slot.set(Listening::default());
+                STROKES.with(|queue| queue.borrow_mut().clear());
                 unsafe {
                     let _ = UnhookWindowsHookEx(HHOOK(self.hook as _));
                 }
             }
         });
+        system_keys::detach(self.system);
         self.hook = 0;
+        self.system = 0;
     }
 }
 
@@ -235,6 +297,53 @@ fn native_modifier_and_clipboard_keys_are_only_marked_for_the_watched_window() {
         let shift_down = event(hwnd, WM_KEYDOWN, VK_SHIFT, 0x2a);
         let shift_up = event(hwnd, WM_KEYUP, VK_SHIFT, 0x2a);
         let f24 = event(hwnd, WM_KEYDOWN, VK_F24, 0x76);
+        assert_ne!(window.system, 0, "low-level shortcut hook was installed");
+        let stroke = Stroke {
+            vk: 0x5b,
+            down: true,
+            modifiers: eframe::egui::Modifiers::ALT,
+        };
+        let post_stroke = |target, generation| {
+            PostMessageW(
+                target,
+                system_keys::MESSAGE,
+                WPARAM(generation),
+                stroke.packed(),
+            )
+            .unwrap();
+            let mut msg = MSG::default();
+            assert!(PeekMessageW(
+                &mut msg,
+                target,
+                system_keys::MESSAGE,
+                system_keys::MESSAGE,
+                PM_REMOVE
+            )
+            .as_bool());
+            msg
+        };
+        assert_eq!(
+            post_stroke(local_editor, window.system).message,
+            system_keys::MESSAGE
+        );
+        assert_eq!(
+            post_stroke(hwnd, window.system.wrapping_add(1)).message,
+            WM_NULL
+        );
+        let marker = post_stroke(hwnd, window.system);
+        assert_eq!(marker.message, WM_KEYUP);
+        assert_eq!(marker.wParam.0, usize::from(VK_F24.0));
+        assert_eq!((marker.lParam.0 >> 16) & 0x1ff, SYSTEM_SCAN);
+        let strokes = window.take_strokes(&[Event::Key {
+            key: Key::F24,
+            physical_key: Some(Key::F15),
+            pressed: false,
+            repeat: false,
+            modifiers: eframe::egui::Modifiers::NONE,
+        }]);
+        assert_eq!(strokes.len(), 1);
+        assert_eq!(strokes[0].vk, stroke.vk);
+        assert!(strokes[0].down && strokes[0].modifiers.alt);
         window.clear();
         let local_shift = event(hwnd, WM_KEYDOWN, VK_SHIFT, 0x2a);
         SetKeyboardState(&saved).unwrap();

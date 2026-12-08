@@ -20,6 +20,7 @@ pub struct RemoteInput {
     buttons: BTreeSet<u8>,
     cursor: Option<Pos2>,
     paste: paste::Shortcut,
+    offered_focus: bool,
     #[cfg(windows)]
     window: windows::CanvasWindow,
 }
@@ -70,11 +71,15 @@ impl RemoteInput {
             self.release(handle);
             return false;
         }
+        #[cfg(windows)]
+        let mut strokes = self.window.take_strokes(&events);
         if let Some(index) = events
             .iter()
             .rposition(|event| matches!(event, Event::WindowFocused(false)))
         {
             self.release(handle);
+            #[cfg(windows)]
+            strokes.clear();
             events.drain(..=index);
         }
         let canvas_hit =
@@ -82,12 +87,19 @@ impl RemoteInput {
         let on_canvas = |pos: Pos2| {
             canvas_hit && visible.contains(pos) && ctx.layer_id_at(pos) == Some(canvas.layer_id)
         };
-        if !focus_canvas(canvas, &mut events, mode == CanvasInput::PressToFocus, on_canvas) {
+        let offer_focus = !std::mem::replace(&mut self.offered_focus, true)
+            && mode == CanvasInput::Enabled;
+        if !focus_canvas(canvas, &mut events, mode == CanvasInput::PressToFocus, offer_focus, on_canvas) {
             self.release(handle);
             return false;
         }
         #[cfg(windows)]
-        self.window.watch();
+        {
+            // Pair native payloads with their events before any focus filtering.
+            let kept = events.iter().filter(|event| windows::is_system_marker(event)).count();
+            strokes.drain(..strokes.len().saturating_sub(kept));
+            self.window.watch();
+        }
         handle.set_clipboard_active(true);
         if canvas.gained_focus() {
             // egui installs a focus filter once the widget has held focus for a pass.
@@ -105,6 +117,8 @@ impl RemoteInput {
             );
         });
         let mut input = keyboard::InputPass::default();
+        #[cfg(windows)]
+        let routed_shortcut = !strokes.is_empty();
         for (index, event) in events.iter().enumerate() {
             let forward = input.accepts(event, events.get(index + 1));
             match *event {
@@ -161,6 +175,15 @@ impl RemoteInput {
                             self.key(handle, 0x14, pressed, true);
                             continue;
                         }
+                        Some(windows::NativeKey::System) => {
+                            if let Some(stroke) = strokes.pop_front() {
+                                if stroke.down {
+                                    self.modifiers(handle, stroke.modifiers);
+                                }
+                                self.key(handle, stroke.vk, stroke.down, true);
+                            }
+                            continue;
+                        }
                         Some(windows::NativeKey::Shortcut(key)) => (key, None, true),
                         None => (key, physical_key, repeat),
                     };
@@ -200,6 +223,8 @@ impl RemoteInput {
                 _ => {}
             }
         }
+        #[cfg(windows)]
+        let modifiers = if routed_shortcut { windows::physical_modifiers() } else { modifiers };
         self.modifiers(handle, modifiers);
         true
     }
@@ -249,6 +274,7 @@ fn focus_canvas(
     canvas: &egui::Response,
     events: &mut Vec<Event>,
     require_press: bool,
+    offer_focus: bool,
     on_canvas: impl Fn(Pos2) -> bool,
 ) -> bool {
     if let Some((index, pos)) =
@@ -272,6 +298,9 @@ fn focus_canvas(
         }
     } else if require_press {
         canvas.surrender_focus();
+    } else if offer_focus && canvas.ctx.memory(|memory| memory.focused().is_none()) {
+        canvas.request_focus();
+        events.clear();
     }
     let focused = canvas.has_focus();
     if focused {
@@ -331,7 +360,7 @@ mod tests {
                             press(area.center()),
                             Event::Ime(ImeEvent::Commit("新".into())),
                         ];
-                        assert!(focus_canvas(&canvas, &mut events, false, |pos| area.contains(pos)));
+                        assert!(focus_canvas(&canvas, &mut events, false, false, |pos| area.contains(pos)));
                         assert_eq!(events.len(), 2);
                         assert!(
                             matches!(&events[1], Event::Ime(ImeEvent::Commit(text)) if text == "新")
@@ -340,6 +369,7 @@ mod tests {
                         assert!(!focus_canvas(
                             &canvas,
                             &mut vec![press(Pos2::ZERO)],
+                            false,
                             false,
                             |pos| area.contains(pos)
                         ));
