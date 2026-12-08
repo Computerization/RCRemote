@@ -25,6 +25,8 @@ jobs:
           ref: refs/tags/${{ env.RELEASE_TAG }}
       - name: Build and prepare update assets
         shell: pwsh
+        env:
+          RUSTFLAGS: '-C target-feature=+crt-static'
         run: |
           $ErrorActionPreference = 'Stop'
           $version = (Select-String -LiteralPath RCRemote/Cargo.toml -Pattern '^version = "(\d+\.\d+\.\d+)"$').Matches.Groups[1].Value

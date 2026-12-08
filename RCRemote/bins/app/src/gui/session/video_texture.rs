@@ -127,7 +127,18 @@ fn color_image(frame: &FrameInfo, region: Region) -> ColorImage {
     let line = width * 4;
     let opaque_rgb = |p: &[u8]| Color32::from_rgb(p[2], p[1], p[0]);
     let pixels = if line == frame.stride {
-        rows.chunks_exact(4).map(opaque_rgb).collect()
+        let (pixels, _) = rows.as_chunks::<4>();
+        pixels
+            .iter()
+            .map(|&bgra| {
+                let bgra = u32::from_le_bytes(bgra);
+                // Swap the red and blue bytes, preserve green, and force opaque alpha.
+                let rgba =
+                    ((bgra & 0xff) << 16) | (bgra & 0xff00) | ((bgra >> 16) & 0xff) | 0xff00_0000;
+                let [r, g, b, a] = rgba.to_le_bytes();
+                Color32::from_rgba_premultiplied(r, g, b, a)
+            })
+            .collect()
     } else {
         let mut pixels = Vec::with_capacity(width * height);
         for row in rows.chunks_exact(frame.stride) {
@@ -154,6 +165,7 @@ mod tests {
             data: Arc::new([1, 2, 3, 4].repeat((width * height) as usize)),
             monitor: 0,
             true_color: true,
+            hardware_video: false,
             session: 1,
             epoch: 1,
             frame_id: 1,

@@ -33,6 +33,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.17
+
+- 两端均使用新版 Windows 时，会话「画质」可开启 H.264 硬件视频。它适合高动态画面，保留所选分辨率，并按连接带宽设置编码码率。每台设备会记住选择，硬件视频无法启用时自动回到桌面画面传输。 When both endpoints run the updated Windows app, Quality offers optional H.264 hardware video for motion. It preserves the selected resolution and sets an encoding bitrate suited to the connection. The app remembers the choice per device and falls back to desktop streaming when hardware video cannot start.
+- QUIC 在短窗口内重排乱序到达的差分画面，积压时优先恢复最新完整画面。 QUIC briefly reorders dependent frames and recovers with a fresh complete image when the video queue backs up.
+- 加快画面校验与整帧合成。 Frame validation and full-frame assembly use less CPU work.
+
 ### v1.8.16
 
 - 主控端只更新发生变化的纹理区域，跳过画面或切换连接后自动用整帧恢复。整帧解码减少内存复制。 Controllers update changed texture regions and refresh the whole image after skipped frames or a connection switch. Full-frame decoding uses fewer memory copies.
@@ -123,7 +129,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.16**。 The table describes **v1.8.16**.
+下表对应 **v1.8.17**。 The table describes **v1.8.17**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

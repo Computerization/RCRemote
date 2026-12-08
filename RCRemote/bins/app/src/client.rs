@@ -9,7 +9,6 @@ pub use crate::connection::parse_target;
 use crate::device::{self, Direction, SessionLease};
 use crate::telemetry::{HostTimings, Timing};
 use crate::transfer::{self, DOWNLOAD_FLAG};
-use rcremote::assembler::FrameAssembler;
 use rcremote::codec;
 use rcremote::filetx::RecvState;
 use rcremote::net::{Conn, ConnWriter};
@@ -26,6 +25,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 mod caret;
+mod video_decode;
+use video_decode::{DecodeError, Decoded, VideoDecoder};
 
 pub struct FrameInfo {
     pub width: u32,
@@ -34,6 +35,7 @@ pub struct FrameInfo {
     pub data: Arc<Vec<u8>>,
     pub monitor: u8,
     pub true_color: bool,
+    pub hardware_video: bool,
     pub session: u64,
     pub epoch: u32,
     pub frame_id: u32,
@@ -50,6 +52,7 @@ pub enum NetEvent {
     Connected(rcremote::transport::TransportKind, rcremote::peer::PeerInfo),
     Connecting(String),
     DisplayModes(crate::display::DisplayModes),
+    HardwareVideo { available: bool },
     ConnectionFailed(String),
     ScreenInfo {
         w: u32,
@@ -146,6 +149,7 @@ struct Outbox {
     sent: Mutex<Timing>,
     clipboard_epoch: AtomicU64,
     cached_image_transfer: AtomicU32,
+    hardware_video: AtomicBool,
     clipboard_ping: Mutex<Option<(u32, SyncSender<()>)>>,
 }
 
@@ -663,6 +667,14 @@ impl ClientHandle {
         self.send(MsgType::RequestKeyFrame, Vec::new());
     }
 
+    #[cfg(windows)]
+    pub(crate) fn set_hardware_video(&self, enabled: bool) {
+        if self.out.hardware_video.swap(enabled, Ordering::AcqRel) != enabled {
+            let mode = if enabled { VIDEO_CODEC_H264 } else { VIDEO_CODEC_DESKTOP };
+            self.send(MsgType::VideoCodec, vec![mode]);
+        }
+    }
+
     pub fn set_clipboard_sync(&self, enabled: bool) {
         let mut clipboard = self.clipboard.lock().unwrap();
         clipboard.set_enabled(enabled);
@@ -1108,7 +1120,7 @@ fn receive(
     let write_thread =
         std::thread::spawn(move || tx.write(writer, event_session, &outbound_clipboard, &writer_events));
     let start = Instant::now();
-    let mut assembler = FrameAssembler::new();
+    let mut decoder = VideoDecoder::default();
     let mut latest = LatestFrame::default();
     let mut last_rx = start;
     let mut report = start;
@@ -1189,10 +1201,13 @@ fn receive(
         if let Some(packet) = packet {
             prefer_video = false;
             let b = &packet.begin;
-            if assembler.last_frame_id.is_some_and(|last| {
+            if decoder.last_packet.is_some_and(|last| {
                 let advance = b.frame_id.wrapping_sub(last);
                 advance == 0 || advance >= 0x8000_0000
             }) {
+                continue;
+            }
+            if b.is_h264() && !out.hardware_video.load(Ordering::Acquire) {
                 continue;
             }
             let payload = packet.payload();
@@ -1200,22 +1215,19 @@ fn receive(
             window.quic_read.record(packet.assembled_in);
             window.bytes += payload.len() as u64;
             let started = Instant::now();
-            let result = if codec::verify_frame(payload, b.crc) {
-                assembler.assemble(b, &packet.tiles, payload)
-            } else {
-                Err("CRC mismatch".into())
-            };
-            if let Ok(Some(canvas)) = result {
+            let result = decoder.decode(&packet);
+            if let Ok(Decoded::Frame(canvas)) = result {
                 let ready_at = Instant::now();
                 window.decode.record(ready_at - started);
                 total_frames += 1;
                 let info = Arc::new(FrameInfo {
                     width: b.width.into(),
                     height: b.height.into(),
-                    stride: assembler.width * 4,
+                    stride: usize::from(b.width) * 4,
                     data: canvas,
                     monitor: b.monitor,
-                    true_color: b.fmt == codec::FMT_BGRA,
+                    true_color: !b.is_h264() && b.fmt == codec::FMT_BGRA,
+                    hardware_video: b.is_h264(),
                     session,
                     epoch: video_epoch,
                     frame_id: b.frame_id,
@@ -1231,11 +1243,17 @@ fn receive(
                 } else {
                     emit(events, NetEvent::Frame(latest.clone()));
                 }
-            } else {
+            } else if !matches!(result, Ok(Decoded::Buffered)) {
                 window.invalid += 1;
-                assembler.need_keyframe = true;
-                if last_recovery.elapsed() >= Duration::from_secs(1) {
-                    if let Err(error) = result {
+                decoder.reset();
+                if matches!(result, Err(DecodeError::HardwareUnavailable)) {
+                    if out.hardware_video.swap(false, Ordering::AcqRel) {
+                        out.send(MsgType::VideoCodec, vec![VIDEO_CODEC_DESKTOP]);
+                        emit(events, NetEvent::HardwareVideo { available: false });
+                        rcremote::warn2!("[client:{session:016x}] h264_decoder_unavailable");
+                    }
+                } else if last_recovery.elapsed() >= Duration::from_secs(1) {
+                    if let Err(DecodeError::BadFrame(error)) = result {
                         rcremote::warn2!("[client:{session:016x}] frame_rejected id={} error={error}", b.frame_id);
                     }
                     last_recovery = Instant::now();
@@ -1244,10 +1262,25 @@ fn receive(
             }
             continue;
         }
+        if video_epoch != 0 && video.needs_keyframe() && last_recovery.elapsed() >= Duration::from_secs(1) {
+            decoder.reset();
+            last_recovery = Instant::now();
+            out.send(MsgType::RequestKeyFrame, Vec::new());
+        }
         let Some(f) = control else { continue };
         prefer_video = true;
         last_rx = Instant::now();
         match MsgType::from_u16(f.msg_type) {
+            #[cfg(windows)]
+            Some(MsgType::VideoCodec) => match f.payload.as_slice() {
+                [VIDEO_CODEC_H264] => emit(events, NetEvent::HardwareVideo { available: true }),
+                [VIDEO_CODEC_DESKTOP] => {
+                    out.hardware_video.store(false, Ordering::Release);
+                    decoder.reset();
+                    emit(events, NetEvent::HardwareVideo { available: false });
+                }
+                _ => {}
+            },
             Some(MsgType::DisplayModes) => {
                 if let Ok(modes) = crate::display::DisplayModes::read(&f.payload) {
                     emit(events, NetEvent::DisplayModes(modes));
@@ -1259,7 +1292,7 @@ fn receive(
                     video_epoch = f.seq;
                     *latest.lock().unwrap() = None;
                     latest = LatestFrame::default();
-                    assembler = FrameAssembler::new();
+                    decoder = VideoDecoder::default();
                     let monitors = r.u8().unwrap_or(1) as usize;
                     caret.lock().unwrap().set_viewport([w.into(), h.into()], monitors, r);
                     rcremote::info!("[client:{session:016x}] screen monitor={monitor} count={monitors} size={w}x{h}");

@@ -58,10 +58,19 @@ fn send_frame(video: &Sender, id: u32, tiles: &[TileDesc], payload: &[u8]) {
     );
 }
 
-fn recv_packet(reader: &mut Receiver) -> Packet {
-    block(async { tokio::time::timeout(TIMEOUT, reader.0.recv()).await })
-        .unwrap()
-        .unwrap()
+pub(super) fn recv_packet(reader: &mut Receiver) -> Packet {
+    block(async {
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                if let Some(packet) = reader.try_recv() {
+                    break packet;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+    })
+    .unwrap()
 }
 
 fn apply(assembler: &mut FrameAssembler, packet: &Packet) -> bool {
@@ -74,8 +83,7 @@ fn apply(assembler: &mut FrameAssembler, packet: &Packet) -> bool {
 }
 
 #[test]
-#[ignore = "characterizes current QUIC receive scheduling on loopback"]
-fn paced_delta_can_complete_after_its_successor() {
+fn paced_delta_expires_and_a_full_frame_restores_the_chain() {
     let (host, client) = loopback();
     let connection = host.quic_connection().unwrap();
     let video = Sender::new(connection);
@@ -84,7 +92,6 @@ fn paced_delta_can_complete_after_its_successor() {
     let baseline = recv_packet(&mut reader);
 
     const CHUNK: usize = 4096;
-    const PACE: Duration = Duration::from_millis(20);
     let large = [0x11; 64 * HEIGHT as usize * 4];
     let small = [0x22; HEIGHT as usize * 4];
     let left = TileDesc {
@@ -116,52 +123,43 @@ fn paced_delta_can_complete_after_its_successor() {
     ))
     .unwrap();
 
-    // Hold the tail until the receiver has handed off the shorter stream.
-    send_frame(&video, 2, &[right], &small);
-    let successor = recv_packet(&mut reader);
-    let overtook_at = Instant::now();
-    assert_eq!(successor.begin.frame_id, 2);
-    block(bounded(
-        async {
-            for chunk in large[CHUNK..].chunks(CHUNK) {
-                tokio::time::sleep(PACE).await;
-                paced.write_all(chunk).await?;
+    // Complete the successor while the predecessor's tail is held. The timer
+    // must declare the gap on its own, even when the consumer is idle.
+    send_frame(&video, 2, std::slice::from_ref(&right), &small);
+    block(async {
+        tokio::time::timeout(Duration::from_millis(180), async {
+            while !reader.needs_keyframe() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            Ok::<_, quinn::WriteError>(())
-        },
-        TIMEOUT,
-    ))
-    .unwrap();
+        })
+        .await
+        .unwrap();
+    });
+    assert!(reader.try_recv().is_none());
+    block(bounded(paced.write_all(&large[CHUNK..]), TIMEOUT)).unwrap();
     paced.finish().unwrap();
-    let predecessor = recv_packet(&mut reader);
-    let reorder_gap = overtook_at.elapsed();
-    assert_eq!(predecessor.begin.frame_id, 1);
+    assert!(block(complete(paced, TIMEOUT)));
+    send_frame(&video, 3, &[], &[0x33; FRAME_BYTES]);
+    send_frame(&video, 4, &[right], &small);
+    let recovery = recv_packet(&mut reader);
+    let successor = recv_packet(&mut reader);
+    assert_eq!(recovery.begin.frame_id, 3);
+    assert_eq!(successor.begin.frame_id, 4);
+    assert!(!reader.needs_keyframe());
 
     let mut assembler = FrameAssembler::new();
     assert!(apply(&mut assembler, &baseline));
-    assert!(!apply(&mut assembler, &successor));
-    assert!(!apply(&mut assembler, &predecessor));
-    assert!(assembler.need_keyframe);
-
-    // Both deltas are usable when replayed in frame order.
-    let mut assembler = FrameAssembler::new();
-    assert!(apply(&mut assembler, &baseline));
-    assert!(apply(&mut assembler, &predecessor));
+    assert!(apply(&mut assembler, &recovery));
     assert!(apply(&mut assembler, &successor));
-    assert_eq!(assembler.last_frame_id, Some(2));
+    assert_eq!(assembler.last_frame_id, Some(4));
     for row in assembler.canvas().chunks_exact(STRIDE) {
-        assert_eq!(&row[..64 * 4], &large[..64 * 4]);
+        assert_eq!(&row[..64 * 4], &[0x33; 64 * 4]);
         assert_eq!(&row[64 * 4..], &small[..4]);
     }
-    println!(
-        "delta handoff=0,2,1 gap_ms={} applied_in_handoff_order=1/3 applied_in_frame_order=3/3",
-        reorder_gap.as_millis()
-    );
 }
 
 #[test]
-#[ignore = "characterizes current QUIC receive backpressure on loopback"]
-fn full_receive_queue_stalls_stream_open() {
+fn full_receive_queue_keeps_stream_credit_and_control_moving() {
     const OPEN_BUDGET: Duration = Duration::from_millis(180);
     let (mut host, mut client) = loopback();
     client.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -169,32 +167,12 @@ fn full_receive_queue_stalls_stream_open() {
     let video = Sender::new(&connection);
     let mut reader = Receiver::new(client.quic_connection().unwrap());
     let pixels = [0x33; FRAME_BYTES];
-    for id in 0..2 {
-        send_frame(&video, id, &[], &pixels);
-        block(async {
-            tokio::time::timeout(TIMEOUT, async {
-                while reader.0.len() <= id as usize {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await
-            .unwrap();
-        });
-    }
-    let full_at = Instant::now();
-
-    // A full mailbox leaves at most VIDEO_STREAMS read tasks and VIDEO_STREAMS
-    // further streams in Quinn. Send until there is no stream credit left.
-    let mut sent = 2;
-    let open_wait = loop {
-        assert!(sent <= 2 + 2 * VIDEO_STREAMS);
-        let opening = Instant::now();
-        let mut stream = match block(bounded(connection.open_uni(), OPEN_BUDGET)) {
-            Ok(stream) => stream,
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => break opening.elapsed(),
-            Err(error) => panic!("open_uni failed: {error}"),
-        };
-        let begin = frame_begin(sent, &pixels, 0);
+    // Leave the decoder idle for more frames than the old mailbox and stream
+    // credit combined could hold.
+    let sent = 2 + 3 * VIDEO_STREAMS;
+    for id in 0..sent {
+        let mut stream = block(bounded(connection.open_uni(), OPEN_BUDGET)).unwrap();
+        let begin = frame_begin(id, &pixels, 0);
         block(bounded(
             async {
                 stream.write_all(&EPOCH.to_le_bytes()).await?;
@@ -206,12 +184,8 @@ fn full_receive_queue_stalls_stream_open() {
         .unwrap();
         stream.finish().unwrap();
         assert!(block(complete(stream, TIMEOUT)));
-        sent += 1;
-    };
-    assert!(sent > 2);
-    assert_eq!(reader.0.len(), 2);
+    }
 
-    let control_at = Instant::now();
     host.write_all(b"ping").unwrap();
     let mut ping = [0; 4];
     let mut read = 0;
@@ -221,20 +195,15 @@ fn full_receive_queue_stalls_stream_open() {
         read += count;
     }
     assert_eq!(&ping, b"ping");
-    let control_elapsed = control_at.elapsed();
-
-    let first = reader.try_recv().unwrap();
-    let mailbox_age = full_at.elapsed();
-    assert_eq!(first.begin.frame_id, 0);
-    let mut ids = vec![first.begin.frame_id];
-    for _ in 1..sent {
+    let first = recv_packet(&mut reader);
+    assert!(first.begin.frame_id > 0);
+    assert!(apply(&mut FrameAssembler::new(), &first));
+    send_frame(&video, sent, &[], &pixels);
+    let mut last = first.begin.frame_id;
+    while last != sent {
         let packet = recv_packet(&mut reader);
         assert!(apply(&mut FrameAssembler::new(), &packet));
-        ids.push(packet.begin.frame_id);
+        assert!(packet.begin.frame_id > last);
+        last = packet.begin.frame_id;
     }
-    ids.sort_unstable();
-    assert_eq!(ids, (0..sent).collect::<Vec<_>>());
-    send_frame(&video, sent, &[], &pixels);
-    assert_eq!(recv_packet(&mut reader).begin.frame_id, sent);
-    println!("mailbox=2 acknowledged_while_full={} open_wait_ms={} oldest_mailbox_age_at_least_ms={} oldest_read_us={} control_us={} stream_credit_recovered=true", sent - 2, open_wait.as_millis(), mailbox_age.as_millis(), first.assembled_in.as_micros(), control_elapsed.as_micros());
 }

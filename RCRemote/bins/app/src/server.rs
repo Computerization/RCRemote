@@ -131,6 +131,7 @@ pub struct SessionState {
     pub monitor: usize,
     pub display_request: Option<(u8, crate::display::Resolution)>,
     pub true_color: bool,
+    pub hardware_video: bool,
     pub stream_profile: Option<Profile>,
     lock_after_disconnect: bool,
     pub want_keyframe: bool,
@@ -254,6 +255,10 @@ pub(crate) fn handle_client(
         Vec::new(),
     ))
     .map_err(|error| error.to_string())?;
+    if crate::hardware_video::available() {
+        conn.send(&Frame::new(MsgType::VideoCodec, 0, vec![VIDEO_CODEC_H264]))
+            .map_err(|error| error.to_string())?;
+    }
     info!("[host:{session:016x}] connected transport={:?} encrypted={} auth_ms={} fps={} bitrate_kbps={}",
         conn.kind, cfg.encrypt, started.elapsed().as_millis(), cfg.fps, cfg.bitrate_kbps);
 
@@ -269,6 +274,7 @@ pub(crate) fn handle_client(
         monitor: 0,
         display_request: None,
         true_color: false,
+        hardware_video: false,
         stream_profile: conn.adaptive_viewport.then_some(Profile::Balanced),
         lock_after_disconnect: false,
         want_keyframe: true,
@@ -668,6 +674,14 @@ fn handle_control(
         }
         MsgType::RequestKeyFrame => {
             state.lock().unwrap().want_keyframe = true;
+        }
+        MsgType::VideoCodec => {
+            if let [mode @ (VIDEO_CODEC_DESKTOP | VIDEO_CODEC_H264)] = f.payload.as_slice() {
+                let mut state = state.lock().unwrap();
+                let enabled = *mode == VIDEO_CODEC_H264;
+                state.want_keyframe |= enabled != state.hardware_video;
+                state.hardware_video = enabled;
+            }
         }
         MsgType::SetDisplayMode if f.payload.len() == 5 => {
             let mut reader = Reader::new(&f.payload);

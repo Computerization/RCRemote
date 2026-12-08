@@ -7,11 +7,14 @@ use crate::codec::{FrameBegin, TileDesc};
 use std::io;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
+
+mod receive_queue;
+use receive_queue::ReceiveQueue;
 
 const FRAME_HEADER: usize = 34;
 const TILE_HEADER: usize = 16;
@@ -173,17 +176,30 @@ async fn complete(mut stream: quinn::SendStream, budget: Duration) -> bool {
     false
 }
 
-pub struct Receiver(mpsc::Receiver<Packet>);
+pub struct Receiver {
+    queue: Arc<Mutex<ReceiveQueue>>,
+    _closed: oneshot::Sender<()>,
+}
 
 impl Receiver {
     pub(crate) fn new(connection: &quinn::Connection) -> Self {
         let connection = connection.clone();
-        let (send, receive) = mpsc::channel(2);
+        let (closed, mut dropped) = oneshot::channel();
+        let queue = Arc::new(Mutex::new(ReceiveQueue::default()));
+        let incoming = queue.clone();
         runtime().spawn(async move {
             let mut reading = JoinSet::new();
             loop {
+                let deadline = incoming.lock().unwrap().deadline();
                 tokio::select! {
-                    _ = send.closed() => break,
+                    _ = &mut dropped => break,
+                    _ = async {
+                        if let Some(at) = deadline {
+                            tokio::time::sleep_until(at.into()).await;
+                        }
+                    }, if deadline.is_some() => {
+                        incoming.lock().unwrap().expire(Instant::now());
+                    }
                     result = connection.accept_uni(), if reading.len() < VIDEO_STREAMS as usize => {
                         let Ok(mut stream) = result else { break };
                         reading.spawn(async move {
@@ -196,17 +212,27 @@ impl Receiver {
                     }
                     result = reading.join_next(), if !reading.is_empty() => {
                         if let Some(Ok(Some(packet))) = result {
-                            if send.send(packet).await.is_err() { break; }
+                            incoming.lock().unwrap().push(packet, Instant::now());
                         }
                     }
                 }
             }
         });
-        Self(receive)
+        Self {
+            queue,
+            _closed: closed,
+        }
     }
 
     pub fn try_recv(&mut self) -> Option<Packet> {
-        self.0.try_recv().ok()
+        self.queue.lock().unwrap().pop(Instant::now())
+    }
+
+    /// A receive gap broke the delta chain. Poll this alongside `try_recv` and
+    /// request a keyframe on the reliable control channel. The flag stays set
+    /// until a newer independent frame is available or the screen epoch advances.
+    pub fn needs_keyframe(&self) -> bool {
+        self.queue.lock().unwrap().needs_keyframe()
     }
 }
 
@@ -275,9 +301,7 @@ mod tests {
             count += n;
         }
         assert_eq!(&ping, b"ping");
-        let packet = block(async { tokio::time::timeout(timeout, reader.0.recv()).await })
-            .unwrap()
-            .unwrap();
+        let packet = super::latency_tests::recv_packet(&mut reader);
         assert_eq!(packet.begin.frame_id, 2);
         assert_eq!(packet.payload(), [1, 2, 3, 4]);
         done.send(()).unwrap();

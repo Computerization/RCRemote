@@ -17,6 +17,7 @@ pub(super) struct Preferences {
     pub bitrate: u32,
     pub quality: u8,
     pub true_color: bool,
+    pub hardware_video: bool,
     pub monitor: u8,
     pub resolution: Option<(u16, u16)>,
     pub clipboard: bool,
@@ -33,6 +34,7 @@ impl Default for Preferences {
             bitrate: 20_000,
             quality: 0, // Balanced
             true_color: false,
+            hardware_video: false,
             monitor: 0,
             resolution: None,
             clipboard: true,
@@ -148,6 +150,7 @@ mod tests {
         assert_eq!(defaults.fps, 30);
         assert_eq!(defaults.bitrate, 20_000);
         assert!(defaults.clipboard);
+        assert!(!defaults.hardware_video);
 
         write_record(path.clone(), &serde_json::json!({"fps": 60})).unwrap();
         assert_eq!(
@@ -169,6 +172,7 @@ mod tests {
             bitrate: 12_000,
             quality: 2,
             true_color: true,
+            hardware_video: true,
             monitor: 1,
             resolution: Some((1920, 1080)),
             clipboard: false,

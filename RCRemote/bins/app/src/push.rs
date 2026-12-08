@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod picture;
+mod h264;
 use picture::Picture;
 
 pub struct PushCtx {
@@ -129,6 +130,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut last_fps = 0;
     let mut need_keyframe = true;
     let mut encoding = None;
+    let mut hardware = h264::HardwareStream::default();
 
     loop {
         let (
@@ -139,6 +141,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             paused,
             monitor,
             true_color,
+            hardware_video,
             profile,
             keyframe,
             display_request,
@@ -152,6 +155,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 s.paused,
                 s.monitor,
                 s.true_color,
+                s.hardware_video,
                 s.stream_profile,
                 std::mem::take(&mut s.want_keyframe),
                 s.display_request.take(),
@@ -180,16 +184,20 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         } else {
             target_fps.min(stage.max_fps)
         };
-        let next_encoding = (true_color, quality, stage);
+        let hardware_settings = hardware_video.then_some((fps, bitrate));
+        let next_encoding = (true_color, quality, stage, hardware_settings);
         let expired_video = video.needs_keyframe();
         window.network_waits += u64::from(expired_video);
-        if keyframe || expired_video || encoding != Some(next_encoding) {
+        let codec_changed = encoding.is_some_and(|(_, _, _, mode)| mode != hardware_settings);
+        let settings_changed = encoding != Some(next_encoding);
+        if keyframe || expired_video || settings_changed {
             if let Some(frame) = pending.take() {
                 recycle(&mut cap, frame.data);
             }
+            hardware = h264::HardwareStream::default();
             encoding = Some(next_encoding);
         }
-        need_keyframe |= keyframe || expired_video;
+        need_keyframe |= keyframe || expired_video || codec_changed || (settings_changed && hardware_video);
         limiter.set_kbps(bitrate);
         cap.set_target_fps(fps);
         if last_fps != fps {
@@ -300,6 +308,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 latest = None;
                 latest_needs_encoding = false;
                 pending = None;
+                hardware = h264::HardwareStream::default();
                 need_keyframe = true;
                 cap.needs_keyframe = false;
                 {
@@ -333,7 +342,9 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                         continue;
                     }
                     window.captured_frames.record(capture_time);
-                    if let Some(frame) = pending.take() {
+                    // Keep one access unit while waiting for bandwidth. The next
+                    // H.264 unit depends on it, even if a newer capture is ready.
+                    if let Some(frame) = pending.take_if(|frame| !frame.begin.is_h264()) {
                         window.replaced += 1;
                         recycle(&mut cap, frame.data);
                     }
@@ -361,12 +372,17 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 window.rate_waits += u64::from(pending.is_some() || latest_needs_encoding);
                 continue;
             }
-            let picture = Picture::new(width, height, true_color, stage);
+            let picture = if hardware_video {
+                Picture { width, height, format: codec::FMT_BGRA }
+            } else {
+                Picture::new(width, height, true_color, stage)
+            };
             let full = need_keyframe || previous.as_ref().is_none_or(|(sent, _)| *sent != picture);
             if let Some(source) = latest
                 .as_ref()
-                .filter(|_| latest_needs_encoding || (pending.is_none() && full))
+                .filter(|_| pending.is_none() && (latest_needs_encoding || full || hardware.needs_input()))
             {
+                let fresh_capture = latest_needs_encoding || (full && !hardware.needs_input());
                 latest_needs_encoding = false;
                 let start = Instant::now();
                 let data = picture.pixels(source, width, height, stride);
@@ -376,23 +392,36 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                     None
                 };
                 window.region_scans += u64::from(damage.is_some() && !full);
-                pending = prepare_frame(
-                    picture,
-                    data,
-                    previous
-                        .as_ref()
-                        .filter(|_| !full)
-                        .map(|(_, pixels)| Baseline { pixels, damage }),
-                    stage,
-                    quality,
-                    policy.dense_tiles_percent,
-                    workers,
-                    frame_id,
-                    cap.monitor_index as u8,
-                    ctx.cfg.chunk_size,
-                );
+                pending = if let Some(settings) = hardware_settings {
+                    match hardware.prepare(picture, data, settings, frame_id, cap.monitor_index as u8, full, fresh_capture) {
+                        Ok(frame) => frame,
+                        Err(()) => {
+                            ctx.state.lock().unwrap().hardware_video = false;
+                            ctx.writer.lock().unwrap().send(&Frame::new(
+                                MsgType::VideoCodec, 0, vec![VIDEO_CODEC_DESKTOP],
+                            )).map_err(|error| error.to_string())?;
+                            rcremote::warn2!("[host:{:016x}] h264_encoder_unavailable size={}x{} fps={fps}", ctx.session, width, height);
+                            hardware = h264::HardwareStream::default();
+                            need_keyframe = true;
+                            continue;
+                        }
+                    }
+                } else {
+                    prepare_frame(
+                        picture,
+                        data,
+                        previous.as_ref().filter(|_| !full).map(|(_, pixels)| Baseline { pixels, damage }),
+                        stage,
+                        quality,
+                        policy.dense_tiles_percent,
+                        workers,
+                        frame_id,
+                        cap.monitor_index as u8,
+                        ctx.cfg.chunk_size,
+                    )
+                };
                 window.encode.record(start.elapsed());
-                window.unchanged += u64::from(pending.is_none());
+                window.unchanged += u64::from(pending.is_none() && !hardware.needs_input());
             }
         }
 
@@ -436,6 +465,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         if !delivery.delivered {
             window.network_waits += 1;
             need_keyframe = true;
+            hardware = h264::HardwareStream::default();
             frame_id = frame_id.wrapping_add(1);
             recycle(&mut cap, data);
             continue;
@@ -445,7 +475,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         }
         window.frames += 1;
         need_keyframe = false;
-        window.full += u64::from(begin.mode == FrameMode::Full as u8);
+        window.full += u64::from(begin.is_keyframe());
         window.bytes += payload.len() as u64;
         limiter.consume(bytes);
         ctx.stats.frames.fetch_add(1, Ordering::Relaxed);

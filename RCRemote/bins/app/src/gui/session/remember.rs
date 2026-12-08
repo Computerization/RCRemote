@@ -165,6 +165,7 @@ impl Session {
             self.profile =
                 rate::adaptive::Profile::from_wire(preferences.quality).unwrap_or_default();
             self.true_color = preferences.true_color;
+            self.hardware_video_requested = preferences.hardware_video;
             self.clipboard = preferences.clipboard;
             self.view_only = preferences.view_only;
             self.lock_after_disconnect = preferences.lock_after_disconnect;
@@ -234,6 +235,7 @@ impl Session {
             bitrate: saved.bitrate,
             quality: self.profile as u8,
             true_color: self.true_color,
+            hardware_video: self.hardware_video_requested,
             monitor: saved.monitor,
             resolution: saved.resolution,
             clipboard: self.clipboard,
@@ -338,10 +340,12 @@ mod tests {
         });
         assert_eq!(session.current_preferences(), Some(previous));
         session.goal = 90;
+        session.hardware_video_requested = true;
         session.restore_preferences_from(Some(first), |_| {
             panic!("a handover must retain live settings")
         });
         assert_eq!(session.current_preferences().unwrap().fps, 90);
+        assert!(session.current_preferences().unwrap().hardware_video);
         session.restore_preferences_from(Some(second), |key| {
             assert_eq!(key, second);
             None

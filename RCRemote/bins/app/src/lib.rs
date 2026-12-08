@@ -28,6 +28,8 @@ mod dxgi;
 #[cfg(windows)]
 mod hostsvc;
 #[cfg(windows)]
+mod hardware_video;
+#[cfg(windows)]
 mod preferences;
 #[cfg(windows)]
 mod push;

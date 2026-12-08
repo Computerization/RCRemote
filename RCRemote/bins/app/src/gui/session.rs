@@ -111,6 +111,14 @@ enum ReservationRefresh {
     Handover { can_reduce: bool },
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+enum HardwareVideo {
+    Unannounced,
+    Available,
+    Failed,
+}
+
 struct Candidate {
     id: String,
     relay_node: Option<RelayNode>,
@@ -208,6 +216,11 @@ pub struct Session {
     profile: Profile,
     true_color: bool,
     actual_true_color: bool,
+    hardware_video_requested: bool,
+    #[cfg(windows)]
+    hardware_video: HardwareVideo,
+    #[cfg(windows)]
+    actual_hardware_video: bool,
     clipboard: bool,
     view_only: bool,
     lock_after_disconnect: bool,
@@ -272,6 +285,11 @@ impl Session {
             profile: Profile::Balanced,
             true_color: false,
             actual_true_color: false,
+            hardware_video_requested: false,
+            #[cfg(windows)]
+            hardware_video: HardwareVideo::Unannounced,
+            #[cfg(windows)]
+            actual_hardware_video: false,
             clipboard: true,
             view_only: false,
             lock_after_disconnect: false,
@@ -718,6 +736,11 @@ impl Session {
         self.host_timings = HostTimings::default();
         self.quic_read_us = None;
         self.decode_us = None;
+        #[cfg(windows)]
+        {
+            self.hardware_video = HardwareVideo::Unannounced;
+            self.actual_hardware_video = false;
+        }
     }
 
     pub fn poll(&mut self, ctx: &Context) -> Option<Lifecycle> {
@@ -761,6 +784,12 @@ impl Session {
                         frame = Some(next);
                     }
                 }
+                NetEvent::HardwareVideo { available } => {
+                    #[cfg(windows)]
+                    self.on_hardware_video(available);
+                    #[cfg(not(windows))]
+                    let _ = available;
+                }
                 NetEvent::Stat { fps, kbps, rtt, quic_read_us, decode_us } => {
                     self.fps = fps;
                     self.kbps = kbps;
@@ -791,6 +820,20 @@ impl Session {
         }
         self.restore_display();
         lifecycle
+    }
+
+    #[cfg(windows)]
+    fn on_hardware_video(&mut self, available: bool) {
+        match (self.hardware_video, available) {
+            (HardwareVideo::Unannounced, true) => {
+                self.hardware_video = HardwareVideo::Available;
+                if let Some(handle) = self.handle.as_ref().filter(|_| self.hardware_video_requested) {
+                    handle.set_hardware_video(true);
+                }
+            }
+            (HardwareVideo::Available, false) => self.hardware_video = HardwareVideo::Failed,
+            _ => {}
+        }
     }
 
     fn on_connected(&mut self, route: TransportKind, peer: PeerInfo) {
@@ -825,6 +868,10 @@ impl Session {
         self.size = [frame.width, frame.height];
         self.monitor = frame.monitor;
         self.actual_true_color = frame.true_color;
+        #[cfg(windows)]
+        {
+            self.actual_hardware_video = frame.hardware_video;
+        }
         self.texture.submit(ctx, frame);
         self.presentation.record(frame, start);
     }
@@ -1294,10 +1341,54 @@ impl Session {
             self.true_color = !self.true_color;
             self.tune();
         }
+        #[cfg(windows)]
+        self.hardware_video_control(ui);
         if row(ui, tr!("刷新画面", "Refresh screen"), tr!("请求被控端重发一张完整画面，用于修复残影或画面缺块。", "Request a full frame to clear stale or missing pixels."), false, true)
         {
             if let Some(handle) = &self.handle {
                 handle.request_keyframe();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn hardware_video_control(&mut self, ui: &mut Ui) {
+        match self.hardware_video {
+            HardwareVideo::Unannounced => {}
+            HardwareVideo::Available => {
+                let requested = self.hardware_video_requested;
+                let label = if requested {
+                    tr!("硬件视频 · 开", "Hardware video · On")
+                } else {
+                    tr!("硬件视频 · 关", "Hardware video · Off")
+                };
+                if row(
+                    ui,
+                    label,
+                    tr!(
+                        "保留原生分辨率，适合动态画面。H.264 压缩可能影响文字的细节。",
+                        "Keeps native resolution and works well for motion. H.264 compression can affect fine text detail."
+                    ),
+                    requested,
+                    self.connected(),
+                ) {
+                    if let Some(handle) = &self.handle {
+                        self.hardware_video_requested = !requested;
+                        handle.set_hardware_video(!requested);
+                    }
+                }
+            }
+            HardwareVideo::Failed => {
+                row(
+                    ui,
+                    tr!("硬件视频 · 不可用", "Hardware video · Unavailable"),
+                    tr!(
+                        "本次连接无法使用硬件视频，已继续使用桌面画面传输。",
+                        "Hardware video is unavailable for this connection. The desktop stream continues."
+                    ),
+                    false,
+                    false,
+                );
             }
         }
     }
@@ -1537,6 +1628,12 @@ impl Session {
                             for (label, value) in rows {
                                 ui.label(RichText::new(label).color(Color32::WHITE));
                                 ui.label(RichText::new(value).strong().color(Color32::WHITE));
+                                ui.end_row();
+                            }
+                            #[cfg(windows)]
+                            if self.actual_hardware_video {
+                                ui.label(RichText::new(tr!("视频编码", "Video codec")).color(Color32::WHITE));
+                                ui.label(RichText::new("H.264").strong().color(Color32::WHITE));
                                 ui.end_row();
                             }
                         });

@@ -52,6 +52,7 @@ fn test_crc_and_frame_roundtrip() {
     let c = rcremote::util::crc32(data);
     assert_eq!(c, rcremote::util::crc32(data));
     assert_ne!(c, rcremote::util::crc32(b"other"));
+    assert_eq!(rcremote::util::crc32(b"123456789"), 0xcbf4_3926);
 }
 
 #[test]

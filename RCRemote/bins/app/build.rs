@@ -52,6 +52,23 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    println!("cargo:rerun-if-changed=native");
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .flag_if_supported("/utf-8")
+        .flag_if_supported("/EHsc")
+        .files(["native/mf_encoder.cpp", "native/mf_decoder.cpp"])
+        .compile("rcr_mf_video");
+    for library in [
+        "mf", "mfplat", "mfuuid", "d3d11", "dxgi", "dxguid", "ole32", "oleaut32",
+    ] {
+        println!("cargo:rustc-link-lib={library}");
+    }
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-lib=delayimp");
+        println!("cargo:rustc-link-arg=/DELAYLOAD:mfplat.dll");
+    }
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let icon = manifest.join("app.ico");
     let manifest_file = manifest.join("app.manifest");

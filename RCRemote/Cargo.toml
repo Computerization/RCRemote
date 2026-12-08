@@ -1,6 +1,6 @@
 [package]
 name = "rcremote"
-version = "1.8.16"
+version = "1.8.17"
 edition = "2021"
 description = "RCRemote - 低延迟自建远程控制软件"
 authors = ["RCRemote"]
@@ -12,6 +12,7 @@ quic = ["udp-relay", "dep:quinn", "dep:rustls", "dep:rcgen", "dep:tokio"]
 
 [dependencies]
 ring = "0.17"
+crc32fast = "1"
 base64 = { version = "0.22", optional = true }
 url = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }

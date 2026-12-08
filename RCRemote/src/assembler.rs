@@ -16,10 +16,9 @@
 //!
 //! 这里的解法是让画布本身用 `Arc<Vec<u8>>` 持有：
 //!   * 送帧时 `Arc::clone` —— 只加引用计数，零数据拷贝
-//!   * 下一帧开工前检查 `strong_count`：
-//!       - 若 == 1（UI 已经画完并丢掉了），说明我们是唯一持有者，
-//!         直接 `Arc::get_mut` **原地 blit**，一次拷贝都不做
-//!       - 若 > 1（UI 还在用上一帧），才复制一份新缓冲
+//!   * 下一帧通过 `Arc::get_mut` 尝试独占画布：
+//!       - 独占时，直接写入原缓冲，无需复制上一帧来初始化画布
+//!       - 共享时，脏块复制上一帧作为基线；整帧直接使用新缓冲
 //!   * 稳态 60fps 下 UI 的绘制远快于帧间隔，绝大多数帧都能走原地路径
 //!
 //! 于是「脏块基线」和「零拷贝送帧」这两个原本互斥的需求同时满足。
@@ -149,7 +148,17 @@ impl FrameAssembler {
                 return Err(format!("整帧尺寸不符 {} != {}", raw.len(), expect));
             }
             if begin.fmt == codec::FMT_BGRA {
-                self.canvas = Some(Arc::new(raw.into_owned()));
+                match raw {
+                    Cow::Borrowed(pixels) => {
+                        if let Some(canvas) = self.canvas.as_mut().and_then(Arc::get_mut) {
+                            canvas.copy_from_slice(pixels);
+                            self.stat_inplace += 1;
+                        } else {
+                            self.canvas = Some(Arc::new(pixels.to_vec()));
+                        }
+                    }
+                    Cow::Owned(pixels) => self.canvas = Some(Arc::new(pixels)),
+                }
             } else {
                 rgb565_to_bgra(&raw, self.canvas_mut(false));
             }
@@ -220,15 +229,10 @@ impl Default for FrameAssembler {
 /// 位扩展逻辑与 `codec::blit_tile_rgb565` 共用同一个 `expand565`，
 /// 保证「关键帧路径」与「脏块路径」对同一像素给出完全相同的颜色。
 pub fn rgb565_to_bgra(src: &[u8], dst: &mut [u8]) {
-    let n = (dst.len() / 4).min(src.len() / 2);
-    for i in 0..n {
-        let v = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
-        let (b, g, r) = codec::expand565_pub(v);
-        let p = i * 4;
-        dst[p] = b;
-        dst[p + 1] = g;
-        dst[p + 2] = r;
-        dst[p + 3] = 255;
+    for (source, target) in src.chunks_exact(2).zip(dst.chunks_exact_mut(4)) {
+        let pixel = u16::from_le_bytes([source[0], source[1]]);
+        let (b, g, r) = codec::expand565_pub(pixel);
+        target.copy_from_slice(&[b, g, r, 255]);
     }
 }
 
@@ -256,20 +260,48 @@ mod tests {
             };
             let mut assembler = FrameAssembler::new();
             let black = vec![0; 256 * bytes_per_pixel];
-            let retained = assembler.assemble(&header, &[], &black).unwrap().unwrap();
+            let first = assembler.assemble(&header, &[], &black).unwrap().unwrap();
+            let first_ptr = first.as_ptr();
+            drop(first);
+
+            header.frame_id += 1;
+            let mut colored = black.clone();
+            if format == codec::FMT_BGRA {
+                colored[..4].copy_from_slice(&[156, 170, 140, 255]);
+            } else {
+                colored[..2].copy_from_slice(&[0x53, 0x8d]);
+            }
+            let retained = assembler.assemble(&header, &[], &colored).unwrap().unwrap();
+            assert_eq!(assembler.stat_inplace, 1);
+            assert_eq!(retained.as_ptr(), first_ptr);
+            assert_eq!(&retained[..4], &[156, 170, 140, 255]);
             let before = retained.as_ref().clone();
 
-            header.frame_id = 2;
+            header.frame_id += 1;
+            let raw = assembler.assemble(&header, &[], &black).unwrap().unwrap();
+            assert_eq!(assembler.stat_inplace, 1);
+            assert_eq!(retained.as_slice(), before);
+            assert_eq!(&raw[..3], &[0; 3]);
+            let raw_before = raw.as_ref().clone();
+
+            header.frame_id += 1;
             let white = codec::compress_frame(&vec![255; black.len()], 2);
             let current = assembler.assemble(&header, &[], &white).unwrap().unwrap();
             assert_eq!(assembler.stat_copy, 0);
-            assert_eq!(retained.as_slice(), before);
+            assert_eq!(raw.as_slice(), raw_before);
             assert_eq!(current.as_slice(), &[255; 1024]);
 
-            header.frame_id = 3;
+            header.frame_id += 1;
             header.mode = FrameMode::Tiles as u8;
             header.tile_count = 1;
-            let tile = TileDesc { x: 1, y: 1, w: 1, h: 1, off: 0, len: bytes_per_pixel as u32 };
+            let tile = TileDesc {
+                x: 1,
+                y: 1,
+                w: 1,
+                h: 1,
+                off: 0,
+                len: bytes_per_pixel as u32,
+            };
             let partial = assembler
                 .assemble(&header, &[tile], &black[..bytes_per_pixel])
                 .unwrap()

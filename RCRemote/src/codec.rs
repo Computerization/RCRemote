@@ -21,6 +21,10 @@ pub enum FrameMode {
     Full = 0,
     /// 脏块增量
     Tiles = 1,
+    /// Independently decodable H.264 access unit with SPS/PPS and IDR.
+    H264Key = 2,
+    /// H.264 access unit that depends on preceding frames.
+    H264Delta = 3,
 }
 
 #[derive(Debug, Clone)]
@@ -35,7 +39,7 @@ pub struct FrameBegin {
     pub crc: u32,
     pub monitor: u8,
     pub ts_ms: u64,
-    /// 0=整帧 1=脏块
+    /// FrameMode wire value.
     pub mode: u8,
     /// tile 边长
     pub tile: u16,
@@ -44,6 +48,14 @@ pub struct FrameBegin {
 }
 
 impl FrameBegin {
+    pub fn is_keyframe(&self) -> bool {
+        self.mode == FrameMode::Full as u8 || self.mode == FrameMode::H264Key as u8
+    }
+
+    pub fn is_h264(&self) -> bool {
+        self.mode == FrameMode::H264Key as u8 || self.mode == FrameMode::H264Delta as u8
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(40);
         v.extend_from_slice(&self.frame_id.to_le_bytes());

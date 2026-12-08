@@ -87,7 +87,12 @@ pub enum MsgType {
     /// Controller requests tracking with [0] or [1]. The host echoes the request
     /// sequence and sends a DesktopCaret payload or an empty payload to clear it.
     ImeCaret = 52,
+    /// [1] advertises or requests H.264. [0] selects or reports desktop mode.
+    VideoCodec = 53,
 }
+
+pub const VIDEO_CODEC_DESKTOP: u8 = 0;
+pub const VIDEO_CODEC_H264: u8 = 1;
 
 impl MsgType {
     pub fn from_u16(v: u16) -> Option<MsgType> {
@@ -138,6 +143,7 @@ impl MsgType {
             50 => DisplayModes,
             51 => SetDisplayMode,
             52 => ImeCaret,
+            53 => VideoCodec,
             _ => return None,
         })
     }
