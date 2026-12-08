@@ -2,7 +2,7 @@
 
 use crate::tr;
 use crate::clip_sync::{
-    send_scheduled_parts, ClipboardSync, ControllerClipboard, SystemClipboard, BOUND_PASTE_CAPABILITY, MULTIPART_CAPABILITY,
+    send_scheduled_parts, ClipboardSync, ControllerClipboard, SystemClipboard, BOUND_PASTE_CAPABILITY, MAX_BOUND_TRANSFER, MULTIPART_CAPABILITY,
 };
 use crate::connection::build_endpoints;
 pub use crate::connection::parse_target;
@@ -331,7 +331,7 @@ fn clipboard_worker(
             sent_image = None;
             // The low two wire bits remain the single/first/more/last part code.
             transfer = if bound {
-                transfer % (u32::MAX >> 2) + 1
+                transfer % MAX_BOUND_TRANSFER + 1
             } else {
                 0
             };
@@ -1274,6 +1274,8 @@ fn receive(
             rcremote::info!("[client:{session:016x}] receive window_ms={} frames={} fps={fps} kbps={kbps} rtt_ms={} invalid={} replaced={} gap_recoveries={} receive_ms={} decode_wait_ms={} decode_ms={} inputs={} merged_moves={merged} input_queue_ms={input}",
                 elapsed.as_millis(), window.decode.count(), rtt.map_or("-".into(), |ms: u32| ms.to_string()),
                 window.invalid, window.replaced_frames, window.gap_recoveries, window.quic_read, window.decode_wait, window.decode, input.count());
+            rcremote::info!("[client:{session:016x}] receive_p90_p99_ms assembly={} decode_wait={} decode={} input_queue={}",
+                window.quic_read.tails(), window.decode_wait.tails(), window.decode.tails(), input.tails());
             emit(
                 events,
                 NetEvent::Stat {

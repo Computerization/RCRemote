@@ -1872,24 +1872,33 @@ struct PresentationStats {
     since: Option<Instant>,
     wait: Timing,
     prepare: Timing,
+    frame_gap: Timing,
+    last_frame: Option<(u64, u32, Instant)>,
     latest_prepare: Option<(Instant, u64)>,
 }
 
 impl PresentationStats {
     fn record(&mut self, frame: &FrameInfo, start: Instant) {
+        if self.last_frame.is_some_and(|(session, epoch, _)| (session, epoch) != (frame.session, frame.epoch)) {
+            *self = Self::default();
+        }
         let since = *self.since.get_or_insert(start);
         self.wait.record(start.saturating_duration_since(frame.ready_at));
         let prepared = Instant::now();
         self.prepare.record(prepared - start);
+        if let Some((_, _, previous)) = self.last_frame.replace((frame.session, frame.epoch, prepared)) {
+            self.frame_gap.record(prepared - previous);
+        }
         self.latest_prepare = self.prepare.average_us().map(|us| (prepared, us));
         let elapsed = prepared - since;
         if elapsed >= PRESENTATION_WINDOW {
             let fps = self.prepare.count() as f64 / elapsed.as_secs_f64();
             rcremote::info!(
-                "[client:{:016x}] render window_ms={} frame={} submitted={} fps={fps:.1} ready_to_prepare_ms={} texture_prepare_ms={}",
+                "[client:{:016x}] render window_ms={} frame={} submitted={} fps={fps:.1} ready_to_prepare_ms={} texture_prepare_ms={} submit_gap_ms={} submit_gap_p90_p99_ms={} ready_p90_p99_ms={} prepare_p90_p99_ms={}",
                 frame.session, elapsed.as_millis(), frame.frame_id, self.prepare.count(), self.wait, self.prepare,
+                self.frame_gap, self.frame_gap.tails(), self.wait.tails(), self.prepare.tails(),
             );
-            *self = Self { latest_prepare: self.latest_prepare, ..Self::default() };
+            *self = Self { latest_prepare: self.latest_prepare, last_frame: self.last_frame, ..Self::default() };
         }
     }
 

@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 
 const MAX_DAMAGE_METADATA_BYTES: usize = 64 * 1024;
+const MAX_REGION_COPIES: usize = 8;
 
 pub struct DxgiCapturer {
     _device: ID3D11Device,
@@ -202,25 +203,21 @@ impl DxgiCapturer {
                 && self
                     .collect_frame_damage(frame_info.TotalMetadataBufferSize)
                     .is_some();
-            let region = if known_damage {
-                sparse_copy_box(&self.damage, self.width, self.height)
+            let copy = if known_damage {
+                copy_plan(&self.damage, self.width, self.height)
             } else {
-                None
+                CopyPlan::Full
             };
-            if let Some(region) = region {
-                // 基准保留在 staging 中。recycle 返回的 CPU 缓冲可以是任意旧帧。
-                self.context.CopySubresourceRegion(
-                    &self.staging,
-                    0,
-                    region.left,
-                    region.top,
-                    0,
-                    &texture,
-                    0,
-                    Some(&region),
-                );
-            } else {
-                self.context.CopyResource(&self.staging, &texture);
+            // The staging texture retains the baseline regardless of which CPU
+            // buffer recycle returned. All regions come from the same new image.
+            match copy {
+                CopyPlan::Full => self.context.CopyResource(&self.staging, &texture),
+                CopyPlan::Bounds(region) => self.copy_region(&texture, &region),
+                CopyPlan::Regions(regions) => {
+                    for &rect in regions {
+                        self.copy_region(&texture, &copy_box(rect));
+                    }
+                }
             }
             let ok = self.readback();
             self.release_frame()?;
@@ -233,6 +230,12 @@ impl DxgiCapturer {
             }
             Ok(ok)
         }
+    }
+
+    unsafe fn copy_region(&self, texture: &ID3D11Texture2D, region: &D3D11_BOX) {
+        self.context.CopySubresourceRegion(
+            &self.staging, 0, region.left, region.top, 0, texture, 0, Some(region),
+        );
     }
 
     unsafe fn release_frame(&mut self) -> Result<(), String> {
@@ -396,27 +399,54 @@ fn texture_bounds(rect: RECT, width: i32, height: i32) -> Option<[i32; 4]> {
         .then_some([left, top, right, bottom])
 }
 
-fn sparse_copy_box(damage: &[[i32; 4]], width: i32, height: i32) -> Option<D3D11_BOX> {
-    // collect_frame_damage 已校验每个矩形都在纹理范围内。
-    let [left, top, right, bottom] = damage.iter().copied().reduce(|a, b| {
+enum CopyPlan<'a> {
+    Full,
+    Bounds(D3D11_BOX),
+    Regions(&'a [[i32; 4]]),
+}
+
+fn copy_plan(damage: &[[i32; 4]], width: i32, height: i32) -> CopyPlan<'_> {
+    // collect_frame_damage has validated these rectangles against the surface.
+    let Some(bounds) = damage.iter().copied().reduce(|a, b| {
         [
             a[0].min(b[0]),
             a[1].min(b[1]),
             a[2].max(b[2]),
             a[3].max(b[3]),
         ]
-    })?;
-    // 只提交一次拷贝。区域分散或面积较大时走整面拷贝。
-    let area = i64::from(right - left) * i64::from(bottom - top);
-    let surface_area = i64::from(width) * i64::from(height);
-    (area <= surface_area / 8).then_some(D3D11_BOX {
+    }) else { return CopyPlan::Full };
+    let area = |[left, top, right, bottom]: [i32; 4]| i64::from(right - left) * i64::from(bottom - top);
+    let budget = i64::from(width) * i64::from(height) / 8;
+    let bounded = area(bounds);
+    if (2..=MAX_REGION_COPIES).contains(&damage.len()) {
+        let total = damage.iter().copied().map(area).sum::<i64>();
+        if total <= budget && (bounded > budget || bounded > total * 2) {
+            return CopyPlan::Regions(damage);
+        }
+    }
+    if bounded <= budget { CopyPlan::Bounds(copy_box(bounds)) } else { CopyPlan::Full }
+}
+
+fn copy_box([left, top, right, bottom]: [i32; 4]) -> D3D11_BOX {
+    D3D11_BOX {
         left: left as u32,
         top: top as u32,
         front: 0,
         right: right as u32,
         bottom: bottom as u32,
         back: 1,
-    })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn distant_small_regions_do_not_force_a_full_surface_copy() {
+    let size = (1920, 1080);
+    let far = [[0, 0, 64, 64], [1856, 1016, 1920, 1080]];
+    assert!(matches!(copy_plan(&far, size.0, size.1), CopyPlan::Regions(regions) if regions == far));
+    let adjacent = [[0, 0, 64, 64], [64, 0, 128, 64]];
+    assert!(matches!(copy_plan(&adjacent, size.0, size.1), CopyPlan::Bounds(region) if region.right == 128));
+    assert!(matches!(copy_plan(&[[0, 0, 1920, 1080]], size.0, size.1), CopyPlan::Full));
 }
 
 fn pick_output(adapter: &IDXGIAdapter, monitor_index: usize) -> Result<IDXGIOutput, String> {

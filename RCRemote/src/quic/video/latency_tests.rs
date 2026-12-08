@@ -61,6 +61,26 @@ fn send_frame(video: &Sender, id: u32, tiles: &[TileDesc], payload: &[u8]) {
     );
 }
 
+#[test]
+fn exhausted_stream_credit_returns_the_unsent_frame_to_capture() {
+    let (host, _client) = loopback();
+    let connection = host.quic_connection().unwrap();
+    let video = Sender::new(connection);
+    // Keep every stream open without creating a video reader on the peer.
+    let streams = (0..VIDEO_STREAMS).map(|_| {
+        block(bounded(connection.open_uni(), TIMEOUT)).unwrap()
+    }).collect::<Vec<_>>();
+    let payload = vec![0x42; FRAME_BYTES];
+    let begin = frame_begin(1, &payload, 0);
+    let started = Instant::now();
+    let OfferReport::StreamBusy(returned) = video.offer_owned(EPOCH, &begin, &[], payload, TIMEOUT, false).unwrap() else {
+        panic!("no video stream credit remains");
+    };
+    assert!(started.elapsed() < Duration::from_millis(180));
+    assert_eq!(returned, [0x42; FRAME_BYTES]);
+    assert_eq!(streams.len(), VIDEO_STREAMS as usize);
+}
+
 pub(super) fn recv_packet(reader: &mut Receiver) -> Packet {
     block(async {
         tokio::time::timeout(TIMEOUT, async {

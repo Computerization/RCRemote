@@ -33,6 +33,14 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.25
+
+- QUIC 视频流暂时没有额度时，Windows 被控端继续采集。桌面差分可用更新的画面替换待发帧。 The Windows host keeps capturing when QUIC video stream credit runs out and can replace a pending desktop update with a newer one.
+- Windows DXGI 对分散的小块变化分别复制，跳过变化区域之间的大片静止画面。 Windows DXGI capture copies small, scattered changes separately to avoid copying large unchanged areas between them.
+- Windows 被控端在会话暂停或断开后释放该会话按住的键鼠。若桌面暂不可用，恢复后补发释放操作。 The Windows host releases keys and mouse buttons held by a paused or disconnected session. It retries when the regular desktop becomes available again.
+- 已写入的剪贴板传输重复到达时，保留被控端后来复制的内容。 A repeated clipboard transfer leaves newer clipboard content on the host intact.
+- 会话日志增加帧间隔、各环节耗时的 p90/p99、关键帧与差分流量，以及 QUIC 路径统计。 Session logs include frame intervals, p90 and p99 stage timings, keyframe and delta byte counts, and QUIC path statistics.
+
 ### v1.8.24
 
 - Windows 会话绘制由新画面驱动，减少主窗口同步等待造成的掉帧。 Windows submits new session frames without waiting for a synchronized swap of the main window.
@@ -171,7 +179,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.24**。 The table describes **v1.8.24**.
+下表对应 **v1.8.25**。 The table describes **v1.8.25**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

@@ -22,6 +22,27 @@ pub enum KeyMsg {
     Unicode(Vec<u16>),
 }
 
+/// The Windows input identity used for matching a hold to its release.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HeldInput {
+    ScanCode { scancode: u16, extended: bool },
+    Pause,
+    Button(u8),
+}
+
+#[cfg(windows)]
+impl HeldInput {
+    pub fn from_vk(vk: u16) -> Option<Self> {
+        let (scancode, extended) = vk_to_scancode(vk);
+        match scancode {
+            0 if vk == VK_PAUSE.0 => Some(Self::Pause),
+            0 => None,
+            _ => Some(Self::ScanCode { scancode, extended }),
+        }
+    }
+}
+
 pub struct InputInjector {
     last_abs: (i32, i32),
 }
@@ -79,32 +100,7 @@ impl InputInjector {
                     }
                 }
                 MouseMsg::Button { button, down } => {
-                    let flags = match (button, down) {
-                        (0, true) => MOUSEEVENTF_LEFTDOWN,
-                        (0, false) => MOUSEEVENTF_LEFTUP,
-                        (1, true) => MOUSEEVENTF_RIGHTDOWN,
-                        (1, false) => MOUSEEVENTF_RIGHTUP,
-                        (2, true) => MOUSEEVENTF_MIDDLEDOWN,
-                        (2, false) => MOUSEEVENTF_MIDDLEUP,
-                        (3, true) => MOUSEEVENTF_XDOWN,
-                        (3, false) => MOUSEEVENTF_XUP,
-                        _ => return,
-                    };
-                    let data = if button == 3 { 1u32 } else { 0 };
-                    let input = INPUT {
-                        r#type: INPUT_MOUSE,
-                        Anonymous: INPUT_0 {
-                            mi: MOUSEINPUT {
-                                dx: 0,
-                                dy: 0,
-                                mouseData: data,
-                                dwFlags: flags,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    };
-                    SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                    Self::inject_held(HeldInput::Button(button), down);
                 }
                 MouseMsg::Wheel { delta, horizontal } => {
                     let input = INPUT {
@@ -129,6 +125,22 @@ impl InputInjector {
 
     #[cfg(not(windows))]
     pub fn inject_mouse(&mut self, _m: MouseMsg) {}
+
+    /// Returns whether Windows accepted this single press or release.
+    #[cfg(windows)]
+    pub fn inject_held(held: HeldInput, down: bool) -> bool {
+        let input = match held {
+            HeldInput::ScanCode { scancode, extended } => keyboard_input(0, scancode, extended, down),
+            HeldInput::Pause => keyboard_input(VK_PAUSE.0, 0, false, down),
+            HeldInput::Button(button) => {
+                let Some(input) = mouse_button_input(button, down) else {
+                    return false;
+                };
+                input
+            }
+        };
+        unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) == 1 }
+    }
 
     #[cfg(windows)]
     pub fn inject_key(&mut self, k: KeyMsg) {
@@ -174,6 +186,34 @@ impl InputInjector {
 
     #[cfg(not(windows))]
     pub fn inject_key(&mut self, _k: KeyMsg) {}
+}
+
+#[cfg(windows)]
+fn mouse_button_input(button: u8, down: bool) -> Option<INPUT> {
+    let flags = match (button, down) {
+        (0, true) => MOUSEEVENTF_LEFTDOWN,
+        (0, false) => MOUSEEVENTF_LEFTUP,
+        (1, true) => MOUSEEVENTF_RIGHTDOWN,
+        (1, false) => MOUSEEVENTF_RIGHTUP,
+        (2, true) => MOUSEEVENTF_MIDDLEDOWN,
+        (2, false) => MOUSEEVENTF_MIDDLEUP,
+        (3, true) => MOUSEEVENTF_XDOWN,
+        (3, false) => MOUSEEVENTF_XUP,
+        _ => return None,
+    };
+    Some(INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: u32::from(button == 3),
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    })
 }
 
 #[cfg(windows)]
@@ -225,6 +265,18 @@ pub fn vk_to_scancode(_vk: u16) -> (u16, bool) {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x_button_release_matches_the_button_used_on_press() {
+        for (down, flags) in [(true, MOUSEEVENTF_XDOWN), (false, MOUSEEVENTF_XUP)] {
+            let input = mouse_button_input(3, down).unwrap();
+            assert_eq!(input.r#type, INPUT_MOUSE);
+            let mouse = unsafe { input.Anonymous.mi };
+            assert_eq!(mouse.dwFlags, flags);
+            assert_eq!(mouse.mouseData, 1);
+        }
+        assert!(mouse_button_input(4, true).is_none());
+    }
 
     #[test]
     fn windows_keys_use_extended_scan_codes_on_press_and_release() {

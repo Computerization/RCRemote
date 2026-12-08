@@ -10,7 +10,14 @@ const MAX_TEXT: usize = 1024 * 1024;
 pub(crate) const POLL: Duration = Duration::from_millis(65);
 pub(crate) const MULTIPART_CAPABILITY: &[u8] = &[1, 2];
 pub(crate) const BOUND_PASTE_CAPABILITY: &[u8] = &[1, 2, 3];
+pub(crate) const MAX_BOUND_TRANSFER: u32 = u32::MAX >> 2;
 const IMAGE_CAPABILITY: &[u8] = &[1];
+
+fn follows_transfer(transfer: u32, written: u32) -> bool {
+    // Bound transfer IDs cycle through 1..=MAX_BOUND_TRANSFER. Zero is unbound.
+    let distance = (transfer + MAX_BOUND_TRANSFER - written) % MAX_BOUND_TRANSFER;
+    (1..=MAX_BOUND_TRANSFER / 2).contains(&distance)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Contents {
@@ -293,6 +300,7 @@ pub struct ClipboardSync<C: Clipboard = SystemClipboard> {
     next: Instant,
     pending: Option<(ClipboardRevision, C::Prepared)>,
     delivery: Delivery<C::Receipt>,
+    last_written_transfer: Option<u32>,
     bound_paste: bool,
     controller: Option<(u64, Arc<Mutex<ControllerClipboard>>)>,
     multipart: bool,
@@ -407,6 +415,7 @@ impl<C: Clipboard> ClipboardSync<C> {
             pending: None,
             bound_paste: false,
             delivery: Delivery::Idle,
+            last_written_transfer: None,
             controller: None,
             multipart: false,
             incoming: None,
@@ -449,6 +458,7 @@ impl<C: Clipboard> ClipboardSync<C> {
             self.multipart = false;
             self.bound_paste = false;
             self.delivery = Delivery::Idle;
+            self.last_written_transfer = None;
             self.incoming = None;
             if enabled {
                 self.negotiation_deadline = Instant::now() + PASTE_WAIT;
@@ -498,6 +508,10 @@ impl<C: Clipboard> ClipboardSync<C> {
             return;
         }
         if !self.enabled || (kind == MsgType::ClipboardImage && !self.images) {
+            return;
+        }
+        // Ignore completed transfers before they can reset a newer assembly or paste receipt.
+        if transfer != 0 && self.last_written_transfer.is_some_and(|written| !follows_transfer(transfer, written)) {
             return;
         }
         if part == 0 || part == FIRST {
@@ -599,6 +613,9 @@ impl<C: Clipboard> ClipboardSync<C> {
         };
         if !matches!(result, WriteResult::Busy) {
             if let WriteResult::Applied(receipt) = result {
+                if revision.transfer != 0 {
+                    self.last_written_transfer = Some(revision.transfer);
+                }
                 self.delivery = Delivery::Written {
                     transfer: revision.transfer,
                     receipt,
@@ -957,6 +974,39 @@ mod tests {
         RgbaImage::from_fn(32, 16, |x, y| {
             image::Rgba([x as u8, y as u8, 12, x as u8 + 181])
         })
+    }
+
+    fn noisy_screenshot(width: u32, height: u32) -> RgbaImage {
+        let mut seed = 0x823f_a78du32;
+        RgbaImage::from_fn(width, height, |_, _| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            image::Rgba(seed.to_le_bytes())
+        })
+    }
+
+    fn screenshot_parts() -> Vec<(u32, Vec<u8>)> {
+        let image = noisy_screenshot(512, 256);
+        let bytes = encode_image_for_peer(&image, true).unwrap();
+        let mut parts = Vec::new();
+        send_scheduled_parts(MsgType::ClipboardImage, bytes, true, |part, bytes| {
+            parts.push((part, bytes));
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert!(parts.len() > 2);
+        parts
+    }
+
+    fn receive_screenshot_parts(
+        host: &mut ClipboardSync<MemoryClipboard>,
+        transfer: u32,
+        parts: &[(u32, Vec<u8>)],
+    ) {
+        for (part, bytes) in parts {
+            host.receive_part(MsgType::ClipboardImage, (transfer << 2) | part, bytes);
+        }
     }
 
     fn sync_copy(
@@ -1437,14 +1487,62 @@ mod tests {
     }
 
     #[test]
+    fn completed_screenshot_replay_preserves_the_local_copy_and_next_transfer() {
+        let parts = screenshot_parts();
+        let mut host = ClipboardSync::with_clipboard(true, MemoryClipboard::default());
+        assert!(host.accept_image_capability(BOUND_PASTE_CAPABILITY));
+
+        receive_screenshot_parts(&mut host, 23, &parts);
+        assert!(host.ready_to_paste(23).is_ok());
+
+        host.clipboard.copy(text("new local copy"));
+        let local_revision = host.clipboard.sequence(true);
+        assert!(host.ready_to_paste(23).is_err());
+        receive_screenshot_parts(&mut host, 23, &parts);
+        assert_eq!(host.clipboard.sequence(true), local_revision);
+
+        receive_screenshot_parts(&mut host, 24, &parts[..1]);
+        receive_screenshot_parts(&mut host, 23, &parts[parts.len() - 1..]);
+        receive_screenshot_parts(&mut host, 24, &parts[1..]);
+        assert!(host.ready_to_paste(24).is_ok());
+        assert_eq!(host.clipboard.sequence(true), local_revision + 1);
+
+        receive_screenshot_parts(&mut host, 23, &parts);
+        assert!(host.ready_to_paste(24).is_ok());
+        assert_eq!(host.clipboard.sequence(true), local_revision + 1);
+    }
+
+    #[test]
+    fn bound_transfer_order_wraps_and_keeps_zero_reserved() {
+        assert!(follows_transfer(1, MAX_BOUND_TRANSFER));
+        assert!(!follows_transfer(MAX_BOUND_TRANSFER, 1));
+        assert!(!follows_transfer(1, 1));
+    }
+
+    #[test]
+    fn screenshot_with_a_rejected_clipboard_write_can_retry_the_same_transfer() {
+        let parts = screenshot_parts();
+        let mut host = ClipboardSync::with_clipboard(true, MemoryClipboard::default());
+        assert!(host.accept_image_capability(BOUND_PASTE_CAPABILITY));
+
+        host.clipboard.0.borrow_mut().busy = true;
+        receive_screenshot_parts(&mut host, 23, &parts);
+        assert!(host.pending.is_some());
+        host.clipboard.copy(text("new local copy"));
+        let local_revision = host.clipboard.sequence(true);
+        host.clipboard.0.borrow_mut().busy = false;
+        assert!(host.ready_to_paste(23).is_err());
+        assert!(host.pending.is_none());
+        assert_eq!(host.clipboard.sequence(true), local_revision);
+
+        receive_screenshot_parts(&mut host, 23, &parts);
+        assert!(host.ready_to_paste(23).is_ok());
+        assert_eq!(host.clipboard.sequence(true), local_revision + 1);
+    }
+
+    #[test]
     fn crowded_screenshot_exceeding_legacy_wire_limit_arrives_whole_or_not_at_all() {
-        let mut seed = 0x823f_a78du32;
-        let image = RgbaImage::from_fn(1600, 1440, |_, _| {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            image::Rgba(seed.to_le_bytes())
-        });
+        let image = noisy_screenshot(1600, 1440);
         assert!(encode_image(&image).is_none());
         let expected = Contents::Image(image);
         let source_cb = MemoryClipboard::default();

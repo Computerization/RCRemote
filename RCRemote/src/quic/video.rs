@@ -5,12 +5,14 @@ use super::{block, bounded, runtime, VIDEO_STREAMS};
 use crate::assembler::MAX_FRAME_BYTES;
 use crate::codec::{FrameBegin, TileDesc};
 use std::borrow::Cow;
+use std::future::Future;
 use std::io;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
+use std::task::{Context, Poll, Waker};
 use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinSet;
 
@@ -85,6 +87,11 @@ pub struct SendReport {
     pub confirmed_in: Option<Duration>,
 }
 
+pub enum OfferReport {
+    Sent(SendReport),
+    StreamBusy(Vec<u8>),
+}
+
 impl Sender {
     pub(crate) fn new(connection: &quinn::Connection) -> Self {
         Self {
@@ -99,6 +106,10 @@ impl Sender {
 
     pub fn rtt(&self) -> Duration {
         self.connection.rtt()
+    }
+
+    pub fn transport_stats(&self) -> quinn::ConnectionStats {
+        self.connection.stats()
     }
 
     pub fn send(
@@ -125,6 +136,27 @@ impl Sender {
         self.send_frame(epoch, begin, tiles, Cow::Owned(payload), budget, confirm)
     }
 
+    /// Offer a frame without parking the capture loop while all streams are busy.
+    /// With no stream credit, the payload remains the caller's pending frame.
+    pub fn offer_owned(
+        &self,
+        epoch: u32,
+        begin: &FrameBegin,
+        tiles: &[TileDesc],
+        payload: Vec<u8>,
+        budget: Duration,
+        confirm: bool,
+    ) -> io::Result<OfferReport> {
+        let start = Instant::now();
+        let mut open = std::pin::pin!(self.connection.open_uni());
+        let stream = match open.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => result.map_err(io::Error::other)?,
+            Poll::Pending => return Ok(OfferReport::StreamBusy(payload)),
+        };
+        self.write_frame(stream, epoch, begin, tiles, Cow::Owned(payload), start, budget, confirm)
+            .map(OfferReport::Sent)
+    }
+
     fn send_frame(
         &self,
         epoch: u32,
@@ -134,23 +166,33 @@ impl Sender {
         budget: Duration,
         confirm: bool,
     ) -> io::Result<SendReport> {
+        let start = Instant::now();
+        let stream = match block(bounded(self.connection.open_uni(), budget)) {
+            Ok(stream) => stream,
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(expired(start)),
+            Err(error) => return Err(error),
+        };
+        self.write_frame(stream, epoch, begin, tiles, payload, start, budget, confirm)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_frame(
+        &self,
+        mut stream: quinn::SendStream,
+        epoch: u32,
+        begin: &FrameBegin,
+        tiles: &[TileDesc],
+        payload: Cow<'_, [u8]>,
+        start: Instant,
+        budget: Duration,
+        confirm: bool,
+    ) -> io::Result<SendReport> {
         let mut header = Vec::with_capacity(4 + FRAME_HEADER + TILE_HEADER * tiles.len());
         header.extend_from_slice(&epoch.to_le_bytes());
         header.extend_from_slice(&begin.encode());
         for tile in tiles {
             header.extend_from_slice(&tile.encode());
         }
-        let start = Instant::now();
-        let expired = || SendReport {
-            delivered: false,
-            queued_in: start.elapsed(),
-            confirmed_in: None,
-        };
-        let mut stream = match block(bounded(self.connection.open_uni(), budget)) {
-            Ok(stream) => stream,
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(expired()),
-            Err(error) => return Err(error),
-        };
         let queued = block(bounded(
             async {
                 stream.write_chunk(header.into()).await?;
@@ -169,9 +211,9 @@ impl Sender {
         if queued.is_err() {
             let _ = stream.reset(EXPIRED.into());
             return if self.connection.close_reason().is_none() {
-                Ok(expired())
+                Ok(expired(start))
             } else {
-                queued.map(|_| expired())
+                queued.map(|_| expired(start))
             };
         }
         stream.finish().map_err(io::Error::other)?;
@@ -199,6 +241,10 @@ impl Sender {
             confirmed_in: None,
         })
     }
+}
+
+fn expired(start: Instant) -> SendReport {
+    SendReport { delivered: false, queued_in: start.elapsed(), confirmed_in: None }
 }
 
 async fn complete(mut stream: quinn::SendStream, budget: Duration) -> bool {

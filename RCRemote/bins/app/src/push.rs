@@ -6,6 +6,7 @@ use crate::telemetry::{HostTimings, Timing};
 use rcremote::codec::{self, FrameBegin, FrameMode, TileDesc};
 use rcremote::net::ConnWriter;
 use rcremote::proto::*;
+use rcremote::quic::video::OfferReport;
 use rcremote::rate::adaptive::{Adaptation, Policy, Stage};
 use rcremote::rate::RateLimiter;
 use rcremote::util;
@@ -33,6 +34,7 @@ struct StreamWindow {
     encode: Timing,
     queue: Timing,
     confirm: Timing,
+    send_gap: Timing,
     frames: u64,
     idle: u64,
     unchanged: u64,
@@ -41,10 +43,13 @@ struct StreamWindow {
     rate_waits: u64,
     rate_debt_ticks: u64,
     network_waits: u64,
+    stream_credit_waits: u64,
     ticks: u64,
     replaced: u64,
     region_scans: u64,
     bytes: u64,
+    keyframe_bytes: u64,
+    header_bytes: u64,
 }
 
 impl StreamWindow {
@@ -73,11 +78,15 @@ impl StreamWindow {
         });
         let target_fps = ctx.state.lock().unwrap().fps;
         rcremote::info!(
-            "[host:{:016x}] stream window_ms={} backend={backend} target_fps={target_fps} effective_fps={live_fps} scheduler_ticks={} capture_ticks={} captured={} capture_fps={capture_fps:.1} idle={} unchanged={} failures={} sent={} fps={fps} kbps={kbps} full={} rate_wait_ticks={} rate_debt_ticks={} network_wait_ticks={} replaced={} region_scans={} capture_ms={} encode_ms={} queue_ms={} confirm_ms={}",
+            "[host:{:016x}] stream window_ms={} backend={backend} target_fps={target_fps} effective_fps={live_fps} scheduler_ticks={} capture_ticks={} captured={} capture_fps={capture_fps:.1} idle={} unchanged={} failures={} sent={} fps={fps} kbps={kbps} full={} rate_wait_ticks={} rate_debt_ticks={} network_wait_ticks={} stream_credit_wait_ticks={} replaced={} region_scans={} capture_ms={} encode_ms={} queue_ms={} confirm_ms={}",
             ctx.session, elapsed.as_millis(), self.ticks, self.capture.count(), self.captured_frames.count(), self.idle, self.unchanged,
-            self.faults, frames, self.full, self.rate_waits, self.rate_debt_ticks, self.network_waits, self.replaced,
+            self.faults, frames, self.full, self.rate_waits, self.rate_debt_ticks, self.network_waits, self.stream_credit_waits, self.replaced,
             self.region_scans, self.capture, self.encode, self.queue, self.confirm
         );
+        rcremote::info!("[host:{:016x}] stream_p90_p99_ms capture={} encode={} enqueue={} confirm={} send_gap={} send_gap_avg_max={}",
+            ctx.session, self.captured_frames.tails(), self.encode.tails(), self.queue.tails(), self.confirm.tails(), self.send_gap.tails(), self.send_gap);
+        rcremote::info!("[host:{:016x}] video_bytes window_ms={} keyframe={} delta={} headers={}",
+            ctx.session, elapsed.as_millis(), self.keyframe_bytes, self.bytes - self.keyframe_bytes, self.header_bytes);
     }
 }
 
@@ -143,6 +152,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let keyframe_deadline = Duration::from_millis(policy.keyframe_deadline_ms);
     let report_interval = Duration::from_millis(policy.sample_ms);
     let video = ctx.writer.lock().unwrap().video_sender().ok_or("画面需要 QUIC 会话")?;
+    let mut previous_path = video.transport_stats();
     let mut adaptive = Adaptation::default();
     let mut previous = None::<(Picture, Arc<Vec<u8>>)>;
     let mut latest = None::<Arc<Vec<u8>>>;
@@ -153,9 +163,11 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut next_frame = Instant::now();
     let mut capture_at = Instant::now();
     let mut last_report = Instant::now();
+    let mut last_sent: Option<Instant> = None;
     let mut window = StreamWindow::default();
     let mut last_fps = 0;
     let mut need_keyframe = true;
+    let mut waiting_for_stream = false;
     let mut encoding = None;
     let mut hardware = h264::HardwareStream::default();
     let mut desktop_waiting = false;
@@ -199,6 +211,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             latest = None;
             pending = None;
             latest_needs_encoding = false;
+            last_sent = None;
             hardware = h264::HardwareStream::default();
             need_keyframe = true;
             if !desktop_waiting {
@@ -218,6 +231,15 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 adaptive.observe(&policy, window.pressure(elapsed), window.frames);
             }
             std::mem::take(&mut window).report(&ctx, elapsed, cap.backend_name(), last_fps);
+            let current = video.transport_stats();
+            rcremote::info!("[host:{:016x}] quic_path window_ms={} rtt_ms={} min_rtt_ms={} cwnd_bytes={} udp_tx_bytes={} packets_sent={} packets_lost={} bytes_lost={} congestion_events={}",
+                ctx.session, elapsed.as_millis(), current.path.rtt.as_millis(), current.path.min_rtt.as_millis(), current.path.cwnd,
+                current.udp_tx.bytes.saturating_sub(previous_path.udp_tx.bytes),
+                current.path.sent_packets.saturating_sub(previous_path.path.sent_packets),
+                current.path.lost_packets.saturating_sub(previous_path.path.lost_packets),
+                current.path.lost_bytes.saturating_sub(previous_path.path.lost_bytes),
+                current.path.congestion_events.saturating_sub(previous_path.path.congestion_events));
+            previous_path = current;
             last_report = Instant::now();
         }
         let stage = stream_stage(adaptive.stage(&policy), ctx.relayed);
@@ -311,6 +333,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             }
         }
         if paused {
+            last_sent = None;
             std::thread::sleep(Duration::from_millis(60));
             continue;
         }
@@ -323,7 +346,8 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
 
         // An oversized update can borrow from the bitrate bucket. During debt,
         // poll capture at the frame-age interval to keep detecting display changes.
-        let capture_due = capture_at.elapsed() >= max_frame_age;
+        let capture_due = capture_at.elapsed() >= max_frame_age || (waiting_for_stream && !hardware_video);
+        waiting_for_stream = false;
         let rate_debt = previous.is_some()
             && !cap.needs_keyframe
             && !limiter.can_send_frame(rcremote::quic::video::wire_bytes(0, 0));
@@ -497,8 +521,15 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             max_frame_age.max(video.rtt().saturating_mul(3)).min(keyframe_deadline)
         };
         let payload_len = payload.len();
-        let delivery = match video.send_owned(epoch, &begin, &tiles, payload, deadline, need_keyframe) {
-            Ok(report) => report,
+        let delivery = match video.offer_owned(epoch, &begin, &tiles, payload, deadline, need_keyframe) {
+            Ok(OfferReport::Sent(report)) => report,
+            Ok(OfferReport::StreamBusy(payload)) => {
+                window.stream_credit_waits += 1;
+                window.network_waits += 1;
+                waiting_for_stream = true;
+                pending = Some(PreparedFrame { begin, tiles, payload, data, picture });
+                continue;
+            }
             Err(error) => {
                 if !ctx.state.lock().unwrap().alive.load(Ordering::Acquire) || util::is_shutdown() {
                     break;
@@ -527,10 +558,17 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         if let Some((change, _)) = display_change.take() {
             change.confirm();
         }
+        if let Some(previous) = last_sent.replace(Instant::now()) {
+            window.send_gap.record(previous.elapsed());
+        }
         window.frames += 1;
         need_keyframe = false;
         window.full += u64::from(begin.is_keyframe());
         window.bytes += payload_len as u64;
+        if begin.is_keyframe() {
+            window.keyframe_bytes += payload_len as u64;
+        }
+        window.header_bytes += (bytes - payload_len) as u64;
         limiter.consume(bytes);
         ctx.stats.frames.fetch_add(1, Ordering::Relaxed);
         ctx.stats

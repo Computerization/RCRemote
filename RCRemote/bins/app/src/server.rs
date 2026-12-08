@@ -9,7 +9,7 @@ use crate::device::{self, Direction};
 use crate::telemetry::HostTimings;
 use crate::transfer::{self, Reply, DOWNLOAD_FLAG};
 use rcremote::codec;
-use rcremote::input::{vk_to_scancode, InputInjector, KeyMsg, MouseMsg};
+use rcremote::input::{HeldInput, InputInjector, KeyMsg, MouseMsg};
 use rcremote::net::{Conn, ConnWriter};
 use rcremote::peer::PeerInfo;
 use rcremote::proto::*;
@@ -19,7 +19,7 @@ use rcremote::transport::{ConnectAttempt, Transport, TransportKind};
 use rcremote::util;
 use rcremote::{info, warn2};
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -124,6 +124,95 @@ impl Stats {
     }
 }
 
+// Windows shares key/button state across controllers. An empty owner set means
+// an accepted press still needs a release, even after its session has gone away.
+struct DesktopHolds {
+    owners: BTreeMap<HeldInput, BTreeSet<u64>>,
+    retrying: bool,
+}
+
+static DESKTOP_HOLDS: Mutex<DesktopHolds> = Mutex::new(DesktopHolds::new());
+const RELEASE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+impl DesktopHolds {
+    const fn new() -> Self {
+        Self {
+            owners: BTreeMap::new(),
+            retrying: false,
+        }
+    }
+
+    fn update(
+        &mut self,
+        session: u64,
+        input: HeldInput,
+        down: bool,
+        mut submit: impl FnMut(HeldInput, bool) -> bool,
+    ) {
+        if down {
+            if self.owners.get(&input).is_some_and(BTreeSet::is_empty) && submit(input, false) {
+                self.owners.remove(&input);
+            }
+            if submit(input, true) {
+                self.owners.entry(input).or_default().insert(session);
+            }
+        } else if let Some(owners) = self.owners.get_mut(&input) {
+            if owners.remove(&session) && owners.is_empty() && submit(input, false) {
+                self.owners.remove(&input);
+            }
+        }
+    }
+
+    fn release_session(&mut self, session: u64, mut release: impl FnMut(HeldInput) -> bool) {
+        self.owners.retain(|input, owners| {
+            !(owners.remove(&session) && owners.is_empty() && release(*input))
+        });
+    }
+
+    fn retry_pending(&mut self, mut release: impl FnMut(HeldInput) -> bool) -> bool {
+        self.owners.retain(|input, owners| !owners.is_empty() || !release(*input));
+        self.has_pending()
+    }
+
+    fn has_pending(&self) -> bool {
+        self.owners.values().any(BTreeSet::is_empty)
+    }
+
+    fn ensure_retry_worker(&mut self) {
+        if self.retrying || !self.has_pending() {
+            return;
+        }
+        self.retrying = true;
+        std::thread::spawn(|| loop {
+            {
+                let mut holds = DESKTOP_HOLDS.lock().unwrap();
+                if util::is_shutdown() || !holds.retry_on_input_desktop() {
+                    holds.retrying = false;
+                    break;
+                }
+            }
+            std::thread::sleep(RELEASE_RETRY_INTERVAL);
+        });
+    }
+
+    fn retry_on_input_desktop(&mut self) -> bool {
+        let pending = self.has_pending();
+        if pending && crate::capture::is_input_desktop().unwrap_or(false) {
+            self.retry_pending(|input| InputInjector::inject_held(input, false))
+        } else {
+            pending
+        }
+    }
+}
+
+fn submit_held_input(input: HeldInput, down: bool) -> bool {
+    crate::capture::is_input_desktop().unwrap_or(false) && InputInjector::inject_held(input, down)
+}
+
+fn release_held_input(input: HeldInput) -> bool {
+    submit_held_input(input, false)
+}
+
 pub struct SessionState {
     pub quality: u32,
     pub fps: u32,
@@ -139,9 +228,8 @@ pub struct SessionState {
     pub want_keyframe: bool,
     pub paused: bool,
     pub injector: InputInjector,
+    input_session: u64,
     desktop_input_blocked: bool,
-    keys_down: BTreeSet<u16>,
-    buttons_down: BTreeSet<u8>,
     pub origin: (i32, i32),
     pub size: (i32, i32),
     pub alive: Arc<AtomicBool>,
@@ -153,29 +241,51 @@ pub struct SessionState {
 impl SessionState {
     pub(crate) fn block_desktop_input(&mut self) {
         self.desktop_input_blocked = true;
+        self.release_desktop_input();
     }
 
     pub(crate) fn resume_desktop_input(&mut self) -> bool {
-        if !crate::capture::is_input_desktop().unwrap_or(false) {
+        if !self.alive.load(Ordering::Acquire)
+            || !crate::capture::is_input_desktop().unwrap_or(false)
+        {
             return false;
         }
-        self.release_desktop_input();
+        DESKTOP_HOLDS.lock().unwrap().retry_on_input_desktop();
         self.desktop_input_blocked = false;
         true
     }
 
-    fn accepts_desktop_input(&self) -> bool {
-        !self.desktop_input_blocked && crate::capture::is_input_desktop().unwrap_or(false)
+    fn accepts_desktop_input(&mut self) -> bool {
+        if self.desktop_input_blocked {
+            return false;
+        }
+        if crate::capture::is_input_desktop().unwrap_or(false) {
+            return true;
+        }
+        // Input can observe a switch before capture does.
+        self.release_desktop_input();
+        false
     }
 
-    fn release_desktop_input(&mut self) {
-        for vk in std::mem::take(&mut self.keys_down) {
-            let (scancode, extended) = vk_to_scancode(vk);
-            self.injector.inject_key(KeyMsg::Up { vk, scancode, extended });
+    fn update_held_input(&self, input: HeldInput, down: bool) {
+        if !self.desktop_input_blocked {
+            let mut holds = DESKTOP_HOLDS.lock().unwrap();
+            holds.update(self.input_session, input, down, submit_held_input);
+            holds.ensure_retry_worker();
         }
-        for button in std::mem::take(&mut self.buttons_down) {
-            self.injector.inject_mouse(MouseMsg::Button { button, down: false });
-        }
+    }
+
+    fn holds_modifier(&self, left: u16, right: u16) -> bool {
+        let holds = DESKTOP_HOLDS.lock().unwrap();
+        [left, right].into_iter().filter_map(HeldInput::from_vk).any(|input| {
+            holds.owners.get(&input).is_some_and(|owners| owners.contains(&self.input_session))
+        })
+    }
+
+    fn release_desktop_input(&self) {
+        let mut holds = DESKTOP_HOLDS.lock().unwrap();
+        holds.release_session(self.input_session, release_held_input);
+        holds.ensure_retry_worker();
     }
 }
 
@@ -202,7 +312,12 @@ pub fn run(cfg: Arc<ServerConfig>) -> Result<(), String> {
             ) {
                 Ok(t) => {
                     info!("已在中继登记，等待主控端接入…");
-                    return handle_client(Box::new(t), "<relay>", cfg, |_| {});
+                    let result = handle_client(Box::new(t), "<relay>", cfg, |_| {});
+                    // The one-shot relay host would otherwise exit with deferred releases.
+                    while !util::is_shutdown() && DESKTOP_HOLDS.lock().unwrap().has_pending() {
+                        std::thread::sleep(RELEASE_RETRY_INTERVAL);
+                    }
+                    return result;
                 }
                 Err(e) => {
                     attempt += 1;
@@ -312,9 +427,8 @@ pub(crate) fn handle_client(
         want_keyframe: true,
         paused: false,
         injector: InputInjector::new(),
+        input_session: session,
         desktop_input_blocked: false,
-        keys_down: BTreeSet::new(),
-        buttons_down: BTreeSet::new(),
         origin: (0, 0),
         size: crate::capture::GdiCapturer::virtual_desktop(),
         alive: alive.clone(),
@@ -416,12 +530,12 @@ pub(crate) fn handle_client(
                     Some(MsgType::KeyEvent)
                         if matches!(frame.payload.as_slice(), [0, 0x56 | 0x2D, 0, 1]) =>
                     {
-                        let modifier = if frame.payload[1] == 0x56 {
-                            0x11 // Ctrl+V
+                        let (left, right) = if frame.payload[1] == 0x56 {
+                            (0xA2, 0xA3) // Ctrl+V
                         } else {
-                            0x10 // Shift+Insert
+                            (0xA0, 0xA1) // Shift+Insert
                         };
-                        let paste = state.lock().unwrap().keys_down.contains(&modifier);
+                        let paste = state.lock().unwrap().holds_modifier(left, right);
                         if paste || frame.seq != 0 {
                             let result = if paste {
                                 clipboard.ready_to_paste(frame.seq)
@@ -535,6 +649,7 @@ pub(crate) fn handle_client(
     };
 
     alive.store(false, Ordering::Release);
+    state.lock().unwrap().block_desktop_input();
     if let Some(playing) = audio {
         playing.store(false, Ordering::Release);
     }
@@ -542,9 +657,6 @@ pub(crate) fn handle_client(
         job.cancelled.store(true, Ordering::Release);
     }
     reader.shutdown();
-    if crate::capture::is_input_desktop().unwrap_or(false) {
-        state.lock().unwrap().release_desktop_input();
-    }
     if state.lock().unwrap().lock_after_disconnect {
         let locked = unsafe { windows::Win32::System::Shutdown::LockWorkStation() }.is_ok();
         info!("[host:{session:016x}] lock_requested submitted={locked}");
@@ -552,8 +664,8 @@ pub(crate) fn handle_client(
     if let Ok(Err(e)) = cap_thread.join() {
         warn2!("[host:{session:016x}] stream_ended error={e}");
     }
-    info!("[host:{session:016x}] disconnected seconds={:.1} frames={} controls={controls} input_dispatch_ms={dispatch} reason={reason}",
-        started.elapsed().as_secs_f64(), stats.frames.load(Ordering::Relaxed));
+    info!("[host:{session:016x}] disconnected seconds={:.1} frames={} controls={controls} input_dispatch_ms={dispatch} input_dispatch_p90_p99_ms={} reason={reason}",
+        started.elapsed().as_secs_f64(), stats.frames.load(Ordering::Relaxed), dispatch.tails());
     Ok(())
 }
 
@@ -628,13 +740,7 @@ fn handle_control(
             let mut r = Reader::new(&f.payload);
             let button = r.u8()?;
             let down = r.u8()? == 1;
-            let mut s = state.lock().unwrap();
-            if down {
-                s.buttons_down.insert(button);
-            } else {
-                s.buttons_down.remove(&button);
-            }
-            s.injector.inject_mouse(MouseMsg::Button { button, down });
+            state.lock().unwrap().update_held_input(HeldInput::Button(button), down);
         }
         MsgType::MouseWheel => {
             let mut r = Reader::new(&f.payload);
@@ -651,21 +757,8 @@ fn handle_control(
             if kind == 0 {
                 let vk = r.u16()?;
                 let down = r.u8()? == 1;
-                let (sc, ext) = vk_to_scancode(vk);
-                if down {
-                    s.keys_down.insert(vk);
-                    s.injector.inject_key(KeyMsg::Down {
-                        vk,
-                        scancode: sc,
-                        extended: ext,
-                    });
-                } else {
-                    s.keys_down.remove(&vk);
-                    s.injector.inject_key(KeyMsg::Up {
-                        vk,
-                        scancode: sc,
-                        extended: ext,
-                    });
+                if let Some(input) = HeldInput::from_vk(vk) {
+                    s.update_held_input(input, down);
                 }
             } else {
                 let n = r.u32()? as usize;
@@ -998,6 +1091,80 @@ mod tests {
     use std::io;
     use std::net::SocketAddr;
     use std::path::PathBuf;
+
+    #[test]
+    fn disconnect_on_inactive_desktop_retries_only_releases_still_owed() {
+        let mut holds = DesktopHolds::new();
+        let key = HeldInput::from_vk(0x11).unwrap();
+        let button = HeldInput::Button(0);
+        holds.update(1, key, true, |_, _| true);
+        holds.update(1, button, true, |_, _| true);
+
+        holds.release_session(1, |_| false);
+        assert!(holds.retry_pending(|_| false));
+
+        let mut attempted = Vec::new();
+        assert!(holds.retry_pending(|input| {
+            attempted.push(input);
+            input == key
+        }));
+        assert_eq!(attempted, [key, button]);
+
+        assert!(!holds.retry_pending(|input| {
+            assert_eq!(input, button);
+            true
+        }));
+        assert!(!holds.retry_pending(|_| panic!("successful release was retried")));
+    }
+
+    #[test]
+    fn paused_controller_cannot_release_another_controllers_hold() {
+        let mut holds = DesktopHolds::new();
+        let ctrl = HeldInput::from_vk(0x11).unwrap();
+        let left_ctrl = HeldInput::from_vk(0xA2).unwrap();
+        let button = HeldInput::Button(0);
+        for input in [ctrl, left_ctrl, button] {
+            holds.update(1, input, true, |_, _| true);
+        }
+        holds.update(2, left_ctrl, true, |_, _| true);
+        holds.release_session(1, |input| {
+            assert_eq!(input, button);
+            true
+        });
+
+        holds.update(1, ctrl, false, |_, _| panic!("unowned key up"));
+        assert!(!holds.retry_pending(|_| panic!("live hold was queued for release")));
+        holds.update(2, left_ctrl, false, |input, down| {
+            assert_eq!((input, down), (ctrl, false));
+            true
+        });
+        assert!(holds.owners.is_empty());
+    }
+
+    #[test]
+    fn a_successful_new_hold_supersedes_a_failed_release() {
+        let mut holds = DesktopHolds::new();
+        let button = HeldInput::Button(3);
+        holds.update(1, button, true, |_, _| false);
+        holds.release_session(1, |_| panic!("failed press should never be released"));
+
+        holds.update(1, button, true, |_, _| true);
+        holds.update(1, button, false, |_, _| false);
+        assert!(holds.has_pending());
+
+        let mut attempted = Vec::new();
+        holds.update(2, button, true, |input, down| {
+            attempted.push((input, down));
+            down
+        });
+        assert_eq!(attempted, [(button, false), (button, true)]);
+        assert!(!holds.retry_pending(|_| panic!("new hold should survive the retry")));
+        holds.release_session(2, |input| {
+            assert_eq!(input, button);
+            true
+        });
+        assert!(holds.owners.is_empty());
+    }
 
     const DOWNLOAD_ID: u32 = DOWNLOAD_FLAG | 1;
 
