@@ -18,9 +18,11 @@ use rcremote::quic::{self, Admission};
 use rcremote::transport::{ConnectAttempt, Transport, TransportKind};
 use rcremote::util;
 use rcremote::{info, warn2};
+use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -904,39 +906,219 @@ fn start_download(
     let active = active.clone();
     let writer = writer.clone();
     std::thread::spawn(move || {
-        let result = transfer::send_one_with_preparation(
+        run_download(
             &path,
-            &|kind, data| {
-                let mut writer = writer.lock().unwrap();
-                if cancelled.load(Ordering::Acquire) {
-                    return Err("文件传输已取消".into());
-                }
-                writer
-                    .send(&Frame::new(kind, id, data))
-                    .map_err(|error| error.to_string())
-            },
+            id,
+            &active,
+            &writer,
             &rx,
             &cancelled,
             report_preparation,
-            |_, _| {},
         );
-        // Order a failure frame ahead of any new worker using the released slot.
-        let failure_writer =
-            (result.is_err() && !cancelled.load(Ordering::Acquire)).then(|| writer.lock().unwrap());
-        let mut active = active.lock().unwrap();
-        if active
-            .as_ref()
-            .is_some_and(|job| Arc::ptr_eq(&job.cancelled, &cancelled))
-        {
-            active.take();
-            drop(active);
-            if let Some(mut writer) = failure_writer {
-                let _ = writer.send(&Frame::new(
-                    MsgType::FileResult,
-                    id,
-                    transfer::response(false, "远端文件发送失败", false),
-                ));
-            }
-        }
     });
+}
+
+fn run_download(
+    path: &Path,
+    id: u32,
+    active: &Mutex<Option<Download>>,
+    writer: &Mutex<ConnWriter>,
+    replies: &Receiver<Reply>,
+    cancelled: &Arc<AtomicBool>,
+    report_preparation: bool,
+) {
+    let control_write_failed = Cell::new(false);
+    let send_frame = |writer: &mut ConnWriter, kind, data| {
+        writer.send(&Frame::new(kind, id, data)).inspect_err(|_| {
+            control_write_failed.set(true);
+            // A failed write can leave a partial frame. Close before releasing the shared writer.
+            writer.shutdown();
+        })
+    };
+    let result = transfer::send_one_with_preparation(
+        path,
+        &|kind, data| {
+            let mut writer = writer.lock().unwrap();
+            if cancelled.load(Ordering::Acquire) {
+                return Err("文件传输已取消".into());
+            }
+            send_frame(&mut writer, kind, data).map_err(|error| error.to_string())
+        },
+        replies,
+        cancelled,
+        report_preparation,
+        |_, _| {},
+    );
+    // Order a failure frame ahead of any new worker using the released slot.
+    let failure_writer = (result.is_err()
+        && !control_write_failed.get()
+        && !cancelled.load(Ordering::Acquire))
+    .then(|| writer.lock().unwrap());
+    let mut active = active.lock().unwrap();
+    if active
+        .as_ref()
+        .is_some_and(|job| Arc::ptr_eq(&job.cancelled, cancelled))
+    {
+        active.take();
+        drop(active);
+        if let Some(mut writer) = failure_writer {
+            let _ = send_frame(
+                &mut writer,
+                MsgType::FileResult,
+                transfer::response(false, "远端文件发送失败", false),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+
+    const DOWNLOAD_ID: u32 = DOWNLOAD_FLAG | 1;
+
+    #[derive(Clone)]
+    struct TestControlStream {
+        state: Arc<Mutex<ControlStreamState>>,
+        fail_first_write: bool,
+    }
+
+    #[derive(Default)]
+    struct ControlStreamState {
+        writes: Vec<Frame>,
+        bytes_written: usize,
+        closed: bool,
+    }
+
+    impl Transport for TestControlStream {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            unreachable!("the download worker only uses the writer")
+        }
+
+        fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+            let (frame, len) = decode(&buf[4..]).unwrap().unwrap();
+            assert_eq!(len, u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize);
+            let mut state = self.state.lock().unwrap();
+            state.writes.push(frame);
+            if state.closed {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            if self.fail_first_write && state.writes.len() == 1 {
+                state.bytes_written += 4; // The length prefix was written before the timeout.
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            state.bytes_written += buf.len();
+            Ok(())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn set_read_timeout(&mut self, _: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn peer(&self) -> Option<SocketAddr> {
+            None
+        }
+
+        fn local(&self) -> Option<SocketAddr> {
+            None
+        }
+
+        fn shutdown(&self) {
+            self.state.lock().unwrap().closed = true;
+        }
+
+        fn kind(&self) -> TransportKind {
+            TransportKind::Direct
+        }
+
+        fn try_clone_write(&self) -> io::Result<Box<dyn Transport>> {
+            Ok(Box::new(self.clone()))
+        }
+    }
+
+    fn test_file() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "rcr-server-download-{}",
+            rcremote::crypto::gen_token()
+        ));
+        std::fs::write(&path, b"download test").unwrap();
+        path
+    }
+
+    fn download_with_test_stream(path: &Path, fail_first_write: bool) -> ControlStreamState {
+        let state = Arc::new(Mutex::new(ControlStreamState::default()));
+        let conn = Conn::new(Box::new(TestControlStream {
+            state: state.clone(),
+            fail_first_write,
+        }))
+        .unwrap();
+        let (_, writer) = conn.into_split();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let active = Mutex::new(Some(Download {
+            id: DOWNLOAD_ID,
+            cancelled: cancelled.clone(),
+            replies: tx,
+        }));
+        run_download(
+            path,
+            DOWNLOAD_ID,
+            &active,
+            &Mutex::new(writer),
+            &rx,
+            &cancelled,
+            true,
+        );
+        assert!(active.into_inner().unwrap().is_none());
+        Arc::into_inner(state).unwrap().into_inner().unwrap()
+    }
+
+    #[test]
+    fn download_preparation_partial_write_shuts_down_without_file_result() {
+        let path = test_file();
+        let state = download_with_test_stream(&path, true);
+        std::fs::remove_file(path).unwrap();
+
+        let kinds: Vec<_> = state.writes.iter().map(|f| f.msg_type).collect();
+        assert_eq!(kinds, [MsgType::FilePreparing as u16]);
+        assert_eq!(state.bytes_written, 4);
+        assert!(state.closed);
+    }
+
+    #[test]
+    fn download_checksum_read_error_reports_file_result() {
+        let path = test_file();
+        // Windows permits opening the file but fails reads through another handle.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        lock.lock().unwrap();
+        let state = download_with_test_stream(&path, false);
+        drop(lock);
+        std::fs::remove_file(path).unwrap();
+
+        let [preparing, result] = state.writes.as_slice() else {
+            panic!(
+                "expected preparation and failure frames, got {:?}",
+                state.writes
+            );
+        };
+        assert_eq!(preparing.msg_type, MsgType::FilePreparing as u16);
+        assert_eq!(result.msg_type, MsgType::FileResult as u16);
+        assert_eq!(result.seq, DOWNLOAD_ID);
+        assert!(matches!(
+            transfer::reply(MsgType::FileResult, &result.payload),
+            Reply::Failed(_)
+        ));
+        assert!(!state.closed);
+    }
 }

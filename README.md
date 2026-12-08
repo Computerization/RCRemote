@@ -33,6 +33,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.19
+
+- 下载取消和超时会先安排发送远端通知，再清理本地未完成文件。 Download cancellation and timeouts queue the notice to the remote device before cleaning up the partial file.
+- 下载进度写入中断时按会话故障处理。远端文件读取失败仍会显示下载失败状态。 An interrupted progress write is handled as a session failure. Remote file read errors still show a download failure status.
+- Windows H.264 回退到软件解码后，允许下一个关键帧跨过缺帧继续恢复。 After Windows H.264 falls back to software decoding, the next keyframe can resume playback across missing frames.
+
 ### v1.8.18
 
 - 主控跳过中间画面时，会在画布基线仍有效的情况下继续局部更新。相隔较远的小块可以分别更新。 The controller can keep applying partial texture updates after it skips a displayed frame, including separate updates for small regions far apart.
@@ -136,7 +142,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.18**。 The table describes **v1.8.18**.
+下表对应 **v1.8.19**。 The table describes **v1.8.19**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

@@ -15,13 +15,20 @@ pub(super) enum DecodeError {
     HardwareUnavailable,
 }
 
+#[cfg(windows)]
+struct H264Decoder {
+    epoch: u32,
+    size: [u32; 2],
+    decoder: crate::hardware_video::Decoder,
+    awaiting_keyframe: bool,
+}
+
 #[derive(Default)]
 pub(super) struct VideoDecoder {
     desktop: FrameAssembler,
     #[cfg(windows)]
-    hardware: Option<([u32; 2], crate::hardware_video::Decoder)>,
+    h264: Option<H264Decoder>,
     pub(super) last_packet: Option<u32>,
-    on_hardware: bool,
 }
 
 impl VideoDecoder {
@@ -34,8 +41,9 @@ impl VideoDecoder {
         if begin.is_h264() {
             return self.decode_h264(packet);
         }
-        if self.on_hardware {
-            self.reset();
+        #[cfg(windows)]
+        if self.h264.take().is_some() {
+            self.desktop.need_keyframe = true;
         }
         match self.desktop.assemble(begin, &packet.tiles, payload) {
             Ok(Some(canvas)) => {
@@ -63,33 +71,45 @@ impl VideoDecoder {
         let continuous = self
             .last_packet
             .is_some_and(|id| id.wrapping_add(1) == begin.frame_id);
-        if !continuous
-            || self
-                .hardware
-                .as_ref()
-                .is_none_or(|(old_size, _)| *old_size != size)
-        {
-            self.hardware = None;
+        if self.h264.as_ref().is_some_and(|h264| {
+            h264.epoch != packet.epoch
+                || h264.size != size
+                || (!continuous && !h264.awaiting_keyframe)
+        }) {
+            self.h264 = None;
         }
-        if self.hardware.is_none() {
+        if self.h264.is_none() {
             if !begin.is_keyframe() {
                 return Ok(Decoded::NeedsKeyframe);
             }
             let decoder = crate::hardware_video::Decoder::new(width, height)
                 .ok_or(DecodeError::HardwareUnavailable)?;
-            self.hardware = Some((size, decoder));
+            self.h264 = Some(H264Decoder {
+                epoch: packet.epoch,
+                size,
+                decoder,
+                awaiting_keyframe: false,
+            });
             // Release a potentially large desktop canvas when changing codecs.
             self.desktop = FrameAssembler::new();
         }
+        let h264 = self.h264.as_mut().unwrap();
+        if h264.awaiting_keyframe && !begin.is_keyframe() {
+            self.last_packet = Some(begin.frame_id);
+            return Ok(Decoded::Buffered);
+        }
+        h264.awaiting_keyframe = false;
         use crate::hardware_video::DecodeFailure;
-        let output = match self.hardware.as_mut().unwrap().1.push(packet.payload()) {
+        let output = match h264.decoder.push(packet.payload()) {
             Ok(Some(pixels)) => Decoded::Frame(Arc::new(pixels)),
             Ok(None) => Decoded::Buffered,
-            Err(DecodeFailure::NeedsKeyframe) => Decoded::HardwareNeedsKeyframe,
+            Err(DecodeFailure::NeedsKeyframe) => {
+                h264.awaiting_keyframe = true;
+                Decoded::HardwareNeedsKeyframe
+            }
             Err(DecodeFailure::Failed) => return Err(DecodeError::HardwareUnavailable),
         };
         self.last_packet = Some(begin.frame_id);
-        self.on_hardware = true;
         Ok(output)
     }
 
@@ -100,10 +120,14 @@ impl VideoDecoder {
 
     pub(super) fn reset(&mut self) {
         self.desktop.need_keyframe = true;
+        // A transport gap can request another IDR while the native fallback waits.
         #[cfg(windows)]
+        if self
+            .h264
+            .as_ref()
+            .is_some_and(|h264| !h264.awaiting_keyframe)
         {
-            self.hardware = None;
+            self.h264 = None;
         }
-        self.on_hardware = false;
     }
 }

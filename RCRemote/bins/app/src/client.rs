@@ -563,16 +563,55 @@ impl Transfers {
     fn next_id(&self) -> u32 {
         self.next.fetch_add(1, Ordering::Relaxed) % (DOWNLOAD_FLAG - 1) + 1
     }
+
+    fn stop_download(
+        &self,
+        out: &Outbox,
+        events: &Sender<NetEvent>,
+        session: u64,
+        reason: impl FnOnce(&IncomingFile) -> Option<&'static str>,
+    ) {
+        let (mut job, reason) = {
+            let mut download = self.download.lock().unwrap();
+            let Some(reason) = download.active.as_ref().and_then(reason) else {
+                return;
+            };
+            let job = download.active.take().unwrap();
+            download.cancelling = Some(job.id);
+            download.status = None;
+            out.send_tagged(MsgType::FileCancel, job.id, Vec::new());
+            (job, reason)
+        };
+
+        let message = match job.recv.cancel_checked() {
+            Ok(()) => reason.into(),
+            Err(_) => tr!(
+                format!("{reason}。未能删除接收目录中的未完成文件"),
+                format!("{reason}. The partial file is still in the Received folder.")
+            ),
+        };
+        let mut download = self.download.lock().unwrap();
+        if download.cancelling == Some(job.id) {
+            download.cancelling = None;
+            download.publish(events, session, job.id, message);
+        }
+    }
 }
 
 #[derive(Default)]
 struct DownloadState {
     active: Option<IncomingFile>,
+    // Reserve the receive slot until the old file has been closed and removed.
+    cancelling: Option<u32>,
     // Keep the latest status after the job ends, until a new download replaces it.
     status: Option<(u32, String)>,
 }
 
 impl DownloadState {
+    fn busy(&self) -> bool {
+        self.active.is_some() || self.cancelling.is_some()
+    }
+
     fn publish(&mut self, events: &Sender<NetEvent>, session: u64, id: u32, message: String) {
         self.status = Some((id, message));
         emit(events, NetEvent::DownloadStatus { session, id });
@@ -819,30 +858,14 @@ impl ClientHandle {
 
     pub fn transferring(&self) -> bool {
         self.transfers.replies.lock().unwrap().is_some()
-            || self.transfers.download.lock().unwrap().active.is_some()
+            || self.transfers.download.lock().unwrap().busy()
     }
 
     pub fn cancel_files(&self) {
         self.transfers.cancel.store(true, Ordering::Release);
-        let mut download = self.transfers.download.lock().unwrap();
-        if let Some(mut job) = download.active.take() {
-            let id = job.id;
-            let cleanup = job.recv.cancel_checked();
-            self.out.send_tagged(MsgType::FileCancel, id, Vec::new());
-            let message = match cleanup {
-                Ok(()) => tr!("文件下载已取消", "Download cancelled"),
-                Err(_) => tr!(
-                    "下载已取消，未能删除接收目录中的未完成文件",
-                    "Download cancelled. The partial file is still in the received files folder."
-                ),
-            };
-            download.publish(
-                &self.events,
-                self.session,
-                id,
-                message.into(),
-            );
-        }
+        self.transfers.stop_download(&self.out, &self.events, self.session, |_| {
+            Some(tr!("文件下载已取消", "Download cancelled"))
+        });
     }
 
     pub fn query_shared_files(&self) {
@@ -854,7 +877,7 @@ impl ClientHandle {
             return false;
         }
         let mut download = self.transfers.download.lock().unwrap();
-        if download.active.is_some() {
+        if download.busy() {
             return false;
         }
         let id = self.transfers.next_id() | DOWNLOAD_FLAG;
@@ -1230,14 +1253,7 @@ fn receive(
             ping = Some((ping_seq, last_ping));
             out.send(MsgType::Ping, u64::from(ping_seq).to_le_bytes().to_vec());
         }
-        {
-            let mut download = transfers.download.lock().unwrap();
-            if let Some(message) = download.active.as_ref().and_then(|job| job.timeout(Instant::now())) {
-                let id = download.active.take().unwrap().id;
-                out.send_tagged(MsgType::FileCancel, id, Vec::new());
-                download.publish(events, event_session, id, message.into());
-            }
-        }
+        transfers.stop_download(&out, events, event_session, |job| job.timeout(Instant::now()));
         if report.elapsed() >= Duration::from_secs(2) {
             let elapsed = report.elapsed();
             let fps = (window.decode.count() as f64 / elapsed.as_secs_f64()).round() as u32;
