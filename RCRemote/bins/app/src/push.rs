@@ -448,7 +448,8 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         } else {
             max_frame_age.max(video.rtt().saturating_mul(3)).min(keyframe_deadline)
         };
-        let delivery = match video.send(epoch, &begin, &tiles, &payload, deadline, need_keyframe) {
+        let payload_len = payload.len();
+        let delivery = match video.send_owned(epoch, &begin, &tiles, payload, deadline, need_keyframe) {
             Ok(report) => report,
             Err(error) => {
                 if !ctx.state.lock().unwrap().alive.load(Ordering::Acquire) || util::is_shutdown() {
@@ -476,12 +477,12 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         window.frames += 1;
         need_keyframe = false;
         window.full += u64::from(begin.is_keyframe());
-        window.bytes += payload.len() as u64;
+        window.bytes += payload_len as u64;
         limiter.consume(bytes);
         ctx.stats.frames.fetch_add(1, Ordering::Relaxed);
         ctx.stats
             .bytes
-            .fetch_add(payload.len() as u64, Ordering::Relaxed);
+            .fetch_add(payload_len as u64, Ordering::Relaxed);
         frame_id = frame_id.wrapping_add(1);
         if let Some((_, old)) = previous.replace((picture, data)) {
             recycle(&mut cap, old);

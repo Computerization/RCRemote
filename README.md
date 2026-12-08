@@ -33,6 +33,13 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.18
+
+- 主控跳过中间画面时，会在画布基线仍有效的情况下继续局部更新。相隔较远的小块可以分别更新。 The controller can keep applying partial texture updates after it skips a displayed frame, including separate updates for small regions far apart.
+- 文件面板显示远端准备下载和校验进度，并在开始传输后显示下载百分比。取消并重试后，界面显示当前任务的进度。 The Files panel shows preparation and checksum progress before switching to the download percentage. Progress follows the current request when you cancel and retry.
+- 降低整帧重组、RGB565 差分合成和 QUIC 画面发送的内存开销。 Full-frame assembly, RGB565 tile composition, and QUIC video sending use less memory bandwidth.
+- Windows H.264 解码直接写入显示画布，支持 AVX2 像素转换。在回退到软件 H.264 解码时会请求新的关键帧。 Windows H.264 decoding writes directly to the display buffer and supports AVX2 pixel conversion. It requests a fresh keyframe when switching to software H.264 decoding.
+
 ### v1.8.17
 
 - 两端均使用新版 Windows 时，会话「画质」可开启 H.264 硬件视频。它适合高动态画面，保留所选分辨率，并按连接带宽设置编码码率。每台设备会记住选择，硬件视频无法启用时自动回到桌面画面传输。 When both endpoints run the updated Windows app, Quality offers optional H.264 hardware video for motion. It preserves the selected resolution and sets an encoding bitrate suited to the connection. The app remembers the choice per device and falls back to desktop streaming when hardware video cannot start.
@@ -129,7 +136,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.17**。 The table describes **v1.8.17**.
+下表对应 **v1.8.18**。 The table describes **v1.8.18**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

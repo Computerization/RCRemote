@@ -4,6 +4,7 @@
 use super::{block, bounded, runtime, VIDEO_STREAMS};
 use crate::assembler::MAX_FRAME_BYTES;
 use crate::codec::{FrameBegin, TileDesc};
+use std::borrow::Cow;
 use std::io;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -21,6 +22,7 @@ const TILE_HEADER: usize = 16;
 const MAX_TILES: usize = 16_384;
 const MAX_WIRE_SIZE: usize = 4 + FRAME_HEADER + MAX_TILES * TILE_HEADER + MAX_FRAME_BYTES;
 const EXPIRED: u32 = 1;
+const MAX_IN_FLIGHT_SLACK: usize = 64 * 1024;
 
 pub fn wire_bytes(tiles: usize, payload: usize) -> usize {
     4 + FRAME_HEADER + tiles * TILE_HEADER + payload
@@ -105,6 +107,30 @@ impl Sender {
         budget: Duration,
         confirm: bool,
     ) -> io::Result<SendReport> {
+        self.send_frame(epoch, begin, tiles, Cow::Borrowed(payload), budget, confirm)
+    }
+
+    pub fn send_owned(
+        &self,
+        epoch: u32,
+        begin: &FrameBegin,
+        tiles: &[TileDesc],
+        payload: Vec<u8>,
+        budget: Duration,
+        confirm: bool,
+    ) -> io::Result<SendReport> {
+        self.send_frame(epoch, begin, tiles, Cow::Owned(payload), budget, confirm)
+    }
+
+    fn send_frame(
+        &self,
+        epoch: u32,
+        begin: &FrameBegin,
+        tiles: &[TileDesc],
+        payload: Cow<'_, [u8]>,
+        budget: Duration,
+        confirm: bool,
+    ) -> io::Result<SendReport> {
         let mut header = Vec::with_capacity(4 + FRAME_HEADER + TILE_HEADER * tiles.len());
         header.extend_from_slice(&epoch.to_le_bytes());
         header.extend_from_slice(&begin.encode());
@@ -124,8 +150,15 @@ impl Sender {
         };
         let queued = block(bounded(
             async {
-                stream.write_all(&header).await?;
-                stream.write_all(payload).await?;
+                stream.write_chunk(header.into()).await?;
+                match payload {
+                    // A compressed keyframe can have far more unused capacity
+                    // than data. Avoid retaining that memory until the ACK.
+                    Cow::Owned(bytes) if bytes.capacity() - bytes.len() <= MAX_IN_FLIGHT_SLACK => {
+                        stream.write_chunk(bytes.into()).await?;
+                    }
+                    bytes => stream.write_all(&bytes).await?,
+                }
                 Ok::<_, quinn::WriteError>(())
             },
             budget.saturating_sub(start.elapsed()),
@@ -266,7 +299,7 @@ mod tests {
                 stream
             });
             let video = Sender::new(connection);
-            let begin = FrameBegin {
+            let mut begin = FrameBegin {
                 frame_id: 2,
                 width: 1,
                 height: 1,
@@ -282,10 +315,15 @@ mod tests {
                 tile_count: 0,
             };
             transport.write_all(b"ping").unwrap();
-            assert!(video
-                .send(1, &begin, &[], &[1, 2, 3, 4], timeout, true)
-                .unwrap()
-                .delivered);
+            for spare in [0, MAX_IN_FLIGHT_SLACK + 1] {
+                let mut payload = Vec::with_capacity(4 + spare);
+                payload.extend_from_slice(&[1, 2, 3, 4]);
+                assert!(video
+                    .send_owned(1, &begin, &[], payload, timeout, true)
+                    .unwrap()
+                    .delivered);
+                begin.frame_id += 1;
+            }
             received.recv_timeout(timeout).unwrap();
             stalled.reset(EXPIRED.into()).unwrap();
         });
@@ -301,9 +339,11 @@ mod tests {
             count += n;
         }
         assert_eq!(&ping, b"ping");
-        let packet = super::latency_tests::recv_packet(&mut reader);
-        assert_eq!(packet.begin.frame_id, 2);
-        assert_eq!(packet.payload(), [1, 2, 3, 4]);
+        for id in [2, 3] {
+            let packet = super::latency_tests::recv_packet(&mut reader);
+            assert_eq!(packet.begin.frame_id, id);
+            assert_eq!(packet.payload(), [1, 2, 3, 4]);
+        }
         done.send(()).unwrap();
         host.join().unwrap();
     }

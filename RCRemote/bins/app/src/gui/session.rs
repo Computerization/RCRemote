@@ -803,6 +803,11 @@ impl Session {
                     self.host_timings = timings;
                 }
                 NetEvent::FileStatus { message, .. } => self.status = message,
+                NetEvent::DownloadStatus { session, id } => {
+                    if let Some(message) = self.handle.as_ref().and_then(|h| h.download_result(session, id)) {
+                        self.status = message;
+                    }
+                }
                 NetEvent::SharedFiles { files, .. } => self.files = Some(files),
                 NetEvent::AudioFailed { id, message, .. } => {
                     #[cfg(windows)]
@@ -1001,13 +1006,17 @@ impl Session {
         if self.overlay {
             self.draw_overlay(ctx);
         }
-        if !self.status.is_empty() {
+        let download_progress = self.handle.as_ref()
+            .filter(|_| self.menu != Some(Section::Files))
+            .and_then(ClientHandle::download_progress);
+        let status = download_progress.as_deref().unwrap_or(&self.status);
+        if !status.is_empty() {
             egui::Area::new(egui::Id::new("session-status"))
                 .interactable(false)
                 .anchor(egui::Align2::LEFT_BOTTOM, [12.0, -12.0])
                 .show(ctx, |ui| {
                     egui::Frame::NONE.fill(Color32::from_black_alpha(210)).inner_margin(8).show(ui, |ui| {
-                        ui.label(RichText::new(&self.status).color(Color32::WHITE));
+                        ui.label(RichText::new(status).color(Color32::WHITE));
                     });
                 });
         }
@@ -1531,6 +1540,9 @@ impl Session {
 
     fn file_controls(&mut self, ui: &mut Ui, backend: &mut dyn Backend) {
         let Some(handle) = &self.handle else { return };
+        if let Some(progress) = handle.download_progress() {
+            ui.label(RichText::new(progress).strong());
+        }
         let busy = handle.transferring();
         let enabled = !busy && !self.view_only && self.handover.is_none();
         let unavailable = if self.handover.is_some() {
@@ -1578,8 +1590,9 @@ impl Session {
                 if ui
                     .push_id(name, |ui| row(ui, &tr!(format!("下载 {name} · {size} B"), format!("Download {name} · {size} B")), &hint, false, enabled))
                     .inner
+                    && handle.download_file(name.clone())
                 {
-                    handle.download_file(name.clone());
+                    self.status.clear();
                 }
             }
         }

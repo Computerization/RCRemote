@@ -1,24 +1,13 @@
+use crate::client::frame_damage::{FrameStamp, Region};
 use crate::client::FrameInfo;
 use eframe::egui::{self, Color32, ColorImage, Context, TextureHandle};
-use rcremote::codec::TileDesc;
 
 const OPTIONS: egui::TextureOptions = egui::TextureOptions::LINEAR;
-const MAX_TILE_UPLOADS: usize = 8;
 
 #[derive(Default)]
 pub(super) struct VideoTexture {
     pub(super) handle: Option<TextureHandle>,
-    baseline: Option<PresentedFrame>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct PresentedFrame {
-    session: u64,
-    epoch: u32,
-    id: u32,
-    size: [u32; 2],
-    monitor: u8,
-    true_color: bool,
+    baseline: Option<FrameStamp>,
 }
 
 impl VideoTexture {
@@ -27,101 +16,30 @@ impl VideoTexture {
     }
 
     pub(super) fn submit(&mut self, ctx: &Context, frame: &FrameInfo) {
-        let next = PresentedFrame {
-            session: frame.session,
-            epoch: frame.epoch,
-            id: frame.frame_id,
-            size: [frame.width, frame.height],
-            monitor: frame.monitor,
-            true_color: frame.true_color,
-        };
-        let previous = PresentedFrame {
-            id: next.id.wrapping_sub(1),
-            ..next
-        };
-        let full = Region {
-            min: [0, 0],
-            max: [frame.width as usize, frame.height as usize],
-        };
+        let full = Region::full([frame.width, frame.height]);
         if let Some(texture) = &mut self.handle {
-            // The mailbox and UI poll can both skip frames. Damage is relative
-            // to the preceding decoded canvas, which may never have been shown.
-            if self.baseline != Some(previous) || !upload_damage(texture, frame, full) {
+            let damage = self.baseline.and_then(|base| frame.damage.since(base));
+            let regions = damage
+                .as_ref()
+                .map_or(&[][..], |damage| damage.upload_regions(full));
+            if regions.is_empty() {
                 texture.set(color_image(frame, full), OPTIONS);
+            } else {
+                // Every region comes from the newest complete canvas.
+                for &region in regions {
+                    texture.set_partial(region.origin(), color_image(frame, region), OPTIONS);
+                }
             }
         } else {
             self.handle =
                 Some(ctx.load_texture("remote-screen", color_image(frame, full), OPTIONS));
         }
-        self.baseline = Some(next);
+        self.baseline = frame.damage.stamp();
     }
-}
-
-#[derive(Clone, Copy)]
-struct Region {
-    min: [usize; 2],
-    max: [usize; 2],
-}
-
-impl Region {
-    fn tile(tile: &TileDesc) -> Self {
-        let (x, y) = (tile.x as usize, tile.y as usize);
-        Self {
-            min: [x, y],
-            max: [x + tile.w as usize, y + tile.h as usize],
-        }
-    }
-
-    fn union(self, other: Self) -> Self {
-        Self {
-            min: [self.min[0].min(other.min[0]), self.min[1].min(other.min[1])],
-            max: [self.max[0].max(other.max[0]), self.max[1].max(other.max[1])],
-        }
-    }
-
-    fn size(self) -> [usize; 2] {
-        [self.max[0] - self.min[0], self.max[1] - self.min[1]]
-    }
-
-    fn area(self) -> usize {
-        let [w, h] = self.size();
-        w * h
-    }
-}
-
-fn upload_damage(texture: &mut TextureHandle, frame: &FrameInfo, full: Region) -> bool {
-    let Some(first) = frame.tiles.first() else {
-        return false;
-    };
-    let mut bounds = Region::tile(first);
-    let mut tile_area = bounds.area();
-    for tile in &frame.tiles[1..] {
-        let region = Region::tile(tile);
-        bounds = bounds.union(region);
-        tile_area += region.area();
-    }
-
-    // Nearby tiles use one upload. For a few distant tiles, avoid copying
-    // the large unchanged area between them while capping the upload count.
-    let max_area = full.area() / 2;
-    if frame.tiles.len() <= MAX_TILE_UPLOADS
-        && tile_area <= max_area
-        && bounds.area() > 2 * tile_area
-    {
-        for tile in &frame.tiles {
-            let region = Region::tile(tile);
-            texture.set_partial(region.min, color_image(frame, region), OPTIONS);
-        }
-    } else if bounds.area() <= max_area {
-        texture.set_partial(bounds.min, color_image(frame, bounds), OPTIONS);
-    } else {
-        return false;
-    }
-    true
 }
 
 fn color_image(frame: &FrameInfo, region: Region) -> ColorImage {
-    let [x, y] = region.min;
+    let [x, y] = region.origin();
     let [width, height] = region.size();
     let rows = &frame.data[y * frame.stride..(y + height) * frame.stride];
     let line = width * 4;
@@ -155,6 +73,7 @@ fn color_image(frame: &FrameInfo, region: Region) -> ColorImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcremote::codec::TileDesc;
     use std::{sync::Arc, time::Instant};
 
     fn frame(width: u32, height: u32) -> FrameInfo {
@@ -170,8 +89,14 @@ mod tests {
             epoch: 1,
             frame_id: 1,
             tiles: Vec::new(),
+            damage: Default::default(),
             ready_at: Instant::now(),
         }
+    }
+
+    fn decoded(frame: &mut FrameInfo) {
+        let serial = frame.damage.stamp().map_or(1, |stamp| stamp.serial + 1);
+        frame.record_damage(serial);
     }
 
     fn tile(frame: &mut FrameInfo, [x, y, w, h]: [u16; 4], bgra: [u8; 4]) {
@@ -237,17 +162,19 @@ mod tests {
     }
 
     #[test]
-    fn sparse_texture_updates_match_full_canvas_and_skips_refresh_it() {
+    fn sparse_texture_updates_match_full_canvas_after_skipped_decodes() {
         let ctx = Context::default();
         let mut video = VideoTexture::default();
         let mut frame = frame(8, 6);
         let mut canvas = Vec::new();
         frame.frame_id = u32::MAX - 1;
+        decoded(&mut frame);
         check_upload(&mut video, &ctx, &frame, &mut canvas, &[(None, [8, 6])]);
 
         frame.frame_id = u32::MAX;
         tile(&mut frame, [1, 2, 2, 2], [5, 6, 7, 8]);
         tile(&mut frame, [3, 2, 2, 2], [9, 10, 11, 12]);
+        decoded(&mut frame);
         check_upload(
             &mut video,
             &ctx,
@@ -260,6 +187,7 @@ mod tests {
         frame.tiles.clear();
         tile(&mut frame, [0, 0, 1, 2], [13, 14, 15, 16]);
         tile(&mut frame, [7, 5, 1, 1], [17, 18, 19, 20]);
+        decoded(&mut frame);
         check_upload(
             &mut video,
             &ctx,
@@ -269,17 +197,72 @@ mod tests {
         );
 
         // The first changed tile was decoded but its frame was never presented.
+        frame.frame_id = 1;
         frame.tiles.clear();
         tile(&mut frame, [0, 5, 1, 1], [21, 22, 23, 24]);
+        decoded(&mut frame);
         frame.frame_id = 2;
         frame.tiles.clear();
         tile(&mut frame, [7, 0, 1, 1], [25, 26, 27, 28]);
-        check_upload(&mut video, &ctx, &frame, &mut canvas, &[(None, [8, 6])]);
+        decoded(&mut frame);
+        check_upload(
+            &mut video,
+            &ctx,
+            &frame,
+            &mut canvas,
+            &[(Some([0, 5]), [1, 1]), (Some([7, 0]), [1, 1])],
+        );
 
         frame.frame_id += 1;
         frame.tiles.clear();
         tile(&mut frame, [0, 0, 7, 4], [29, 30, 31, 32]);
+        decoded(&mut frame);
         check_upload(&mut video, &ctx, &frame, &mut canvas, &[(None, [8, 6])]);
+    }
+
+    #[test]
+    fn texture_catch_up_requires_complete_recent_history() {
+        let ctx = Context::default();
+        let mut video = VideoTexture::default();
+        let mut frame = frame(8, 6);
+        let mut canvas = Vec::new();
+        decoded(&mut frame);
+        check_upload(&mut video, &ctx, &frame, &mut canvas, &[(None, [8, 6])]);
+
+        for (y, count) in [(1, 4), (2, 5)] {
+            for x in 0..count {
+                frame.frame_id += 1;
+                frame.tiles.clear();
+                tile(&mut frame, [x, y, 1, 1], [x as u8, y as u8, 30, 0]);
+                decoded(&mut frame);
+            }
+            let expected = if count == 4 {
+                (Some([0, 1]), [4, 1])
+            } else {
+                (None, [8, 6])
+            };
+            check_upload(&mut video, &ctx, &frame, &mut canvas, &[expected]);
+        }
+
+        // A complete frame or a discontinuity can change pixels outside every tile.
+        for barrier in ["full frame", "wire gap", "decoder reset"] {
+            let serial = frame.damage.stamp().unwrap().serial + 1;
+            frame.frame_id += if barrier == "wire gap" { 2 } else { 1 };
+            frame.tiles.clear();
+            Arc::make_mut(&mut frame.data).fill(serial as u8);
+            if barrier == "decoder reset" {
+                frame.damage.clear();
+            }
+            if barrier != "full frame" {
+                tile(&mut frame, [2, 4, 1, 1], [4, 5, 6, 0]);
+            }
+            frame.record_damage(serial);
+            frame.frame_id += 1;
+            frame.tiles.clear();
+            tile(&mut frame, [5, 3, 1, 1], [7, 8, 9, 0]);
+            decoded(&mut frame);
+            check_upload(&mut video, &ctx, &frame, &mut canvas, &[(None, [8, 6])]);
+        }
     }
 
     #[test]
@@ -288,9 +271,18 @@ mod tests {
         let mut video = VideoTexture::default();
         let mut frame = frame(8, 6);
         let mut canvas = Vec::new();
+        decoded(&mut frame);
         check_upload(&mut video, &ctx, &frame, &mut canvas, &[(None, [8, 6])]);
         let id = video.handle.as_ref().unwrap().id();
-        for change in ["epoch", "session", "size", "monitor", "color", "invalidate"] {
+        for change in [
+            "epoch",
+            "session",
+            "size",
+            "monitor",
+            "color",
+            "codec",
+            "invalidate",
+        ] {
             frame.frame_id += 1;
             match change {
                 "epoch" => frame.epoch += 1,
@@ -302,11 +294,13 @@ mod tests {
                 }
                 "monitor" => frame.monitor += 1,
                 "color" => frame.true_color = false,
+                "codec" => frame.hardware_video = true,
                 "invalidate" => video.invalidate(),
                 _ => unreachable!(),
             }
             frame.tiles.clear();
             tile(&mut frame, [1, 1, 1, 1], [1, 1, 1, 1]);
+            decoded(&mut frame);
             let size = [frame.width as usize, frame.height as usize];
             check_upload(&mut video, &ctx, &frame, &mut canvas, &[(None, size)]);
             assert_eq!(video.handle.as_ref().unwrap().id(), id);
@@ -315,6 +309,7 @@ mod tests {
         frame.frame_id += 1;
         frame.tiles.clear();
         tile(&mut frame, [3, 11, 1, 1], [2, 3, 4, 5]);
+        decoded(&mut frame);
         check_upload(
             &mut video,
             &ctx,
@@ -330,14 +325,17 @@ mod tests {
         let mut video = VideoTexture::default();
         let mut frame = frame(8, 6);
         let mut canvas = Vec::new();
+        decoded(&mut frame);
         video.submit(&ctx, &frame);
 
         frame.frame_id += 1;
         tile(&mut frame, [1, 1, 2, 1], [5, 6, 7, 8]);
+        decoded(&mut frame);
         video.submit(&ctx, &frame);
         frame.frame_id += 1;
         frame.tiles.clear();
         tile(&mut frame, [2, 1, 1, 1], [9, 10, 11, 12]);
+        decoded(&mut frame);
         check_upload(
             &mut video,
             &ctx,
@@ -353,14 +351,17 @@ mod tests {
         frame.frame_id += 1;
         frame.tiles.clear();
         tile(&mut frame, [7, 5, 1, 1], [13, 14, 15, 16]);
+        decoded(&mut frame);
         video.submit(&ctx, &frame);
 
         frame.frame_id += 1;
         frame.tiles.clear();
         Arc::make_mut(&mut frame.data).fill(17);
+        decoded(&mut frame);
         video.submit(&ctx, &frame);
         frame.frame_id += 1;
         tile(&mut frame, [1, 1, 1, 1], [18, 19, 20, 21]);
+        decoded(&mut frame);
         check_upload(
             &mut video,
             &ctx,

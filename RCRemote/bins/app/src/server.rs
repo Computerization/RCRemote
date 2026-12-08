@@ -315,6 +315,7 @@ pub(crate) fn handle_client(
     let mut clipboard = ClipboardSync::new(false).for_host(session);
     let mut clipboard_mode = None;
     let download = Arc::new(Mutex::new(None::<Download>));
+    let mut progress_request = None;
     let mut audio = None;
     let mut dispatch = crate::telemetry::Timing::default();
     let reason = loop {
@@ -423,22 +424,39 @@ pub(crate) fn handle_client(
                         }
                         continue;
                     }
+                    Some(MsgType::FileQuery)
+                        if frame.seq & DOWNLOAD_FLAG != 0
+                            && frame.payload == DOWNLOAD_PROGRESS_QUERY =>
+                    {
+                        // One pending opt-in per session, consumed by the next download request.
+                        progress_request = Some(frame.seq);
+                        continue;
+                    }
                     Some(MsgType::FileRequest) if frame.seq & DOWNLOAD_FLAG != 0 => {
-                        start_download(frame, &download, &writer);
+                        let report_preparation = progress_request.take() == Some(frame.seq);
+                        start_download(frame, &download, &writer, report_preparation);
                         continue;
                     }
                     Some(
                         kind @ (MsgType::FileAccept | MsgType::FileResult | MsgType::FileCancel),
                     ) if frame.seq & DOWNLOAD_FLAG != 0 => {
+                        if kind == MsgType::FileCancel && progress_request == Some(frame.seq) {
+                            progress_request = None;
+                        }
                         let mut active = download.lock().unwrap();
                         if let Some(job) = active.as_ref().filter(|job| job.id == frame.seq) {
-                            if kind == MsgType::FileCancel {
-                                job.cancelled.store(true, Ordering::Release);
+                            let accepted = if kind == MsgType::FileCancel {
+                                false
                             } else {
-                                let _ = job.replies.send(transfer::reply(kind, &frame.payload));
-                                if kind == MsgType::FileResult {
-                                    active.take();
-                                }
+                                let reply = transfer::reply(kind, &frame.payload);
+                                let accepted = matches!(reply, transfer::Reply::Accepted { .. });
+                                let _ = job.replies.send(reply);
+                                accepted
+                            };
+                            if !accepted {
+                                // Cancellation, a rejected offer, and the final result release the slot.
+                                job.cancelled.store(true, Ordering::Release);
+                                active.take();
                             }
                         }
                         continue;
@@ -859,15 +877,13 @@ fn start_download(
     frame: Frame,
     active: &Arc<Mutex<Option<Download>>>,
     writer: &Arc<Mutex<ConnWriter>>,
+    report_preparation: bool,
 ) {
     let path = std::str::from_utf8(&frame.payload)
         .ok()
         .and_then(|name| transfer::shared_file(&crate::paths::shared_dir(), name));
     let mut active_job = active.lock().unwrap();
-    if active_job
-        .as_ref()
-        .is_some_and(|job| !job.cancelled.load(Ordering::Acquire))
-    {
+    if active_job.is_some() {
         drop(active_job);
         let _ = send_file_result(writer, frame.seq, false, "远端正在准备另一个文件");
         return;
@@ -888,27 +904,39 @@ fn start_download(
     let active = active.clone();
     let writer = writer.clone();
     std::thread::spawn(move || {
-        let result = transfer::send_one(
+        let result = transfer::send_one_with_preparation(
             &path,
             &|kind, data| {
+                let mut writer = writer.lock().unwrap();
+                if cancelled.load(Ordering::Acquire) {
+                    return Err("文件传输已取消".into());
+                }
                 writer
-                    .lock()
-                    .unwrap()
                     .send(&Frame::new(kind, id, data))
                     .map_err(|error| error.to_string())
             },
             &rx,
             &cancelled,
+            report_preparation,
             |_, _| {},
         );
+        // Order a failure frame ahead of any new worker using the released slot.
+        let failure_writer =
+            (result.is_err() && !cancelled.load(Ordering::Acquire)).then(|| writer.lock().unwrap());
+        let mut active = active.lock().unwrap();
+        if active
+            .as_ref()
+            .is_some_and(|job| Arc::ptr_eq(&job.cancelled, &cancelled))
         {
-            let mut active = active.lock().unwrap();
-            if active.as_ref().is_some_and(|job| job.id == id) {
-                active.take();
+            active.take();
+            drop(active);
+            if let Some(mut writer) = failure_writer {
+                let _ = writer.send(&Frame::new(
+                    MsgType::FileResult,
+                    id,
+                    transfer::response(false, "远端文件发送失败", false),
+                ));
             }
-        }
-        if result.is_err() && !cancelled.load(Ordering::Acquire) {
-            let _ = send_file_result(&writer, id, false, "远端文件发送失败");
         }
     });
 }

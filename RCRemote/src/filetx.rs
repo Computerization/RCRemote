@@ -117,17 +117,41 @@ pub fn checksum(reader: &mut impl Read) -> std::io::Result<(u64, u32)> {
 }
 
 pub fn checksum_until(reader: &mut impl Read, cancelled: impl Fn() -> bool) -> std::io::Result<(u64, u32)> {
+    checksum_with_progress(reader, cancelled, |_| Ok(()))
+}
+
+/// Reports cumulative bytes checksummed, starting at zero before the first read.
+/// An error from the observer stops the scan.
+pub fn checksum_with_progress(
+    reader: &mut impl Read,
+    cancelled: impl Fn() -> bool,
+    mut progress: impl FnMut(u64) -> std::io::Result<()>,
+) -> std::io::Result<(u64, u32)> {
+    let check_cancelled = || {
+        if cancelled() {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "file transfer cancelled",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    check_cancelled()?;
+    progress(0)?;
+
     let mut buf = vec![0u8; FILE_CHUNK];
     let mut total = 0;
     let mut acc = 0u32;
     loop {
-        if cancelled() {
-            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "file transfer cancelled"));
-        }
+        check_cancelled()?;
         let n = read_chunk(reader, &mut buf)?;
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
         total += n as u64;
         acc = acc.rotate_left(5) ^ util::crc32(&buf[..n]);
+        progress(total)?;
     }
     Ok((total, acc))
 }
@@ -269,10 +293,18 @@ impl RecvState {
     }
 
     pub fn cancel(&mut self) {
+        let _ = self.cancel_checked();
+    }
+
+    pub fn cancel_checked(&mut self) -> std::io::Result<()> {
         if let Some(file) = self.file.take() {
             drop(file);
-            let _ = std::fs::remove_file(std::mem::take(&mut self.path));
+            match std::fs::remove_file(std::mem::take(&mut self.path)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
         }
+        Ok(())
     }
 }
 

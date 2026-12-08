@@ -7,6 +7,7 @@ pub(super) enum Decoded {
     Frame(Arc<Vec<u8>>),
     Buffered,
     NeedsKeyframe,
+    HardwareNeedsKeyframe,
 }
 
 pub(super) enum DecodeError {
@@ -80,16 +81,16 @@ impl VideoDecoder {
             // Release a potentially large desktop canvas when changing codecs.
             self.desktop = FrameAssembler::new();
         }
-        let output = self
-            .hardware
-            .as_mut()
-            .unwrap()
-            .1
-            .push(packet.payload())
-            .map_err(|()| DecodeError::HardwareUnavailable)?;
+        use crate::hardware_video::DecodeFailure;
+        let output = match self.hardware.as_mut().unwrap().1.push(packet.payload()) {
+            Ok(Some(pixels)) => Decoded::Frame(Arc::new(pixels)),
+            Ok(None) => Decoded::Buffered,
+            Err(DecodeFailure::NeedsKeyframe) => Decoded::HardwareNeedsKeyframe,
+            Err(DecodeFailure::Failed) => return Err(DecodeError::HardwareUnavailable),
+        };
         self.last_packet = Some(begin.frame_id);
         self.on_hardware = true;
-        Ok(output.map_or(Decoded::Buffered, |pixels| Decoded::Frame(Arc::new(pixels))))
+        Ok(output)
     }
 
     #[cfg(not(windows))]

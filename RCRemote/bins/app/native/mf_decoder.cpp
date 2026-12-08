@@ -17,10 +17,9 @@
 #include <cstring>
 #include <limits>
 #include <memory>
-#include <vector>
 
 #if defined(_M_X64) || defined(__x86_64__)
-#include <emmintrin.h>
+#include <immintrin.h>
 #endif
 
 namespace {
@@ -103,6 +102,49 @@ void convertEight(BYTE* dst, const BYTE* luma, const BYTE* chroma, const ColorMa
     _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm_unpacklo_epi16(bg, ra));
     _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 16), _mm_unpackhi_epi16(bg, ra));
 }
+
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((target("avx2"), noinline))
+#else
+__declspec(noinline)
+#endif
+// The caller supplies whole 16-pixel blocks starting at an even column.
+void convertAvx2(BYTE* dst, const BYTE* luma, const BYTE* chroma, UINT count, const ColorMatrix& c) {
+    const auto zero = _mm256_setzero_si256();
+    const auto alpha = _mm256_set1_epi8(-1);
+    const auto mask = _mm256_set1_epi16(255);
+    const auto bias = _mm256_set1_epi16(128);
+    const auto duplicate = _mm256_setr_epi8(0, 1, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7,
+                                            8, 9, 8, 9, 10, 11, 10, 11, 12, 13, 12, 13, 14, 15, 14, 15);
+    const auto yScale = _mm256_set1_epi16(static_cast<short>(c.y));
+    const auto yBias = _mm256_set1_epi16(static_cast<short>(32 - c.yOffset * c.y));
+    const auto bu = _mm256_set1_epi16(static_cast<short>(c.bu));
+    const auto gu = _mm256_set1_epi16(static_cast<short>(c.gu));
+    const auto gv = _mm256_set1_epi16(static_cast<short>(c.gv));
+    const auto rv = _mm256_set1_epi16(static_cast<short>(c.rv));
+    for (UINT i = 0; i < count; i += 16, dst += 64) {
+        const auto l = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(luma + i)));
+        const auto y = _mm256_add_epi16(_mm256_mullo_epi16(l, yScale), yBias);
+        const auto pairs = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(chroma + i)));
+        const auto uv = _mm256_shuffle_epi8(pairs, duplicate);
+        const auto u = _mm256_sub_epi16(_mm256_and_si256(uv, mask), bias);
+        const auto v = _mm256_sub_epi16(_mm256_srli_epi16(uv, 8), bias);
+        const auto b = _mm256_mullo_epi16(u, bu);
+        const auto g = _mm256_add_epi16(_mm256_mullo_epi16(u, gu), _mm256_mullo_epi16(v, gv));
+        const auto r = _mm256_mullo_epi16(v, rv);
+        const auto blue = _mm256_packus_epi16(_mm256_srai_epi16(_mm256_adds_epi16(y, b), 6), zero);
+        const auto green = _mm256_packus_epi16(_mm256_srai_epi16(_mm256_adds_epi16(y, g), 6), zero);
+        const auto red = _mm256_packus_epi16(_mm256_srai_epi16(_mm256_adds_epi16(y, r), 6), zero);
+        const auto bg = _mm256_unpacklo_epi8(blue, green);
+        const auto ra = _mm256_unpacklo_epi8(red, alpha);
+        const auto lo = _mm256_unpacklo_epi16(bg, ra);
+        const auto hi = _mm256_unpackhi_epi16(bg, ra);
+        // Interleaves operate within 128-bit lanes. Put the two halves in pixel order.
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), _mm256_permute2x128_si256(lo, hi, 0x20));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 32), _mm256_permute2x128_si256(lo, hi, 0x31));
+    }
+    _mm256_zeroupper();
+}
 #endif
 
 bool isIdr(const BYTE* data, size_t size) {
@@ -149,7 +191,6 @@ class Decoder {
     UINT frameWidth{}, frameHeight{}, cropX{}, cropY{}, linearPitch{};
     ColorMatrix color{};
     const UINT width, height;
-    std::vector<BYTE> bgra;
     LONGLONG time{};
     bool streaming{}, hardware{}, awaitingIdr{};
 
@@ -250,13 +291,15 @@ class Decoder {
         return transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     }
 
-    HRESULT convertNv12(const BYTE* top, UINT pitch, UINT surfaceHeight) {
+    HRESULT convertNv12(const BYTE* top, UINT pitch, UINT surfaceHeight, BYTE* dst) {
         const UINT right = cropX + width;
         if (!top || pitch < ((right + 1) & ~1u) || surfaceHeight < cropY + height)
             return MF_E_INVALIDMEDIATYPE;
 
         const auto* uv = top + size_t(pitch) * surfaceHeight;
-        BYTE* dst = bgra.data();
+#if defined(_M_X64) || defined(__x86_64__)
+        static const bool avx2 = IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE) != FALSE;
+#endif
         for (UINT row = cropY; row < cropY + height; ++row) {
             const auto* y = top + size_t(pitch) * row;
             const auto* chroma = uv + size_t(pitch) * (row / 2);
@@ -266,6 +309,12 @@ class Decoder {
                 convertPixel(dst, y, chroma, x++, color);
                 dst += 4;
             }
+            const UINT wide = (right - x) & ~15u;
+            if (avx2 && wide) {
+                convertAvx2(dst, y + x, chroma + x, wide, color);
+                x += wide;
+                dst += size_t(wide) * 4;
+            }
             for (; right - x >= 8; x += 8, dst += 32) convertEight(dst, y + x, chroma + x, color);
 #endif
             for (; x < right; ++x, dst += 4) convertPixel(dst, y, chroma, x, color);
@@ -273,7 +322,7 @@ class Decoder {
         return S_OK;
     }
 
-    HRESULT readTexture(IMFDXGIBuffer* buffer) {
+    HRESULT readTexture(IMFDXGIBuffer* buffer, BYTE* dst) {
         if (!device) return E_UNEXPECTED;
         ComPtr<ID3D11Texture2D> texture;
         HRESULT hr = buffer->GetResource(IID_PPV_ARGS(&texture));
@@ -305,37 +354,38 @@ class Decoder {
             else Sleep(1);
         }
         if (FAILED(hr)) return hr;
-        hr = convertNv12(static_cast<const BYTE*>(mapped.pData), mapped.RowPitch, desc.Height);
+        hr = convertNv12(static_cast<const BYTE*>(mapped.pData), mapped.RowPitch, desc.Height, dst);
         immediate->Unmap(staging.Get(), 0);
         return hr;
     }
 
-    HRESULT readFrame(IMFSample* sample) {
+    HRESULT readFrame(IMFSample* sample, BYTE* dst) {
         ComPtr<IMFMediaBuffer> buffer;
         HRESULT hr = sample->GetBufferByIndex(0, &buffer);
         if (FAILED(hr)) return hr;
         ComPtr<IMFDXGIBuffer> dxgi;
-        if (SUCCEEDED(buffer.As(&dxgi))) return readTexture(dxgi.Get());
+        if (SUCCEEDED(buffer.As(&dxgi))) return readTexture(dxgi.Get(), dst);
 
         ComPtr<IMF2DBuffer> surface;
         BYTE* top = nullptr;
         if (SUCCEEDED(buffer.As(&surface))) {
             LONG pitch = 0;
             if (FAILED(hr = surface->Lock2D(&top, &pitch))) return hr;
-            hr = pitch > 0 ? convertNv12(top, static_cast<UINT>(pitch), frameHeight) : MF_E_INVALIDMEDIATYPE;
+            hr = pitch > 0 ? convertNv12(top, static_cast<UINT>(pitch), frameHeight, dst) : MF_E_INVALIDMEDIATYPE;
             const HRESULT unlock = surface->Unlock2D();
-            return FAILED(hr) ? hr : unlock;
+            return hr == S_OK ? unlock : hr;
         }
 
         DWORD bytes = 0;
         if (FAILED(hr = buffer->Lock(&top, nullptr, &bytes))) return hr;
         const UINT64 rows = UINT64(frameHeight) + (UINT64(frameHeight) + 1) / 2;
-        hr = UINT64(linearPitch) * rows <= bytes ? convertNv12(top, linearPitch, frameHeight) : MF_E_BUFFERTOOSMALL;
+        hr = UINT64(linearPitch) * rows <= bytes
+            ? convertNv12(top, linearPitch, frameHeight, dst) : MF_E_BUFFERTOOSMALL;
         const HRESULT unlock = buffer->Unlock();
-        return FAILED(hr) ? hr : unlock;
+        return hr == S_OK ? unlock : hr;
     }
 
-    HRESULT pull() {
+    HRESULT pull(BYTE* dst) {
         // The decoder can announce a padded output type when it reads the SPS.
         for (unsigned attempt = 0; attempt < 8; ++attempt) {
             ComPtr<IMFSample> sample;
@@ -363,24 +413,24 @@ class Decoder {
             }
             if (FAILED(hr)) return hr;
             if (sample && (output.dwStatus & MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE) != MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE)
-                return readFrame(sample.Get());
+                return readFrame(sample.Get(), dst);
         }
         return E_UNEXPECTED;
     }
 
-    HRESULT decode(IMFSample* sample) {
+    HRESULT decode(IMFSample* sample, BYTE* dst) {
         HRESULT hr = transform->ProcessInput(inputId, sample, 0);
         if (hr == MF_E_NOTACCEPTING) {
-            const HRESULT pending = pull();
+            const HRESULT pending = pull(dst);
             if (FAILED(pending)) return pending;
             hr = transform->ProcessInput(inputId, sample, 0);
             if (SUCCEEDED(hr) && pending == S_OK) return S_OK;
         }
-        return FAILED(hr) ? hr : pull();
+        return FAILED(hr) ? hr : pull(dst);
     }
 
 public:
-    Decoder(UINT w, UINT h) : width(w), height(h), bgra(size_t(w) * h * 4) {}
+    Decoder(UINT w, UINT h) : width(w), height(h) {}
     ~Decoder() { stop(); }
 
     HRESULT start() {
@@ -390,17 +440,17 @@ public:
         return FAILED(hr) ? configure(false) : hr;
     }
 
-    HRESULT push(const BYTE* data, DWORD size) {
+    int push(const BYTE* data, DWORD size, BYTE* dst) {
         if (!transform) return E_FAIL;
         const bool idr = isIdr(data, size);
-        if (awaitingIdr && !idr) return S_FALSE;
+        if (awaitingIdr && !idr) return 0;
         awaitingIdr = false;
         ComPtr<IMFSample> sample;
         // The ABI has no clock. Supply monotonic, matching PTS/DTS to the MFT.
         HRESULT hr = makeInput(data, size, time, idr, &sample);
         if (FAILED(hr)) return hr;
         time += frameTick;
-        hr = decode(sample.Get());
+        hr = decode(sample.Get(), dst);
         if (FAILED(hr) && hardware) {
             const HRESULT fallback = configure(false);
             if (FAILED(fallback)) {
@@ -408,14 +458,18 @@ public:
                 return fallback;
             }
             // A fresh decoder needs the parameter sets and references of a new IDR.
-            awaitingIdr = !idr;
-            if (idr) hr = decode(sample.Get());
+            if (!idr) {
+                awaitingIdr = true;
+                return 2;
+            }
+            hr = decode(sample.Get(), dst);
         }
-        return hr;
+        if (hr == S_OK) return 1;
+        if (hr == S_FALSE) return 0;
+        return FAILED(hr) ? hr : E_UNEXPECTED;
     }
 
-    const BYTE* pixels() const { return bgra.data(); }
-    size_t size() const { return bgra.size(); }
+    size_t outputBytes() const { return size_t(width) * height * 4; }
 };
 
 } // namespace
@@ -434,19 +488,16 @@ extern "C" void* rcr_mf_decoder_new(uint32_t width, uint32_t height) {
     }
 }
 
+// bgra is borrowed only for this call and must cover exactly width * height * 4
+// writable bytes. Only a return of 1 guarantees a complete frame in that span.
+// A return of 2 signals a switch to software decoding that now needs an IDR.
 extern "C" int rcr_mf_decoder_push(void* ctx, const uint8_t* annex_b, size_t bytes,
-                                   const uint8_t** bgra, size_t* len) {
-    if (bgra) *bgra = nullptr;
-    if (len) *len = 0;
-    if (!ctx || !annex_b || !bytes || bytes > MAXDWORD || !bgra || !len) return E_INVALIDARG;
+                                   uint8_t* bgra, size_t bgra_len) {
+    if (!ctx || !annex_b || !bytes || bytes > MAXDWORD || !bgra) return E_INVALIDARG;
     try {
         auto* decoder = static_cast<Decoder*>(ctx);
-        const HRESULT hr = decoder->push(annex_b, static_cast<DWORD>(bytes));
-        if (hr == S_FALSE) return 0;
-        if (FAILED(hr)) return hr;
-        *bgra = decoder->pixels();
-        *len = decoder->size();
-        return 1;
+        if (bgra_len != decoder->outputBytes()) return E_INVALIDARG;
+        return decoder->push(annex_b, static_cast<DWORD>(bytes), bgra);
     } catch (...) {
         return E_FAIL;
     }

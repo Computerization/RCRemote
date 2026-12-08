@@ -28,8 +28,8 @@ extern "C" {
         decoder: *mut c_void,
         annex_b: *const u8,
         bytes: usize,
-        bgra: *mut *const u8,
-        bgra_len: *mut usize,
+        bgra: *mut u8,
+        bgra_len: usize,
     ) -> i32;
     fn rcr_mf_decoder_free(decoder: *mut c_void);
 }
@@ -111,6 +111,12 @@ pub(crate) struct Decoder {
     bytes: usize,
 }
 
+#[derive(Debug)]
+pub(crate) enum DecodeFailure {
+    NeedsKeyframe,
+    Failed,
+}
+
 impl Decoder {
     pub fn new(width: u32, height: u32) -> Option<Self> {
         if !supports_size(width, height) || !available() {
@@ -122,25 +128,30 @@ impl Decoder {
         })
     }
 
-    pub fn push(&mut self, data: &[u8]) -> Result<Option<Vec<u8>>, ()> {
-        let mut bgra = ptr::null();
-        let mut len = 0;
+    pub fn push(&mut self, data: &[u8]) -> Result<Option<Vec<u8>>, DecodeFailure> {
+        let mut bgra = Vec::new();
+        bgra.try_reserve_exact(self.bytes)
+            .map_err(|_| DecodeFailure::Failed)?;
+        // SAFETY: The allocation covers self.bytes writable bytes and stays
+        // borrowed only during this call. Native code checks the exact span size.
         let status = unsafe {
             rcr_mf_decoder_push(
                 self.handle.as_ptr(),
                 data.as_ptr(),
                 data.len(),
-                &mut bgra,
-                &mut len,
+                bgra.as_mut_ptr(),
+                self.bytes,
             )
         };
         match status {
             0 => Ok(None),
-            // Copy the fixed-size output before the decoder reuses its storage.
-            1 if !bgra.is_null() && len == self.bytes => {
-                Ok(Some(unsafe { slice::from_raw_parts(bgra, len) }.to_vec()))
+            1 => {
+                // SAFETY: A status of 1 guarantees the entire span was initialized.
+                unsafe { bgra.set_len(self.bytes) };
+                Ok(Some(bgra))
             }
-            _ => Err(()),
+            2 => Err(DecodeFailure::NeedsKeyframe),
+            _ => Err(DecodeFailure::Failed),
         }
     }
 }

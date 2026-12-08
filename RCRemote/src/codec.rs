@@ -313,7 +313,11 @@ fn rle_decode_plane(src: &[u8], expect: usize) -> Result<Vec<u8>, String> {
 ///
 /// 压缩体必须小于原始数据。等长负载留给旧版无标记的原始块。
 pub fn compress_fast(data: &[u8]) -> Vec<u8> {
-    let mut planes = vec![0; data.len()];
+    compress_fast_with_planes(data, &mut Vec::new())
+}
+
+fn compress_fast_with_planes(data: &[u8], planes: &mut Vec<u8>) -> Vec<u8> {
+    planes.resize(data.len(), 0);
     let (lo, hi) = planes.split_at_mut(data.len().div_ceil(2));
     let pairs = data.chunks_exact(2);
     for ((lo, hi), pair) in lo.iter_mut().zip(hi.iter_mut()).zip(pairs.clone()) {
@@ -358,8 +362,9 @@ pub fn compress_tiles(
 
     let tile_encoder = || {
         let mut zlib = None;
+        let mut planes = Vec::new();
         move |data: &[u8]| {
-            let fast = compress_fast(data);
+            let fast = compress_fast_with_planes(data, &mut planes);
             if zlib_level == 0 {
                 return fast;
             }
@@ -480,6 +485,13 @@ mod tile_tests {
     }
 
     #[test]
+    fn rgb565_tile_rejects_incomplete_destination_before_writing() {
+        let mut canvas = [17; 15];
+        assert!(blit_tile_rgb565(&mut canvas, 8, 0, 0, 2, 2, &[0; 8]).is_err());
+        assert_eq!(canvas, [17; 15]);
+    }
+
+    #[test]
     fn rle_preserves_literal_and_run_boundaries() {
         for literal_count in [127, 128] {
             let mut literal: Vec<_> = (0..literal_count).map(|i| (i % 2) as u8).collect();
@@ -540,27 +552,38 @@ pub fn blit_tile_rgb565(
     fh: usize,
     tile: &[u8],
 ) -> Result<(), String> {
-    if tile.len() < fw * fh * 2 {
+    let (src_line, src_size) = fw
+        .checked_mul(2)
+        .and_then(|line| line.checked_mul(fh).map(|size| (line, size)))
+        .ok_or("RGB565 tile size overflow")?;
+    if tile.len() < src_size {
         return Err(format!(
-            "tile data too short: need {} got {}",
-            fw * fh * 2,
+            "tile data too short: need {src_size} got {}",
             tile.len()
         ));
     }
-    for y in 0..fh {
-        let row = (fy + y) * stride + fx * 4;
-        for x in 0..fw {
-            let ti = (y * fw + x) * 2;
-            let v = u16::from_le_bytes([tile[ti], tile[ti + 1]]);
-            let (b, g, r) = expand565(v);
-            let p = row + x * 4;
-            if p + 3 >= dst.len() {
-                return Err(format!("贴块越界: p={p} dst={}", dst.len()));
-            }
-            dst[p] = b;
-            dst[p + 1] = g;
-            dst[p + 2] = r;
-            dst[p + 3] = 255;
+    if src_size == 0 {
+        return Ok(());
+    }
+    let dst_line = src_line.checked_mul(2).ok_or("RGB565 tile stride overflow")?;
+    let start = fx
+        .checked_mul(4)
+        .and_then(|x| fy.checked_mul(stride)?.checked_add(x))
+        .ok_or("RGB565 tile offset overflow")?;
+    let end = (fh - 1)
+        .checked_mul(stride)
+        .and_then(|last_row| start.checked_add(last_row)?.checked_add(dst_line))
+        .filter(|&end| end <= dst.len())
+        .ok_or("RGB565 tile exceeds the canvas")?;
+    // Validate the whole tile once so the row loop can expand pixels in pairs.
+    let dst = &mut dst[start..end];
+    for (y, src) in tile[..src_size].chunks_exact(src_line).enumerate() {
+        let offset = y * stride;
+        let (src, _) = src.as_chunks::<2>();
+        let (dst, _) = dst[offset..offset + dst_line].as_chunks_mut::<4>();
+        for (&pixel, bgra) in src.iter().zip(dst) {
+            let (b, g, r) = expand565(u16::from_le_bytes(pixel));
+            *bgra = [b, g, r, 255];
         }
     }
     Ok(())

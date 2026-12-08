@@ -21,6 +21,10 @@ use crate::{MAX_PAYLOAD, MAGIC, PROTO_VERSION};
 pub const HEADER_LEN: usize = 16;
 pub const ALL_MONITORS: u8 = u8::MAX;
 
+/// Optional FileQuery payload tagged with the sequence of the following FileRequest.
+/// An empty FileQuery still requests the shared file list.
+pub const DOWNLOAD_PROGRESS_QUERY: &[u8] = b"download-progress-v1";
+
 pub const CLIPBOARD_IMAGE_WIRE_MAX: usize = 8 * 1024 * 1024;
 pub const CLIPBOARD_IMAGE_MAX_SIDE: u32 = 8192;
 const CLIPBOARD_IMAGE_MAX_PIXELS: u32 = 4096 * 2160;
@@ -72,6 +76,9 @@ pub enum MsgType {
     FileQuery = 36,
     FileList = 37,
     FileRequest = 38,
+    /// Host to opted-in controller before FileOffer, using the FileRequest sequence.
+    /// The payload is the cumulative bytes checksummed as one little-endian u64.
+    FilePreparing = 39,
 
     Stat = 40,
     Error = 41,
@@ -131,6 +138,7 @@ impl MsgType {
             36 => FileQuery,
             37 => FileList,
             38 => FileRequest,
+            39 => FilePreparing,
             40 => Stat,
             41 => Error,
             42 => Chat,
