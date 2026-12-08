@@ -25,6 +25,7 @@
 //! 于是「脏块基线」和「零拷贝送帧」这两个原本互斥的需求同时满足。
 
 use crate::codec::{self, FrameBegin, FrameMode, TileDesc};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 pub const MAX_FRAME_PIXELS: usize = 7680 * 4320;
@@ -69,38 +70,25 @@ impl FrameAssembler {
     }
 
     fn ensure(&mut self, w: usize, h: usize) {
-        let need = w * h * 4;
-        let fits = self
-            .canvas
-            .as_ref()
-            .map(|c| self.width == w && self.height == h && c.len() == need)
-            .unwrap_or(false);
-        if !fits {
+        if (self.width, self.height) != (w, h) {
             self.width = w;
             self.height = h;
-            self.canvas = Some(Arc::new(vec![0u8; need]));
+            self.canvas = None;
             self.last_frame_id = None;
             self.need_keyframe = true;
         }
     }
 
-    /// 取出可写画布。共享时先脱离（复制），独占时直接原地返回。
-    fn canvas_mut(&mut self) -> &mut Vec<u8> {
-        let shared = self
-            .canvas
-            .as_ref()
-            .map(|c| Arc::strong_count(c) > 1)
-            .unwrap_or(false);
-        if shared {
-            // UI 还在用上一帧，只能复制一份再改
-            let copy = Arc::new(self.canvas.as_ref().unwrap().as_ref().clone());
-            self.canvas = Some(copy);
+    fn canvas_mut(&mut self, preserve_pixels: bool) -> &mut Vec<u8> {
+        if self.canvas.as_mut().and_then(Arc::get_mut).is_some() {
+            self.stat_inplace += 1;
+        } else if let Some(previous) = self.canvas.as_ref().filter(|_| preserve_pixels) {
+            self.canvas = Some(Arc::new(previous.as_ref().clone()));
             self.stat_copy += 1;
         } else {
-            self.stat_inplace += 1;
+            self.canvas = Some(Arc::new(vec![0; self.width * self.height * 4]));
         }
-        let arc = self.canvas.as_mut().expect("canvas 已由 ensure 初始化");
-        Arc::get_mut(arc).expect("独占时必有可变引用")
+        self.canvas.as_mut().and_then(Arc::get_mut).unwrap()
     }
 
     /// 合成一帧
@@ -153,18 +141,17 @@ impl FrameAssembler {
         if begin.mode == FrameMode::Full as u8 {
             let expect = w * h * bytes_per_pixel;
             let raw = if payload.len() == expect {
-                payload.to_vec()
+                Cow::Borrowed(payload)
             } else {
-                codec::decompress(payload, expect)?
+                Cow::Owned(codec::decompress(payload, expect)?)
             };
             if raw.len() != expect {
                 return Err(format!("整帧尺寸不符 {} != {}", raw.len(), expect));
             }
-            let canvas = self.canvas_mut();
             if begin.fmt == codec::FMT_BGRA {
-                canvas.copy_from_slice(&raw);
+                self.canvas = Some(Arc::new(raw.into_owned()));
             } else {
-                rgb565_to_bgra(&raw, canvas);
+                rgb565_to_bgra(&raw, self.canvas_mut(false));
             }
         } else {
             let canvas_stride = w * 4;
@@ -192,7 +179,7 @@ impl FrameAssembler {
                 // 这样新旧两版协议的数据都能吃
                 decoded.push(codec::decompress_any(body, expect)?);
             }
-            let canvas = self.canvas_mut();
+            let canvas = self.canvas_mut(true);
             for (t, raw) in tiles.iter().zip(decoded) {
                 if begin.fmt == codec::FMT_BGRA {
                     let line = t.w as usize * 4;
@@ -242,5 +229,56 @@ pub fn rgb565_to_bgra(src: &[u8], dst: &mut [u8]) {
         dst[p + 1] = g;
         dst[p + 2] = r;
         dst[p + 3] = 255;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_full_canvas_does_not_copy_or_modify_a_retained_frame() {
+        for (format, bytes_per_pixel) in [(codec::FMT_BGRA, 4), (codec::FMT_RGB565, 2)] {
+            let mut header = FrameBegin {
+                frame_id: 1,
+                width: 16,
+                height: 16,
+                stride: 64,
+                fmt: format,
+                chunks: 1,
+                comp: 1,
+                crc: 0,
+                monitor: 0,
+                ts_ms: 0,
+                mode: FrameMode::Full as u8,
+                tile: 1,
+                tile_count: 0,
+            };
+            let mut assembler = FrameAssembler::new();
+            let black = vec![0; 256 * bytes_per_pixel];
+            let retained = assembler.assemble(&header, &[], &black).unwrap().unwrap();
+            let before = retained.as_ref().clone();
+
+            header.frame_id = 2;
+            let white = codec::compress_frame(&vec![255; black.len()], 2);
+            let current = assembler.assemble(&header, &[], &white).unwrap().unwrap();
+            assert_eq!(assembler.stat_copy, 0);
+            assert_eq!(retained.as_slice(), before);
+            assert_eq!(current.as_slice(), &[255; 1024]);
+
+            header.frame_id = 3;
+            header.mode = FrameMode::Tiles as u8;
+            header.tile_count = 1;
+            let tile = TileDesc { x: 1, y: 1, w: 1, h: 1, off: 0, len: bytes_per_pixel as u32 };
+            let partial = assembler
+                .assemble(&header, &[tile], &black[..bytes_per_pixel])
+                .unwrap()
+                .unwrap();
+            assert_eq!(&partial[68..71], &[0; 3]);
+            assert_eq!(&partial[..68], &[255; 68]);
+            assert_eq!(&partial[72..], &[255; 952]);
+            assert_eq!(current.as_slice(), &[255; 1024]);
+            assert_eq!(assembler.stat_copy, 1);
+        }
     }
 }

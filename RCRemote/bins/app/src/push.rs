@@ -37,6 +37,7 @@ struct StreamWindow {
     faults: u64,
     full: u64,
     rate_waits: u64,
+    rate_debt_ticks: u64,
     network_waits: u64,
     ticks: u64,
     replaced: u64,
@@ -68,9 +69,9 @@ impl StreamWindow {
         });
         let target_fps = ctx.state.lock().unwrap().fps;
         rcremote::info!(
-            "[host:{:016x}] stream window_ms={} backend={backend} target_fps={target_fps} adaptive_fps={live_fps} capture_ticks={} idle={} unchanged={} failures={} sent={} fps={fps} kbps={kbps} full={} rate_wait_ticks={} network_wait_ticks={} replaced={} region_scans={} capture_ms={} encode_ms={} queue_ms={} confirm_ms={}",
+            "[host:{:016x}] stream window_ms={} backend={backend} target_fps={target_fps} adaptive_fps={live_fps} capture_ticks={} idle={} unchanged={} failures={} sent={} fps={fps} kbps={kbps} full={} rate_wait_ticks={} rate_debt_ticks={} network_wait_ticks={} replaced={} region_scans={} capture_ms={} encode_ms={} queue_ms={} confirm_ms={}",
             ctx.session, elapsed.as_millis(), self.capture.count(), self.idle, self.unchanged,
-            self.faults, frames, self.full, self.rate_waits, self.network_waits, self.replaced,
+            self.faults, frames, self.full, self.rate_waits, self.rate_debt_ticks, self.network_waits, self.replaced,
             self.region_scans, self.capture, self.encode, self.queue, self.confirm
         );
     }
@@ -117,6 +118,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut adaptive = Adaptation::default();
     let mut previous = None::<(Picture, Arc<Vec<u8>>)>;
     let mut latest = None::<Arc<Vec<u8>>>;
+    let mut latest_needs_encoding = false;
     let mut pending: Option<PreparedFrame> = None;
     let mut display_change = None::<(DisplayChange, Instant)>;
     let mut limiter = RateLimiter::new(ctx.cfg.bitrate_kbps);
@@ -269,7 +271,19 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         next_frame = (next_frame + interval).max(start + interval / 2);
         window.ticks += 1;
 
-        if pending.is_none() || capture_at.elapsed() >= max_frame_age || cap.needs_keyframe {
+        // An oversized update can borrow from the bitrate bucket. During debt,
+        // poll capture at the frame-age interval to keep detecting display changes.
+        let capture_due = capture_at.elapsed() >= max_frame_age;
+        let rate_debt = previous.is_some()
+            && !cap.needs_keyframe
+            && !limiter.can_send_frame(rcremote::quic::video::wire_bytes(0, 0));
+        window.rate_debt_ticks += u64::from(rate_debt);
+        if rate_debt && !capture_due {
+            window.rate_waits += u64::from(pending.is_some() || latest_needs_encoding);
+            continue;
+        }
+
+        if pending.is_none() || capture_due || cap.needs_keyframe {
             // OS update regions refer to the last capture. Only narrow the
             // comparison if that exact capture is also the network baseline.
             let damage_matches_baseline = !need_keyframe
@@ -284,6 +298,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             if cap.needs_keyframe {
                 previous = None;
                 latest = None;
+                latest_needs_encoding = false;
                 pending = None;
                 need_keyframe = true;
                 cap.needs_keyframe = false;
@@ -341,12 +356,18 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 }
                 Err(e) => return Err(format!("采集失败: {e}")),
             };
+            latest_needs_encoding |= changed;
+            if rate_debt && previous.is_some() {
+                window.rate_waits += u64::from(pending.is_some() || latest_needs_encoding);
+                continue;
+            }
             let picture = Picture::new(width, height, true_color, stage);
             let full = need_keyframe || previous.as_ref().is_none_or(|(sent, _)| *sent != picture);
             if let Some(source) = latest
                 .as_ref()
-                .filter(|_| changed || (pending.is_none() && full))
+                .filter(|_| latest_needs_encoding || (pending.is_none() && full))
             {
+                latest_needs_encoding = false;
                 let start = Instant::now();
                 let data = picture.pixels(source, width, height, stride);
                 let damage = if damage_matches_baseline && changed && Arc::ptr_eq(source, &data) {
@@ -436,7 +457,11 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             recycle(&mut cap, old);
         }
     }
-    if window.capture.count() != 0 || window.rate_waits != 0 || window.network_waits != 0 {
+    if window.capture.count() != 0
+        || window.rate_waits != 0
+        || window.rate_debt_ticks != 0
+        || window.network_waits != 0
+    {
         window.report(&ctx, last_report.elapsed(), cap.backend_name(), last_fps);
     }
     Ok(())

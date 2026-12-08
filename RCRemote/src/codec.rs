@@ -164,8 +164,7 @@ pub fn bgra_to_rgb565(src: &[u8], px: usize, out: &mut Vec<u8>) {
 
 /// 从整帧 BGRA 中取一个矩形块，转成 RGB565
 ///
-/// 逐行处理：每行先算出源/目的起始偏移，行内只做 `x*4` 与 `x*2` 的线性步进，
-/// 避免在内层循环里反复乘 stride。
+/// 逐行处理，先校验整行长度，再将源像素和输出像素配对。
 pub fn extract_tile_rgb565(
     src: &[u8],
     stride: usize,
@@ -180,15 +179,13 @@ pub fn extract_tile_rgb565(
     for y in 0..fh {
         let src_row = (fy + y) * stride + fx * 4;
         let dst_row = y * fw * 2;
-        // 源数据不足（分辨率刚变化）时停在该行，不越界
-        if src_row + fw * 4 > src.len() {
+        // 源数据不足（分辨率刚变化）时保留剩余输出行为零。
+        let Some(src_row) = src.get(src_row..src_row + fw * 4) else {
             break;
-        }
-        for x in 0..fw {
-            let p = src_row + x * 4;
-            let v = bgr_to_565(src[p], src[p + 1], src[p + 2]);
-            out[dst_row + x * 2] = (v & 0xFF) as u8;
-            out[dst_row + x * 2 + 1] = (v >> 8) as u8;
+        };
+        let dst_row = &mut out[dst_row..dst_row + fw * 2];
+        for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(2)) {
+            dst.copy_from_slice(&bgr_to_565(src[0], src[1], src[2]).to_le_bytes());
         }
     }
 }
@@ -244,46 +241,27 @@ pub const RLE_MAGIC: u8 = 0x7E;
 pub const RAW_MAGIC: u8 = 0x01;
 
 /// 把字节流按 RLE 变体压进 out
-fn rle_encode_plane(src: &[u8], out: &mut Vec<u8>) {
-    let mut i = 0usize;
-    let n = src.len();
-    while i < n {
-        // 找当前行程长度（上限 MAX_RUN，超过就下一轮继续）
-        let mut run = 1usize;
-        while i + run < n && src[i + run] == src[i] && run < MAX_RUN {
-            run += 1;
-        }
-        if run >= 3 {
-            out.push(0x80 + (run - 3) as u8);
-            out.push(src[i]);
-            i += run;
+fn rle_encode_plane(mut src: &[u8], out: &mut Vec<u8>) {
+    while let Some(&value) = src.first() {
+        // A run can start at the last byte of a literal block.
+        let literal_limit = src.len().min(128);
+        let next_run = src[..src.len().min(literal_limit + 2)]
+            .windows(3)
+            .position(|w| w[0] == w[1] && w[1] == w[2]);
+        let count = if next_run == Some(0) {
+            let run = 3 + src[3..src.len().min(MAX_RUN)]
+                .iter()
+                .take_while(|&&byte| byte == value)
+                .count();
+            out.extend_from_slice(&[0x80 + (run - 3) as u8, value]);
+            run
         } else {
-            // 收集字面量，直到遇到足够长的行程
-            let start = i;
-            let mut lit = 0usize;
-            while i < n && lit < 0x80 {
-                let mut r = 1usize;
-                while i + r < n && src[i + r] == src[i] && r < MAX_RUN {
-                    r += 1;
-                }
-                if r >= 3 {
-                    break;
-                }
-                let take = r.min(0x80 - lit);
-                i += take;
-                lit += take;
-            }
-            let count = i - start;
-            if count == 0 {
-                // 理论上不会到这里，兜底前进一步避免死循环
-                out.push(0);
-                out.push(src[i]);
-                i += 1;
-                continue;
-            }
-            out.push((count - 1) as u8);
-            out.extend_from_slice(&src[start..i]);
-        }
+            let literals = next_run.unwrap_or(literal_limit);
+            out.push((literals - 1) as u8);
+            out.extend_from_slice(&src[..literals]);
+            literals
+        };
+        src = &src[count..];
     }
 }
 
@@ -321,58 +299,36 @@ fn rle_decode_plane(src: &[u8], expect: usize) -> Result<Vec<u8>, String> {
 ///   * `RLE_MAGIC (0x7E)` + lo_len(u32) + lo + hi  —— RLE 压缩
 ///   * `RAW_MAGIC (0x01)` + 原始字节                —— 压缩不划算时原样带上
 ///
-/// 为什么不能"压不小就直接返回原始数据"：
-///   那样解压端只能靠启发式判断（"长度等于期望就是原始"），
-///   而 RLE 压缩后的数据也可能刚好等于期望长度；
-///   反过来，原始 RGB565 数据的首字节完全可能正好是 0x7E，
-///   于是被误判成 RLE 头，解出来一堆垃圾 —— 这是实测踩到的真 bug。
-///   显式标记一个字节，代价 1 字节，彻底消除歧义。
+/// 压缩体必须小于原始数据。等长负载留给旧版无标记的原始块。
 pub fn compress_fast(data: &[u8]) -> Vec<u8> {
-    let px = data.len() / 2;
-    // 拆平面
-    let mut lo = Vec::with_capacity(px);
-    let mut hi = Vec::with_capacity(px + 1);
-    for i in 0..px {
-        lo.push(data[i * 2]);
-        hi.push(data[i * 2 + 1]);
+    let mut planes = vec![0; data.len()];
+    let (lo, hi) = planes.split_at_mut(data.len().div_ceil(2));
+    let pairs = data.chunks_exact(2);
+    for ((lo, hi), pair) in lo.iter_mut().zip(hi.iter_mut()).zip(pairs.clone()) {
+        *lo = pair[0];
+        *hi = pair[1];
     }
-    // 奇数长度：最后一个字节只属于 lo，也必须保留，
-    // 否则 108p 以下的奇数尺寸块会丢尾字节，解出来末像素变成黑点。
-    if data.len() % 2 == 1 {
-        lo.push(data[data.len() - 1]);
+    if let [tail] = pairs.remainder() {
+        lo[hi.len()] = *tail;
     }
-    let mut body_lo = Vec::with_capacity(px / 2);
-    let mut body_hi = Vec::with_capacity(px / 2);
-    rle_encode_plane(&lo, &mut body_lo);
-    rle_encode_plane(&hi, &mut body_hi);
 
-    let total = 5 + body_lo.len() + body_hi.len();
-    if total >= data.len() {
-        // 压不小：带 RAW 标记原样返回
-        let mut out = Vec::with_capacity(1 + data.len());
-        out.push(RAW_MAGIC);
-        out.extend_from_slice(data);
-        return out;
+    let mut out = Vec::with_capacity(data.len().min(1024));
+    out.extend_from_slice(&[RLE_MAGIC, 0, 0, 0, 0]);
+    rle_encode_plane(lo, &mut out);
+    let lo_len = out.len() - 5;
+    rle_encode_plane(hi, &mut out);
+
+    if out.len() >= data.len() {
+        let mut raw = Vec::with_capacity(1 + data.len());
+        raw.push(RAW_MAGIC);
+        raw.extend_from_slice(data);
+        return raw;
     }
-    let mut out = Vec::with_capacity(total);
-    out.push(RLE_MAGIC);
-    out.extend_from_slice(&(body_lo.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body_lo);
-    out.extend_from_slice(&body_hi);
+    out[1..5].copy_from_slice(&(lo_len as u32).to_le_bytes());
     out
 }
 
-/// 多线程并行编码一组脏块
-///
-/// 为什么需要：60fps 的帧预算是 16.7ms。1080p 单线程 RLE 在所有脏块上
-/// 要 3-7ms —— 表面上够，但那是"整屏都在变"的极端情况；
-/// 4K 一次要 7-24ms，单线程直接超预算。
-///
-/// 分块是天然并行的：每个 64×64 块独立编解码，块之间零依赖。
-/// 这里按块数均分给若干线程，线程数取 CPU 核数的一半上限 8 ——
-/// 采集线程自己也要 CPU，开满反而互相抢。
-///
-/// 小批量不值得开线程（线程启动开销约 30-60μs），阈值设为 8 块。
+/// Encode dirty tiles with RLE or marked raw bodies, preserving their input order.
 pub fn compress_tiles_parallel(
     strips: &[(&[u8], (usize, usize, usize, usize))],
     max_threads: usize,
@@ -385,16 +341,29 @@ pub fn compress_tiles(
     max_threads: usize,
     zlib_level: u32,
 ) -> Vec<Vec<u8>> {
-    let encode = |data: &[u8]| {
-        let fast = compress_fast(data);
-        if zlib_level == 0 {
-            return fast;
-        }
-        let tight = compress(data, zlib_level);
-        // A body of the uncompressed length is reserved for legacy raw tiles.
-        if tight.len() < data.len() && tight.len() < fast.len() {
-            tight
-        } else {
+    use flate2::{write::ZlibEncoder, Compression};
+    use std::io::Write;
+
+    let tile_encoder = || {
+        let mut zlib = None;
+        move |data: &[u8]| {
+            let fast = compress_fast(data);
+            if zlib_level == 0 {
+                return fast;
+            }
+            // Keep the allocation per worker. Reset ends each tile's independent stream.
+            let encoder = zlib.get_or_insert_with(|| {
+                ZlibEncoder::new(Vec::new(), Compression::new(zlib_level.min(9)))
+            });
+            match encoder
+                .write_all(data)
+                .and_then(|()| encoder.reset(Vec::new()))
+            {
+                // A body of the uncompressed length is reserved for legacy raw tiles.
+                Ok(tight) if tight.len() < data.len() && tight.len() < fast.len() => return tight,
+                Ok(_) => {}
+                Err(_) => zlib = None,
+            }
             fast
         }
     };
@@ -402,11 +371,24 @@ pub fn compress_tiles(
     if n == 0 {
         return Vec::new();
     }
-    if n < 8 || max_threads <= 1 {
+    let threads = if n < 8 || max_threads <= 1 {
+        1
+    } else {
+        // Scoped threads cost enough to outweigh small batches. zlib does more work
+        // per byte, so it can benefit from parallelism at a smaller input size.
+        let target_bytes = if zlib_level == 0 {
+            512 * 1024
+        } else {
+            64 * 1024
+        };
+        let bytes: usize = strips.iter().map(|(data, _)| data.len()).sum();
+        bytes.div_ceil(target_bytes).clamp(1, max_threads.min(n))
+    };
+    if threads == 1 {
+        let mut encode = tile_encoder();
         return strips.iter().map(|(d, _)| encode(d)).collect();
     }
 
-    let threads = max_threads.min(n).max(1);
     let per = n.div_ceil(threads);
     let mut results: Vec<Vec<u8>> = vec![Vec::new(); n];
 
@@ -417,6 +399,7 @@ pub fn compress_tiles(
             let base = chunk_idx * per;
             let part = &strips[base..base + out_chunk.len()];
             handles.push(scope.spawn(move || {
+                let mut encode = tile_encoder();
                 for (i, (d, _)) in part.iter().enumerate() {
                     out_chunk[i] = encode(d);
                 }
@@ -445,12 +428,12 @@ fn decompress_fast(data: &[u8], expect: usize) -> Result<Vec<u8>, String> {
         .ok_or("RLE 平面长度错误")?;
     let lo = rle_decode_plane(lo_data, expect.div_ceil(2))?;
     let hi = rle_decode_plane(hi_data, expect / 2)?;
-    let mut out = Vec::with_capacity(expect);
-    for (&l, &h) in lo.iter().zip(&hi) {
-        out.extend_from_slice(&[l, h]);
+    let mut out = vec![0; expect];
+    for (pair, (&l, &h)) in out.chunks_exact_mut(2).zip(lo.iter().zip(&hi)) {
+        pair.copy_from_slice(&[l, h]);
     }
     if lo.len() > hi.len() {
-        out.push(lo[hi.len()]);
+        out[expect - 1] = lo[hi.len()];
     }
     Ok(out)
 }
@@ -468,6 +451,45 @@ pub fn decompress_any(data: &[u8], expect: usize) -> Result<Vec<u8>, String> {
     match data.first() {
         Some(&RAW_MAGIC) | Some(&RLE_MAGIC) => decompress_fast(data, expect),
         _ => decompress(data, expect),
+    }
+}
+
+#[cfg(test)]
+mod tile_tests {
+    use super::*;
+
+    #[test]
+    fn rgb565_tile_packing_preserves_padded_stride_and_short_rows() {
+        let mut src = [0xff; 49];
+        src[23..35].copy_from_slice(&[0, 0, 255, 0, 0, 255, 0, 127, 255, 0, 0, 255]);
+        let mut out = vec![0xff; 100];
+        extract_tile_rgb565(&src, 19, 1, 1, 3, 2, &mut out);
+        assert_eq!(out, [0x00, 0xf8, 0xe0, 0x07, 0x1f, 0x00, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn rle_preserves_literal_and_run_boundaries() {
+        for literal_count in [127, 128] {
+            let mut literal: Vec<_> = (0..literal_count).map(|i| (i % 2) as u8).collect();
+            let mut plane = literal.clone();
+            plane.extend([7; 131]);
+            plane.extend([9; 132]);
+
+            let mut out = Vec::new();
+            rle_encode_plane(&plane, &mut out);
+            literal.insert(0, (literal_count - 1) as u8);
+            literal.extend([0xff, 7, 0, 7, 0xff, 9, 1, 9, 9]);
+            assert_eq!(out, literal);
+        }
+    }
+
+    #[test]
+    fn rle_preserves_an_odd_tail_in_the_low_plane() {
+        let bytes = [7; 263];
+        let body = compress_fast(&bytes);
+        let expected = [RLE_MAGIC, 5, 0, 0, 0, 0xff, 7, 1, 7, 7, 0xff, 7, 0, 7];
+        assert_eq!(body, expected);
+        assert_eq!(decompress_any(&expected, bytes.len()).unwrap(), bytes);
     }
 }
 

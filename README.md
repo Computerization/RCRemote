@@ -33,6 +33,11 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.16
+
+- 主控端只更新发生变化的纹理区域，跳过画面或切换连接后自动用整帧恢复。整帧解码减少内存复制。 Controllers update changed texture regions and refresh the whole image after skipped frames or a connection switch. Full-frame decoding uses fewer memory copies.
+- 被控端优化画面块的打包、压缩和并发。限速会话在额度恢复前缓存最新画面，减少重复编码。 Hosts use less CPU to pack and compress tiles in common desktop scenarios. Rate-limited sessions retain the latest capture while their bandwidth allowance recovers, avoiding repeated encoding.
+
 ### v1.8.15
 
 - Windows 被控端在局部画面变化时只比较受影响的画面块，并加快整帧的软件压缩。 The Windows host compares affected tiles for partial screen updates and compresses full frames faster in software.
@@ -118,7 +123,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.15**。 The table describes **v1.8.15**.
+下表对应 **v1.8.16**。 The table describes **v1.8.16**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

@@ -35,7 +35,10 @@ pub struct FrameInfo {
     pub monitor: u8,
     pub true_color: bool,
     pub session: u64,
+    pub epoch: u32,
     pub frame_id: u32,
+    /// Assembler-validated damage relative to the previous frame. Empty for a full frame.
+    pub tiles: Vec<codec::TileDesc>,
     pub ready_at: Instant,
 }
 
@@ -1214,7 +1217,13 @@ fn receive(
                     monitor: b.monitor,
                     true_color: b.fmt == codec::FMT_BGRA,
                     session,
+                    epoch: video_epoch,
                     frame_id: b.frame_id,
+                    tiles: if b.mode == codec::FrameMode::Tiles as u8 {
+                        packet.tiles
+                    } else {
+                        Vec::new()
+                    },
                     ready_at,
                 });
                 if latest.lock().unwrap().replace(info).is_some() {

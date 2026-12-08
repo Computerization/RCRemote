@@ -211,6 +211,10 @@ impl Receiver {
 }
 
 #[cfg(test)]
+#[path = "video/latency_tests.rs"]
+mod latency_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::quic::{Listener, QuicTransport};

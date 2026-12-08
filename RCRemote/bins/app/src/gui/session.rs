@@ -2,6 +2,7 @@
 //! input focus, video texture, and stream preferences.
 
 mod remember;
+mod video_texture;
 
 use crate::tr;
 use super::{app::Backend, input::RemoteInput, relay_catalog, theme};
@@ -24,6 +25,7 @@ use std::{
     sync::{mpsc::Receiver, Arc},
     time::{Duration, Instant},
 };
+use video_texture::VideoTexture;
 
 const BITRATE_EDIT_DELAY: Duration = Duration::from_millis(220);
 const PRESENTATION_WINDOW: Duration = Duration::from_secs(2);
@@ -180,7 +182,7 @@ pub struct Session {
     last_route: Option<TransportKind>,
     peer: Option<PeerInfo>,
     status: String,
-    texture: Option<egui::TextureHandle>,
+    texture: VideoTexture,
     presentation: PresentationStats,
     input: RemoteInput,
     size: [u32; 2],
@@ -244,7 +246,7 @@ impl Session {
             last_route: None,
             peer: None,
             status: String::new(),
-            texture: None,
+            texture: VideoTexture::default(),
             presentation: PresentationStats::default(),
             input: RemoteInput::default(),
             size: [0, 0],
@@ -539,11 +541,12 @@ impl Session {
         if self.lock_after_disconnect {
             self.tune_lock(false);
         }
-        let last_frame = self.texture.take();
+        // Carry the image across the handover. The attachment resets its baseline.
+        let last_frame = self.texture.handle.take();
         let id = next.id.clone();
         self.attach_dial(next, handover.bitrate);
         self.promoted_events = queued.into_iter();
-        self.texture = last_frame;
+        self.texture.handle = last_frame;
         self.rtt = None;
         self.kbps = 0;
         self.fps = 0;
@@ -709,7 +712,7 @@ impl Session {
         self.current_relay = None;
         self.events = None;
         self.promoted_events = Default::default();
-        self.texture = None;
+        self.texture = VideoTexture::default();
         self.input = RemoteInput::default();
         self.presentation = PresentationStats::default();
         self.host_timings = HostTimings::default();
@@ -740,8 +743,9 @@ impl Session {
                 }
                 NetEvent::DisplayModes(modes) => self.modes = Some(modes),
                 NetEvent::ScreenInfo { w, h, monitor, monitors } => {
+                    self.texture.invalidate();
                     if [w, h] != self.screen_size || self.monitor != monitor {
-                        self.texture = None;
+                        self.texture.handle = None;
                         self.size = [0, 0];
                     }
                     self.screen_size = [w, h];
@@ -821,23 +825,7 @@ impl Session {
         self.size = [frame.width, frame.height];
         self.monitor = frame.monitor;
         self.actual_true_color = frame.true_color;
-        let width = frame.width as usize;
-        let height = frame.height as usize;
-        let mut pixels = Vec::with_capacity(width * height);
-        for row in frame.data.chunks_exact(frame.stride).take(height) {
-            pixels.extend(
-                row[..width * 4]
-                    .chunks_exact(4)
-                    .map(|p| Color32::from_rgb(p[2], p[1], p[0])),
-            );
-        }
-        let image = egui::ColorImage { size: [width, height], pixels };
-        let options = egui::TextureOptions::LINEAR;
-        if let Some(texture) = &mut self.texture {
-            texture.set(image, options);
-        } else {
-            self.texture = Some(ctx.load_texture("remote-screen", image, options));
-        }
+        self.texture.submit(ctx, frame);
         self.presentation.record(frame, start);
     }
 
@@ -987,7 +975,7 @@ impl Session {
     }
 
     fn picture(&mut self, ui: &mut Ui, input_enabled: bool) {
-        let Some(texture) = self.texture.as_ref() else {
+        let Some(texture) = self.texture.handle.as_ref() else {
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new(tr!("正在等待画面", "Waiting for the remote screen…")).color(Color32::WHITE));
             });
@@ -2415,12 +2403,12 @@ pub(super) mod tests {
         session.quic_read_us = Some(700);
         session.decode_us = Some(900);
         session.presentation.latest_prepare = Some((Instant::now(), 300));
-        session.texture = Some(ctx.load_texture(
+        session.texture.handle = Some(ctx.load_texture(
             "last-frame",
             egui::ColorImage::new([1, 1], Color32::WHITE),
             egui::TextureOptions::NEAREST,
         ));
-        let original_texture = session.texture.as_ref().unwrap().id();
+        let original_texture = session.texture.handle.as_ref().unwrap().id();
         let mut hub = crate::hub::Agent::isolated();
         hub.state.online = true;
         session.update_switch_availability(&hub);
@@ -2436,7 +2424,7 @@ pub(super) mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(session.id, original_window);
-        assert_eq!(session.texture.as_ref().unwrap().id(), original_texture);
+        assert_eq!(session.texture.handle.as_ref().unwrap().id(), original_texture);
         assert_eq!(session.method(), ConnectionMethod::Direct);
         assert_eq!(session.route_id, Some(id));
         assert!(session.view_only && session.overlay && session.true_color && !session.focus_requested);
