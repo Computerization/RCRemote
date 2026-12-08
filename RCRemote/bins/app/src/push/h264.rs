@@ -85,6 +85,7 @@ impl HardwareStream {
             payload: unit.bytes,
             data,
             picture,
+            next_tile: 0,
         }))
     }
 }

@@ -218,6 +218,11 @@ impl DxgiCapturer {
                         self.copy_region(&texture, &copy_box(rect));
                     }
                 }
+                CopyPlan::Groups(groups) => {
+                    for rect in groups.into_iter().flatten() {
+                        self.copy_region(&texture, &copy_box(rect));
+                    }
+                }
             }
             let ok = self.readback();
             self.release_frame()?;
@@ -403,18 +408,14 @@ enum CopyPlan<'a> {
     Full,
     Bounds(D3D11_BOX),
     Regions(&'a [[i32; 4]]),
+    Groups([Option<[i32; 4]>; 4]),
 }
 
 fn copy_plan(damage: &[[i32; 4]], width: i32, height: i32) -> CopyPlan<'_> {
     // collect_frame_damage has validated these rectangles against the surface.
-    let Some(bounds) = damage.iter().copied().reduce(|a, b| {
-        [
-            a[0].min(b[0]),
-            a[1].min(b[1]),
-            a[2].max(b[2]),
-            a[3].max(b[3]),
-        ]
-    }) else { return CopyPlan::Full };
+    let Some(bounds) = damage.iter().copied().reduce(enclose) else {
+        return CopyPlan::Full;
+    };
     let area = |[left, top, right, bottom]: [i32; 4]| i64::from(right - left) * i64::from(bottom - top);
     let budget = i64::from(width) * i64::from(height) / 8;
     let bounded = area(bounds);
@@ -424,7 +425,42 @@ fn copy_plan(damage: &[[i32; 4]], width: i32, height: i32) -> CopyPlan<'_> {
             return CopyPlan::Regions(damage);
         }
     }
-    if bounded <= budget { CopyPlan::Bounds(copy_box(bounds)) } else { CopyPlan::Full }
+    if bounded <= budget {
+        return CopyPlan::Bounds(copy_box(bounds));
+    }
+    if damage.len() <= MAX_REGION_COPIES {
+        return CopyPlan::Full;
+    }
+
+    // A wide bounding box can still contain a few tight groups of updates.
+    // Keep each rectangle intact so a move source or destination can straddle a split.
+    let mid_x = midpoint(bounds[0], bounds[2]);
+    let mid_y = midpoint(bounds[1], bounds[3]);
+    let mut groups = [None; 4];
+    for &rect in damage {
+        let column = usize::from(midpoint(rect[0], rect[2]) >= mid_x);
+        let row = usize::from(midpoint(rect[1], rect[3]) >= mid_y);
+        let group = &mut groups[row * 2 + column];
+        *group = Some(group.map_or(rect, |previous| enclose(previous, rect)));
+    }
+    if groups.iter().flatten().copied().map(area).sum::<i64>() <= budget {
+        CopyPlan::Groups(groups)
+    } else {
+        CopyPlan::Full
+    }
+}
+
+fn midpoint(start: i32, end: i32) -> i32 {
+    start + (end - start) / 2
+}
+
+fn enclose(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
 }
 
 fn copy_box([left, top, right, bottom]: [i32; 4]) -> D3D11_BOX {
@@ -447,6 +483,36 @@ fn distant_small_regions_do_not_force_a_full_surface_copy() {
     let adjacent = [[0, 0, 64, 64], [64, 0, 128, 64]];
     assert!(matches!(copy_plan(&adjacent, size.0, size.1), CopyPlan::Bounds(region) if region.right == 128));
     assert!(matches!(copy_plan(&[[0, 0, 1920, 1080]], size.0, size.1), CopyPlan::Full));
+}
+
+#[cfg(test)]
+#[test]
+fn many_small_updates_can_use_grouped_copies() {
+    let mut damage = Vec::new();
+    for (x, y) in [(0, 0), (1808, 0), (0, 968), (1808, 968)] {
+        for offset in [0, 40, 80] {
+            damage.push([x + offset, y + offset, x + offset + 32, y + offset + 32]);
+        }
+    }
+    // This update spans the vertical split and must be copied in full.
+    damage.push([950, 32, 990, 64]);
+
+    let CopyPlan::Groups(groups) = copy_plan(&damage, 1920, 1080) else {
+        panic!("sparse updates should use grouped copies");
+    };
+    assert_eq!(
+        groups,
+        [
+            Some([0, 0, 112, 112]),
+            Some([950, 0, 1920, 112]),
+            Some([0, 968, 112, 1080]),
+            Some([1808, 968, 1920, 1080]),
+        ],
+    );
+
+    damage.push([0, 0, 1920, 1080]);
+    assert!(matches!(copy_plan(&damage, 1920, 1080), CopyPlan::Full));
+    assert!(matches!(copy_plan(&[], 1920, 1080), CopyPlan::Full));
 }
 
 fn pick_output(adapter: &IDXGIAdapter, monitor_index: usize) -> Result<IDXGIOutput, String> {

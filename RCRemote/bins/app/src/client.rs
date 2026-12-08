@@ -156,6 +156,17 @@ struct PasteRequest {
 }
 
 const MAX_INPUT_BYPASSES: usize = 8;
+const FILE_WINDOW_CHUNKS: usize = 8;
+// Reserve the high bit for bulk acknowledgements, with separate file and image counters.
+const BULK_PING: u32 = 1 << 31;
+const FILE_PING: u32 = 1 << 30;
+const REGULAR_PING_MASK: u32 = BULK_PING - 1;
+const BULK_WRITE_TIMEOUT: Duration = Duration::from_secs(9);
+
+fn next_bulk_ping(seq: u32) -> u32 {
+    let counter_mask = FILE_PING - 1;
+    (seq & !counter_mask) | (seq.wrapping_add(1) & counter_mask)
+}
 
 fn is_input(kind: MsgType) -> bool {
     matches!(
@@ -185,7 +196,53 @@ struct Outbox {
     clipboard_epoch: AtomicU64,
     cached_image_transfer: AtomicU32,
     hardware_video: AtomicBool,
+    file_credit: FileCredit,
     clipboard_ping: Mutex<Option<(u32, SyncSender<()>)>>,
+}
+
+#[derive(Default)]
+struct FileCredit {
+    pending: Mutex<Option<u32>>,
+    ready: Condvar,
+}
+
+impl FileCredit {
+    fn wait(&self, stopped: impl Fn() -> bool) -> Result<(), ()> {
+        let deadline = Instant::now() + BULK_WRITE_TIMEOUT;
+        let mut pending = self.pending.lock().unwrap();
+        loop {
+            if stopped() {
+                return Err(());
+            }
+            if pending.is_none() {
+                return Ok(());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(());
+            }
+            // Check local cancellation even when the peer hasn't answered yet.
+            let wait = left.min(Duration::from_millis(50));
+            pending = self.ready.wait_timeout(pending, wait).unwrap().0;
+        }
+    }
+
+    fn expect_pong(&self, seq: u32) {
+        *self.pending.lock().unwrap() = Some(seq);
+    }
+
+    fn pong(&self, seq: u32) {
+        let mut pending = self.pending.lock().unwrap();
+        if *pending == Some(seq) {
+            *pending = None;
+            self.ready.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        *self.pending.lock().unwrap() = None;
+        self.ready.notify_one();
+    }
 }
 
 // Defer a complete paste tap. Real modifier releases and unrelated keys still
@@ -408,12 +465,28 @@ impl Outbox {
         self.ready.notify_one();
     }
 
-    fn write_bulk(&self, kind: MsgType, seq: u32, payload: Vec<u8>) -> Result<(), String> {
+    fn write_file(
+        &self,
+        kind: MsgType,
+        seq: u32,
+        payload: Vec<u8>,
+        cancelled: &AtomicBool,
+    ) -> Result<(), String> {
+        let lost = || tr!("发送文件的连接已中断", "Connection lost while sending the file").into();
+        if kind == MsgType::FileChunk {
+            self.file_credit
+                .wait(|| self.closed.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire))
+                .map_err(|_| {
+                    if cancelled.load(Ordering::Acquire) {
+                        tr!("文件传输已取消", "File transfer cancelled").into()
+                    } else {
+                        lost()
+                    }
+                })?;
+        }
         let (flushed_tx, flushed_rx) = mpsc::sync_channel(1);
         self.enqueue(kind, seq, payload, Some(flushed_tx));
-        flushed_rx
-            .recv_timeout(Duration::from_secs(9))
-            .map_err(|_| tr!("发送文件的连接已中断", "Connection lost while sending the file").into())
+        flushed_rx.recv_timeout(BULK_WRITE_TIMEOUT).map_err(|_| lost())
     }
 
     // At most one clipboard item per session can be queued or in write_all.
@@ -470,7 +543,11 @@ impl Outbox {
         queue.pop_front()
     }
 
-    fn clipboard_pong(&self, seq: u32) {
+    fn bulk_pong(&self, seq: u32) {
+        if seq & FILE_PING != 0 {
+            self.file_credit.pong(seq);
+            return;
+        }
         let mut ping = self.clipboard_ping.lock().unwrap();
         if ping.as_ref().is_some_and(|(expected, _)| *expected == seq) {
             if let Some((_, done)) = ping.take() {
@@ -483,6 +560,7 @@ impl Outbox {
         let mut queue = self.queue.lock().unwrap();
         self.closed.store(true, Ordering::Release);
         queue.clear();
+        self.file_credit.close();
         self.clipboard_ping.lock().unwrap().take();
         self.ready.notify_one();
     }
@@ -514,7 +592,9 @@ impl Outbox {
         mut send: impl FnMut(&Frame) -> std::io::Result<()>,
     ) -> std::io::Result<bool> {
         let mut keys = PasteKeys::default();
-        let mut part_ping = 0u32;
+        let mut part_ping = BULK_PING;
+        let mut file_ping = BULK_PING | FILE_PING;
+        let mut file_chunks = 0;
         let mut input_bypasses = 0;
         while let Some(command) = self.next_command(&mut input_bypasses) {
             let message = match command {
@@ -533,7 +613,7 @@ impl Outbox {
                                     // QUIC write_all can accept megabytes before they reach the
                                     // peer. An echoed ping bounds the queued image to one part.
                                     // Only the clipboard producer waits for it.
-                                    part_ping = part_ping.wrapping_add(1) | (1 << 31);
+                                    part_ping = next_bulk_ping(part_ping);
                                     *self.clipboard_ping.lock().unwrap() = Some((part_ping, done));
                                     send(&Frame::new(MsgType::Ping, part_ping, Vec::new()))?;
                                     continue;
@@ -567,6 +647,17 @@ impl Outbox {
             }
             let elapsed = message.queued.elapsed();
             send(&Frame::new(message.kind, seq, message.payload))?;
+            if message.kind == MsgType::FileChunk {
+                file_chunks += 1;
+                if file_chunks == FILE_WINDOW_CHUNKS {
+                    // write_all only queues bytes in Quinn. The ordered pong
+                    // confirms the host has consumed this window before we add another.
+                    file_ping = next_bulk_ping(file_ping);
+                    self.file_credit.expect_pong(file_ping);
+                    send(&Frame::new(MsgType::Ping, file_ping, Vec::new()))?;
+                    file_chunks = 0;
+                }
+            }
             if let Some(flushed) = message.flushed {
                 let _ = flushed.send(());
             }
@@ -966,7 +1057,7 @@ impl ClientHandle {
         std::thread::spawn(move || {
             let message = crate::transfer::run(
                 paths,
-                |kind, payload| out.write_bulk(kind, id, payload),
+                |kind, payload| out.write_file(kind, id, payload, &transfers.cancel),
                 replies_rx,
                 || out.send_tagged(MsgType::FileCancel, id, Vec::new()),
                 &transfers.cancel,
@@ -1289,7 +1380,7 @@ fn receive(
         }
         if last_ping.elapsed() >= Duration::from_secs(2) {
             last_ping = Instant::now();
-            ping_seq = ping_seq.wrapping_add(1) & 0x7fff_ffff;
+            ping_seq = ping_seq.wrapping_add(1) & REGULAR_PING_MASK;
             ping = Some((ping_seq, last_ping));
             out.send(MsgType::Ping, u64::from(ping_seq).to_le_bytes().to_vec());
         }
@@ -1474,8 +1565,8 @@ fn receive(
                 }
             }
             Some(MsgType::Pong) => {
-                if f.seq & (1 << 31) != 0 {
-                    out.clipboard_pong(f.seq);
+                if f.seq & BULK_PING != 0 {
+                    out.bulk_pong(f.seq);
                 }
                 if let Some((seq, sent)) = ping {
                     if seq == f.seq {
@@ -2040,7 +2131,7 @@ mod tests {
 
     #[test]
     fn encrypted_file_session_handles_multiple_chunks_and_cancels_download() {
-        use super::{transfer, Frame, Reader, RecvState, Writer};
+        use super::{transfer, Frame, Reader, RecvState, Writer, BULK_PING, FILE_PING, FILE_WINDOW_CHUNKS};
         let listener = Listener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let token = "LOCAL-TEST-TOKEN";
@@ -2059,29 +2150,65 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let path = root.join(&name);
         let host_dest = root.join("saved");
-        let content: Vec<u8> = (0..(rcremote::filetx::FILE_CHUNK * 2 + 17))
+        let content: Vec<u8> = (0..(transfer::SEND_CHUNK * FILE_WINDOW_CHUNKS + 17))
             .map(|n| (n % 249) as u8)
             .collect();
         std::fs::write(&path, &content).unwrap();
         let mut host_receiver = RecvState::new(host_dest.clone());
         let receive = |host: &mut Conn, expected: MsgType| loop {
             let frame = host.recv_timeout(timeout).unwrap().unwrap();
-            if frame.msg_type == MsgType::Ping as u16 {
+            if frame.msg_type == MsgType::Ping as u16 && frame.seq & BULK_PING == 0 {
                 continue;
             }
             assert_eq!(frame.msg_type, expected as u16);
             break frame;
         };
+        let accept = |host: &mut Conn, id| {
+            host.send(&Frame::new(
+                MsgType::FileAccept,
+                id,
+                transfer::response(true, "", true),
+            ))
+            .unwrap();
+        };
+
+        // Stall the upload after its first window without blocking the input writer.
+        assert!(handle.send_files(vec![path.clone()]));
+        let cancelled = receive(&mut host, MsgType::FileOffer);
+        host_receiver.begin(&cancelled.payload).unwrap();
+        accept(&mut host, cancelled.seq);
+        for _ in 0..FILE_WINDOW_CHUNKS {
+            let chunk = receive(&mut host, MsgType::FileChunk);
+            assert_eq!(chunk.seq, cancelled.seq);
+            assert_eq!(host_receiver.write_chunk(&chunk.payload).unwrap(), transfer::SEND_CHUNK);
+        }
+        let window = receive(&mut host, MsgType::Ping);
+        assert_eq!(window.seq & (BULK_PING | FILE_PING), BULK_PING | FILE_PING);
+        host.send(&Frame::new(MsgType::Pong, window.seq - 1, Vec::new())).unwrap();
+        handle.send_key(0x41, true);
+        handle.send_key(0x41, false);
+        assert_eq!(receive(&mut host, MsgType::KeyEvent).payload, [0, 0x41, 0, 1]);
+        assert_eq!(receive(&mut host, MsgType::KeyEvent).payload, [0, 0x41, 0, 0]);
+        handle.cancel_files();
+        assert_eq!(receive(&mut host, MsgType::FileCancel).seq, cancelled.seq);
+        host_receiver.cancel();
+        assert!(!host_dest.join(&name).exists());
+        wait_event(&events_rx, timeout, |event| {
+            matches!(event, NetEvent::FileStatus { message, .. } if message.as_str() == crate::tr!("文件传输已取消", "File transfer cancelled"))
+        });
+
         assert!(handle.send_files(vec![path.clone()]));
         let offer = receive(&mut host, MsgType::FileOffer);
+        assert_ne!(offer.seq, cancelled.seq);
         host_receiver.begin(&offer.payload).unwrap();
-        host.send(&Frame::new(
-            MsgType::FileAccept,
-            offer.seq,
-            transfer::response(true, "", true),
-        ))
-        .unwrap();
-        for _ in 0..3 {
+        accept(&mut host, offer.seq);
+        // The cancelled job's outstanding window still counts until its pong.
+        host.send(&Frame::new(MsgType::Pong, window.seq, Vec::new())).unwrap();
+        for index in 0..content.len().div_ceil(transfer::SEND_CHUNK) {
+            if index == FILE_WINDOW_CHUNKS {
+                let window = receive(&mut host, MsgType::Ping);
+                host.send(&Frame::new(MsgType::Pong, window.seq, Vec::new())).unwrap();
+            }
             let chunk = receive(&mut host, MsgType::FileChunk);
             assert_eq!(chunk.seq, offer.seq);
             host_receiver.write_chunk(&chunk.payload).unwrap();
@@ -2101,6 +2228,14 @@ mod tests {
             |event| matches!(event, NetEvent::FileStatus { message, .. } if message.starts_with("已保存到远端")),
         );
         assert!(!handle.transferring());
+
+        // A legacy host still sends the original chunk size and matching CRC.
+        let (size, crc) = rcremote::filetx::file_crc(&path).unwrap();
+        let mut legacy_offer = Writer::new();
+        legacy_offer.str(&name).u64(size).u32(crc);
+        let legacy_offer = legacy_offer.finish();
+        let mut legacy_done = Writer::new();
+        legacy_done.u64(size).u32(crc);
 
         handle.query_shared_files();
         assert!(receive(&mut host, MsgType::FileQuery).payload.is_empty());
@@ -2166,7 +2301,7 @@ mod tests {
         host.send(&Frame::new(
             MsgType::FileOffer,
             request.seq,
-            offer.payload.clone(),
+            legacy_offer.clone(),
         ))
         .unwrap();
         let accepted = receive(&mut host, MsgType::FileAccept);
@@ -2189,7 +2324,7 @@ mod tests {
             transfer::response(false, "stale", false),
         ))
         .unwrap();
-        host.send(&Frame::new(MsgType::FileOffer, next.seq, offer.payload))
+        host.send(&Frame::new(MsgType::FileOffer, next.seq, legacy_offer))
             .unwrap();
         assert_eq!(receive(&mut host, MsgType::FileAccept).seq, next.seq);
         for (index, bytes) in content.chunks(rcremote::filetx::FILE_CHUNK).enumerate() {
@@ -2198,7 +2333,7 @@ mod tests {
             host.send(&Frame::new(MsgType::FileChunk, next.seq, chunk.finish()))
                 .unwrap();
         }
-        host.send(&Frame::new(MsgType::FileDone, next.seq, done.payload))
+        host.send(&Frame::new(MsgType::FileDone, next.seq, legacy_done.finish()))
             .unwrap();
         let result = receive(&mut host, MsgType::FileResult);
         assert_eq!(result.seq, next.seq);
@@ -2436,10 +2571,10 @@ mod input_tests {
                                 events.push((frame.payload[1], frame.payload[3]));
                             }
                             MsgType::Ping if events.len() == 1 => delayed_pong = Some(frame.seq),
-                            MsgType::Ping => out.clipboard_pong(frame.seq),
+                            MsgType::Ping => out.bulk_pong(frame.seq),
                             MsgType::MouseMove => {
                                 events.push((0xfe, 0));
-                                out.clipboard_pong(delayed_pong.take().unwrap());
+                                out.bulk_pong(delayed_pong.take().unwrap());
                             }
                             MsgType::FileChunk => events.push((0xfd, 0)),
                             MsgType::Disconnect => events.push((0xff, 0)),

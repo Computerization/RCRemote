@@ -33,6 +33,13 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.27
+
+- 限速中继可按当前发送额度逐批传输大范围桌面差分，先显示能发出的区域，并保留会话所选分辨率。 On rate-limited relays, large desktop deltas can update the display in batches as bandwidth becomes available, at the selected resolution.
+- Windows DXGI 在分散的小变化中合并邻近区域，减少整屏复制。GDI 回退采集复用可直接读取的位图。 Windows DXGI groups nearby changes to reduce full-screen copies. GDI fallback reuses a bitmap that it can read directly.
+- 主控复用全屏纹理转换缓冲，文件收发采用更小的数据块，上传时限制堆在控制流前面的文件数据。 The controller reuses full-screen texture buffers. File transfers use smaller chunks, and uploads limit the data queued ahead of controls.
+- 会话日志补充画面调度停顿、采集和编码阶段耗时，以及 QUIC 的 RTT 和丢包趋势。 Session logs include frame scheduling stalls, capture and encode timings, and QUIC RTT and loss observations.
+
 ### v1.8.26
 
 - 桌面差分会用更小的瓦片传输局部变化，并重用瓦片工作缓冲。 Desktop updates can use smaller tiles for localized changes and reuse tile buffers during encoding.
@@ -186,7 +193,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.26**。 The table describes **v1.8.26**.
+下表对应 **v1.8.27**。 The table describes **v1.8.27**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

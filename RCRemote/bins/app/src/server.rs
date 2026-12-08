@@ -1250,6 +1250,7 @@ mod tests {
         let (_, writer) = conn.into_split();
         let cancelled = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
+        tx.send(Reply::Accepted { confirmed_save: false }).unwrap();
         let active = Mutex::new(Some(Download {
             id: DOWNLOAD_ID,
             cancelled: cancelled.clone(),
@@ -1266,6 +1267,39 @@ mod tests {
         );
         assert!(active.into_inner().unwrap().is_none());
         Arc::into_inner(state).unwrap().into_inner().unwrap()
+    }
+
+    #[test]
+    fn download_uses_small_chunks_with_the_existing_receiver() {
+        let path = test_file();
+        let content: Vec<_> = (0..(2 * transfer::SEND_CHUNK + 17))
+            .map(|i| (i % 249) as u8)
+            .collect();
+        std::fs::write(&path, &content).unwrap();
+        let state = download_with_test_stream(&path, false);
+        let [preparing, offer, first, second, tail, done] = state.writes.as_slice() else {
+            panic!("expected one offer, three data chunks and a completion after preparation");
+        };
+        for (frame, kind) in state.writes.iter().zip([
+            MsgType::FilePreparing, MsgType::FileOffer, MsgType::FileChunk,
+            MsgType::FileChunk, MsgType::FileChunk, MsgType::FileDone,
+        ]) {
+            assert_eq!(frame.msg_type, kind as u16);
+            assert_eq!(frame.seq, DOWNLOAD_ID);
+        }
+        assert_eq!(preparing.payload, 0u64.to_le_bytes());
+        assert!(!state.closed);
+        let dest = path.with_extension("received");
+        let mut receiver = rcremote::filetx::RecvState::new(dest.clone());
+        receiver.begin(&offer.payload).unwrap();
+        for (chunk, expected) in [first, second, tail].into_iter().zip([transfer::SEND_CHUNK, transfer::SEND_CHUNK, 17]) {
+            assert_eq!(receiver.write_chunk(&chunk.payload).unwrap(), expected);
+        }
+        let saved = receiver.finish(&done.payload).unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), content);
+        std::fs::remove_file(saved).unwrap();
+        std::fs::remove_dir(dest).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

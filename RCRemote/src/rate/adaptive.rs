@@ -55,6 +55,8 @@ pub struct Policy {
     pub dense_tiles_percent: u32,
     /// Prefer smaller tiles for localized changes. Zero keeps the base grid.
     pub sparse_tile_size: u16,
+    /// Limit a relayed desktop delta burst to this much bitrate. Zero sends complete deltas.
+    pub delta_burst_ms: u16,
     pub balanced: Vec<Stage>,
     pub data_saver: Vec<Stage>,
     pub sharp: Vec<Stage>,
@@ -81,6 +83,7 @@ impl Default for Policy {
             keyframe_deadline_ms: 4_000,
             dense_tiles_percent: 50,
             sparse_tile_size: 32,
+            delta_burst_ms: 48,
             balanced: vec![
                 stage(8_000, 0, 0, false),
                 stage(4_000, 1920, 30, false),
@@ -128,6 +131,7 @@ impl Policy {
             || !(self.max_frame_age_ms..=15_000).contains(&self.keyframe_deadline_ms)
             || !(1..=100).contains(&self.dense_tiles_percent)
             || !matches!(self.sparse_tile_size, 0 | 16 | 32)
+            || (self.delta_burst_ms != 0 && !(16..=250).contains(&self.delta_burst_ms))
         {
             return Err("invalid media sample, pressure, freshness or tile threshold");
         }

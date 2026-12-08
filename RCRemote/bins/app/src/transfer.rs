@@ -1,6 +1,6 @@
 //! Ordered transfers over the authenticated connection.
 
-use rcremote::filetx::{checksum_with_progress, read_chunk, sanitize_filename, FILE_CHUNK};
+use rcremote::filetx::{checksum_with_buffer, read_chunk, sanitize_filename};
 use rcremote::proto::{MsgType, Reader, Writer};
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 pub const DOWNLOAD_FLAG: u32 = 1 << 31;
 pub const MAX_SHARED_FILES: usize = 200;
+// The wire receiver accepts any nonempty chunk up to filetx::FILE_CHUNK.
+pub(crate) const SEND_CHUNK: usize = 32 * 1024;
 
 pub fn list_shared(dir: &Path) -> Vec<(String, u64)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -184,7 +186,8 @@ pub(crate) fn send_one_with_preparation(
     progress(0, 1);
     let is_cancelled = || cancelled.load(Ordering::Acquire);
     let mut last_report = None;
-    let (size, crc) = checksum_with_progress(&mut file, is_cancelled, |checked| {
+    let mut buffer = vec![0; SEND_CHUNK];
+    let (size, crc) = checksum_with_buffer(&mut file, &mut buffer, is_cancelled, |checked| {
         if report_preparation && preparation_due(last_report, Instant::now()) {
             send(MsgType::FilePreparing, checked.to_le_bytes().to_vec())
                 .map_err(std::io::Error::other)?;
@@ -216,7 +219,6 @@ pub(crate) fn send_one_with_preparation(
         Reply::Failed(error) => return Err(error),
         Reply::Saved => return Err("收到意外的文件确认".into()),
     };
-    let mut buffer = vec![0; FILE_CHUNK];
     let mut seq = 0u32;
     let mut sent = 0u64;
     let mut last_percent = 0;
@@ -291,7 +293,7 @@ mod tests {
     fn download_preparation_is_opt_in_and_cancellable_before_offer() {
         let path =
             std::env::temp_dir().join(format!("rcr-download-{}", rcremote::crypto::gen_token()));
-        let size = (2 * FILE_CHUNK + 7) as u64;
+        let size = (2 * SEND_CHUNK + 7) as u64;
         std::fs::write(&path, vec![0x5a; size as usize]).unwrap();
         let mut legacy_offer = Vec::new();
 

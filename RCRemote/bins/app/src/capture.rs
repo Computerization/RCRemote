@@ -2,11 +2,12 @@
 //!
 //! 性能优化（避免常见 bug）：
 //! * 复用 HDC / HBITMAP，不每帧重建
-//! * 只做一次 GetDIBits，直接写入可复用 Vec
-//! * 支持多显示器热切换（switch_monitor）
+//! * BitBlt 写入自顶向下的 32 位 DIB，再复制到可回收的帧 Vec
+//! * 支持多显示器热切换
 
 #![cfg(windows)]
 
+use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
 pub fn virtual_bounds() -> (i32, i32, i32, i32) {
@@ -143,6 +144,7 @@ pub struct GdiCapturer {
     hdc_mem: HDC,
     bmp: HBITMAP,
     old_bmp: HGDIOBJ,
+    dib_pixels: Option<(NonNull<u8>, usize)>,
     pub width: i32,
     pub height: i32,
     pub stride: usize,
@@ -181,26 +183,34 @@ impl GdiCapturer {
     pub fn new(monitor_index: usize) -> Result<Self, String> {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let (x, y, w, h) = geometry(monitor_index)?;
-            let mut cap = GdiCapturer {
-                hdc_screen: HDC::default(),
-                hdc_mem: HDC::default(),
-                bmp: HBITMAP::default(),
-                old_bmp: HGDIOBJ::default(),
-                width: w,
-                height: h,
-                stride: (w as usize) * 4,
-                buf: Vec::new(),
-                origin: (x, y),
-                monitor_index,
-                last_geometry_check: Instant::now(),
-            };
-            cap.alloc()?;
-            Ok(cap)
         }
+        let mut cap = GdiCapturer {
+            hdc_screen: HDC::default(),
+            hdc_mem: HDC::default(),
+            bmp: HBITMAP::default(),
+            old_bmp: HGDIOBJ::default(),
+            dib_pixels: None,
+            width: 0,
+            height: 0,
+            stride: 0,
+            buf: Vec::new(),
+            origin: (0, 0),
+            monitor_index,
+            last_geometry_check: Instant::now(),
+        };
+        cap.reinit()?;
+        Ok(cap)
     }
 
-    unsafe fn alloc(&mut self) -> Result<(), String> {
+    unsafe fn alloc(&mut self, (x, y, width, height): (i32, i32, i32, i32)) -> Result<(), String> {
+        // 32 位 DIB 的每行本身就满足 DWORD 对齐。
+        let stride = (width as usize)
+            .checked_mul(4)
+            .ok_or("GDI frame too large")?;
+        let len = stride
+            .checked_mul(height as usize)
+            .filter(|&len| len <= isize::MAX as usize)
+            .ok_or("GDI frame too large")?;
         self.hdc_screen = GetDC(None);
         if self.hdc_screen.is_invalid() {
             return Err("GetDC failed".into());
@@ -209,40 +219,63 @@ impl GdiCapturer {
         if self.hdc_mem.is_invalid() {
             return Err("CreateCompatibleDC failed".into());
         }
-        self.bmp = CreateCompatibleBitmap(self.hdc_screen, self.width, self.height);
-        if self.bmp.is_invalid() {
-            return Err("CreateCompatibleBitmap failed".into());
-        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        self.bmp = CreateDIBSection(self.hdc_screen, &info, DIB_RGB_COLORS, &mut bits, None, 0)
+            .map_err(|e| format!("CreateDIBSection failed: {e}"))?;
+        let pixels =
+            NonNull::<u8>::new(bits.cast()).ok_or("CreateDIBSection returned no pixels")?;
+        // 初始化未被 BitBlt 覆盖的像素，例如首次采集遇到裁剪时。
+        pixels.as_ptr().write_bytes(0, len);
         self.old_bmp = SelectObject(self.hdc_mem, self.bmp);
-        self.stride = (self.width as usize) * 4;
-        self.buf = vec![0u8; self.stride * self.height as usize];
+        if self.old_bmp.is_invalid() {
+            return Err("SelectObject failed".into());
+        }
+        self.dib_pixels = Some((pixels, len));
+        self.origin = (x, y);
+        self.width = width;
+        self.height = height;
+        self.stride = stride;
+        self.buf.resize(len, 0);
         Ok(())
     }
 
-    /// 切换显示器（重新分配位图）——修复"切屏后画面错乱"
-    /// 重建 GDI 资源（桌面切换 / 会话解锁后 HDC 可能失效）
+    /// 根据当前屏幕布局重建 GDI 资源，也用于桌面切换或解锁后恢复失效的 HDC。
     pub fn reinit(&mut self) -> Result<(), String> {
+        let layout = geometry(self.monitor_index)?;
         unsafe {
-            let (x, y, w, h) = geometry(self.monitor_index)?;
             self.release();
-            self.width = w;
-            self.height = h;
-            self.origin = (x, y);
-            self.alloc()
+            let result = self.alloc(layout);
+            if result.is_err() {
+                self.release();
+            }
+            result
         }
     }
     unsafe fn release(&mut self) {
+        self.dib_pixels = None;
         if !self.hdc_mem.is_invalid() {
             if !self.old_bmp.is_invalid() {
                 SelectObject(self.hdc_mem, self.old_bmp);
                 self.old_bmp = HGDIOBJ::default();
             }
-            if !self.bmp.is_invalid() {
-                let _ = DeleteObject(self.bmp);
-                self.bmp = HBITMAP::default();
-            }
             let _ = DeleteDC(self.hdc_mem);
             self.hdc_mem = HDC::default();
+        }
+        if !self.bmp.is_invalid() {
+            let _ = DeleteObject(self.bmp);
+            self.bmp = HBITMAP::default();
         }
         if !self.hdc_screen.is_invalid() {
             let _ = ReleaseDC(None, self.hdc_screen);
@@ -260,8 +293,11 @@ impl GdiCapturer {
                 return Err("屏幕布局发生变化".into());
             }
         }
+        let (pixels, len) = self
+            .dib_pixels
+            .ok_or("GDI capture surface is unavailable")?;
         unsafe {
-            let ok = BitBlt(
+            BitBlt(
                 self.hdc_mem,
                 0,
                 0,
@@ -271,35 +307,15 @@ impl GdiCapturer {
                 self.origin.0,
                 self.origin.1,
                 SRCCOPY,
-            );
-            if ok.is_err() {
-                return Err("BitBlt failed".into());
+            )
+            .map_err(|_| "BitBlt failed")?;
+            // GDI 可以批处理写操作，CPU 读取 DIB 前必须完成这些写入。
+            if !GdiFlush().as_bool() {
+                return Err("GdiFlush failed".into());
             }
-            let mut bi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: self.width,
-                    biHeight: -self.height,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    biSizeImage: (self.stride * self.height as usize) as u32,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let lines = GetDIBits(
-                self.hdc_mem,
-                self.bmp,
-                0,
-                self.height as u32,
-                Some(self.buf.as_mut_ptr() as *mut _),
-                &mut bi,
-                DIB_RGB_COLORS,
-            );
-            if lines == 0 {
-                return Err("GetDIBits failed".into());
-            }
+            self.buf.resize(len, 0);
+            self.buf
+                .copy_from_slice(std::slice::from_raw_parts(pixels.as_ptr(), len));
         }
         Ok(&self.buf)
     }

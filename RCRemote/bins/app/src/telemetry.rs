@@ -4,7 +4,7 @@ use rcremote::proto::Reader;
 #[cfg(any(windows, test))]
 use rcremote::proto::Writer;
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const HOST_TIMINGS_VERSION: u8 = 1;
 // Microsecond bucket bounds concentrate resolution around a frame interval.
@@ -132,6 +132,107 @@ impl fmt::Display for Timing {
     }
 }
 
+/// Rate-limits stall snapshots for one local stream. Keep one across timing windows.
+pub struct StallDetector {
+    cooldown: Duration,
+    last_report_at: Option<Instant>,
+    suppressed_stalls: u64,
+}
+
+impl StallDetector {
+    pub fn new(cooldown: Duration) -> Self {
+        Self {
+            cooldown,
+            last_report_at: None,
+            suppressed_stalls: 0,
+        }
+    }
+
+    /// Observe consecutive local completions in time order while frames are expected.
+    /// The caller chooses the gap budget and skips gaps spanning startup, idle, or pauses.
+    pub fn observe_gap(
+        &mut self,
+        previous: Instant,
+        now: Instant,
+        budget: Duration,
+    ) -> Option<StallEvent> {
+        let gap = now.checked_duration_since(previous)?;
+        if gap <= budget {
+            return None;
+        }
+        if let Some(last) = self.last_report_at {
+            if now.checked_duration_since(last)? < self.cooldown {
+                self.suppressed_stalls = self.suppressed_stalls.saturating_add(1);
+                return None;
+            }
+        }
+        self.last_report_at = Some(now);
+        Some(StallEvent {
+            gap,
+            budget,
+            suppressed_stalls: std::mem::take(&mut self.suppressed_stalls),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StallEvent {
+    pub gap: Duration,
+    pub budget: Duration,
+    /// Above-budget gaps suppressed by the cooldown since the last report.
+    pub suppressed_stalls: u64,
+}
+
+pub struct StallStage<'a> {
+    pub name: &'static str,
+    /// Duration of this stage for the affected frame, measured on the same endpoint.
+    pub elapsed: Option<Duration>,
+    /// Optional aggregate for this stage from the caller's reporting window.
+    pub window: Option<&'a Timing>,
+}
+
+impl StallEvent {
+    /// Format evidence for this gap using local monotonic durations and optional RTT.
+    /// Stage times can overlap. Window p99 uses the existing histogram, with the
+    /// window maximum as the estimate when the rank falls in the overflow bucket.
+    pub fn snapshot<'a>(
+        self,
+        stages: &'a [StallStage<'a>],
+        rtt: Option<Duration>,
+    ) -> impl fmt::Display + 'a {
+        fmt::from_fn(move |f| {
+            write!(
+                f,
+                "stall gap_ms={:.3} budget_ms={:.3} suppressed_stalls={} rtt_ms={}",
+                millis(self.gap),
+                millis(self.budget),
+                self.suppressed_stalls,
+                optional_ms(rtt),
+            )?;
+            for stage in stages {
+                write!(f, " {}(event_ms={}", stage.name, optional_ms(stage.elapsed))?;
+                if let Some(window) = stage.window {
+                    write!(
+                        f,
+                        " window_samples={} window_p99_est_ms={}",
+                        window.count(),
+                        optional_ms(window.percentile(99)),
+                    )?;
+                }
+                f.write_str(")")?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn optional_ms(duration: Option<Duration>) -> impl fmt::Display {
+    fmt::from_fn(move |f| match duration {
+        Some(duration) => write!(f, "{:.3}", millis(duration)),
+        None => f.write_str("-"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,5 +258,92 @@ mod tests {
         timing.record(Duration::from_millis(1200));
         assert_eq!(timing.tails().to_string(), "16.00/50.00");
         assert_eq!(timing.percentile(100), Some(Duration::from_millis(1200)));
+    }
+
+    #[test]
+    fn stall_requires_an_above_budget_monotonic_gap() {
+        let start = Instant::now();
+        let budget = Duration::from_millis(40);
+        let mut detector = StallDetector::new(Duration::from_secs(1));
+        assert_eq!(detector.observe_gap(start, start + budget, budget), None);
+        assert_eq!(detector.observe_gap(start + budget, start, budget), None);
+
+        let gap = budget + Duration::from_millis(1);
+        assert_eq!(
+            detector.observe_gap(start, start + gap, budget),
+            Some(StallEvent { gap, budget, suppressed_stalls: 0 }),
+        );
+    }
+
+    #[test]
+    fn stall_cooldown_counts_only_suppressed_stalls() {
+        let start = Instant::now();
+        let budget = Duration::from_millis(40);
+        let gap = Duration::from_millis(80);
+        let cooldown = Duration::from_millis(300);
+        let mut detector = StallDetector::new(cooldown);
+        let first = start + gap;
+        let second = first + gap;
+        let on_time = second + budget;
+        let third = on_time + gap;
+        let next_report = first + cooldown;
+
+        let event = detector.observe_gap(start, first, budget).unwrap();
+        assert_eq!(event.suppressed_stalls, 0);
+        assert_eq!(detector.observe_gap(first, second, budget), None);
+        assert_eq!(detector.observe_gap(second, on_time, budget), None);
+        assert_eq!(detector.observe_gap(on_time, third, budget), None);
+
+        let previous = next_report - gap;
+        assert_eq!(detector.observe_gap(third, previous, budget), None);
+        let event = detector.observe_gap(previous, next_report, budget).unwrap();
+        assert_eq!(event.suppressed_stalls, 2);
+
+        let later = next_report + cooldown;
+        let event = detector.observe_gap(later - gap, later, budget).unwrap();
+        assert_eq!(event.suppressed_stalls, 0);
+    }
+
+    #[test]
+    fn snapshot_labels_event_measurements_and_window_p99_separately() {
+        let mut window = Timing::default();
+        for _ in 0..98 {
+            window.record(Duration::from_millis(16));
+        }
+        window.record(Duration::from_millis(41));
+        window.record(Duration::from_millis(90));
+        let empty = Timing::default();
+        let event = StallEvent {
+            gap: Duration::from_millis(120),
+            budget: Duration::from_millis(50),
+            suppressed_stalls: 3,
+        };
+        let stages = [
+            StallStage {
+                name: "encode",
+                elapsed: Some(Duration::from_millis(90)),
+                window: Some(&window),
+            },
+            StallStage {
+                name: "confirm",
+                elapsed: None,
+                window: Some(&empty),
+            },
+            StallStage {
+                name: "enqueue",
+                elapsed: Some(Duration::ZERO),
+                window: None,
+            },
+        ];
+        assert_eq!(
+            event.snapshot(&stages, Some(Duration::from_millis(22))).to_string(),
+            "stall gap_ms=120.000 budget_ms=50.000 suppressed_stalls=3 rtt_ms=22.000 \
+             encode(event_ms=90.000 window_samples=100 window_p99_est_ms=50.000) \
+             confirm(event_ms=- window_samples=0 window_p99_est_ms=-) enqueue(event_ms=0.000)",
+        );
+        assert_eq!(
+            event.snapshot(&[], None).to_string(),
+            "stall gap_ms=120.000 budget_ms=50.000 suppressed_stalls=3 rtt_ms=-",
+        );
     }
 }

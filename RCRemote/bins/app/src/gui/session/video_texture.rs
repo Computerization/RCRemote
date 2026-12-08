@@ -1,6 +1,7 @@
 use crate::client::frame_damage::{FrameStamp, Region};
 use crate::client::FrameInfo;
-use eframe::egui::{self, Color32, ColorImage, Context, TextureHandle};
+use eframe::egui::{self, Color32, ColorImage, Context, ImageData, TextureHandle};
+use std::sync::Arc;
 
 const OPTIONS: egui::TextureOptions = egui::TextureOptions::LINEAR;
 
@@ -8,11 +9,13 @@ const OPTIONS: egui::TextureOptions = egui::TextureOptions::LINEAR;
 pub(super) struct VideoTexture {
     pub(super) handle: Option<TextureHandle>,
     baseline: Option<FrameStamp>,
+    full_image: Option<Arc<ColorImage>>,
 }
 
 impl VideoTexture {
     pub(super) fn invalidate(&mut self) {
         self.baseline = None;
+        self.full_image = None;
     }
 
     pub(super) fn submit(&mut self, ctx: &Context, frame: &FrameInfo) {
@@ -23,19 +26,50 @@ impl VideoTexture {
                 .as_ref()
                 .map_or(&[][..], |damage| damage.upload_regions(full));
             if regions.is_empty() {
-                texture.set(color_image(frame, full), OPTIONS);
+                texture.set(full_image(&mut self.full_image, frame, full), OPTIONS);
             } else {
+                self.full_image = None;
                 // Every region comes from the newest complete canvas.
                 for &region in regions {
                     texture.set_partial(region.origin(), color_image(frame, region), OPTIONS);
                 }
             }
         } else {
-            self.handle =
-                Some(ctx.load_texture("remote-screen", color_image(frame, full), OPTIONS));
+            let image = full_image(&mut self.full_image, frame, full);
+            self.handle = Some(ctx.load_texture("remote-screen", image, OPTIONS));
         }
         self.baseline = frame.damage.stamp();
     }
+}
+
+fn full_image(cache: &mut Option<Arc<ColorImage>>, frame: &FrameInfo, full: Region) -> ImageData {
+    let [width, height] = full.size();
+    if width * 4 != frame.stride {
+        *cache = None;
+        return color_image(frame, full).into();
+    }
+    // An outstanding texture delta owns its pixels until the renderer finishes with it.
+    if let Some(image) = cache
+        .as_mut()
+        .and_then(Arc::get_mut)
+        .filter(|image| image.size == [width, height])
+    {
+        let (source, _) = frame.data[..height * frame.stride].as_chunks::<4>();
+        for (&bgra, pixel) in source.iter().zip(&mut image.pixels) {
+            *pixel = opaque_bgra(bgra);
+        }
+    } else {
+        *cache = Some(Arc::new(color_image(frame, full)));
+    }
+    ImageData::Color(Arc::clone(cache.as_ref().unwrap()))
+}
+
+fn opaque_bgra(bgra: [u8; 4]) -> Color32 {
+    let bgra = u32::from_le_bytes(bgra);
+    // Swap the red and blue bytes, preserve green, and force opaque alpha.
+    let rgba = ((bgra & 0xff) << 16) | (bgra & 0xff00) | ((bgra >> 16) & 0xff) | 0xff00_0000;
+    let [r, g, b, a] = rgba.to_le_bytes();
+    Color32::from_rgba_premultiplied(r, g, b, a)
 }
 
 fn color_image(frame: &FrameInfo, region: Region) -> ColorImage {
@@ -46,17 +80,7 @@ fn color_image(frame: &FrameInfo, region: Region) -> ColorImage {
     let opaque_rgb = |p: &[u8]| Color32::from_rgb(p[2], p[1], p[0]);
     let pixels = if line == frame.stride {
         let (pixels, _) = rows.as_chunks::<4>();
-        pixels
-            .iter()
-            .map(|&bgra| {
-                let bgra = u32::from_le_bytes(bgra);
-                // Swap the red and blue bytes, preserve green, and force opaque alpha.
-                let rgba =
-                    ((bgra & 0xff) << 16) | (bgra & 0xff00) | ((bgra >> 16) & 0xff) | 0xff00_0000;
-                let [r, g, b, a] = rgba.to_le_bytes();
-                Color32::from_rgba_premultiplied(r, g, b, a)
-            })
-            .collect()
+        pixels.iter().copied().map(opaque_bgra).collect()
     } else {
         let mut pixels = Vec::with_capacity(width * height);
         for row in rows.chunks_exact(frame.stride) {
@@ -74,7 +98,7 @@ fn color_image(frame: &FrameInfo, region: Region) -> ColorImage {
 mod tests {
     use super::*;
     use rcremote::codec::TileDesc;
-    use std::{sync::Arc, time::Instant};
+    use std::time::Instant;
 
     fn frame(width: u32, height: u32) -> FrameInfo {
         FrameInfo {
@@ -159,6 +183,44 @@ mod tests {
             .map(|p| Color32::from_rgb(p[2], p[1], p[0]))
             .collect();
         assert_eq!(*canvas, rgba);
+    }
+
+    #[test]
+    fn full_upload_reuses_pixels_after_the_previous_delta_is_released() {
+        let ctx = Context::default();
+        let mut video = VideoTexture::default();
+        let mut frame = frame(8, 6);
+        let upload = |video: &mut VideoTexture, frame: &FrameInfo| {
+            video.submit(&ctx, frame);
+            let id = video.handle.as_ref().unwrap().id();
+            let (_, delta) = ctx
+                .tex_manager()
+                .write()
+                .take_delta()
+                .set
+                .into_iter()
+                .find(|(texture, _)| *texture == id)
+                .unwrap();
+            assert_eq!(delta.pos, None);
+            let ImageData::Color(image) = delta.image else {
+                panic!("expected color pixels");
+            };
+            image
+        };
+
+        let first = upload(&mut video, &frame);
+        Arc::make_mut(&mut frame.data).fill(17);
+        let second = upload(&mut video, &frame);
+        assert_eq!(first.pixels, [Color32::from_rgb(3, 2, 1); 48]);
+        assert_eq!(second.pixels, [Color32::from_rgb(17, 17, 17); 48]);
+        let buffer = second.pixels.as_ptr();
+        drop(second);
+
+        Arc::make_mut(&mut frame.data).fill(42);
+        let third = upload(&mut video, &frame);
+        assert_eq!(third.pixels.as_ptr(), buffer);
+        assert_eq!(third.pixels, [Color32::from_rgb(42, 42, 42); 48]);
+        assert_eq!(first.pixels, [Color32::from_rgb(3, 2, 1); 48]);
     }
 
     #[test]

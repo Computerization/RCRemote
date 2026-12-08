@@ -2,21 +2,23 @@
 
 use crate::capturer::Capturer;
 use crate::display::{DisplayChange, DisplayModes, Resolution};
-use crate::telemetry::{HostTimings, Timing};
+use crate::telemetry::{HostTimings, StallDetector, StallStage, Timing};
 use rcremote::assembler::MAX_FRAME_BYTES;
 use rcremote::codec::{self, FrameBegin, FrameMode, TileDesc};
 use rcremote::net::ConnWriter;
 use rcremote::proto::*;
 use rcremote::quic::video::{wire_bytes, OfferReport};
 use rcremote::rate::adaptive::{Adaptation, Policy, Stage};
+use rcremote::rate::path_observation::{PathObservation, PathObserver};
 use rcremote::rate::RateLimiter;
 use rcremote::util;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-mod picture;
+mod delta;
 mod h264;
+mod picture;
 use picture::Picture;
 
 pub struct PushCtx {
@@ -47,6 +49,7 @@ struct StreamWindow {
     stream_credit_waits: u64,
     ticks: u64,
     replaced: u64,
+    delta_slices: u64,
     region_scans: u64,
     bytes: u64,
     keyframe_bytes: u64,
@@ -60,7 +63,7 @@ impl StreamWindow {
         waits.max(writes.min(100) as u64) as u32
     }
 
-    fn report(self, ctx: &PushCtx, elapsed: Duration, backend: &str, live_fps: u32) {
+    fn report(&self, ctx: &PushCtx, elapsed: Duration, backend: &str, live_fps: u32) {
         let frames = self.frames;
         let seconds = elapsed.as_secs_f64();
         let fps = (frames as f64 / seconds).round() as u64;
@@ -86,8 +89,8 @@ impl StreamWindow {
         );
         rcremote::info!("[host:{:016x}] stream_p90_p99_ms capture={} encode={} enqueue={} confirm={} send_gap={} send_gap_avg_max={}",
             ctx.session, self.captured_frames.tails(), self.encode.tails(), self.queue.tails(), self.confirm.tails(), self.send_gap.tails(), self.send_gap);
-        rcremote::info!("[host:{:016x}] video_bytes window_ms={} keyframe={} delta={} headers={}",
-            ctx.session, elapsed.as_millis(), self.keyframe_bytes, self.bytes - self.keyframe_bytes, self.header_bytes);
+        rcremote::info!("[host:{:016x}] video_bytes window_ms={} keyframe={} delta={} headers={} split_delta_parts={}",
+            ctx.session, elapsed.as_millis(), self.keyframe_bytes, self.bytes - self.keyframe_bytes, self.header_bytes, self.delta_slices);
     }
 }
 
@@ -133,11 +136,22 @@ struct PreparedFrame {
     payload: Vec<u8>,
     data: Arc<Vec<u8>>,
     picture: Picture,
+    next_tile: usize,
 }
 
 struct Baseline<'a> {
     pixels: &'a [u8],
     damage: Option<&'a [[i32; 4]]>,
+    last_partial_tile: Option<(usize, usize)>,
+}
+
+#[derive(Default)]
+struct TickTimes {
+    capture: Option<Duration>,
+    encode: Option<Duration>,
+    packetize: Option<Duration>,
+    enqueue: Option<Duration>,
+    confirm: Option<Duration>,
 }
 
 pub fn run(ctx: PushCtx) -> Result<(), String> {
@@ -154,10 +168,15 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let report_interval = Duration::from_millis(policy.sample_ms);
     let video = ctx.writer.lock().unwrap().video_sender().ok_or("画面需要 QUIC 会话")?;
     let mut previous_path = video.transport_stats();
+    let path_sample_interval = Duration::from_millis(200);
+    let mut next_path_sample = Instant::now();
+    let mut path_observer = PathObserver::new(path_sample_interval);
+    let mut path = PathObservation::InsufficientData;
     let mut adaptive = Adaptation::default();
     let mut previous = None::<(Picture, Arc<Vec<u8>>)>;
     let mut latest = None::<Arc<Vec<u8>>>;
     let mut latest_needs_encoding = false;
+    let mut last_partial_tile = None;
     let mut pending: Option<PreparedFrame> = None;
     let mut display_change = None::<(DisplayChange, Instant)>;
     let mut limiter = RateLimiter::new(ctx.cfg.bitrate_kbps);
@@ -165,6 +184,9 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut capture_at = Instant::now();
     let mut last_report = Instant::now();
     let mut last_sent: Option<Instant> = None;
+    let mut last_tick: Option<Instant> = None;
+    let mut tick_times = TickTimes::default();
+    let mut stalls = StallDetector::new(report_interval);
     let mut window = StreamWindow::default();
     let mut last_fps = 0;
     let mut need_keyframe = true;
@@ -222,18 +244,22 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             }
         }
         if !desktop_active {
+            last_tick = None;
+            path_observer.reset();
+            path = PathObservation::InsufficientData;
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
         adaptive.configure(&policy, profile, bitrate);
         let elapsed = last_report.elapsed();
-        if elapsed >= report_interval {
+        let completed_window = if elapsed >= report_interval {
             if !paused && !desktop_waiting {
                 adaptive.observe(&policy, window.pressure(elapsed), window.frames);
             }
-            std::mem::take(&mut window).report(&ctx, elapsed, cap.backend_name(), last_fps);
+            let completed = std::mem::take(&mut window);
+            completed.report(&ctx, elapsed, cap.backend_name(), last_fps);
             let current = video.transport_stats();
-            rcremote::info!("[host:{:016x}] quic_path window_ms={} rtt_ms={} min_rtt_ms={} cwnd_bytes={} udp_tx_bytes={} packets_sent={} packets_lost={} bytes_lost={} congestion_events={}",
+            rcremote::info!("[host:{:016x}] quic_path window_ms={} observation={path:?} rtt_ms={} min_rtt_ms={} cwnd_bytes={} udp_tx_bytes={} packets_sent={} packets_lost={} bytes_lost={} congestion_events={}",
                 ctx.session, elapsed.as_millis(), current.path.rtt.as_millis(), current.path.min_rtt.as_millis(), current.path.cwnd,
                 current.udp_tx.bytes.saturating_sub(previous_path.udp_tx.bytes),
                 current.path.sent_packets.saturating_sub(previous_path.path.sent_packets),
@@ -242,7 +268,10 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 current.path.congestion_events.saturating_sub(previous_path.path.congestion_events));
             previous_path = current;
             last_report = Instant::now();
-        }
+            Some(completed)
+        } else {
+            None
+        };
         let stage = stream_stage(adaptive.stage(&policy), ctx.relayed);
         let fps = if stage.max_fps == 0 {
             target_fps
@@ -257,6 +286,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         let settings_changed = encoding != Some(next_encoding);
         if keyframe || expired_video || settings_changed {
             if let Some(frame) = pending.take() {
+                latest_needs_encoding |= !frame.begin.is_h264();
                 recycle(&mut cap, frame.data);
             }
             hardware = h264::HardwareStream::default();
@@ -268,6 +298,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         if last_fps != fps {
             next_frame = Instant::now();
             last_fps = fps;
+            last_tick = None;
         }
 
         if let Some((index, resolution)) = display_request {
@@ -335,6 +366,9 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         }
         if paused {
             last_sent = None;
+            last_tick = None;
+            path_observer.reset();
+            path = PathObservation::InsufficientData;
             std::thread::sleep(Duration::from_millis(60));
             continue;
         }
@@ -343,6 +377,30 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         let start = Instant::now();
         let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
         next_frame = (next_frame + interval).max(start + interval / 2);
+        if start >= next_path_sample {
+            path = path_observer.observe(start, &video.transport_stats());
+            next_path_sample = start + path_sample_interval;
+        }
+        let last_times = std::mem::take(&mut tick_times);
+        if let Some(event) = last_tick.replace(start).and_then(|previous| {
+            stalls.observe_gap(previous, start, (interval * 3).max(Duration::from_millis(50)))
+        }) {
+            // The previous tick can be the last sample of the reporting window.
+            let timings = completed_window.as_ref().unwrap_or(&window);
+            let stages = [
+                StallStage { name: "capture", elapsed: last_times.capture, window: Some(&timings.capture) },
+                StallStage { name: "encode", elapsed: last_times.encode, window: Some(&timings.encode) },
+                StallStage { name: "packetize", elapsed: last_times.packetize, window: None },
+                StallStage { name: "enqueue", elapsed: last_times.enqueue, window: Some(&timings.queue) },
+                StallStage { name: "confirm", elapsed: last_times.confirm, window: Some(&timings.confirm) },
+            ];
+            rcremote::info!(
+                "[host:{:016x}] scheduler {} backend={} path={path:?}",
+                ctx.session,
+                event.snapshot(&stages, Some(video.rtt())),
+                cap.backend_name(),
+            );
+        }
         window.ticks += 1;
 
         // An oversized update can borrow from the bitrate bucket. During debt,
@@ -366,8 +424,10 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                     .as_ref()
                     .zip(latest.as_ref())
                     .is_some_and(|((_, sent), captured)| Arc::ptr_eq(sent, captured));
+            let capture_started = Instant::now();
             let grabbed = cap.grab_with_damage(damage_matches_baseline);
-            let capture_time = start.elapsed();
+            let capture_time = capture_started.elapsed();
+            tick_times.capture = Some(capture_time);
             window.capture.record(capture_time);
             capture_at = start;
             if cap.desktop_unavailable() {
@@ -378,6 +438,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 latest = None;
                 latest_needs_encoding = false;
                 pending = None;
+                last_partial_tile = None;
                 hardware = h264::HardwareStream::default();
                 need_keyframe = true;
                 cap.needs_keyframe = false;
@@ -480,7 +541,9 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                     prepare_frame(
                         picture,
                         data,
-                        previous.as_ref().filter(|_| !full).map(|(_, pixels)| Baseline { pixels, damage }),
+                        previous.as_ref().filter(|_| !full).map(|(_, pixels)| Baseline {
+                            pixels, damage, last_partial_tile,
+                        }),
                         stage,
                         quality,
                         &policy,
@@ -491,7 +554,9 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                         MAX_FRAME_BYTES,
                     )
                 };
-                window.encode.record(start.elapsed());
+                let encode_time = start.elapsed();
+                tick_times.encode = Some(encode_time);
+                window.encode.record(encode_time);
                 window.unchanged += u64::from(pending.is_none() && !hardware.needs_input());
             }
         }
@@ -499,24 +564,43 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         let Some(prepared) = pending.as_ref() else {
             continue;
         };
-        let bytes = wire_bytes(prepared.tiles.len(), prepared.payload.len());
-        if previous.is_some() && !limiter.can_send_frame(bytes) {
+        let full_bytes = wire_bytes(prepared.tiles.len(), prepared.payload.len());
+        let burst_bytes = (u64::from(bitrate) * u64::from(policy.delta_burst_ms) / 8) as usize;
+        let slice_end = if prepared.next_tile > 0
+            || (ctx.relayed && burst_bytes != 0 && !need_keyframe
+                && prepared.begin.mode == FrameMode::Tiles as u8 && full_bytes > burst_bytes)
+        {
+            // Preserve progress on an oversized tile and when a limit changes
+            // in the middle of a delta. A normal burst fits inside the bucket.
+            let target = if burst_bytes == 0 { usize::MAX } else { burst_bytes };
+            let Some(end) = prepared.slice_end(target, limiter.allowance()) else {
+                window.rate_waits += 1;
+                continue;
+            };
+            Some(end)
+        } else if previous.is_some() && !limiter.can_send_frame(full_bytes) {
             window.rate_waits += 1;
             continue;
-        }
+        } else {
+            None
+        };
         if !ctx.state.lock().unwrap().alive.load(Ordering::Acquire) {
             break;
         }
         if !cap.poll_desktop() {
             continue;
         }
-        let PreparedFrame {
-            begin,
-            tiles,
-            payload,
-            data,
-            picture,
-        } = pending.take().unwrap();
+        let mut prepared = pending.take().unwrap();
+        let end = slice_end.filter(|&end| end != prepared.tiles.len() || prepared.next_tile != 0);
+        let (begin, tiles, payload) = if let Some(end) = end {
+            let pack_started = Instant::now();
+            let slice = prepared.delta_slice(end, frame_id, ctx.cfg.chunk_size);
+            tick_times.packetize = Some(pack_started.elapsed());
+            slice
+        } else {
+            (prepared.begin.clone(), std::mem::take(&mut prepared.tiles), std::mem::take(&mut prepared.payload))
+        };
+        let bytes = wire_bytes(tiles.len(), payload.len());
         let deadline = if need_keyframe {
             keyframe_deadline
         } else {
@@ -529,7 +613,11 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 window.stream_credit_waits += 1;
                 window.network_waits += 1;
                 waiting_for_stream = true;
-                pending = Some(PreparedFrame { begin, tiles, payload, data, picture });
+                if end.is_none() {
+                    prepared.tiles = tiles;
+                    prepared.payload = payload;
+                }
+                pending = Some(prepared);
                 continue;
             }
             Err(error) => {
@@ -541,15 +629,23 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             }
         };
         window.queue.record(delivery.queued_in);
+        tick_times.enqueue = Some(delivery.queued_in);
+        tick_times.confirm = delivery.confirmed_in;
         if let Some(confirmed_in) = delivery.confirmed_in {
             window.confirm.record(confirmed_in);
+        }
+        // A failed confirmation still follows a completed QUIC write. Debit
+        // those bytes before retrying so a timeout cannot reuse that credit.
+        if delivery.delivered || delivery.confirmed_in.is_some() {
+            limiter.consume(bytes);
         }
         if !delivery.delivered {
             window.network_waits += 1;
             need_keyframe = true;
             hardware = h264::HardwareStream::default();
             frame_id = frame_id.wrapping_add(1);
-            recycle(&mut cap, data);
+            latest_needs_encoding |= !begin.is_h264();
+            recycle(&mut cap, prepared.data);
             continue;
         }
         if desktop_waiting && cap.poll_desktop() && ctx.state.lock().unwrap().resume_desktop_input() {
@@ -564,6 +660,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             window.send_gap.record(previous.elapsed());
         }
         window.frames += 1;
+        window.delta_slices += u64::from(end.is_some());
         need_keyframe = false;
         window.full += u64::from(begin.is_keyframe());
         window.bytes += payload_len as u64;
@@ -571,14 +668,28 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             window.keyframe_bytes += payload_len as u64;
         }
         window.header_bytes += (bytes - payload_len) as u64;
-        limiter.consume(bytes);
         ctx.stats.frames.fetch_add(1, Ordering::Relaxed);
         ctx.stats
             .bytes
             .fetch_add(payload_len as u64, Ordering::Relaxed);
         frame_id = frame_id.wrapping_add(1);
-        if let Some((_, old)) = previous.replace((picture, data)) {
-            recycle(&mut cap, old);
+        if let Some(end) = end.filter(|&end| end < prepared.tiles.len()) {
+            // Only advance the baseline over bytes already submitted. If a new
+            // capture supersedes the remainder, its next comparison sees every
+            // pixel that the controller is still missing.
+            let (_, baseline) = previous.as_mut().expect("desktop delta requires a baseline");
+            let tile = &prepared.tiles[end - 1];
+            last_partial_tile = Some((
+                usize::from(tile.y) / codec::TILE * codec::TILE,
+                usize::from(tile.x) / codec::TILE * codec::TILE,
+            ));
+            prepared.apply_delta_slice(end, Arc::make_mut(baseline).as_mut_slice());
+            pending = Some(prepared);
+        } else {
+            last_partial_tile = None;
+            if let Some((_, old)) = previous.replace((prepared.picture, prepared.data)) {
+                recycle(&mut cap, old);
+            }
         }
     }
     if window.capture.count() != 0
@@ -651,7 +762,11 @@ fn prepare_frame(
     let delta = dirty
         .filter(|dirty| dirty.len() * 100 <= tile_count * policy.dense_tiles_percent as usize)
         .zip(previous.as_ref())
-        .and_then(|(coarse, baseline)| {
+        .and_then(|(mut coarse, baseline)| {
+            if let Some(last_tile) = baseline.last_partial_tile {
+                let next = coarse.partition_point(|&(x, y, _, _)| (y, x) <= last_tile);
+                coarse.rotate_left(next);
+            }
             let encode = |dirty: &[codec::TileBounds]| {
                 encode_tiles(
                     &data,
@@ -730,6 +845,7 @@ fn prepare_frame(
         payload,
         data,
         picture,
+        next_tile: 0,
     })
 }
 
@@ -868,7 +984,7 @@ mod tests {
         assert!(prepare_frame(
             picture,
             old,
-            Some(Baseline { pixels: &initial, damage: None }),
+            Some(Baseline { pixels: &initial, damage: None, last_partial_tile: None }),
             stage,
             78,
             &Policy::default(),
@@ -886,7 +1002,7 @@ mod tests {
         let update = prepare_frame(
             picture,
             newest,
-            Some(Baseline { pixels: &initial, damage: None }),
+            Some(Baseline { pixels: &initial, damage: None, last_partial_tile: None }),
             stage,
             78,
             &Policy::default(),
@@ -945,6 +1061,7 @@ mod tests {
             Some(Baseline {
                 pixels: &previous,
                 damage: None,
+                last_partial_tile: None,
             }),
             Stage::default(),
             78,
@@ -983,6 +1100,7 @@ mod tests {
                 Some(Baseline {
                     pixels: &previous,
                     damage: None,
+                    last_partial_tile: None,
                 }),
                 stage,
                 78,

@@ -125,8 +125,21 @@ pub fn checksum_until(reader: &mut impl Read, cancelled: impl Fn() -> bool) -> s
 pub fn checksum_with_progress(
     reader: &mut impl Read,
     cancelled: impl Fn() -> bool,
+    progress: impl FnMut(u64) -> std::io::Result<()>,
+) -> std::io::Result<(u64, u32)> {
+    checksum_with_buffer(reader, &mut vec![0; FILE_CHUNK], cancelled, progress)
+}
+
+/// The rolling CRC depends on chunk boundaries. Supply the same buffer size used for sending.
+pub fn checksum_with_buffer(
+    reader: &mut impl Read,
+    buffer: &mut [u8],
+    cancelled: impl Fn() -> bool,
     mut progress: impl FnMut(u64) -> std::io::Result<()>,
 ) -> std::io::Result<(u64, u32)> {
+    if buffer.is_empty() || buffer.len() > FILE_CHUNK {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
     let check_cancelled = || {
         if cancelled() {
             Err(std::io::Error::new(
@@ -140,17 +153,16 @@ pub fn checksum_with_progress(
     check_cancelled()?;
     progress(0)?;
 
-    let mut buf = vec![0u8; FILE_CHUNK];
     let mut total = 0;
     let mut acc = 0u32;
     loop {
         check_cancelled()?;
-        let n = read_chunk(reader, &mut buf)?;
+        let n = read_chunk(reader, buffer)?;
         if n == 0 {
             break;
         }
         total += n as u64;
-        acc = acc.rotate_left(5) ^ util::crc32(&buf[..n]);
+        acc = acc.rotate_left(5) ^ util::crc32(&buffer[..n]);
         progress(total)?;
     }
     Ok((total, acc))
