@@ -16,15 +16,13 @@
 //!
 //! 这里的解法是让画布本身用 `Arc<Vec<u8>>` 持有：
 //!   * 送帧时 `Arc::clone` —— 只加引用计数，零数据拷贝
-//!   * 下一帧开工前检查 `strong_count`：
-//!       - 若 == 1（UI 已经画完并丢掉了），说明我们是唯一持有者，
-//!         直接 `Arc::get_mut` **原地 blit**，一次拷贝都不做
-//!       - 若 > 1（UI 还在用上一帧），才复制一份新缓冲
-//!   * 稳态 60fps 下 UI 的绘制远快于帧间隔，绝大多数帧都能走原地路径
+//!   * 脏块帧用写时复制：独占时原地 blit，UI 仍持有旧帧时才复制基线
+//!   * 整帧无需基线：可复用独占画布，或直接用新像素替换，绝不复制旧像素
 //!
 //! 于是「脏块基线」和「零拷贝送帧」这两个原本互斥的需求同时满足。
 
 use crate::codec::{self, FrameBegin, FrameMode, TileDesc};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 pub const MAX_FRAME_PIXELS: usize = 7680 * 4320;
@@ -40,9 +38,13 @@ pub struct FrameAssembler {
     pub last_frame_id: Option<u32>,
     pub need_keyframe: bool,
     pub lost_frames: u64,
-    /// 统计：原地 blit 次数 / 因共享而复制次数（便于定位性能问题）
+    /// 成功帧按 BGRA 像素缓冲的处理方式三选一计数，不计 Arc 句柄复制。
+    /// 复用上一帧像素缓冲。
     pub stat_inplace: u64,
+    /// 为保留共享的脏块基线，复制了上一帧像素。
     pub stat_copy: u64,
+    /// 使用全新的像素缓冲（含首帧、直接接管解压结果）；未复制基线。
+    pub stat_replace: u64,
 }
 
 impl FrameAssembler {
@@ -57,6 +59,7 @@ impl FrameAssembler {
             lost_frames: 0,
             stat_inplace: 0,
             stat_copy: 0,
+            stat_replace: 0,
         }
     }
 
@@ -68,39 +71,55 @@ impl FrameAssembler {
         self.width * 4
     }
 
-    fn ensure(&mut self, w: usize, h: usize) {
-        let need = w * h * 4;
-        let fits = self
-            .canvas
-            .as_ref()
-            .map(|c| self.width == w && self.height == h && c.len() == need)
-            .unwrap_or(false);
-        if !fits {
-            self.width = w;
-            self.height = h;
-            self.canvas = Some(Arc::new(vec![0u8; need]));
-            self.last_frame_id = None;
-            self.need_keyframe = true;
+    fn tile_canvas_mut(&mut self) -> &mut [u8] {
+        let canvas = self.canvas.as_mut().expect("脏块必须有基线");
+        let previous = canvas.as_slice().as_ptr();
+        let pixels = Arc::make_mut(canvas);
+        // Count an actual pixel clone, not a (possibly racing) Arc strong count.
+        if pixels.as_ptr() == previous {
+            self.stat_inplace += 1;
+        } else {
+            self.stat_copy += 1;
         }
+        pixels
     }
 
-    /// 取出可写画布。共享时先脱离（复制），独占时直接原地返回。
-    fn canvas_mut(&mut self) -> &mut Vec<u8> {
-        let shared = self
-            .canvas
-            .as_ref()
-            .map(|c| Arc::strong_count(c) > 1)
-            .unwrap_or(false);
-        if shared {
-            // UI 还在用上一帧，只能复制一份再改
-            let copy = Arc::new(self.canvas.as_ref().unwrap().as_ref().clone());
-            self.canvas = Some(copy);
-            self.stat_copy += 1;
-        } else {
-            self.stat_inplace += 1;
+    fn reuse_full_canvas(&mut self, len: usize) -> Option<&mut [u8]> {
+        let dst = Arc::get_mut(self.canvas.as_mut()?)?;
+        if dst.len() != len {
+            return None;
         }
-        let arc = self.canvas.as_mut().expect("canvas 已由 ensure 初始化");
-        Arc::get_mut(arc).expect("独占时必有可变引用")
+        self.stat_inplace += 1;
+        Some(dst)
+    }
+
+    /// Only called after validating the entire keyframe. Never needs the old pixels.
+    fn store_full(&mut self, fmt: u8, raw: Cow<'_, [u8]>) {
+        let pixels = match (fmt, raw) {
+            (codec::FMT_BGRA, Cow::Owned(decoded)) => decoded,
+            (codec::FMT_BGRA, Cow::Borrowed(src)) => {
+                if let Some(dst) = self.reuse_full_canvas(src.len()) {
+                    dst.copy_from_slice(src);
+                    return;
+                }
+                src.to_vec()
+            }
+            (_, src) => {
+                let len = src.len() * 2; // RGB565 -> BGRA
+                if let Some(dst) = self.reuse_full_canvas(len) {
+                    rgb565_to_bgra(&src, dst);
+                    return;
+                }
+                // Write expanded pixels once; flattening the Vec reuses its allocation.
+                bgra_pixels(&src).collect::<Vec<_>>().into_flattened()
+            }
+        };
+        if let Some(dst) = self.canvas.as_mut().and_then(Arc::get_mut) {
+            *dst = pixels;
+        } else {
+            self.canvas = Some(Arc::new(pixels));
+        }
+        self.stat_replace += 1;
     }
 
     /// 合成一帧
@@ -125,8 +144,12 @@ impl FrameAssembler {
         {
             return Err("不支持的帧格式".into());
         }
-        self.ensure(w, h);
-        if self.format != Some(begin.fmt) && begin.mode == FrameMode::Tiles as u8 {
+        if begin.mode == FrameMode::Tiles as u8
+            && (self.width != w
+                || self.height != h
+                || self.format != Some(begin.fmt)
+                || self.canvas().len() != w * h * 4)
+        {
             self.need_keyframe = true;
             return Ok(None);
         }
@@ -152,20 +175,17 @@ impl FrameAssembler {
 
         if begin.mode == FrameMode::Full as u8 {
             let expect = w * h * bytes_per_pixel;
+            // Raw keyframes already have exactly the required size; borrow them
+            // rather than allocating and copying another full screen.
             let raw = if payload.len() == expect {
-                payload.to_vec()
+                Cow::Borrowed(payload)
             } else {
-                codec::decompress(payload, expect)?
+                Cow::Owned(codec::decompress(payload, expect)?)
             };
             if raw.len() != expect {
                 return Err(format!("整帧尺寸不符 {} != {}", raw.len(), expect));
             }
-            let canvas = self.canvas_mut();
-            if begin.fmt == codec::FMT_BGRA {
-                canvas.copy_from_slice(&raw);
-            } else {
-                rgb565_to_bgra(&raw, canvas);
-            }
+            self.store_full(begin.fmt, raw);
         } else {
             let canvas_stride = w * 4;
             let mut decoded = Vec::with_capacity(tiles.len());
@@ -192,7 +212,7 @@ impl FrameAssembler {
                 // 这样新旧两版协议的数据都能吃
                 decoded.push(codec::decompress_any(body, expect)?);
             }
-            let canvas = self.canvas_mut();
+            let canvas = self.tile_canvas_mut();
             for (t, raw) in tiles.iter().zip(decoded) {
                 if begin.fmt == codec::FMT_BGRA {
                     let line = t.w as usize * 4;
@@ -214,6 +234,8 @@ impl FrameAssembler {
             }
         }
 
+        self.width = w;
+        self.height = h;
         self.format = Some(begin.fmt);
         self.last_frame_id = Some(begin.frame_id);
         self.need_keyframe = false;
@@ -233,14 +255,149 @@ impl Default for FrameAssembler {
 /// 位扩展逻辑与 `codec::blit_tile_rgb565` 共用同一个 `expand565`，
 /// 保证「关键帧路径」与「脏块路径」对同一像素给出完全相同的颜色。
 pub fn rgb565_to_bgra(src: &[u8], dst: &mut [u8]) {
-    let n = (dst.len() / 4).min(src.len() / 2);
-    for i in 0..n {
-        let v = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
+    for (dst, pixel) in dst.chunks_exact_mut(4).zip(bgra_pixels(src)) {
+        dst.copy_from_slice(&pixel);
+    }
+}
+
+fn bgra_pixels(src: &[u8]) -> impl Iterator<Item = [u8; 4]> + '_ {
+    src.chunks_exact(2).map(|p| {
+        let v = u16::from_le_bytes([p[0], p[1]]);
         let (b, g, r) = codec::expand565_pub(v);
-        let p = i * 4;
-        dst[p] = b;
-        dst[p + 1] = g;
-        dst[p + 2] = r;
-        dst[p + 3] = 255;
+        [b, g, r, 255]
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn full(width: u16, fmt: u8) -> FrameBegin {
+        FrameBegin {
+            frame_id: 1,
+            width,
+            height: 1,
+            stride: u32::from(width) * 4,
+            fmt,
+            chunks: 1,
+            comp: 0,
+            crc: 0,
+            monitor: 0,
+            ts_ms: 0,
+            mode: FrameMode::Full as u8,
+            tile: 1,
+            tile_count: 0,
+        }
+    }
+
+    fn stats(a: &FrameAssembler) -> (u64, u64, u64) {
+        (a.stat_inplace, a.stat_copy, a.stat_replace)
+    }
+
+    #[test]
+    fn full_reuses_unique_pixels_replaces_shared_pixels_and_seeds_delta() {
+        let mut a = FrameAssembler::new();
+        let mut f = full(2, codec::FMT_BGRA);
+        let first = a.assemble(&f, &[], &[1; 8]).unwrap().unwrap();
+        let ptr = first.as_ptr();
+        drop(first);
+        f.frame_id += 1;
+        let old = a.assemble(&f, &[], &[2; 8]).unwrap().unwrap();
+        assert_eq!(old.as_ptr(), ptr);
+        assert_eq!(stats(&a), (1, 0, 1));
+
+        f.frame_id += 1;
+        let key = a.assemble(&f, &[], &[3; 8]).unwrap().unwrap();
+        assert_eq!(old.as_slice(), &[2; 8]);
+        assert_eq!(key.as_slice(), &[3; 8]);
+        assert_eq!(stats(&a), (1, 0, 2));
+
+        f.frame_id += 1;
+        f.mode = FrameMode::Tiles as u8;
+        f.tile_count = 1;
+        let tile = TileDesc {
+            x: 1,
+            y: 0,
+            w: 1,
+            h: 1,
+            off: 0,
+            len: 4,
+        };
+        let delta = a.assemble(&f, &[tile], &[4; 4]).unwrap().unwrap();
+        assert_eq!(delta.as_slice(), &[3, 3, 3, 3, 4, 4, 4, 4]);
+        assert_eq!(key.as_slice(), &[3; 8]);
+        assert_eq!(stats(&a), (1, 1, 2));
+    }
+
+    #[test]
+    fn raw_and_zlib_rgb565_replace_retained_canvas() {
+        let rgb = [0x00, 0xf8, 0x1f, 0x00]; // red, blue
+        let zlib = codec::compress(&rgb, 1);
+        assert_ne!(zlib.len(), rgb.len());
+        for body in [rgb.as_slice(), zlib.as_slice()] {
+            let mut a = FrameAssembler::new();
+            let mut f = full(2, codec::FMT_RGB565);
+            let old = a.assemble(&f, &[], &[0; 4]).unwrap().unwrap();
+            f.frame_id += 1;
+            let new = a.assemble(&f, &[], body).unwrap().unwrap();
+            assert_eq!(old.as_slice(), &[0, 0, 0, 255, 0, 0, 0, 255]);
+            assert_eq!(new.as_slice(), &[0, 0, 255, 255, 255, 0, 0, 255]);
+            assert_eq!(stats(&a), (0, 0, 2));
+            let ptr = new.as_ptr();
+            drop(new);
+            f.frame_id += 1;
+            let reused = a.assemble(&f, &[], &[0xff; 4]).unwrap().unwrap();
+            assert_eq!(reused.as_ptr(), ptr);
+            assert_eq!(reused.as_slice(), &[255; 8]);
+            assert_eq!(stats(&a), (1, 0, 2));
+        }
+    }
+
+    #[test]
+    fn zlib_bgra_replacement_adopts_decoded_storage() {
+        let mut a = FrameAssembler::new();
+        let mut f = full(16, codec::FMT_BGRA);
+        let old = a.assemble(&f, &[], &[9; 64]).unwrap().unwrap();
+        let zlib = codec::compress(&[7; 64], 1);
+        assert_ne!(zlib.len(), 64);
+        f.frame_id += 1;
+        let key = a.assemble(&f, &[], &zlib).unwrap().unwrap();
+        assert_eq!(old.as_slice(), &[9; 64]);
+        assert_eq!(key.as_slice(), &[7; 64]);
+        assert_eq!(stats(&a), (0, 0, 2));
+
+        // At the decoder/storage boundary the Vec itself must become the canvas.
+        let decoded = vec![5; 64];
+        let ptr = decoded.as_ptr();
+        a.store_full(codec::FMT_BGRA, Cow::Owned(decoded));
+        assert_eq!(a.canvas().as_ptr(), ptr);
+        assert_eq!(key.as_slice(), &[7; 64]);
+    }
+
+    #[test]
+    fn invalid_full_preserves_committed_canvas_until_valid_resize() {
+        let mut a = FrameAssembler::new();
+        let f = full(2, codec::FMT_BGRA);
+        let old = a.assemble(&f, &[], &[5; 8]).unwrap().unwrap();
+        let mut resize = full(1, codec::FMT_RGB565);
+        resize.frame_id = 2;
+        for bad in [&f, &resize] {
+            assert!(a.assemble(bad, &[], &[0xff]).is_err());
+            assert!(a.need_keyframe);
+            assert_eq!((a.width, a.height, a.last_frame_id), (2, 1, Some(1)));
+            assert_eq!(a.format, Some(codec::FMT_BGRA));
+            assert!(Arc::ptr_eq(a.canvas.as_ref().unwrap(), &old));
+            assert_eq!(stats(&a), (0, 0, 1));
+        }
+        let mut delta = f.clone();
+        delta.frame_id = 2;
+        delta.mode = FrameMode::Tiles as u8;
+        assert!(a.assemble(&delta, &[], &[]).unwrap().is_none());
+        let new = a.assemble(&resize, &[], &[0xff; 2]).unwrap().unwrap();
+        assert_eq!(old.as_slice(), &[5; 8]);
+        assert_eq!(new.as_slice(), &[255; 4]);
+        assert_eq!((a.width, a.height, a.last_frame_id), (1, 1, Some(2)));
+        assert!(!a.need_keyframe);
+        assert_eq!(stats(&a), (0, 0, 2));
     }
 }

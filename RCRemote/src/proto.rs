@@ -21,6 +21,10 @@ use crate::{MAX_PAYLOAD, MAGIC, PROTO_VERSION};
 pub const HEADER_LEN: usize = 16;
 pub const ALL_MONITORS: u8 = u8::MAX;
 
+/// Optional FileQuery payload, tagged with the ID of the following FileRequest.
+/// Empty FileQuery still lists files; older hosts ignore nonempty queries.
+pub const DOWNLOAD_PROGRESS_QUERY: &[u8] = b"download-progress-v1";
+
 pub const CLIPBOARD_IMAGE_WIRE_MAX: usize = 8 * 1024 * 1024;
 pub const CLIPBOARD_IMAGE_MAX_SIDE: u32 = 8192;
 const CLIPBOARD_IMAGE_MAX_PIXELS: u32 = 4096 * 2160;
@@ -72,6 +76,9 @@ pub enum MsgType {
     FileQuery = 36,
     FileList = 37,
     FileRequest = 38,
+    /// Host -> subscribed controller, before FileOffer. Same download ID;
+    /// payload is one little-endian u64 (bytes checksummed so far).
+    FilePreparing = 39,
 
     Stat = 40,
     Error = 41,
@@ -126,6 +133,7 @@ impl MsgType {
             36 => FileQuery,
             37 => FileList,
             38 => FileRequest,
+            39 => FilePreparing,
             40 => Stat,
             41 => Error,
             42 => Chat,

@@ -125,19 +125,30 @@ impl RateLimiter {
 
 /// CRC32（IEEE），用于帧完整性快检
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut table = [0u32; 256];
-    for i in 0..256u32 {
-        let mut c = i;
-        for _ in 0..8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+    crc32fast::hash(data)
+}
+
+#[cfg(test)]
+mod crc_compatibility {
+    use super::crc32;
+
+    #[test]
+    fn matches_existing_ieee_crc_for_file_and_video_payloads() {
+        assert_eq!(crc32(b""), 0);
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        let payload: Vec<_> = (0..=255u8).cycle().take(128 * 1024 + 3).collect();
+        // Independent bit-at-a-time reference, including unaligned tails.
+        for len in [1, 15, 16, 17, 255, 4096, payload.len()] {
+            let mut old = !0u32;
+            for &b in &payload[..len] {
+                old ^= u32::from(b);
+                for _ in 0..8 {
+                    old = (old >> 1) ^ ((0u32.wrapping_sub(old & 1)) & 0xedb8_8320);
+                }
+            }
+            assert_eq!(crc32(&payload[..len]), !old);
         }
-        table[i as usize] = c;
     }
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    crc ^ 0xFFFF_FFFF
 }
 
 pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);

@@ -95,7 +95,8 @@ impl Backend for NoBackend {
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Target {
-    Code(String),
+    // Key by the parsed destination, keeping authorization separate and case-sensitive.
+    Code { address: String, token: String },
     Organization(String),
 }
 
@@ -276,7 +277,7 @@ impl Controller {
             self.motion.status();
             return;
         }
-        let target = Target::Code(code);
+        let target = Target::Code { address: address.clone(), token: token.clone() };
         if let Some(session) = self.sessions.get_mut(&target) {
             session.focus();
             return;
@@ -319,11 +320,11 @@ impl Controller {
     }
 
     fn code_pending(&self) -> bool {
-        self.sessions.iter().any(|(target, session)| matches!(target, Target::Code(_)) && !session.opened())
+        self.sessions.iter().any(|(target, session)| matches!(target, Target::Code { .. }) && !session.opened())
     }
 
     fn cancel_code(&mut self) {
-        self.sessions.retain(|target, session| !matches!(target, Target::Code(_)) || session.opened());
+        self.sessions.retain(|target, session| !matches!(target, Target::Code { .. }) || session.opened());
         self.status.clear();
     }
 
@@ -1050,6 +1051,59 @@ impl eframe::App for Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parsed_code(input: &str) -> Target {
+        let (address, token) = client::parse_target(input).unwrap();
+        Target::Code { address, token }
+    }
+
+    #[test]
+    fn equivalent_code_spellings_reuse_the_pending_session_without_rewriting_input() {
+        use rcremote::conncode;
+        let mut app = Controller::new(String::new(), Box::new(NoBackend));
+        let token = "ABCD-EFGH-JKLM";
+        let compact = conncode::encode_compact("127.0.0.1".parse().unwrap(), 9000, token).unwrap();
+        let relay = "rcr-relay://127.0.0.1:9100/0123456789abcdef0123456789ABCDEF";
+        let secret = "fedcba9876543210FEDCBA9876543210";
+        for (original, aliases) in [
+            (compact.clone(), vec![
+                compact.to_ascii_lowercase().replace('-', ""),
+                conncode::encode("127.0.0.1", 9000, token),
+                format!("  127.0.0.1:9000\t{token}  "),
+            ]),
+            (format!("{relay}/{secret}"), vec![format!("{relay}  {secret}")]),
+        ] {
+            // Seed a pending session so exercising the real Connect action needs no dial.
+            let session = app.new_session("existing".into());
+            app.sessions.insert(parsed_code(&original), session);
+            let count = app.next_session;
+            for alias in aliases {
+                app.fields[FIELD_CODE].clone_from(&alias);
+                app.connect();
+                assert!(app.status.is_empty());
+                assert_eq!(app.next_session, count);
+                assert_eq!(app.fields[FIELD_CODE], alias);
+            }
+        }
+    }
+
+    #[test]
+    fn code_keys_keep_routes_authorizations_and_organization_ids_distinct() {
+        let room = "0123456789abcdef0123456789abcdef";
+        let secret = "abcdef0123456789abcdef0123456789";
+        let address = format!("rcr-relay://node:9100/{room}");
+        let code = format!("{address}/{secret}");
+        let key = parsed_code(&code);
+        for other in [
+            format!("{address}/{}", secret.to_ascii_uppercase()),
+            format!("rcr-relay://node:9100/{}/{secret}", room.to_ascii_uppercase()),
+            format!("rcr-relay://node:9101/{room}/{secret}"),
+            format!("relay://node:9100/{room} {secret}"),
+        ] {
+            assert!(key != parsed_code(&other));
+        }
+        assert!(key != Target::Organization(code));
+    }
 
     fn input() -> egui::RawInput {
         egui::RawInput {

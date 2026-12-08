@@ -11,6 +11,7 @@ udp-relay = []
 quic = ["udp-relay", "dep:quinn", "dep:rustls", "dep:rcgen", "dep:tokio"]
 
 [dependencies]
+crc32fast = "1"
 ring = "0.17"
 base64 = { version = "0.22", optional = true }
 url = { version = "2", optional = true }

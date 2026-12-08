@@ -7,6 +7,7 @@ use crate::clip_sync::{
 use crate::connection::build_endpoints;
 pub use crate::connection::parse_target;
 use crate::device::{self, Direction, SessionLease};
+use crate::frame_damage::{Damage, Region, Stamp};
 use crate::telemetry::Timing;
 use crate::transfer::{self, DOWNLOAD_FLAG};
 use rcremote::assembler::FrameAssembler;
@@ -36,6 +37,7 @@ pub struct FrameInfo {
     pub true_color: bool,
     pub session: u64,
     pub frame_id: u32,
+    pub(crate) damage: Damage,
     pub ready_at: Instant,
 }
 
@@ -535,9 +537,29 @@ struct IncomingFile {
     name: String,
     recv: RecvState,
     last: Instant,
-    size: Option<u64>,
-    received: u64,
-    percent: u64,
+    phase: DownloadPhase,
+}
+
+enum DownloadPhase {
+    Preparing { checked: Option<u64> },
+    Receiving { size: u64, received: u64, percent: u64 },
+}
+
+impl IncomingFile {
+    fn timeout(&self, now: Instant) -> Option<&'static str> {
+        let idle = now.duration_since(self.last);
+        match self.phase {
+            // Older hosts cannot report their checksum progress. Give them a
+            // bounded grace period as well, without changing the data-stall limit.
+            DownloadPhase::Preparing { .. } if idle >= Duration::from_secs(300) => {
+                Some(tr!("远端准备下载文件超时", "Remote file preparation timed out"))
+            }
+            DownloadPhase::Receiving { .. } if idle >= Duration::from_secs(60) => {
+                Some(tr!("文件下载停滞，已超时", "Download timed out waiting for file data"))
+            }
+            _ => None,
+        }
+    }
 }
 
 struct Playback {
@@ -765,15 +787,20 @@ impl ClientHandle {
         }
         let id = self.transfers.next_id() | DOWNLOAD_FLAG;
         let mut download = self.transfers.download.lock().unwrap();
+        if download.is_some() {
+            return false;
+        }
         *download = Some(IncomingFile {
             id,
             name: name.clone(),
             recv: RecvState::new(crate::paths::received_dir()),
             last: Instant::now(),
-            size: None,
-            received: 0,
-            percent: 0,
+            phase: DownloadPhase::Preparing { checked: None },
         });
+        self.file_status(tr!("等待远端准备文件", "Waiting for the remote device to prepare the file").into());
+        // Ordered ahead of the unmodified filename request. Legacy hosts
+        // ignore this nonempty query and use the ordinary offer/accept flow.
+        self.out.send_tagged(MsgType::FileQuery, id, DOWNLOAD_PROGRESS_QUERY.to_vec());
         self.out
             .send_tagged(MsgType::FileRequest, id, name.into_bytes());
         true
@@ -1088,6 +1115,7 @@ fn receive(
         std::thread::spawn(move || tx.write(writer, event_session, &outbound_clipboard, &writer_events));
     let start = Instant::now();
     let mut assembler = FrameAssembler::new();
+    let mut last_damage = None;
     let mut latest = LatestFrame::default();
     let mut last_rx = start;
     let mut report = start;
@@ -1111,17 +1139,14 @@ fn receive(
         }
         {
             let mut download = transfers.download.lock().unwrap();
-            if download
-                .as_ref()
-                .is_some_and(|job| job.last.elapsed() >= Duration::from_secs(60))
-            {
-                let job = download.take().unwrap();
-                out.send_tagged(MsgType::FileCancel, job.id, Vec::new());
+            if let Some(message) = download.as_ref().and_then(|job| job.timeout(Instant::now())) {
+                let id = download.take().unwrap().id; // drop any partial file before notifying
+                out.send_tagged(MsgType::FileCancel, id, Vec::new());
                 emit(
                     events,
                     NetEvent::FileStatus {
                         session: event_session,
-                        message: tr!("文件下载超时", "Download timed out").into(),
+                        message: message.into(),
                     },
                 );
             }
@@ -1178,6 +1203,12 @@ fn receive(
                 let ready_at = Instant::now();
                 window.decode.record(ready_at - started);
                 total_frames += 1;
+                let stamp = Stamp {
+                    session, serial: total_frames, id: b.frame_id, monitor: b.monitor,
+                    size: [b.width.into(), b.height.into()], true_color: b.fmt == codec::FMT_BGRA,
+                };
+                let damage = Damage::next(last_damage, stamp, Region::from_tiles(b.mode, &packet.tiles));
+                last_damage = Some(damage);
                 let info = Arc::new(FrameInfo {
                     width: b.width.into(),
                     height: b.height.into(),
@@ -1187,6 +1218,7 @@ fn receive(
                     true_color: b.fmt == codec::FMT_BGRA,
                     session,
                     frame_id: b.frame_id,
+                    damage,
                     ready_at,
                 });
                 if latest.lock().unwrap().replace(info).is_some() {
@@ -1196,6 +1228,7 @@ fn receive(
                 }
             } else {
                 window.invalid += 1;
+                last_damage = None;
                 assembler.need_keyframe = true;
                 if last_recovery.elapsed() >= Duration::from_secs(1) {
                     if let Err(error) = result {
@@ -1223,6 +1256,7 @@ fn receive(
                     *latest.lock().unwrap() = None;
                     latest = LatestFrame::default();
                     assembler = FrameAssembler::new();
+                    last_damage = None;
                     let monitors = r.u8().unwrap_or(1) as usize;
                     caret.lock().unwrap().set_viewport([w.into(), h.into()], monitors, r);
                     rcremote::info!("[client:{session:016x}] screen monitor={monitor} count={monitors} size={w}x{h}");
@@ -1287,7 +1321,8 @@ fn receive(
                 }
             }
             Some(
-                kind @ (MsgType::FileOffer
+                kind @ (MsgType::FilePreparing
+                | MsgType::FileOffer
                 | MsgType::FileChunk
                 | MsgType::FileDone
                 | MsgType::FileResult),
@@ -1378,10 +1413,24 @@ fn download_frame(
 ) -> Option<String> {
     let mut active = active.lock().unwrap();
     let file = active.as_mut().filter(|job| job.id == frame.seq)?;
-    file.last = Instant::now();
     let id = file.id;
     match kind {
-        MsgType::FileOffer if file.size.is_none() => {
+        MsgType::FilePreparing => {
+            let DownloadPhase::Preparing { checked } = &mut file.phase else {
+                return None;
+            };
+            let bytes = u64::from_le_bytes(frame.payload.as_slice().try_into().ok()?);
+            if checked.is_some_and(|previous| bytes <= previous) {
+                return None;
+            }
+            *checked = Some(bytes);
+            file.last = Instant::now();
+            Some(tr!(
+                format!("远端正在准备文件  /  已校验 {bytes} 字节"),
+                format!("Preparing remote file / {bytes} bytes checked")
+            ))
+        }
+        MsgType::FileOffer if matches!(file.phase, DownloadPhase::Preparing { .. }) => {
             let offered = Reader::new(&frame.payload).str().ok();
             let size = if offered.as_deref() == Some(file.name.as_str()) {
                 file.recv.begin(&frame.payload).ok().map(|(_, size)| size)
@@ -1389,7 +1438,8 @@ fn download_frame(
                 None
             };
             let message = if let Some(size) = size {
-                file.size = Some(size);
+                file.phase = DownloadPhase::Receiving { size, received: 0, percent: 0 };
+                file.last = Instant::now();
                 tr!("正在下载文件  /  0%", "Downloading file / 0%")
             } else {
                 active.take();
@@ -1403,13 +1453,16 @@ fn download_frame(
             Some(message.into())
         }
         MsgType::FileChunk => {
-            if let Ok(bytes) = file.recv.write_chunk(&frame.payload) {
-                file.received += bytes as u64;
-                let percent = file.received.saturating_mul(100) / file.size.unwrap_or(0).max(1);
-                if percent == file.percent {
+            if let (DownloadPhase::Receiving { size, received, percent: last_percent }, Ok(bytes)) =
+                (&mut file.phase, file.recv.write_chunk(&frame.payload))
+            {
+                file.last = Instant::now();
+                *received += bytes as u64;
+                let percent = received.saturating_mul(100) / (*size).max(1);
+                if percent == *last_percent {
                     return None;
                 }
-                file.percent = percent;
+                *last_percent = percent;
                 Some(tr!(format!("正在下载文件  /  {percent}%"), format!("Downloading file / {percent}%")))
             } else {
                 active.take();
@@ -1625,6 +1678,45 @@ mod tests {
     }
 
     #[test]
+    fn download_preparation_and_transfer_have_separate_stall_clocks() {
+        use super::{download_frame, DownloadPhase, Frame, IncomingFile, Outbox, RecvState, Writer};
+        let start = Instant::now() - Duration::from_secs(120);
+        let id = super::DOWNLOAD_FLAG | 42;
+        let name = format!("rcr-download-{}.bin", rcremote::crypto::gen_token());
+        let active = Mutex::new(Some(IncomingFile {
+            id,
+            name: name.clone(),
+            recv: RecvState::new(std::env::temp_dir()),
+            last: start,
+            phase: DownloadPhase::Preparing { checked: None },
+        }));
+        let out = Outbox::default();
+        let beat = |id, bytes: u64| download_frame(&active, &out, MsgType::FilePreparing,
+            Frame::new(MsgType::FilePreparing, id, bytes.to_le_bytes().to_vec()));
+        let stalled = |now| active.lock().unwrap().as_ref().unwrap().timeout(now).is_some();
+        assert!(!stalled(start + Duration::from_secs(61))); // legacy, silent checksum
+        assert!(stalled(start + Duration::from_secs(300)));
+        assert!(beat(id, 128).is_some());
+        assert!(!stalled(start + Duration::from_secs(300)));
+        let last = active.lock().unwrap().as_ref().unwrap().last;
+        assert!(beat(id, 128).is_none());
+        assert!(beat(id, 64).is_none());
+        assert!(beat(id + 1, 256).is_none());
+        assert!(download_frame(&active, &out, MsgType::FilePreparing,
+            Frame::new(MsgType::FilePreparing, id, vec![0; 9])).is_none());
+        assert_eq!(active.lock().unwrap().as_ref().unwrap().last, last);
+        assert!(beat(id, 256).is_some());
+        let mut offer = Writer::new();
+        offer.str(&name).u64(512).u32(0);
+        assert!(download_frame(&active, &out, MsgType::FileOffer,
+            Frame::new(MsgType::FileOffer, id, offer.finish())).is_some());
+        let offered = active.lock().unwrap().as_ref().unwrap().last;
+        assert!(beat(id, 512).is_none());
+        assert!(!stalled(offered + Duration::from_secs(59)));
+        assert!(stalled(offered + Duration::from_secs(60)));
+    }
+
+    #[test]
     fn encrypted_file_session_handles_multiple_chunks_and_cancels_download() {
         use super::{transfer, Frame, Reader, RecvState, Writer};
         let listener = Listener::bind("127.0.0.1:0").unwrap();
@@ -1688,9 +1780,32 @@ mod tests {
         );
         assert!(!handle.transferring());
 
+        let receive_request = |host: &mut Conn| {
+            let query = receive(host, MsgType::FileQuery);
+            assert_eq!(query.payload, super::DOWNLOAD_PROGRESS_QUERY);
+            let request = receive(host, MsgType::FileRequest);
+            assert_eq!(query.seq, request.seq);
+            assert_eq!(request.payload, name.as_bytes());
+            request
+        };
+        let local = crate::paths::received_dir().join(&name);
+
+        // A checksum can still be making progress after the data-stall limit.
+        // Cancel before the offer: there must not be any destination to clean up.
         assert!(handle.download_file(name.clone()));
-        let request = receive(&mut host, MsgType::FileRequest);
-        assert_eq!(request.payload, name.as_bytes());
+        let prep = receive_request(&mut host);
+        handle.transfers.download.lock().unwrap().as_mut().unwrap().last =
+            Instant::now() - Duration::from_secs(120);
+        host.send(&Frame::new(MsgType::FilePreparing, prep.seq, 123456u64.to_le_bytes().to_vec())).unwrap();
+        wait_event(&events_rx, timeout, |event| matches!(event,
+            NetEvent::FileStatus { message, .. } if message.contains("123456")));
+        handle.cancel_files();
+        assert_eq!(receive(&mut host, MsgType::FileCancel).seq, prep.seq);
+        assert!(!local.exists());
+
+        // Legacy host ignores the nonempty query and offers the file directly.
+        assert!(handle.download_file(name.clone()));
+        let request = receive_request(&mut host);
         host.send(&Frame::new(
             MsgType::FileOffer,
             request.seq,
@@ -1699,14 +1814,13 @@ mod tests {
         .unwrap();
         let accepted = receive(&mut host, MsgType::FileAccept);
         assert_eq!(Reader::new(&accepted.payload).u8().unwrap(), 1);
-        let local = crate::paths::received_dir().join(&name);
         assert!(local.exists());
         handle.cancel_files();
         assert_eq!(receive(&mut host, MsgType::FileCancel).seq, request.seq);
         assert!(!local.exists());
 
         assert!(handle.download_file(name.clone()));
-        let next = receive(&mut host, MsgType::FileRequest);
+        let next = receive_request(&mut host);
         assert_ne!(next.seq, request.seq);
         host.send(&Frame::new(
             MsgType::FileResult,

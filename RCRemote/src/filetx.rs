@@ -117,17 +117,35 @@ pub fn checksum(reader: &mut impl Read) -> std::io::Result<(u64, u32)> {
 }
 
 pub fn checksum_until(reader: &mut impl Read, cancelled: impl Fn() -> bool) -> std::io::Result<(u64, u32)> {
+    checksum_with_progress(reader, cancelled, |_| Ok(()))
+}
+
+/// Report the number of bytes hashed, including zero before the first read.
+/// A failed observer (e.g. a disconnected download) stops the scan.
+pub fn checksum_with_progress(
+    reader: &mut impl Read,
+    cancelled: impl Fn() -> bool,
+    mut progress: impl FnMut(u64) -> std::io::Result<()>,
+) -> std::io::Result<(u64, u32)> {
     let mut buf = vec![0u8; FILE_CHUNK];
     let mut total = 0;
     let mut acc = 0u32;
-    loop {
+    let check_cancel = || {
         if cancelled() {
-            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "file transfer cancelled"));
+            Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "file transfer cancelled"))
+        } else {
+            Ok(())
         }
+    };
+    check_cancel()?;
+    progress(0)?;
+    loop {
+        check_cancel()?;
         let n = read_chunk(reader, &mut buf)?;
         if n == 0 { break; }
         total += n as u64;
         acc = acc.rotate_left(5) ^ util::crc32(&buf[..n]);
+        progress(total)?;
     }
     Ok((total, acc))
 }

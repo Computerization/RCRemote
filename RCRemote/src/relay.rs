@@ -284,7 +284,7 @@ impl Node {
 
     fn register(&self, room: String, id: u64, mut stream: TcpStream, peer: Option<PeerInfo>) -> io::Result<()> {
         let _slot = if self.managed {
-            let success = self.managed_slots.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            let success = self.managed_slots.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < self.max_rooms).then_some(count + 1)
             });
             if success.is_err() {

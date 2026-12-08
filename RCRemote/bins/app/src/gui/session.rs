@@ -8,6 +8,7 @@ use super::{app::Backend, input::RemoteInput, relay_catalog, theme};
 use crate::{
     client::{ClientHandle, FrameInfo, NetEvent},
     display::DisplayModes,
+    frame_damage::{Region, Stamp},
     frontend::{preset_label, route_label, SessionStats, FRAME_RATES},
     hub::{Agent, RelayLatency, RelayStatus, Switch},
     telemetry::Timing,
@@ -180,6 +181,7 @@ pub struct Session {
     peer: Option<PeerInfo>,
     status: String,
     texture: Option<egui::TextureHandle>,
+    displayed: Option<Stamp>,
     presentation: PresentationStats,
     input: RemoteInput,
     size: [u32; 2],
@@ -241,6 +243,7 @@ impl Session {
             peer: None,
             status: String::new(),
             texture: None,
+            displayed: None,
             presentation: PresentationStats::default(),
             input: RemoteInput::default(),
             size: [0, 0],
@@ -703,6 +706,7 @@ impl Session {
         self.events = None;
         self.promoted_events = Default::default();
         self.texture = None;
+        self.displayed = None;
         self.input = RemoteInput::default();
         self.presentation = PresentationStats::default();
     }
@@ -730,6 +734,8 @@ impl Session {
                 }
                 NetEvent::DisplayModes(modes) => self.modes = Some(modes),
                 NetEvent::ScreenInfo { w, h, monitor, monitors } => {
+                    // A new stream epoch can reuse the same dimensions and frame IDs.
+                    self.displayed = None;
                     if [w, h] != self.screen_size || self.monitor != monitor {
                         self.texture = None;
                         self.size = [0, 0];
@@ -808,24 +814,24 @@ impl Session {
         self.size = [frame.width, frame.height];
         self.monitor = frame.monitor;
         self.actual_true_color = frame.true_color;
-        let width = frame.width as usize;
-        let height = frame.height as usize;
-        let mut pixels = Vec::with_capacity(width * height);
-        for row in frame.data.chunks_exact(frame.stride).take(height) {
-            pixels.extend(
-                row[..width * 4]
-                    .chunks_exact(4)
-                    .map(|p| Color32::from_rgb(p[2], p[1], p[0])),
-            );
-        }
-        let image = egui::ColorImage { size: [width, height], pixels };
+        let stamp = frame.damage.stamp;
+        let previous = self.texture.as_ref().and(self.displayed);
+        let region = frame.damage.update(previous);
+        let partial = region != Region::full(stamp.size);
+        let image = region.image(&frame.data, frame.stride);
+        let bytes = image.pixels.len() as u64 * 4;
         let options = egui::TextureOptions::LINEAR;
         if let Some(texture) = &mut self.texture {
-            texture.set(image, options);
+            if partial {
+                texture.set_partial(region.origin, image, options);
+            } else {
+                texture.set(image, options);
+            }
         } else {
             self.texture = Some(ctx.load_texture("remote-screen", image, options));
         }
-        self.presentation.record(frame, start);
+        self.displayed = Some(stamp);
+        self.presentation.record(frame, start, partial, bytes);
     }
 
     /// The root passes in platform services without moving their state to
@@ -1681,19 +1687,23 @@ struct PresentationStats {
     since: Option<Instant>,
     wait: Timing,
     prepare: Timing,
+    partial: u64,
+    submitted_bytes: u64,
 }
 
 impl PresentationStats {
-    fn record(&mut self, frame: &FrameInfo, start: Instant) {
+    fn record(&mut self, frame: &FrameInfo, start: Instant, partial: bool, bytes: u64) {
         let since = *self.since.get_or_insert(start);
         self.wait.record(start.saturating_duration_since(frame.ready_at));
         self.prepare.record(start.elapsed());
+        self.partial += u64::from(partial);
+        self.submitted_bytes += bytes;
         let elapsed = since.elapsed();
         if elapsed >= Duration::from_secs(2) {
             let fps = self.prepare.count() as f64 / elapsed.as_secs_f64();
             rcremote::info!(
-                "[client:{:016x}] render window_ms={} frame={} submitted={} fps={fps:.1} ready_to_prepare_ms={} texture_prepare_ms={}",
-                frame.session, elapsed.as_millis(), frame.frame_id, self.prepare.count(), self.wait, self.prepare,
+                "[client:{:016x}] render window_ms={} frame={} submitted={} fps={fps:.1} partial_uploads={} texture_bytes={} ready_to_prepare_ms={} texture_prepare_ms={}",
+                frame.session, elapsed.as_millis(), frame.frame_id, self.prepare.count(), self.partial, self.submitted_bytes, self.wait, self.prepare,
             );
             *self = Self::default();
         }
@@ -1706,6 +1716,55 @@ pub(super) mod tests {
     use super::*;
     use egui::{accesskit, Event, FullOutput, Pos2, RawInput, Rect};
     use rcremote::hub::{RelayLoad, RelayNode};
+
+    #[test]
+    fn texture_uploads_follow_displayed_frames_not_just_decoded_frames() {
+        use crate::frame_damage::Damage;
+        let ctx = Context::default();
+        let mut session = Session::new(1, "test".into());
+        let tile = rcremote::codec::TileDesc { x: 1, y: 1, w: 1, h: 1, off: 0, len: 4 };
+        let stamp = Stamp { session: 1, serial: 1, id: 100, monitor: 0, size: [4,3], true_color: true };
+        let hint = Region::from_tiles(1, &[tile]);
+        let mut f = FrameInfo {
+            width: 4, height: 3, stride: 16, data: Arc::new(vec![0; 48]),
+            session: 1, monitor: 0, true_color: true, frame_id: 100, ready_at: Instant::now(),
+            damage: Damage::next(None, stamp, None),
+        };
+        let mut screen = vec![Color32::TRANSPARENT; 12];
+        let mut check = |f: &FrameInfo, expected_pos: Option<[usize; 2]>, size: [usize; 2]| {
+            session.present(&ctx, f);
+            let id = session.texture.as_ref().unwrap().id();
+            let delta = ctx.tex_manager().write().take_delta().set.into_iter()
+                .find(|(key, _)| *key == id).unwrap().1;
+            assert_eq!(delta.pos, expected_pos);
+            assert_eq!(delta.image.size(), size);
+            let egui::ImageData::Color(img) = delta.image else { panic!("expected a color texture") };
+            let [x,y] = expected_pos.unwrap_or([0,0]);
+            for (dy,row) in img.pixels.chunks_exact(size[0]).enumerate() {
+                screen[(y+dy)*4+x..(y+dy)*4+x+size[0]].copy_from_slice(row);
+            }
+            assert_eq!(screen, Region::full([4,3]).image(&f.data, 16).pixels);
+        };
+        let advance = |f: &mut FrameInfo, delta_id, hint| {
+            f.frame_id += delta_id;
+            let stamp = Stamp { serial: f.damage.stamp.serial + 1, id: f.frame_id, session: f.session, ..f.damage.stamp };
+            f.damage = Damage::next(Some(f.damage), stamp, hint);
+        };
+        check(&f, None, [4,3]); // No existing texture.
+        advance(&mut f, 1, hint);
+        check(&f, Some([1,1]), [1,1]);
+        advance(&mut f, 1, hint); // decoded and replaced before presentation
+        Arc::make_mut(&mut f.data)[20..24].copy_from_slice(&[20, 40, 60, 0]);
+        let second = rcremote::codec::TileDesc { x: 2, y: 2, w: 1, h: 1, off: 0, len: 4 };
+        advance(&mut f, 1, Region::from_tiles(1, &[second]));
+        Arc::make_mut(&mut f.data)[40..44].copy_from_slice(&[90, 80, 70, 0]);
+        check(&f, Some([1,1]), [2,2]); // both edits must appear in the updated texture
+        advance(&mut f, 2, hint); // unexplained wire-ID gap
+        check(&f, None, [4,3]);
+        f.session += 1; // Handover, same dimensions and consecutive frame numbers.
+        advance(&mut f, 1, hint);
+        check(&f, None, [4,3]);
+    }
 
     fn frame(ctx: &Context, time: f64, events: Vec<Event>, draw: impl FnMut(&Context)) -> FullOutput {
         ctx.run(

@@ -184,8 +184,8 @@ fn bench(label: &str, w: usize, h: usize) {
         1.0 / d
     );
     println!(
-        "  合成器统计 inplace={} copy={}",
-        asm.stat_inplace, asm.stat_copy
+        "  合成器统计 inplace={} copy={} replace={}",
+        asm.stat_inplace, asm.stat_copy, asm.stat_replace
     );
 }
 

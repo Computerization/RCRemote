@@ -177,8 +177,8 @@ fn main() {
         );
         // 前一帧 Arc 在循环里立刻被丢弃，所以后续帧应能原地复用
         println!(
-            "  零拷贝: inplace={} copy={}",
-            asm.stat_inplace, asm.stat_copy
+            "  零拷贝: inplace={} copy={} replace={}",
+            asm.stat_inplace, asm.stat_copy, asm.stat_replace
         );
         check!(
             asm.stat_inplace >= 6,

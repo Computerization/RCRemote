@@ -301,6 +301,7 @@ pub(crate) fn handle_client(
     let mut clipboard = ClipboardSync::new(false).for_host(session);
     let mut clipboard_mode = None;
     let download = Arc::new(Mutex::new(None::<Download>));
+    let mut progress_request = None;
     let mut audio = None;
     let mut dispatch = crate::telemetry::Timing::default();
     let reason = loop {
@@ -409,13 +410,24 @@ pub(crate) fn handle_client(
                         }
                         continue;
                     }
+                    Some(MsgType::FileQuery)
+                        if frame.seq & DOWNLOAD_FLAG != 0 && frame.payload == DOWNLOAD_PROGRESS_QUERY =>
+                    {
+                        // One-shot opt-in, not a request to open or send a file.
+                        progress_request = Some(frame.seq);
+                        continue;
+                    }
                     Some(MsgType::FileRequest) if frame.seq & DOWNLOAD_FLAG != 0 => {
-                        start_download(frame, &download, &writer);
+                        let report_preparation = progress_request.take() == Some(frame.seq);
+                        start_download(frame, &download, &writer, report_preparation);
                         continue;
                     }
                     Some(
                         kind @ (MsgType::FileAccept | MsgType::FileResult | MsgType::FileCancel),
                     ) if frame.seq & DOWNLOAD_FLAG != 0 => {
+                        if kind == MsgType::FileCancel && progress_request == Some(frame.seq) {
+                            progress_request = None;
+                        }
                         let mut active = download.lock().unwrap();
                         if let Some(job) = active.as_ref().filter(|job| job.id == frame.seq) {
                             if kind == MsgType::FileCancel {
@@ -835,6 +847,7 @@ fn start_download(
     frame: Frame,
     active: &Arc<Mutex<Option<Download>>>,
     writer: &Arc<Mutex<ConnWriter>>,
+    report_preparation: bool,
 ) {
     let path = std::str::from_utf8(&frame.payload)
         .ok()
@@ -864,22 +877,25 @@ fn start_download(
     let active = active.clone();
     let writer = writer.clone();
     std::thread::spawn(move || {
-        let result = transfer::send_one(
+        let result = transfer::send_one_with_preparation(
             &path,
             &|kind, data| {
+                let mut writer = writer.lock().unwrap();
+                if cancelled.load(Ordering::Acquire) {
+                    return Err("文件传输已取消".into());
+                }
                 writer
-                    .lock()
-                    .unwrap()
                     .send(&Frame::new(kind, id, data))
                     .map_err(|error| error.to_string())
             },
             &rx,
             &cancelled,
+            report_preparation,
             |_, _| {},
         );
         {
             let mut active = active.lock().unwrap();
-            if active.as_ref().is_some_and(|job| job.id == id) {
+            if active.as_ref().is_some_and(|job| Arc::ptr_eq(&job.cancelled, &cancelled)) {
                 active.take();
             }
         }

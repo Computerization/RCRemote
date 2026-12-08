@@ -10,6 +10,7 @@ pub mod clip_sync;
 pub mod connection;
 mod device;
 pub mod display;
+mod frame_damage;
 pub mod frontend;
 pub mod gui;
 mod hub;

@@ -1,13 +1,13 @@
 //! Ordered transfers over the authenticated connection.
 
-use rcremote::filetx::{checksum_until, read_chunk, sanitize_filename, FILE_CHUNK};
+use rcremote::filetx::{checksum_with_progress, read_chunk, sanitize_filename, FILE_CHUNK};
 use rcremote::proto::{MsgType, Reader, Writer};
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DOWNLOAD_FLAG: u32 = 1 << 31;
 pub const MAX_SHARED_FILES: usize = 200;
@@ -158,6 +158,25 @@ pub fn send_one(
     cancelled: &AtomicBool,
     progress: impl Fn(u64, u64),
 ) -> Result<bool, String> {
+    send_one_with_preparation(path, send, responses, cancelled, false, progress)
+}
+
+fn preparation_heartbeat(last: &mut Option<Instant>, now: Instant, checked: u64) -> Option<Vec<u8>> {
+    if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(2)) {
+        return None;
+    }
+    *last = Some(now);
+    Some(checked.to_le_bytes().to_vec())
+}
+
+pub(crate) fn send_one_with_preparation(
+    path: &Path,
+    send: &impl Fn(MsgType, Vec<u8>) -> Result<(), String>,
+    responses: &Receiver<Reply>,
+    cancelled: &AtomicBool,
+    report_preparation: bool,
+    progress: impl Fn(u64, u64),
+) -> Result<bool, String> {
     let mut file = File::open(path).map_err(|error| format!("打开文件失败（{error}）"))?;
     if !file
         .metadata()
@@ -168,7 +187,16 @@ pub fn send_one(
     }
     progress(0, 1);
     let is_cancelled = || cancelled.load(Ordering::Acquire);
-    let (size, crc) = checksum_until(&mut file, is_cancelled).map_err(|error| {
+    let mut last_report = None;
+    let (size, crc) = checksum_with_progress(&mut file, is_cancelled, |checked| {
+        if report_preparation {
+            if let Some(payload) = preparation_heartbeat(&mut last_report, Instant::now(), checked) {
+                send(MsgType::FilePreparing, payload).map_err(std::io::Error::other)?;
+            }
+        }
+        Ok(())
+    })
+    .map_err(|error| {
         if is_cancelled() {
             "文件传输已取消".into()
         } else {
@@ -183,6 +211,9 @@ pub fn send_one(
         .ok_or("文件名无法编码")?;
     let mut offer = Writer::new();
     offer.str(&sanitize_filename(name)).u64(size).u32(crc);
+    if is_cancelled() {
+        return Err("文件传输已取消".into());
+    }
     send(MsgType::FileOffer, offer.finish())?;
     let confirmed_save = match wait(responses, cancelled)? {
         Reply::Accepted { confirmed_save } => confirmed_save,
@@ -247,6 +278,57 @@ fn wait(responses: &Receiver<Reply>, cancelled: &AtomicBool) -> Result<Reply, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_heartbeat_reports_advancing_bytes_without_flooding_the_session() {
+        let start = Instant::now();
+        let mut last = None;
+        for second in 0u64..125 {
+            let checked = second * FILE_CHUNK as u64;
+            let payload = preparation_heartbeat(&mut last, start + Duration::from_secs(second), checked);
+            assert_eq!(payload, (second % 2 == 0).then(|| checked.to_le_bytes().to_vec()));
+        }
+    }
+
+    #[test]
+    fn download_preparation_is_opt_in_and_cancellable_before_offer() {
+        let path = std::env::temp_dir().join(format!("rcr-download-{}", rcremote::crypto::gen_token()));
+        std::fs::write(&path, b"test file").unwrap();
+        let (reply, responses) = std::sync::mpsc::channel();
+
+        for (subscribed, stop) in [(false, false), (true, false), (true, true)] {
+            let cancelled = AtomicBool::new(false);
+            let kinds = std::cell::RefCell::new(Vec::new());
+            let result = send_one_with_preparation(&path, &|kind, payload| {
+                kinds.borrow_mut().push(kind);
+                match kind {
+                    MsgType::FilePreparing => {
+                        assert!(subscribed);
+                        assert_eq!(payload.len(), 8);
+                        if stop {
+                            cancelled.store(true, Ordering::Release);
+                        }
+                    }
+                    MsgType::FileOffer => {
+                        assert!(reply.send(Reply::Accepted { confirmed_save: false }).is_ok());
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }, &responses, &cancelled, subscribed, |_, _| {});
+            let kinds = kinds.into_inner();
+            if stop {
+                assert!(result.is_err());
+                assert_eq!(kinds, [MsgType::FilePreparing]);
+            } else {
+                assert!(!result.unwrap());
+                let prep_count = kinds.iter().take_while(|&&kind| kind == MsgType::FilePreparing).count();
+                assert_eq!(prep_count > 0, subscribed);
+                assert_eq!(kinds[prep_count..], [MsgType::FileOffer, MsgType::FileChunk, MsgType::FileDone]);
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn shared_catalog_exposes_regular_files_at_its_root() {
