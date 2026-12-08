@@ -10,7 +10,7 @@ use crate::{
     display::DisplayModes,
     frontend::{preset_label, route_label, SessionStats, FRAME_RATES},
     hub::{Agent, RelayLatency, RelayStatus, Switch},
-    telemetry::Timing,
+    telemetry::{HostTimings, Timing},
 };
 use eframe::egui::{self, Color32, Context, RichText, Ui, ViewportId};
 use rcremote::{
@@ -26,6 +26,7 @@ use std::{
 };
 
 const BITRATE_EDIT_DELAY: Duration = Duration::from_millis(220);
+const PRESENTATION_WINDOW: Duration = Duration::from_secs(2);
 const RELAY_METRICS_HINT: &str =
     "百分比为已预留带宽占节点配置带宽的比例。延迟为本机到该节点的 UDP 探测往返时间。";
 
@@ -191,6 +192,9 @@ pub struct Session {
     fps: u32,
     kbps: u32,
     rtt: Option<u32>,
+    host_timings: HostTimings,
+    quic_read_us: Option<u64>,
+    decode_us: Option<u64>,
     limited: bool,
     goal: u32,
     bitrate: u32,
@@ -252,6 +256,9 @@ impl Session {
             fps: 0,
             kbps: 0,
             rtt: None,
+            host_timings: HostTimings::default(),
+            quic_read_us: None,
+            decode_us: None,
             limited: false,
             goal: 30,
             bitrate: 20_000,
@@ -705,6 +712,9 @@ impl Session {
         self.texture = None;
         self.input = RemoteInput::default();
         self.presentation = PresentationStats::default();
+        self.host_timings = HostTimings::default();
+        self.quic_read_us = None;
+        self.decode_us = None;
     }
 
     pub fn poll(&mut self, ctx: &Context) -> Option<Lifecycle> {
@@ -747,14 +757,17 @@ impl Session {
                         frame = Some(next);
                     }
                 }
-                NetEvent::Stat { fps, kbps, rtt } => {
+                NetEvent::Stat { fps, kbps, rtt, quic_read_us, decode_us } => {
                     self.fps = fps;
                     self.kbps = kbps;
                     self.rtt = rtt;
+                    self.quic_read_us = quic_read_us;
+                    self.decode_us = decode_us;
                 }
-                NetEvent::ServerStat { limited, bitrate_cap, .. } => {
+                NetEvent::ServerStat { limited, bitrate_cap, timings, .. } => {
                     self.limited = limited;
                     self.effective_cap = bitrate_cap;
+                    self.host_timings = timings;
                 }
                 NetEvent::FileStatus { message, .. } => self.status = message,
                 NetEvent::SharedFiles { files, .. } => self.files = Some(files),
@@ -1494,6 +1507,9 @@ impl Session {
     }
 
     fn draw_overlay(&self, ctx: &Context) {
+        let viewport = ctx.screen_rect();
+        // Fit the full relay table beside the viewport edges at small sizes.
+        let compact = viewport.width() <= 500.0 || viewport.height() <= 380.0;
         let rows = SessionStats {
             route: self.route.unwrap_or(TransportKind::Direct),
             peer: self.peer.as_ref(),
@@ -1502,6 +1518,10 @@ impl Session {
             fps: self.fps,
             kbps: self.kbps,
             rtt: self.rtt,
+            host_timings: self.host_timings,
+            quic_read_us: self.quic_read_us,
+            decode_us: self.decode_us,
+            texture_prepare_us: self.presentation.average_prepare_us(),
             target_fps: self.goal,
             bitrate_cap: self.bitrate,
             allocated_bitrate_cap: self.allocated_cap,
@@ -1517,13 +1537,21 @@ impl Session {
             .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -12.0])
             .show(ctx, |ui| {
                 egui::Frame::NONE.fill(Color32::from_black_alpha(205)).inner_margin(10).show(ui, |ui| {
-                    egui::Grid::new("parameter-grid").spacing([12.0, 3.0]).show(ui, |ui| {
-                        for (label, value) in rows {
-                            ui.label(RichText::new(label).color(Color32::WHITE));
-                            ui.label(RichText::new(value).strong().color(Color32::WHITE));
-                            ui.end_row();
-                        }
-                    });
+                    if compact {
+                        let mut font = egui::TextStyle::Body.resolve(ui.style());
+                        font.size = font.size.min(11.0);
+                        ui.style_mut().override_font_id = Some(font);
+                    }
+                    egui::Grid::new("parameter-grid")
+                        .min_row_height(if compact { 0.0 } else { 18.0 })
+                        .spacing(if compact { [8.0, 2.0] } else { [12.0, 3.0] })
+                        .show(ui, |ui| {
+                            for (label, value) in rows {
+                                ui.label(RichText::new(label).color(Color32::WHITE));
+                                ui.label(RichText::new(value).strong().color(Color32::WHITE));
+                                ui.end_row();
+                            }
+                        });
                     if self.limited && self.route == Some(TransportKind::Relay) {
                         ui.label(RichText::new(tr!("码率受限", "Bitrate limited")).color(theme::color(theme::palette().accent)).strong());
                     }
@@ -1681,22 +1709,30 @@ struct PresentationStats {
     since: Option<Instant>,
     wait: Timing,
     prepare: Timing,
+    latest_prepare: Option<(Instant, u64)>,
 }
 
 impl PresentationStats {
     fn record(&mut self, frame: &FrameInfo, start: Instant) {
         let since = *self.since.get_or_insert(start);
         self.wait.record(start.saturating_duration_since(frame.ready_at));
-        self.prepare.record(start.elapsed());
-        let elapsed = since.elapsed();
-        if elapsed >= Duration::from_secs(2) {
+        let prepared = Instant::now();
+        self.prepare.record(prepared - start);
+        self.latest_prepare = self.prepare.average_us().map(|us| (prepared, us));
+        let elapsed = prepared - since;
+        if elapsed >= PRESENTATION_WINDOW {
             let fps = self.prepare.count() as f64 / elapsed.as_secs_f64();
             rcremote::info!(
                 "[client:{:016x}] render window_ms={} frame={} submitted={} fps={fps:.1} ready_to_prepare_ms={} texture_prepare_ms={}",
                 frame.session, elapsed.as_millis(), frame.frame_id, self.prepare.count(), self.wait, self.prepare,
             );
-            *self = Self::default();
+            *self = Self { latest_prepare: self.latest_prepare, ..Self::default() };
         }
+    }
+
+    fn average_prepare_us(&self) -> Option<u64> {
+        let (prepared, us) = self.latest_prepare?;
+        (prepared.elapsed() < PRESENTATION_WINDOW).then_some(us)
     }
 }
 
@@ -1727,6 +1763,79 @@ pub(super) mod tests {
             }
             _ => None,
         })
+    }
+
+    #[test]
+    fn managed_relay_timing_overlay_fits_minimum_viewport_in_both_languages() {
+        use crate::locale::{with_language, Language};
+
+        let mut session = Session::new(1, "Remote".into());
+        session.overlay = true;
+        session.route = Some(TransportKind::Relay);
+        session.peer = Some(PeerInfo::local(rcremote::PROTO_VERSION));
+        session.size = [1920, 1080];
+        session.screen_size = [2560, 1440];
+        session.rtt = Some(128);
+        session.bitrate = 20_000;
+        session.allocated_cap = Some(30_000);
+        session.effective_cap = Some(10_000);
+        session.limited = true;
+        session.host_timings = HostTimings {
+            capture_us: Some(12_875),
+            encode_us: Some(18_844),
+            enqueue_us: Some(24_122),
+            confirm_us: Some(101_023),
+        };
+        session.quic_read_us = Some(45_150);
+        session.decode_us = Some(12_354);
+
+        let viewport = Rect::from_min_size(Pos2::ZERO, egui::vec2(450.0, 320.0));
+        let labels = [
+            (Language::English, [
+                "Capture 12.875 · Encode 18.844 ms",
+                "Enqueue 24.122 · Keyframe wait 101.023 ms",
+                "QUIC read 45.150 · Decode 12.354 · Texture prep 8.072 ms",
+                "Round-trip latency",
+                "Relay allocation",
+                "Effective limit",
+                "Bitrate limited",
+            ]),
+            (Language::Chinese, [
+                "采集 12.875 · 编码 18.844 ms",
+                "入队 24.122 · 关键帧等待 101.023 ms",
+                "QUIC 读取 45.150 · 解码 12.354 · 纹理准备 8.072 ms",
+                "往返延迟",
+                "中继额度",
+                "生效上限",
+                "码率受限",
+            ]),
+        ];
+        for ((language, labels), large_text) in labels.into_iter().flat_map(|entry| {
+            [(entry, false), (entry, true)]
+        }) {
+            let ctx = Context::default();
+            theme::load_fonts(&ctx);
+            if large_text {
+                ctx.style_mut(|style| {
+                    style.spacing.interact_size = egui::Vec2::splat(44.0);
+                    style.spacing.item_spacing = egui::Vec2::splat(8.0);
+                    style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(17.0));
+                });
+            }
+            session.presentation.latest_prepare = Some((Instant::now(), 8072));
+            let output = with_language(language, || {
+                // The Area and Grid settle their size over successive passes.
+                for step in 0..3 {
+                    frame(&ctx, f64::from(step) * 0.1, vec![], |ctx| session.draw_overlay(ctx));
+                }
+                frame(&ctx, 0.3, vec![], |ctx| session.draw_overlay(ctx))
+            });
+            let area = egui::AreaState::load(&ctx, egui::Id::new("session-parameters")).unwrap();
+            assert!(viewport.contains_rect(area.rect()), "overlay bounds {:?}", area.rect());
+            for text in labels {
+                assert!(visible_text(&output, text).is_some(), "missing {text}");
+            }
+        }
     }
 
     fn pointer(pos: Pos2, pressed: bool) -> Event {
@@ -2302,6 +2411,10 @@ pub(super) mod tests {
         session.bitrate = 30_000;
         session.overlay = true;
         session.monitor = 2;
+        session.host_timings.capture_us = Some(500);
+        session.quic_read_us = Some(700);
+        session.decode_us = Some(900);
+        session.presentation.latest_prepare = Some((Instant::now(), 300));
         session.texture = Some(ctx.load_texture(
             "last-frame",
             egui::ColorImage::new([1, 1], Color32::WHITE),
@@ -2327,6 +2440,9 @@ pub(super) mod tests {
         assert_eq!(session.method(), ConnectionMethod::Direct);
         assert_eq!(session.route_id, Some(id));
         assert!(session.view_only && session.overlay && session.true_color && !session.focus_requested);
+        assert_eq!(session.host_timings, HostTimings::default());
+        assert_eq!((session.quic_read_us, session.decode_us), (None, None));
+        assert_eq!(session.presentation.latest_prepare, None);
         assert_eq!(session.requested_bitrate(), 30_000);
         let mut lock_on_old_disconnect = true;
         loop {

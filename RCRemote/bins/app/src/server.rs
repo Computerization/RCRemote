@@ -6,6 +6,7 @@
 
 use crate::clip_sync::{send_parts, ClipboardSync};
 use crate::device::{self, Direction};
+use crate::telemetry::HostTimings;
 use crate::transfer::{self, Reply, DOWNLOAD_FLAG};
 use rcremote::codec;
 use rcremote::input::{vk_to_scancode, InputInjector, KeyMsg, MouseMsg};
@@ -112,6 +113,13 @@ pub struct Stats {
     pub real_kbps: AtomicU64,
     /// 是否正被码率限制（1=是）
     pub limited: AtomicU64,
+    host_timings: Mutex<HostTimings>,
+}
+
+impl Stats {
+    pub fn set_host_timings(&self, timings: HostTimings) {
+        *self.host_timings.lock().unwrap() = timings;
+    }
 }
 
 pub struct SessionState {
@@ -458,6 +466,8 @@ pub(crate) fn handle_client(
                 w.u8(stats.limited.load(Ordering::Relaxed) as u8);
                 w.u64(0); // The legacy deferred-tile counter is always zero.
                 w.u32(state.lock().unwrap().bitrate_kbps);
+                let timings = *stats.host_timings.lock().unwrap();
+                timings.write_stat_tail(&mut w);
                 let _ = tx.send(&Frame::new(MsgType::Stat, 0, w.finish()));
             }
         }

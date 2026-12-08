@@ -106,7 +106,7 @@ impl Capturer {
         }
     }
 
-    /// 抓一帧；Ok(None) 表示本轮无新内容
+    /// 抓一帧，`Ok(None)` 表示本轮无新内容。可请求 DXGI 提供桌面更新范围。
     ///
     /// 返回值是 `Vec` 而不是借用，原因见下：
     ///   借用版本要求 `&mut self` 的生命周期覆盖整个使用期，
@@ -117,8 +117,8 @@ impl Capturer {
     /// 真正的优化点在这里：不再 `to_vec()` 复制，而是**把内部缓冲 swap 出去**，
     /// 调用方用完再用 `recycle` 还回来。这样稳态下零分配、零拷贝，
     /// 而类型仍是 `Vec`，所有调用点都不用改。
-    pub fn grab(&mut self) -> Result<Option<Vec<u8>>, String> {
-        let r = self.grab_inner();
+    pub fn grab_with_damage(&mut self, collect_damage: bool) -> Result<Option<Vec<u8>>, String> {
+        let r = self.grab_inner(collect_damage);
         match &r {
             Ok(Some(_)) => self.consecutive_failures = 0,
             Ok(None) if matches!(self.inner, Backend::Dxgi(Some(_))) => {
@@ -127,6 +127,16 @@ impl Capturer {
             _ => self.consecutive_failures = self.consecutive_failures.saturating_add(1),
         }
         r
+    }
+
+    /// 本次抓帧相对前一次成功采集的更新范围，坐标为采集纹理像素。
+    /// 每项为 [left, top, right, bottom]，右、下边界不包含在内。
+    /// 仅在 `grab_with_damage(true)` 返回新帧后才可能有更新范围。
+    pub fn damage(&self) -> Option<&[[i32; 4]]> {
+        match &self.inner {
+            Backend::Dxgi(Some(d)) => d.damage(),
+            _ => None,
+        }
     }
 
     /// 把用完的缓冲还回来复用，避免下一帧重新分配（4K 一次 33MB）
@@ -145,7 +155,7 @@ impl Capturer {
         }
     }
 
-    fn grab_inner(&mut self) -> Result<Option<Vec<u8>>, String> {
+    fn grab_inner(&mut self, collect_damage: bool) -> Result<Option<Vec<u8>>, String> {
         match &mut self.inner {
             Backend::Dxgi(slot) => {
                 if slot.is_none() {
@@ -181,7 +191,7 @@ impl Capturer {
                 let d = slot.as_mut().unwrap();
                 // 让 DXGI 的等待时间跟着当前帧率走，避免一次超时吃掉多帧
                 d.set_timeout_ms(self.grab_timeout_ms);
-                match d.grab() {
+                match d.grab_with_damage(collect_damage) {
                     Ok(true) => Ok(Some(d.take_frame())),
                     Ok(false) => Ok(None),
                     Err(e) => {

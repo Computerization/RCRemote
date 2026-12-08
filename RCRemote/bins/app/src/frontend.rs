@@ -1,5 +1,6 @@
 //! Shared labels and formatted session statistics for the desktop UI.
 
+use crate::telemetry::HostTimings;
 use crate::tr;
 use rcremote::peer::PeerInfo;
 use rcremote::proto::ALL_MONITORS;
@@ -30,6 +31,10 @@ pub struct SessionStats<'a> {
     pub fps: u32,
     pub kbps: u32,
     pub rtt: Option<u32>,
+    pub host_timings: HostTimings,
+    pub quic_read_us: Option<u64>,
+    pub decode_us: Option<u64>,
+    pub texture_prepare_us: Option<u64>,
     pub target_fps: u32,
     pub bitrate_cap: u32,
     pub allocated_bitrate_cap: Option<u32>,
@@ -83,13 +88,40 @@ impl SessionStats<'_> {
                 self.rtt
                     .map_or_else(|| "—".into(), |rtt| format!("{rtt} ms")),
             ),
+        ];
+        add_timing_row(
+            &mut rows,
+            tr!("被控端画面", "Host video"),
+            &[
+                (tr!("采集", "Capture"), self.host_timings.capture_us),
+                (tr!("编码", "Encode"), self.host_timings.encode_us),
+            ],
+        );
+        add_timing_row(
+            &mut rows,
+            tr!("被控端发送", "Host send"),
+            &[
+                (tr!("入队", "Enqueue"), self.host_timings.enqueue_us),
+                (tr!("关键帧等待", "Keyframe wait"), self.host_timings.confirm_us),
+            ],
+        );
+        add_timing_row(
+            &mut rows,
+            tr!("主控端处理", "Controller"),
+            &[
+                (tr!("QUIC 读取", "QUIC read"), self.quic_read_us),
+                (tr!("解码", "Decode"), self.decode_us),
+                (tr!("纹理准备", "Texture prep"), self.texture_prepare_us),
+            ],
+        );
+        rows.extend([
             (
                 tr!("目标帧率", "Target frame rate"),
                 format!("{} FPS", self.target_fps),
             ),
             (tr!("画面", "Display"), format!("{screen} / {color}")),
             (tr!("操作", "Controls"), operation.into()),
-        ];
+        ]);
         let (screen_w, screen_h) = self.screen_size;
         if screen_w > 0 && screen_h > 0 && self.screen_size != self.size {
             rows.insert(2, (tr!("远端屏幕", "Remote display"), format!("{screen_w} × {screen_h}")));
@@ -110,13 +142,28 @@ impl SessionStats<'_> {
     }
 }
 
+fn add_timing_row(
+    rows: &mut Vec<(&'static str, String)>,
+    label: &'static str,
+    stages: &[(&str, Option<u64>)],
+) {
+    let values: Vec<_> = stages
+        .iter()
+        .filter_map(|&(stage, duration)| {
+            duration.map(|us| format!("{stage} {}.{:03}", us / 1000, us % 1000))
+        })
+        .collect();
+    if !values.is_empty() {
+        rows.push((label, format!("{} ms", values.join(" · "))));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn show_allocated_and_effective_limits_only_on_relay_routes() {
-        let mut stats = SessionStats {
+    fn sample_stats() -> SessionStats<'static> {
+        SessionStats {
             route: TransportKind::Direct,
             peer: None,
             size: (1920, 1080),
@@ -124,6 +171,10 @@ mod tests {
             fps: 37,
             kbps: 9_000,
             rtt: Some(28),
+            host_timings: HostTimings::default(),
+            quic_read_us: None,
+            decode_us: None,
+            texture_prepare_us: None,
             target_fps: 60,
             bitrate_cap: 20_000,
             allocated_bitrate_cap: Some(30_000),
@@ -133,7 +184,12 @@ mod tests {
             true_color: false,
             view_only: false,
             clipboard: true,
-        };
+        }
+    }
+
+    #[test]
+    fn show_allocated_and_effective_limits_only_on_relay_routes() {
+        let mut stats = sample_stats();
         for route in [TransportKind::Direct, TransportKind::UdpPunch] {
             stats.route = route;
             let rows = stats.rows();
@@ -145,5 +201,22 @@ mod tests {
         assert!(rows.contains(&("已选上限", "20 Mbps".into())));
         assert!(rows.contains(&("中继额度", "30 Mbps".into())));
         assert!(rows.contains(&("生效上限", "10 Mbps".into())));
+    }
+
+    #[test]
+    fn timing_rows_show_measured_stages_and_keep_round_trip_separate() {
+        let mut stats = sample_stats();
+        assert!(!stats.rows().iter().any(|(label, _)| {
+            matches!(*label, "被控端画面" | "被控端发送" | "主控端处理")
+        }));
+        stats.host_timings.encode_us = Some(2875);
+        stats.host_timings.enqueue_us = Some(0);
+        stats.decode_us = Some(9);
+        stats.texture_prepare_us = Some(1520);
+        let rows = stats.rows();
+        assert!(rows.contains(&("往返延迟", "28 ms".into())));
+        assert!(rows.contains(&("被控端画面", "编码 2.875 ms".into())));
+        assert!(rows.contains(&("被控端发送", "入队 0.000 ms".into())));
+        assert!(rows.contains(&("主控端处理", "解码 0.009 · 纹理准备 1.520 ms".into())));
     }
 }

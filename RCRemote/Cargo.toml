@@ -1,6 +1,6 @@
 [package]
 name = "rcremote"
-version = "1.8.14"
+version = "1.8.15"
 edition = "2021"
 description = "RCRemote - 低延迟自建远程控制软件"
 authors = ["RCRemote"]
@@ -17,6 +17,7 @@ url = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 x25519-dalek = { version = "2", features = ["static_secrets", "getrandom"], optional = true }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+zlib-rs = { version = "0.6.9", default-features = false, features = ["std"] }
 aes-gcm = { version = "0.10", default-features = true, features = ["aes", "alloc"] }
 sha2 = "0.10"
 hmac = "0.12"

@@ -3054,7 +3054,7 @@ dependencies = [
 
 [[package]]
 name = "rcr"
-version = "1.8.14"
+version = "1.8.15"
 dependencies = [
  "arboard",
  "eframe",
@@ -3072,7 +3072,7 @@ dependencies = [
 
 [[package]]
 name = "rcr-client"
-version = "1.8.14"
+version = "1.8.15"
 dependencies = [
  "rcr",
  "rcremote",
@@ -3098,7 +3098,7 @@ dependencies = [
 
 [[package]]
 name = "rcremote"
-version = "1.8.14"
+version = "1.8.15"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -3117,11 +3117,12 @@ dependencies = [
  "url",
  "windows",
  "x25519-dalek",
+ "zlib-rs",
 ]
 
 [[package]]
 name = "rcrhub"
-version = "1.8.14"
+version = "1.8.15"
 dependencies = [
  "axum",
  "maxminddb",

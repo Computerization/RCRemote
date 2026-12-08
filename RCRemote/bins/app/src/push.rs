@@ -2,7 +2,7 @@
 
 use crate::capturer::Capturer;
 use crate::display::{DisplayChange, DisplayModes, Resolution};
-use crate::telemetry::Timing;
+use crate::telemetry::{HostTimings, Timing};
 use rcremote::codec::{self, FrameBegin, FrameMode, TileDesc};
 use rcremote::net::ConnWriter;
 use rcremote::proto::*;
@@ -27,6 +27,7 @@ pub struct PushCtx {
 #[derive(Default)]
 struct StreamWindow {
     capture: Timing,
+    captured_frames: Timing,
     encode: Timing,
     queue: Timing,
     confirm: Timing,
@@ -39,6 +40,7 @@ struct StreamWindow {
     network_waits: u64,
     ticks: u64,
     replaced: u64,
+    region_scans: u64,
     bytes: u64,
 }
 
@@ -58,12 +60,18 @@ impl StreamWindow {
         ctx.stats
             .limited
             .store(u64::from(self.rate_waits > 0), Ordering::Relaxed);
+        ctx.stats.set_host_timings(HostTimings {
+            capture_us: self.captured_frames.average_us(),
+            encode_us: self.encode.average_us(),
+            enqueue_us: self.queue.average_us(),
+            confirm_us: self.confirm.average_us(),
+        });
         let target_fps = ctx.state.lock().unwrap().fps;
         rcremote::info!(
-            "[host:{:016x}] stream window_ms={} backend={backend} target_fps={target_fps} adaptive_fps={live_fps} capture_ticks={} idle={} unchanged={} failures={} sent={} fps={fps} kbps={kbps} full={} rate_wait_ticks={} network_wait_ticks={} replaced={} capture_ms={} encode_ms={} queue_ms={} confirm_ms={}",
+            "[host:{:016x}] stream window_ms={} backend={backend} target_fps={target_fps} adaptive_fps={live_fps} capture_ticks={} idle={} unchanged={} failures={} sent={} fps={fps} kbps={kbps} full={} rate_wait_ticks={} network_wait_ticks={} replaced={} region_scans={} capture_ms={} encode_ms={} queue_ms={} confirm_ms={}",
             ctx.session, elapsed.as_millis(), self.capture.count(), self.idle, self.unchanged,
             self.faults, frames, self.full, self.rate_waits, self.network_waits, self.replaced,
-            self.capture, self.encode, self.queue, self.confirm
+            self.region_scans, self.capture, self.encode, self.queue, self.confirm
         );
     }
 }
@@ -86,6 +94,11 @@ struct PreparedFrame {
     payload: Vec<u8>,
     data: Arc<Vec<u8>>,
     picture: Picture,
+}
+
+struct Baseline<'a> {
+    pixels: &'a [u8],
+    damage: Option<&'a [[i32; 4]]>,
 }
 
 pub fn run(ctx: PushCtx) -> Result<(), String> {
@@ -257,8 +270,16 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         window.ticks += 1;
 
         if pending.is_none() || capture_at.elapsed() >= max_frame_age || cap.needs_keyframe {
-            let grabbed = cap.grab();
-            window.capture.record(start.elapsed());
+            // OS update regions refer to the last capture. Only narrow the
+            // comparison if that exact capture is also the network baseline.
+            let damage_matches_baseline = !need_keyframe
+                && previous
+                    .as_ref()
+                    .zip(latest.as_ref())
+                    .is_some_and(|((_, sent), captured)| Arc::ptr_eq(sent, captured));
+            let grabbed = cap.grab_with_damage(damage_matches_baseline);
+            let capture_time = start.elapsed();
+            window.capture.record(capture_time);
             capture_at = start;
             if cap.needs_keyframe {
                 previous = None;
@@ -296,6 +317,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                         cap.recycle(data);
                         continue;
                     }
+                    window.captured_frames.record(capture_time);
                     if let Some(frame) = pending.take() {
                         window.replaced += 1;
                         recycle(&mut cap, frame.data);
@@ -327,13 +349,19 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             {
                 let start = Instant::now();
                 let data = picture.pixels(source, width, height, stride);
+                let damage = if damage_matches_baseline && changed && Arc::ptr_eq(source, &data) {
+                    cap.damage()
+                } else {
+                    None
+                };
+                window.region_scans += u64::from(damage.is_some() && !full);
                 pending = prepare_frame(
                     picture,
                     data,
                     previous
                         .as_ref()
-                        .map(|(_, pixels)| pixels.as_slice())
-                        .filter(|_| !full),
+                        .filter(|_| !full)
+                        .map(|(_, pixels)| Baseline { pixels, damage }),
                     stage,
                     quality,
                     policy.dense_tiles_percent,
@@ -445,7 +473,7 @@ fn load_policy(override_policy: Option<&Policy>) -> Policy {
 fn prepare_frame(
     picture: Picture,
     data: Arc<Vec<u8>>,
-    previous: Option<&[u8]>,
+    previous: Option<Baseline<'_>>,
     stage: Stage,
     quality: u32,
     dense_percent: u32,
@@ -460,8 +488,12 @@ fn prepare_frame(
         format,
     } = picture;
     let stride = picture.stride();
-    let dirty = previous
-        .map(|source| codec::detect_dirty_tiles(source, &data, stride, width, height, codec::TILE));
+    let dirty = previous.map(|baseline| match baseline.damage {
+        Some(regions) => codec::detect_dirty_tiles_in_regions(
+            baseline.pixels, &data, stride, width, height, codec::TILE, regions,
+        ),
+        None => codec::detect_dirty_tiles(baseline.pixels, &data, stride, width, height, codec::TILE),
+    });
     if dirty.as_ref().is_some_and(Vec::is_empty) {
         return None;
     }
@@ -475,7 +507,7 @@ fn prepare_frame(
             stage.full_zlib_level
         } else {
             let baseline = if dense {
-                1
+                2
             } else {
                 (quality * 8 / 100 + 1).min(3)
             };
@@ -488,7 +520,7 @@ fn prepare_frame(
             codec::bgra_to_rgb565(&data, width * height, &mut rgb);
             &rgb
         };
-        let comp = codec::compress(source, level);
+        let comp = codec::compress_frame(source, level);
         let payload = if comp.len() + 128 < source.len() {
             comp
         } else {
@@ -620,6 +652,36 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires an active Windows desktop with changing pixels"]
+    fn dxgi_damage_matches_full_scan_on_the_live_desktop() {
+        let mut capture = crate::dxgi::DxgiCapturer::new(0).unwrap();
+        let (width, height) = (capture.width as usize, capture.height as usize);
+        let stride = capture.stride;
+        let mut previous = None::<Vec<u8>>;
+        let mut checked = 0;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(8) && checked < 12 {
+            if !capture.grab_with_damage(true).unwrap() {
+                continue;
+            }
+            let current = capture.take_frame();
+            if let (Some(base), Some(regions)) = (&previous, capture.damage()) {
+                let full = codec::detect_dirty_tiles(base, &current, stride, width, height, codec::TILE);
+                let bounded = codec::detect_dirty_tiles_in_regions(
+                    base, &current, stride, width, height, codec::TILE, regions,
+                );
+                assert_eq!(bounded, full);
+                checked += 1;
+            }
+            if let Some(old) = previous.replace(current) {
+                capture.recycle(old);
+            }
+        }
+        assert!(checked > 0, "no desktop changes to compare");
+        println!("Compared {checked} DXGI frames at {width}x{height}");
+    }
+
+    #[test]
     fn scaled_keyframe_and_fresh_delta_use_the_last_delivered_baseline() {
         let stage = Stage {
             max_edge: 320,
@@ -650,7 +712,7 @@ mod tests {
         assert!(prepare_frame(
             picture,
             old,
-            Some(&initial),
+            Some(Baseline { pixels: &initial, damage: None }),
             stage,
             78,
             50,
@@ -667,7 +729,7 @@ mod tests {
         let update = prepare_frame(
             picture,
             newest,
-            Some(&initial),
+            Some(Baseline { pixels: &initial, damage: None }),
             stage,
             78,
             50,

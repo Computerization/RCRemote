@@ -10,12 +10,15 @@
 
 #![cfg(windows)]
 
+use std::mem::size_of;
 use windows::core::Interface;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+
+const MAX_DAMAGE_METADATA_BYTES: usize = 64 * 1024;
 
 pub struct DxgiCapturer {
     _device: ID3D11Device,
@@ -29,6 +32,10 @@ pub struct DxgiCapturer {
     pub origin: (i32, i32),
     pub monitor_index: usize,
     have_frame: bool,
+    damage_base_valid: bool,
+    move_rects: Vec<DXGI_OUTDUPL_MOVE_RECT>,
+    dirty_rects: Vec<RECT>,
+    damage: Vec<[i32; 4]>,
     lost: bool,
     /// AcquireNextFrame 的等待上限（毫秒），由上层按目标帧率设置
     timeout_ms: u32,
@@ -116,13 +123,16 @@ impl DxgiCapturer {
                 origin: (desc.DesktopCoordinates.left, desc.DesktopCoordinates.top),
                 monitor_index,
                 have_frame: false,
+                damage_base_valid: false,
+                move_rects: Vec::new(),
+                dirty_rects: Vec::new(),
+                damage: Vec::new(),
                 lost: false,
                 timeout_ms: 30,
             })
         }
     }
 
-    /// 抓一帧。Ok(true)=有新内容，Ok(false)=无更新
     /// 抓一帧。Ok(true)=有新内容，Ok(false)=无更新
     ///
     /// `timeout_ms` 是自己封顶的等待时间。为什么不用 DXGI 自己的无限等待：
@@ -136,7 +146,8 @@ impl DxgiCapturer {
     ///   超时值必须**明显小于帧间隔**。60fps 的间隔是 16.7ms，
     ///   如果超时设 30ms（旧默认 100ms 更糟），一次超时就直接吃掉两帧。
     ///   所以由调用方按当前帧率传入，见 `Capturer::set_grab_timeout`。
-    pub fn grab(&mut self) -> Result<bool, String> {
+    pub fn grab_with_damage(&mut self, collect_damage: bool) -> Result<bool, String> {
+        self.damage.clear();
         if self.lost {
             return Err("DXGI access lost".into());
         }
@@ -152,6 +163,7 @@ impl DxgiCapturer {
                 if code == DXGI_ERROR_WAIT_TIMEOUT.0 as u32 {
                     return Ok(false);
                 }
+                self.damage_base_valid = false;
                 if code == DXGI_ERROR_ACCESS_LOST.0 as u32 {
                     self.lost = true;
                     return Err("DXGI access lost（分辨率/会话切换）".into());
@@ -159,10 +171,16 @@ impl DxgiCapturer {
                 return Err(format!("AcquireNextFrame: {err}"));
             }
 
-            if self.have_frame && frame_info.LastPresentTime == 0 {
-                let _ = self.dupl.ReleaseFrame();
+            let desktop_updated = frame_info.LastPresentTime != 0;
+            if self.have_frame && !desktop_updated {
+                if self.dupl.ReleaseFrame().is_err() {
+                    self.damage_base_valid = false;
+                }
                 return Ok(false);
             }
+            // DXGI 元数据以此前获取的桌面为基准。拿到新桌面后，只有成功读回
+            // 才能让下一帧继续用这个基准。
+            let can_compare = std::mem::take(&mut self.damage_base_valid);
             let res = match resource {
                 Some(r) => r,
                 None => {
@@ -179,12 +197,87 @@ impl DxgiCapturer {
             };
             self.context.CopyResource(&self.staging, &texture);
             let ok = self.readback();
-            let _ = self.dupl.ReleaseFrame();
+            let known_damage = ok
+                && collect_damage
+                && can_compare
+                && desktop_updated
+                && frame_info.AccumulatedFrames != 0
+                && self
+                    .collect_frame_damage(frame_info.TotalMetadataBufferSize)
+                    .is_some();
+            let released = self.dupl.ReleaseFrame().is_ok();
+            if !known_damage || !released {
+                self.damage.clear();
+            }
             if ok {
                 self.have_frame = true;
+                self.damage_base_valid = released && desktop_updated;
             }
             Ok(ok)
         }
+    }
+
+    pub fn damage(&self) -> Option<&[[i32; 4]]> {
+        (!self.damage.is_empty()).then_some(self.damage.as_slice())
+    }
+
+    unsafe fn collect_frame_damage(&mut self, metadata_bytes: u32) -> Option<()> {
+        let total = metadata_bytes as usize;
+        if total == 0 || total > MAX_DAMAGE_METADATA_BYTES {
+            return None;
+        }
+
+        let move_size = size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+        let dirty_size = size_of::<RECT>();
+        self.move_rects
+            .resize(total.div_ceil(move_size), DXGI_OUTDUPL_MOVE_RECT::default());
+        self.dirty_rects
+            .resize(total.div_ceil(dirty_size), RECT::default());
+        let mut move_bytes = 0;
+        let mut dirty_bytes = 0;
+        self.dupl
+            .GetFrameMoveRects(
+                metadata_bytes,
+                self.move_rects.as_mut_ptr(),
+                &mut move_bytes,
+            )
+            .ok()?;
+        self.dupl
+            .GetFrameDirtyRects(
+                metadata_bytes,
+                self.dirty_rects.as_mut_ptr(),
+                &mut dirty_bytes,
+            )
+            .ok()?;
+
+        if move_bytes.checked_add(dirty_bytes) != Some(metadata_bytes)
+            || move_bytes as usize % move_size != 0
+            || dirty_bytes as usize % dirty_size != 0
+        {
+            return None;
+        }
+        let move_count = move_bytes as usize / move_size;
+        let dirty_count = dirty_bytes as usize / dirty_size;
+        self.damage.reserve(2 * move_count + dirty_count);
+        for moved in &self.move_rects[..move_count] {
+            let destination = texture_bounds(moved.DestinationRect, self.width, self.height)?;
+            let left = moved.SourcePoint.x;
+            let top = moved.SourcePoint.y;
+            let source = RECT {
+                left,
+                top,
+                right: left.checked_add(destination[2] - destination[0])?,
+                bottom: top.checked_add(destination[3] - destination[1])?,
+            };
+            self.damage
+                .push(texture_bounds(source, self.width, self.height)?);
+            self.damage.push(destination);
+        }
+        for &rect in &self.dirty_rects[..dirty_count] {
+            self.damage
+                .push(texture_bounds(rect, self.width, self.height)?);
+        }
+        Some(())
     }
 
     /// 设置抓屏等待超时（毫秒）。调用方应按帧间隔动态调整。
@@ -264,6 +357,17 @@ impl DxgiCapturer {
     pub fn has_frame(&self) -> bool {
         self.have_frame
     }
+}
+
+fn texture_bounds(rect: RECT, width: i32, height: i32) -> Option<[i32; 4]> {
+    let RECT {
+        left,
+        top,
+        right,
+        bottom,
+    } = rect;
+    (0 <= left && left < right && right <= width && 0 <= top && top < bottom && bottom <= height)
+        .then_some([left, top, right, bottom])
 }
 
 fn pick_output(adapter: &IDXGIAdapter, monitor_index: usize) -> Result<IDXGIOutput, String> {

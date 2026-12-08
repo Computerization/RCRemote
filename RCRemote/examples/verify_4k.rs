@@ -91,7 +91,7 @@ fn main() {
         check!(rgb.len() == px * 2, "RGB565 长度错: {}", rgb.len());
 
         let lv = codec::adaptive_level(6, px);
-        let comp = codec::compress(&rgb, lv);
+        let comp = codec::compress_frame(&rgb, lv);
         let crc_tx = rcremote::util::crc32(&comp);
         check!(
             codec::verify_frame(&comp, crc_tx),

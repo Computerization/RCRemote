@@ -103,6 +103,30 @@ fn test_dirty_tile_detection() {
 }
 
 #[test]
+fn capture_damage_matches_full_scan_with_overlapping_and_clipped_regions() {
+    use rcremote::codec::{detect_dirty_tiles, detect_dirty_tiles_in_regions, TILE};
+
+    let (width, height) = (141, 93);
+    let stride = width * 4 + 16;
+    let previous = vec![0; stride * height];
+    let mut current = previous.clone();
+    for (x, y) in [(0, 0), (65, 33), (140, 92)] {
+        current[y * stride + x * 4] = 255;
+    }
+    let regions = [[-2, -3, 2, 2], [61, 30, 70, 34], [65, 12, 72, 45], [137, 91, 400, 120]];
+    let full = detect_dirty_tiles(&previous, &current, stride, width, height, TILE);
+    assert_eq!(full, vec![(0, 0, 64, 64), (64, 0, 64, 64), (128, 64, 13, 29)]);
+    assert_eq!(
+        detect_dirty_tiles_in_regions(&previous, &current, stride, width, height, TILE, &regions),
+        full,
+    );
+    assert!(detect_dirty_tiles_in_regions(&previous, &previous, stride, width, height, TILE, &regions).is_empty());
+
+    let resized = detect_dirty_tiles(&[], &current, stride, width, height, TILE);
+    assert_eq!(detect_dirty_tiles_in_regions(&[], &current, stride, width, height, TILE, &regions), resized);
+}
+
+#[test]
 fn test_rgb565_roundtrip_close() {
     use rcremote::codec::{bgra_to_rgb565, blit_tile_rgb565};
     // 单像素 BGRA -> 565 -> BGRA，误差应在 5bit/6bit 量化范围内

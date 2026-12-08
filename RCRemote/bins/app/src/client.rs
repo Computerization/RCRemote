@@ -7,7 +7,7 @@ use crate::clip_sync::{
 use crate::connection::build_endpoints;
 pub use crate::connection::parse_target;
 use crate::device::{self, Direction, SessionLease};
-use crate::telemetry::Timing;
+use crate::telemetry::{HostTimings, Timing};
 use crate::transfer::{self, DOWNLOAD_FLAG};
 use rcremote::assembler::FrameAssembler;
 use rcremote::codec;
@@ -74,6 +74,8 @@ pub enum NetEvent {
         fps: u32,
         kbps: u32,
         rtt: Option<u32>,
+        quic_read_us: Option<u64>,
+        decode_us: Option<u64>,
     },
     ServerStat {
         fps: u32,
@@ -81,6 +83,7 @@ pub enum NetEvent {
         limited: bool,
         dropped: u64,
         bitrate_cap: Option<u32>,
+        timings: HostTimings,
     },
 }
 
@@ -1041,11 +1044,26 @@ fn connect(
 
 #[derive(Default)]
 struct ReceiveWindow {
-    assembly: Timing,
+    quic_read: Timing,
     decode: Timing,
     bytes: u64,
     replaced_frames: u64,
     invalid: u64,
+}
+
+fn parse_server_stat(payload: &[u8]) -> Option<NetEvent> {
+    let mut r = Reader::new(payload);
+    r.u64().ok()?; // Frames sent.
+    r.u64().ok()?; // Bytes sent.
+    let fps = r.u32().ok()?;
+    let kbps = r.u32().ok()?;
+    let limited = r.u8().unwrap_or(0) == 1;
+    let dropped = r.u64().unwrap_or(0);
+    let bitrate_cap = r.u32().ok();
+    let timings = bitrate_cap
+        .and_then(|_| HostTimings::read_stat_tail(&mut r))
+        .unwrap_or_default();
+    Some(NetEvent::ServerStat { fps, kbps, limited, dropped, bitrate_cap, timings })
 }
 
 fn take_video(
@@ -1134,8 +1152,17 @@ fn receive(
             let merged = out.merged.swap(0, Ordering::Relaxed);
             rcremote::info!("[client:{session:016x}] receive window_ms={} frames={} fps={fps} kbps={kbps} rtt_ms={} invalid={} replaced={} receive_ms={} decode_ms={} inputs={} merged_moves={merged} input_queue_ms={input}",
                 elapsed.as_millis(), window.decode.count(), rtt.map_or("-".into(), |ms: u32| ms.to_string()),
-                window.invalid, window.replaced_frames, window.assembly, window.decode, input.count());
-            emit(events, NetEvent::Stat { fps, kbps, rtt });
+                window.invalid, window.replaced_frames, window.quic_read, window.decode, input.count());
+            emit(
+                events,
+                NetEvent::Stat {
+                    fps,
+                    kbps,
+                    rtt,
+                    quic_read_us: window.quic_read.average_us(),
+                    decode_us: window.decode.average_us(),
+                },
+            );
             window = ReceiveWindow::default();
             report = Instant::now();
         }
@@ -1166,7 +1193,8 @@ fn receive(
                 continue;
             }
             let payload = packet.payload();
-            window.assembly.record(packet.assembled_in);
+            // The packet timer covers QUIC read_to_end, including receive wait.
+            window.quic_read.record(packet.assembled_in);
             window.bytes += payload.len() as u64;
             let started = Instant::now();
             let result = if codec::verify_frame(payload, b.crc) {
@@ -1320,20 +1348,8 @@ fn receive(
                 clipboard.lock().unwrap().receive_part(kind, f.seq, &f.payload);
             }
             Some(MsgType::Stat) => {
-                let mut r = Reader::new(&f.payload);
-                if let (Ok(_), Ok(_), Ok(fps), Ok(kbps)) = (r.u64(), r.u64(), r.u32(), r.u32()) {
-                    let limited = r.u8().unwrap_or(0) == 1;
-                    let dropped = r.u64().unwrap_or(0);
-                    emit(
-                        events,
-                        NetEvent::ServerStat {
-                            fps,
-                            kbps,
-                            limited,
-                            dropped,
-                            bitrate_cap: r.u32().ok(),
-                        },
-                    );
+                if let Some(event) = parse_server_stat(&f.payload) {
+                    emit(events, event);
                 }
             }
             Some(MsgType::Error) => {
@@ -1450,11 +1466,70 @@ fn download_frame(
 /// 解析中继和直连地址；格式有误时不悄悄退成另一个目标。
 #[cfg(test)]
 mod tests {
-    use super::{start, Conn, Duration, Instant, MsgType, Mutex, NetEvent, Ordering};
+    use super::{
+        parse_server_stat, start, Conn, Duration, HostTimings, Instant, MsgType, Mutex, NetEvent,
+        Ordering, Writer,
+    };
     use rcremote::session::authenticate_host;
     use rcremote::quic::Listener;
     use rcremote::transport::TransportKind;
     use std::{net::UdpSocket, sync::mpsc};
+
+    #[test]
+    fn server_stat_accepts_legacy_payloads() {
+        let mut payload = Writer::new();
+        payload.u64(180).u64(350_000).u32(60).u32(8500).u8(1).u64(3).u32(20_000);
+        assert!(parse_server_stat(&payload.buf[..23]).is_none());
+        for (length, expected) in [
+            (24, (false, 0, None)),
+            (25, (true, 0, None)),
+            (33, (true, 3, None)),
+            (37, (true, 3, Some(20_000))),
+        ] {
+            let Some(NetEvent::ServerStat { fps, kbps, limited, dropped, bitrate_cap, timings }) =
+                parse_server_stat(&payload.buf[..length])
+            else {
+                panic!("missing legacy Stat");
+            };
+            assert_eq!((fps, kbps), (60, 8500));
+            assert_eq!((limited, dropped, bitrate_cap), expected);
+            assert_eq!(timings, HostTimings::default());
+        }
+    }
+
+    #[test]
+    fn server_stat_decodes_supported_timing_tail_without_requiring_it() {
+        let mut payload = Writer::new();
+        payload.u64(180).u64(350_000).u32(60).u32(8500).u8(1).u64(0).u32(20_000);
+        let legacy = payload.buf.clone();
+        HostTimings::default().write_stat_tail(&mut payload);
+        assert_eq!(payload.buf, legacy);
+
+        let samples = HostTimings {
+            capture_us: Some(1800),
+            encode_us: Some(2500),
+            enqueue_us: Some(0),
+            confirm_us: None,
+        };
+        samples.write_stat_tail(&mut payload);
+        assert!(payload.buf.starts_with(&legacy));
+        let complete = payload.finish();
+        let mut unknown_version = complete.clone();
+        unknown_version[legacy.len()] = 2;
+        for (bytes, expected) in [
+            (complete.as_slice(), samples),
+            (&complete[..complete.len() - 1], HostTimings::default()),
+            (unknown_version.as_slice(), HostTimings::default()),
+        ] {
+            let Some(NetEvent::ServerStat { fps, kbps, limited, dropped, bitrate_cap, timings }) =
+                parse_server_stat(bytes)
+            else {
+                panic!("missing Stat with timing tail");
+            };
+            assert_eq!((fps, kbps, limited, dropped, bitrate_cap), (60, 8500, true, 0, Some(20_000)));
+            assert_eq!(timings, expected);
+        }
+    }
 
     #[test]
     fn verified_device_identity_precedes_connected_and_keeps_its_lease() {

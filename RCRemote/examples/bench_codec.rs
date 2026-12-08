@@ -46,7 +46,7 @@ fn make_frame(w: usize, h: usize, seed: u32) -> Vec<u8> {
 fn bench(label: &str, w: usize, h: usize) {
     let a = make_frame(w, h, 12345);
     let mut b = make_frame(w, h, 12345);
-    // 制造约 8% 的变化区域，接近滚动/输入的实际情况
+    // 修改屏幕上的一条横带，模拟滚动时的局部更新。
     let dirty_rows = h / 8;
     for y in h / 3..h / 3 + dirty_rows {
         for px in 0..w {
@@ -63,7 +63,9 @@ fn bench(label: &str, w: usize, h: usize) {
     let t = Instant::now();
     let mut tiles = Vec::new();
     for _ in 0..10 {
-        tiles = rcremote::codec::detect_dirty_tiles(&a, &b, stride, w, h, rcremote::codec::TILE);
+        tiles = rcremote::codec::detect_dirty_tiles(
+            std::hint::black_box(&a), &b, stride, w, h, rcremote::codec::TILE,
+        );
     }
     let d = t.elapsed().as_secs_f64() / 10.0;
     println!(
@@ -72,6 +74,19 @@ fn bench(label: &str, w: usize, h: usize) {
         tiles.len(),
         1.0 / d
     );
+
+    let bounds = [[0, (h / 3) as i32, w as i32, (h / 3 + dirty_rows) as i32]];
+    let t = Instant::now();
+    let mut bounded = Vec::new();
+    for _ in 0..10 {
+        bounded = rcremote::codec::detect_dirty_tiles_in_regions(
+            std::hint::black_box(&a), &b, stride, w, h, rcremote::codec::TILE, &bounds,
+        );
+    }
+    let bounded = std::hint::black_box(bounded);
+    let bounded_ms = t.elapsed().as_secs_f64() * 100.0;
+    assert_eq!(bounded, tiles);
+    println!("  局部脏块检测 {bounded_ms:>6.2} ms  ({} 块)", bounded.len());
 
     // 2) 整帧 RGB565
     let t = Instant::now();
@@ -88,11 +103,21 @@ fn bench(label: &str, w: usize, h: usize) {
     );
 
     // 3) 整帧 zlib（不同级别）
-    for level in [1u32, 6] {
+    let t = Instant::now();
+    let mut old_len = 0;
+    for _ in 0..3 {
+        old_len = rcremote::codec::compress(&rgb, 1).len();
+    }
+    println!(
+        "  旧版整帧zlib1 {:>6.2} ms  ({} KiB)",
+        t.elapsed().as_secs_f64() * 1000.0 / 3.0,
+        old_len / 1024
+    );
+    for level in [1u32, 2, 3, 6] {
         let t = Instant::now();
         let mut out_len = 0;
         for _ in 0..3 {
-            let c = rcremote::codec::compress(&rgb, level);
+            let c = rcremote::codec::compress_frame(&rgb, level);
             out_len = c.len();
         }
         let d = t.elapsed().as_secs_f64() / 3.0;

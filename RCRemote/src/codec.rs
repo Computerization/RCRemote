@@ -193,19 +193,16 @@ pub fn extract_tile_rgb565(
     }
 }
 
-/// 4K（甚至 8K）下整帧 zlib 会吃掉几十到上百毫秒，关键帧必须用低压缩级别。
-///
-/// 这里按像素量给出建议级别：画面越大，级别越低。1080p 及以下保持原级别，
-/// 4K 直接降到 1（zlib 的 level1 仍然比不压缩小很多，但速度快 4~6 倍）。
+/// Cap the automatic full-frame compression effort as pixel count increases.
 pub fn adaptive_level(level: u32, pixels: usize) -> u32 {
-    let cap = if pixels > 6_000_000 {
-        1 // 4K 及以上
+    let cap = if pixels > 4096 * 2160 {
+        1
     } else if pixels > 3_000_000 {
-        2 // 2K / 1440p
+        2
     } else {
         9
     };
-    level.clamp(1, cap.max(1))
+    level.clamp(1, cap)
 }
 
 // ─────────────────── 脏块专用快压缩（RLE + 字节分类） ───────────────────
@@ -535,7 +532,23 @@ pub fn blit_tile_rgb565(
     Ok(())
 }
 
-/// 脏块检测：比较前后两帧，返回所有发生变化 tile 的坐标
+type TileBounds = (usize, usize, usize, usize);
+
+fn tile_at(column: usize, row: usize, tile: usize, w: usize, h: usize) -> TileBounds {
+    let x = column * tile;
+    let y = row * tile;
+    (x, y, tile.min(w - x), tile.min(h - y))
+}
+
+fn pixels_changed(prev: &[u8], cur: &[u8], stride: usize, (x, y, w, h): TileBounds) -> bool {
+    (y..y + h).any(|row| {
+        let start = row * stride + x * 4;
+        let end = start + w * 4;
+        end <= prev.len() && prev[start..end] != cur[start..end]
+    })
+}
+
+/// Compare two frames and report changed tiles in row order.
 pub fn detect_dirty_tiles(
     prev: &[u8],
     cur: &[u8],
@@ -543,46 +556,51 @@ pub fn detect_dirty_tiles(
     w: usize,
     h: usize,
     tile: usize,
-) -> Vec<(usize, usize, usize, usize)> {
-    let mut out = Vec::new();
+) -> Vec<TileBounds> {
+    let columns = w.div_ceil(tile);
+    let resized = prev.len() != cur.len();
+    (0..h.div_ceil(tile))
+        .flat_map(|row| (0..columns).map(move |column| tile_at(column, row, tile, w, h)))
+        .filter(|&bounds| resized || pixels_changed(prev, cur, stride, bounds))
+        .collect()
+}
+
+/// Compare tiles intersecting capture damage relative to `prev`. Regions are
+/// exclusive at the right and bottom edges and may overlap or cross the screen.
+pub fn detect_dirty_tiles_in_regions(
+    prev: &[u8],
+    cur: &[u8],
+    stride: usize,
+    w: usize,
+    h: usize,
+    tile: usize,
+    regions: &[[i32; 4]],
+) -> Vec<TileBounds> {
     if prev.len() != cur.len() {
-        // 尺寸变化 -> 全屏脏
-        let mut ty = 0;
-        while ty < h {
-            let mut tx = 0;
-            while tx < w {
-                let tw = tile.min(w - tx);
-                let th = tile.min(h - ty);
-                out.push((tx, ty, tw, th));
-                tx += tile;
-            }
-            ty += tile;
-        }
-        return out;
+        return detect_dirty_tiles(prev, cur, stride, w, h, tile);
     }
-    let mut ty = 0;
-    while ty < h {
-        let th = tile.min(h - ty);
-        let mut tx = 0;
-        while tx < w {
-            let tw = tile.min(w - tx);
-            let mut dirty = false;
-            'rows: for y in 0..th {
-                let off = (ty + y) * stride + tx * 4;
-                let end = off + tw * 4;
-                if end <= prev.len() && prev[off..end] != cur[off..end] {
-                    dirty = true;
-                    break 'rows;
-                }
-            }
-            if dirty {
-                out.push((tx, ty, tw, th));
-            }
-            tx += tile;
+    let columns = w.div_ceil(tile);
+    let mut candidates = vec![false; columns * h.div_ceil(tile)];
+    let clip = |edge: i32, size| (edge.max(0) as usize).min(size);
+    for &[left, top, right, bottom] in regions {
+        let (left, right) = (clip(left, w), clip(right, w));
+        let (top, bottom) = (clip(top, h), clip(bottom, h));
+        if left >= right || top >= bottom {
+            continue;
         }
-        ty += tile;
+        for row in top / tile..bottom.div_ceil(tile) {
+            let first = row * columns + left / tile;
+            let end = row * columns + right.div_ceil(tile);
+            candidates[first..end].fill(true);
+        }
     }
-    out
+    candidates
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, candidate)| candidate)
+        .map(|(index, _)| tile_at(index % columns, index / columns, tile, w, h))
+        .filter(|&bounds| pixels_changed(prev, cur, stride, bounds))
+        .collect()
 }
 
 /// 把整帧图像按 chunk_size 切块
@@ -592,6 +610,22 @@ pub fn split_chunks(data: &[u8], chunk_size: usize) -> Vec<&[u8]> {
 
 pub fn verify_frame(data: &[u8], expect_crc: u32) -> bool {
     crc32(data) == expect_crc
+}
+
+/// Encode a complete screen frame as zlib, compatible with the existing decoder.
+pub fn compress_frame(data: &[u8], level: u32) -> Vec<u8> {
+    let mut encoded = vec![0; zlib_rs::compress_bound(data.len())];
+    let config = zlib_rs::DeflateConfig {
+        level: level.min(9) as i32,
+        ..Default::default()
+    };
+    let (compressed, status) = zlib_rs::compress_slice(&mut encoded, data, config);
+    let len = compressed.len();
+    if status != zlib_rs::ReturnCode::Ok {
+        return compress(data, level);
+    }
+    encoded.truncate(len);
+    encoded
 }
 
 pub fn compress(data: &[u8], level: u32) -> Vec<u8> {
