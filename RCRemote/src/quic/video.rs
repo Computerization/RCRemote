@@ -33,12 +33,14 @@ pub struct Packet {
     pub begin: FrameBegin,
     pub tiles: Vec<TileDesc>,
     pub assembled_in: Duration,
+    pub assembled_at: Instant,
     bytes: Vec<u8>,
     payload_offset: usize,
 }
 
 impl Packet {
-    fn decode(bytes: Vec<u8>, assembled_in: Duration) -> Result<Self, String> {
+    fn decode(bytes: Vec<u8>, read_started: Instant) -> Result<Self, String> {
+        let assembled_at = Instant::now();
         let (header, _) = bytes
             .split_at_checked(4 + FRAME_HEADER)
             .ok_or("画面头不完整")?;
@@ -60,7 +62,8 @@ impl Packet {
             epoch,
             begin,
             tiles,
-            assembled_in,
+            assembled_in: assembled_at.saturating_duration_since(read_started),
+            assembled_at,
             bytes,
             payload_offset,
         })
@@ -278,7 +281,7 @@ impl Receiver {
                             let bytes = tokio::time::timeout(
                                 Duration::from_secs(15), stream.read_to_end(MAX_WIRE_SIZE),
                             ).await.ok()?.ok()?;
-                            Packet::decode(bytes, started.elapsed()).ok()
+                            Packet::decode(bytes, started).ok()
                         });
                     }
                     result = reading.join_next(), if !reading.is_empty() => {
@@ -374,9 +377,9 @@ mod tests {
                     .send_owned(1, &begin, &[], payload, timeout, true)
                     .unwrap()
                     .delivered);
+                received.recv_timeout(timeout).unwrap();
                 begin.frame_id += 1;
             }
-            received.recv_timeout(timeout).unwrap();
             stalled.reset(EXPIRED.into()).unwrap();
         });
         let mut endpoint =
@@ -395,8 +398,8 @@ mod tests {
             let packet = super::latency_tests::recv_packet(&mut reader);
             assert_eq!(packet.begin.frame_id, id);
             assert_eq!(packet.payload(), [1, 2, 3, 4]);
+            done.send(()).unwrap();
         }
-        done.send(()).unwrap();
         host.join().unwrap();
     }
 }

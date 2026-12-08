@@ -4,7 +4,8 @@
 //! 而 DXGI 桌面复制走 GPU 拷贝，通常 1~4ms/帧。
 //!
 //! 设计：
-//! * GPU→CPU 只拷一次到 staging texture，再映射读出
+//! * staging texture 保留上一帧，小范围更新时只从 GPU 拷贝变更区域
+//! * 每次成功采集仍输出完整 BGRA 帧
 //! * 无更新时返回 false 复用上一帧（不黑屏）
 //! * 初始化失败（远程桌面会话/虚拟机/驱动不支持）由调用方回退 GDI
 
@@ -32,6 +33,7 @@ pub struct DxgiCapturer {
     pub origin: (i32, i32),
     pub monitor_index: usize,
     have_frame: bool,
+    // 上次桌面已完整存入 staging，且可作为 DXGI 更新元数据的基准。
     damage_base_valid: bool,
     move_rects: Vec<DXGI_OUTDUPL_MOVE_RECT>,
     dirty_rects: Vec<RECT>,
@@ -195,18 +197,36 @@ impl DxgiCapturer {
                     return Err(format!("cast texture: {e}"));
                 }
             };
-            self.context.CopyResource(&self.staging, &texture);
-            let ok = self.readback();
-            let known_damage = ok
-                && collect_damage
+            let known_damage = collect_damage
                 && can_compare
                 && desktop_updated
                 && frame_info.AccumulatedFrames != 0
                 && self
                     .collect_frame_damage(frame_info.TotalMetadataBufferSize)
                     .is_some();
+            let region = if known_damage {
+                sparse_copy_box(&self.damage, self.width, self.height)
+            } else {
+                None
+            };
+            if let Some(region) = region {
+                // 基准保留在 staging 中。recycle 返回的 CPU 缓冲可以是任意旧帧。
+                self.context.CopySubresourceRegion(
+                    &self.staging,
+                    0,
+                    region.left,
+                    region.top,
+                    0,
+                    &texture,
+                    0,
+                    Some(&region),
+                );
+            } else {
+                self.context.CopyResource(&self.staging, &texture);
+            }
+            let ok = self.readback();
             let released = self.dupl.ReleaseFrame().is_ok();
-            if !known_damage || !released {
+            if !known_damage || !ok || !released {
                 self.damage.clear();
             }
             if ok {
@@ -311,19 +331,18 @@ impl DxgiCapturer {
         let src_pitch = mapped.RowPitch as usize;
         let dst_pitch = self.stride;
         let rows = self.height as usize;
+        if src.is_null() || src_pitch < dst_pitch {
+            self.context.Unmap(&self.staging, 0);
+            return false;
+        }
         if src_pitch == dst_pitch {
             std::ptr::copy_nonoverlapping(src, self.buf.as_mut_ptr(), dst_pitch * rows);
         } else {
-            let copy = dst_pitch.min(src_pitch);
-            for y in 0..rows {
-                std::ptr::copy_nonoverlapping(
-                    src.add(y * src_pitch),
-                    self.buf.as_mut_ptr().add(y * dst_pitch),
-                    copy,
-                );
+            for (y, row) in self.buf.chunks_exact_mut(dst_pitch).enumerate() {
+                std::ptr::copy_nonoverlapping(src.add(y * src_pitch), row.as_mut_ptr(), dst_pitch);
             }
         }
-        let _ = self.context.Unmap(&self.staging, 0);
+        self.context.Unmap(&self.staging, 0);
         true
     }
 
@@ -368,6 +387,29 @@ fn texture_bounds(rect: RECT, width: i32, height: i32) -> Option<[i32; 4]> {
     } = rect;
     (0 <= left && left < right && right <= width && 0 <= top && top < bottom && bottom <= height)
         .then_some([left, top, right, bottom])
+}
+
+fn sparse_copy_box(damage: &[[i32; 4]], width: i32, height: i32) -> Option<D3D11_BOX> {
+    // collect_frame_damage 已校验每个矩形都在纹理范围内。
+    let [left, top, right, bottom] = damage.iter().copied().reduce(|a, b| {
+        [
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[2].max(b[2]),
+            a[3].max(b[3]),
+        ]
+    })?;
+    // 只提交一次拷贝。区域分散或面积较大时走整面拷贝。
+    let area = i64::from(right - left) * i64::from(bottom - top);
+    let surface_area = i64::from(width) * i64::from(height);
+    (area <= surface_area / 8).then_some(D3D11_BOX {
+        left: left as u32,
+        top: top as u32,
+        front: 0,
+        right: right as u32,
+        bottom: bottom as u32,
+        back: 1,
+    })
 }
 
 fn pick_output(adapter: &IDXGIAdapter, monitor_index: usize) -> Result<IDXGIOutput, String> {

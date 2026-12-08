@@ -77,7 +77,7 @@ impl DamageHistory {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Region {
     min: [u32; 2],
     max: [u32; 2],
@@ -126,8 +126,9 @@ impl Region {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DamageRegions {
     bounds: Region,
-    tile_area: usize,
-    tile_count: usize,
+    sparse_area: usize,
+    // One above the limit means only the enclosing rectangle is tracked.
+    sparse_count: usize,
     sparse: [Region; MAX_TILE_UPLOADS],
 }
 
@@ -135,39 +136,50 @@ impl DamageRegions {
     fn from_tiles(tiles: &[TileDesc]) -> Self {
         let mut damage = Self {
             bounds: Region::tile(&tiles[0]),
-            tile_count: tiles.len(),
             ..Self::default()
         };
-        for (i, tile) in tiles.iter().enumerate() {
+        for tile in tiles {
             let region = Region::tile(tile);
             damage.bounds = damage.bounds.union(region);
-            damage.tile_area += region.area();
-            if let Some(slot) = damage.sparse.get_mut(i) {
-                *slot = region;
-            }
+            damage.add_sparse(region);
         }
         damage
     }
 
-    fn merge(&mut self, next: &Self) {
-        let count = self.tile_count + next.tile_count;
-        if count <= MAX_TILE_UPLOADS {
-            self.sparse[self.tile_count..count].copy_from_slice(&next.sparse[..next.tile_count]);
+    fn add_sparse(&mut self, region: Region) {
+        let Some(known) = self.sparse.get(..self.sparse_count) else {
+            return;
+        };
+        if known.contains(&region) {
+            return;
         }
+        if let Some(slot) = self.sparse.get_mut(self.sparse_count) {
+            *slot = region;
+            self.sparse_area += region.area();
+        }
+        self.sparse_count += 1;
+    }
+
+    fn merge(&mut self, next: &Self) {
         self.bounds = self.bounds.union(next.bounds);
-        self.tile_area += next.tile_area;
-        self.tile_count = count;
+        let Some(regions) = next.sparse.get(..next.sparse_count) else {
+            self.sparse_count = MAX_TILE_UPLOADS + 1;
+            return;
+        };
+        for &region in regions {
+            self.add_sparse(region);
+        }
     }
 
     pub(crate) fn upload_regions(&self, full: Region) -> &[Region] {
         // Nearby tiles use one upload. Keep a few distant tiles separate.
         let max_area = full.area() / 2;
         let bounds_area = self.bounds.area();
-        if self.tile_count <= MAX_TILE_UPLOADS
-            && self.tile_area <= max_area
-            && bounds_area > 2 * self.tile_area
+        if self.sparse_count <= MAX_TILE_UPLOADS
+            && self.sparse_area <= max_area
+            && bounds_area > 2 * self.sparse_area
         {
-            &self.sparse[..self.tile_count]
+            &self.sparse[..self.sparse_count]
         } else if bounds_area <= max_area {
             std::slice::from_ref(&self.bounds)
         } else {

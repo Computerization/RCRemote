@@ -44,16 +44,9 @@ impl ReceiveQueue {
         }
 
         if packet.begin.is_keyframe() {
-            // An independent frame can replace a full queue or skip a gap.
-            if self.ready.len() == READY_LIMIT
-                || self.needs_keyframe
-                || self
-                    .last_ready
-                    .as_ref()
-                    .is_some_and(|last| id != last.frame_id.wrapping_add(1))
-            {
-                self.ready.clear();
-            }
+            // The newer independent picture is already decodable. Skip work
+            // on earlier ready pictures even when there is no sequence gap.
+            self.ready.clear();
             self.pending.retain(|next| newer(next.begin.frame_id, id));
             self.needs_keyframe = false;
             self.enqueue(packet);
@@ -71,7 +64,7 @@ impl ReceiveQueue {
             self.pending.push(packet);
             self.deadline.get_or_insert(now + HOLD);
         } else {
-            self.recover();
+            self.recover_from_backpressure();
         }
     }
 
@@ -92,7 +85,17 @@ impl ReceiveQueue {
 
     pub(super) fn expire(&mut self, now: Instant) {
         if self.deadline.is_some_and(|at| at <= now) {
-            self.recover();
+            if self
+                .pending
+                .iter()
+                .any(|packet| follows(self.last_ready.as_ref(), &packet.begin))
+            {
+                self.recover_from_backpressure();
+            } else {
+                // The loss is after the ready chain. Deliver that last
+                // decodable picture while a new independent frame is sought.
+                self.discard_pending();
+            }
         }
     }
 
@@ -122,16 +125,20 @@ impl ReceiveQueue {
         }
     }
 
-    fn recover(&mut self) {
+    fn discard_pending(&mut self) {
         self.pending.clear();
         self.deadline = None;
+        self.needs_keyframe = true;
+    }
+
+    fn recover_from_backpressure(&mut self) {
+        self.discard_pending();
         // Without the queued chain, only a standalone image is still useful.
         let standby = self
             .ready
             .drain(..)
             .rfind(|packet| packet.begin.is_keyframe());
         self.ready.extend(standby);
-        self.needs_keyframe = true;
     }
 }
 
@@ -175,6 +182,7 @@ mod tests {
             },
             tiles: Vec::new(),
             assembled_in: Duration::ZERO,
+            assembled_at: Instant::now(),
             bytes: Vec::new(),
             payload_offset: 0,
         }
@@ -215,15 +223,48 @@ mod tests {
         assert_eq!(pop_id(&mut queue, next), Some(10));
         assert_eq!(pop_id(&mut queue, next), Some(11));
         assert_eq!(queue.deadline(), None);
-        for (id, mode) in [(13, Full), (14, Tiles), (15, Tiles), (16, Tiles)] {
+        for (id, mode) in [(13, Full), (14, Tiles), (15, Tiles), (16, Tiles), (17, Tiles)] {
             queue.push(packet(1, id, mode), next);
         }
         assert!(queue.needs_keyframe());
         assert_eq!(pop_id(&mut queue, next), Some(13));
         queue.push(packet(1, 14, Tiles), next);
         assert_eq!(pop_id(&mut queue, next), None);
-        queue.push(packet(1, 17, Full), next);
-        assert_eq!(pop_id(&mut queue, next), Some(17));
+        queue.push(packet(1, 18, Full), next);
+        assert_eq!(pop_id(&mut queue, next), Some(18));
+        assert!(!queue.needs_keyframe());
+    }
+
+    #[test]
+    fn a_consecutive_keyframe_replaces_an_older_ready_picture() {
+        let now = Instant::now();
+        for (key, delta) in [(Full, Tiles), (H264Key, H264Delta)] {
+            let mut queue = ReceiveQueue::default();
+            queue.push(packet(1, 1, key), now);
+            queue.push(packet(1, 3, delta), now);
+            queue.push(packet(1, 2, key), now);
+            assert_eq!(pop_id(&mut queue, now), Some(2));
+            assert_eq!(pop_id(&mut queue, now), Some(3));
+            assert!(!queue.needs_keyframe());
+        }
+    }
+
+    #[test]
+    fn a_gap_after_a_ready_delta_preserves_the_last_decodable_picture() {
+        let mut queue = ReceiveQueue::default();
+        let now = Instant::now();
+        queue.push(packet(1, 1, Full), now);
+        assert_eq!(pop_id(&mut queue, now), Some(1));
+        queue.push(packet(1, 2, Tiles), now);
+        queue.push(packet(1, 4, Tiles), now);
+        let deadline = now + HOLD;
+        queue.expire(deadline);
+        assert!(queue.needs_keyframe());
+        assert_eq!(pop_id(&mut queue, deadline), Some(2));
+        queue.push(packet(1, 5, Tiles), deadline);
+        assert_eq!(pop_id(&mut queue, deadline), None);
+        queue.push(packet(1, 6, Full), deadline);
+        assert_eq!(pop_id(&mut queue, deadline), Some(6));
         assert!(!queue.needs_keyframe());
     }
 

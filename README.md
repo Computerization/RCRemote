@@ -33,6 +33,13 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.22
+
+- Windows 在小范围桌面变化时只复制对应的 DXGI 区域，采集端仍输出完整画面。 Windows copies a smaller DXGI region for localized desktop changes while keeping the captured frame complete.
+- 主控收到更新的关键帧时，跳过排队的旧画面。若缺失的是后续帧，已收到且可解码的画面仍会显示。 The controller skips queued older pictures when a newer keyframe arrives. It can still show decodable pictures preceding a gap.
+- 合并跳帧后重复变化的画面区域，减少重复的纹理上传。 After skipped draws, repeated changes to the same region are combined to reduce texture uploads.
+- 主控日志分开记录 QUIC 读取耗时和收完到开始解码的等待。 Controller logs separate the time spent reading QUIC video from the wait before decoding.
+
 ### v1.8.21
 
 - QUIC 画面就绪时可立即唤醒主控接收循环。会话窗口开始绘制时读取最新一帧。 A ready QUIC video frame can immediately wake the controller's receive loop. The session window reads the latest frame when drawing begins.
@@ -152,7 +159,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.21**。 The table describes **v1.8.21**.
+下表对应 **v1.8.22**。 The table describes **v1.8.22**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

@@ -221,6 +221,47 @@ mod tests {
     }
 
     #[test]
+    fn repeated_sparse_tiles_stay_partial_even_when_history_exceeds_the_upload_limit() {
+        let ctx = Context::default();
+        let mut video = VideoTexture::default();
+        let mut frame = frame(1920, 1080);
+        let mut canvas = Vec::new();
+        decoded(&mut frame);
+        check_upload(
+            &mut video,
+            &ctx,
+            &frame,
+            &mut canvas,
+            &[(None, [1920, 1080])],
+        );
+
+        for index in 0..4 {
+            frame.frame_id += 1;
+            frame.tiles.clear();
+            let shade = frame.frame_id as u8;
+            tile(&mut frame, [64, 64, 64, 64], [shade, 20, 30, 0]);
+            if index < 3 {
+                // This tile must still be updated even though the latest frame omits it.
+                tile(&mut frame, [1792, 960, 64, 64], [40, shade, 60, 0]);
+            }
+            tile(&mut frame, [1792, 64, 64, 64], [70, 80, shade, 0]);
+            decoded(&mut frame);
+        }
+
+        check_upload(
+            &mut video,
+            &ctx,
+            &frame,
+            &mut canvas,
+            &[
+                (Some([64, 64]), [64, 64]),
+                (Some([1792, 960]), [64, 64]),
+                (Some([1792, 64]), [64, 64]),
+            ],
+        );
+    }
+
+    #[test]
     fn texture_catch_up_requires_complete_recent_history() {
         let ctx = Context::default();
         let mut video = VideoTexture::default();

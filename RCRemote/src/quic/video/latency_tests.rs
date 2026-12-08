@@ -225,7 +225,15 @@ fn ready_video_wakes_idle_control_until_the_queue_is_drained() {
     let mut reader = Receiver::new(client.quic_connection().unwrap());
     send_frame(&sender, 1, &[], &[0x33; FRAME_BYTES]);
     await_ready(&reader);
-    send_frame(&sender, 2, &[], &[0x33; FRAME_BYTES]);
+    let tile = TileDesc {
+        x: 64,
+        y: 0,
+        w: 1,
+        h: HEIGHT,
+        off: 0,
+        len: (HEIGHT as u32 * 4),
+    };
+    send_frame(&sender, 2, &[tile], &[0x42; HEIGHT as usize * 4]);
 
     for id in [1, 2] {
         let error = reader

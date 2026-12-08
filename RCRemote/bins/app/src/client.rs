@@ -1170,6 +1170,7 @@ fn connect(
 #[derive(Default)]
 struct ReceiveWindow {
     quic_read: Timing,
+    decode_wait: Timing,
     decode: Timing,
     bytes: u64,
     replaced_frames: u64,
@@ -1260,9 +1261,9 @@ fn receive(
             let kbps = (window.bytes as f64 * 0.008 / elapsed.as_secs_f64()).round() as u32;
             let input = std::mem::take(&mut *out.sent.lock().unwrap());
             let merged = out.merged.swap(0, Ordering::Relaxed);
-            rcremote::info!("[client:{session:016x}] receive window_ms={} frames={} fps={fps} kbps={kbps} rtt_ms={} invalid={} replaced={} receive_ms={} decode_ms={} inputs={} merged_moves={merged} input_queue_ms={input}",
+            rcremote::info!("[client:{session:016x}] receive window_ms={} frames={} fps={fps} kbps={kbps} rtt_ms={} invalid={} replaced={} receive_ms={} decode_wait_ms={} decode_ms={} inputs={} merged_moves={merged} input_queue_ms={input}",
                 elapsed.as_millis(), window.decode.count(), rtt.map_or("-".into(), |ms: u32| ms.to_string()),
-                window.invalid, window.replaced_frames, window.quic_read, window.decode, input.count());
+                window.invalid, window.replaced_frames, window.quic_read, window.decode_wait, window.decode, input.count());
             emit(
                 events,
                 NetEvent::Stat {
@@ -1316,6 +1317,7 @@ fn receive(
             window.quic_read.record(packet.assembled_in);
             window.bytes += payload.len() as u64;
             let started = Instant::now();
+            window.decode_wait.record(started.saturating_duration_since(packet.assembled_at));
             let result = decoder.decode(&packet);
             if let Ok(Decoded::Frame(canvas)) = result {
                 let ready_at = Instant::now();
