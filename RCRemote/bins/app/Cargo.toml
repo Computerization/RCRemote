@@ -1,6 +1,6 @@
 [package]
 name = "rcr"
-version = "1.8.19"
+version = "1.8.20"
 edition = "2021"
 build = "build.rs"
 description = "RCRemote 单一可执行文件（主控端 + 被控端 + 中继 + 诊断）"
@@ -36,6 +36,7 @@ windows = { version = "0.58", features = [
   "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D11",
   "Win32_Graphics_Dwm",
+  "Win32_Networking_WinHttp",
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Input_Ime",
   "Win32_UI_WindowsAndMessaging",

@@ -2,11 +2,15 @@
 
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
+
+mod github_release;
+mod windows_proxy;
 
 const RELEASES: &str = "https://github.com/Computerization/RCRemote/releases";
 const MANIFEST: &str = "rcr-windows-x64.manifest";
@@ -36,7 +40,9 @@ pub enum UpdateEvent {
 
 /// Checks the manifest on the caller's scheduler thread.
 pub(crate) fn check_release() -> UpdateEvent {
-    match discover_release(rcremote::VERSION_STR, download) {
+    match discover_release(rcremote::VERSION_STR, |url, limit| {
+        github_release::fetch_asset(url, None, MANIFEST, limit, download_request)
+    }) {
         Ok(Some(release)) => UpdateEvent::Available(release),
         Ok(None) => UpdateEvent::Status(UpdateStatus::Current),
         Err(error) => {
@@ -50,7 +56,10 @@ pub(crate) fn check_release() -> UpdateEvent {
 pub fn download_in_background(release: Release) -> Receiver<UpdateEvent> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let event = match download_release(release, download) {
+        let tag = release.version.clone();
+        let event = match download_release(release, |url, limit| {
+            github_release::fetch_asset(url, Some(&tag), ASSET, limit, download_request)
+        }) {
             Ok(update) => UpdateEvent::Ready(update),
             Err(error) => {
                 rcremote::warn2!("[update] download_failed error={error}");
@@ -151,32 +160,18 @@ fn system_tool(relative_path: &str) -> Result<Command, String> {
     Ok(command)
 }
 
-fn download(url: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
-    let output = system_tool("curl.exe")?
-        .args([
-            "--disable",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--max-redirs",
-            "5",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "90",
-            "--max-filesize",
-            &max_bytes.to_string(),
-            "--write-out",
-            "%{http_code}",
-            url,
-        ])
-        .output()
-        .map_err(|error| error.to_string())?;
+fn download_request(
+    url: &str,
+    max_bytes: usize,
+    accept: Option<&str>,
+) -> Result<Option<Vec<u8>>, String> {
+    let config = windows_proxy::curl_config();
+    let mut output = run_curl(url, max_bytes, accept, config.as_deref(), false)?;
+    if let Some(code @ (28 | 35 | 55 | 56 | 92)) = output.status.code() {
+        rcremote::info!("[update] curl_http1_retry code={code}");
+        drop(output);
+        output = run_curl(url, max_bytes, accept, config.as_deref(), true)?;
+    }
     let mut bytes = output.stdout;
     if !output.status.success() {
         if output.status.code() == Some(22) && bytes.ends_with(b"404") {
@@ -192,6 +187,72 @@ fn download(url: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
     }
     bytes.truncate(bytes.len() - 3);
     Ok(Some(bytes))
+}
+
+fn run_curl(
+    url: &str,
+    max_bytes: usize,
+    accept: Option<&str>,
+    config: Option<&str>,
+    http1: bool,
+) -> Result<Output, String> {
+    let (connect_timeout, max_time) = if max_bytes >= ASSET_LIMIT {
+        ("10", "90")
+    } else {
+        ("6", "18")
+    };
+    let mut command = system_tool("curl.exe")?;
+    command
+        .args([
+            "--disable",
+            "--fail",
+            "--silent",
+            "--location",
+            "--max-redirs",
+            "5",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            connect_timeout,
+            "--max-time",
+            max_time,
+            "--max-filesize",
+            &max_bytes.to_string(),
+            "--write-out",
+            "%{http_code}",
+        ])
+        .stderr(Stdio::null());
+    if let Some(accept) = accept {
+        command.arg("--header").arg(format!("Accept: {accept}"));
+    }
+    if http1 {
+        command.arg("--http1.1");
+    }
+    command.arg(url);
+
+    let Some(config) = config else {
+        return command
+            .output()
+            .map_err(|error| format!("curl process failed ({:?})", error.kind()));
+    };
+    let mut child = command
+        .args(["--config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("curl start failed ({:?})", error.kind()))?;
+    let written = child
+        .stdin
+        .take()
+        .expect("curl stdin is piped")
+        .write_all(config.as_bytes());
+    let output = child
+        .wait_with_output()
+        .map_err(|error| format!("curl wait failed ({:?})", error.kind()))?;
+    written.map_err(|error| format!("curl config write failed ({:?})", error.kind()))?;
+    Ok(output)
 }
 
 fn installation_target(
