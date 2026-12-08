@@ -10,6 +10,13 @@ on:
         description: Existing release tag
         required: true
         type: string
+      macos_runner:
+        description: macOS build runner for the Apple Silicon package
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-15-intel
 
 permissions:
   contents: write
@@ -192,7 +199,7 @@ jobs:
           - runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             asset: rcr-client-linux-x64
-          - runner: macos-15
+          - runner: ${{ inputs.macos_runner || 'macos-15' }}
             target: aarch64-apple-darwin
             asset: rcr-client-macos-arm64
     runs-on: ${{ matrix.runner }}
@@ -216,7 +223,11 @@ jobs:
           cargo test --locked -p rcr --lib
           cargo build --locked --release -p rcr-client --target "$TARGET"
           binary="target/$TARGET/release/rcr-client"
-          test "$("$binary" --version)" = "RCRemote ${RELEASE_TAG#v}"
+          if [[ "$RUNNER_OS" == 'macOS' && "$RUNNER_ARCH" != 'ARM64' ]]; then
+            lipo "$binary" -verify_arch arm64
+          else
+            test "$("$binary" --version)" = "RCRemote ${RELEASE_TAG#v}"
+          fi
       - name: Verify Linux controller window
         if: runner.os == 'Linux'
         timeout-minutes: 2
