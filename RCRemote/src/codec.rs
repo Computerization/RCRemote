@@ -357,34 +357,56 @@ pub fn compress_tiles(
     max_threads: usize,
     zlib_level: u32,
 ) -> Vec<Vec<u8>> {
-    use flate2::{write::ZlibEncoder, Compression};
-    use std::io::Write;
+    encode_tile_batch(
+        strips,
+        |(pixels, _)| pixels.len(),
+        max_threads,
+        zlib_level,
+        |(pixels, _), _, compressor| compressor.encode(pixels),
+    )
+}
 
-    let tile_encoder = || {
-        let mut zlib = None;
-        let mut planes = Vec::new();
-        move |data: &[u8]| {
-            let fast = compress_fast_with_planes(data, &mut planes);
-            if zlib_level == 0 {
-                return fast;
+/// Extract and encode desktop tiles in row order. Each worker reuses one
+/// pixel buffer instead of staging every uncompressed tile for the whole frame.
+pub fn compress_desktop_tiles(
+    frame: &[u8],
+    stride: usize,
+    tiles: &[TileBounds],
+    format: u8,
+    max_threads: usize,
+    zlib_level: u32,
+) -> Vec<Vec<u8>> {
+    let true_color = format == FMT_BGRA;
+    let bytes_per_pixel = if true_color { 4 } else { 2 };
+    encode_tile_batch(
+        tiles,
+        |&(_, _, w, h)| w * h * bytes_per_pixel,
+        max_threads,
+        zlib_level,
+        |&(x, y, w, h), pixels, compressor| {
+            if true_color {
+                pixels.clear();
+                pixels.reserve(w * h * 4);
+                for row in y..y + h {
+                    let start = row * stride + x * 4;
+                    pixels.extend_from_slice(&frame[start..start + w * 4]);
+                }
+            } else {
+                extract_tile_rgb565(frame, stride, x, y, w, h, pixels);
             }
-            // Keep the allocation per worker. Reset ends each tile's independent stream.
-            let encoder = zlib.get_or_insert_with(|| {
-                ZlibEncoder::new(Vec::new(), Compression::new(zlib_level.min(9)))
-            });
-            match encoder
-                .write_all(data)
-                .and_then(|()| encoder.reset(Vec::new()))
-            {
-                // A body of the uncompressed length is reserved for legacy raw tiles.
-                Ok(tight) if tight.len() < data.len() && tight.len() < fast.len() => return tight,
-                Ok(_) => {}
-                Err(_) => zlib = None,
-            }
-            fast
-        }
-    };
-    let n = strips.len();
+            compressor.encode(pixels)
+        },
+    )
+}
+
+fn encode_tile_batch<T: Sync>(
+    inputs: &[T],
+    size: impl Fn(&T) -> usize,
+    max_threads: usize,
+    zlib_level: u32,
+    encode_tile: impl Fn(&T, &mut Vec<u8>, &mut TileCompressor) -> Vec<u8> + Sync,
+) -> Vec<Vec<u8>> {
+    let n = inputs.len();
     if n == 0 {
         return Vec::new();
     }
@@ -398,12 +420,13 @@ pub fn compress_tiles(
         } else {
             64 * 1024
         };
-        let bytes: usize = strips.iter().map(|(data, _)| data.len()).sum();
+        let bytes: usize = inputs.iter().map(size).sum();
         bytes.div_ceil(target_bytes).clamp(1, max_threads.min(n))
     };
     if threads == 1 {
-        let mut encode = tile_encoder();
-        return strips.iter().map(|(d, _)| encode(d)).collect();
+        let mut encode = TileCompressor::new(zlib_level);
+        let mut pixels = Vec::new();
+        return inputs.iter().map(|tile| encode_tile(tile, &mut pixels, &mut encode)).collect();
     }
 
     let per = n.div_ceil(threads);
@@ -414,11 +437,13 @@ pub fn compress_tiles(
         // 用 chunks_mut 把结果切片交给各线程，天然无数据竞争
         for (chunk_idx, out_chunk) in results.chunks_mut(per).enumerate() {
             let base = chunk_idx * per;
-            let part = &strips[base..base + out_chunk.len()];
+            let part = &inputs[base..base + out_chunk.len()];
+            let encode_tile = &encode_tile;
             handles.push(scope.spawn(move || {
-                let mut encode = tile_encoder();
-                for (i, (d, _)) in part.iter().enumerate() {
-                    out_chunk[i] = encode(d);
+                let mut encode = TileCompressor::new(zlib_level);
+                let mut pixels = Vec::new();
+                for (output, input) in out_chunk.iter_mut().zip(part) {
+                    *output = encode_tile(input, &mut pixels, &mut encode);
                 }
             }));
         }
@@ -427,6 +452,40 @@ pub fn compress_tiles(
         }
     });
     results
+}
+
+struct TileCompressor {
+    level: u32,
+    zlib: Option<flate2::write::ZlibEncoder<Vec<u8>>>,
+    planes: Vec<u8>,
+}
+
+impl TileCompressor {
+    fn new(level: u32) -> Self {
+        Self { level, zlib: None, planes: Vec::new() }
+    }
+
+    fn encode(&mut self, data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+
+        let fast = compress_fast_with_planes(data, &mut self.planes);
+        if self.level == 0 {
+            return fast;
+        }
+        // Reset ends each independent stream and reuses the compressor.
+        let encoder = self.zlib.get_or_insert_with(|| {
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(self.level.min(9)))
+        });
+        match encoder.write_all(data).and_then(|()| encoder.reset(Vec::new())) {
+            // A body of the uncompressed length is reserved for legacy raw tiles.
+            Ok(tight) if tight.len() < data.len() && tight.len() < fast.len() => tight,
+            Ok(_) => fast,
+            Err(_) => {
+                self.zlib = None;
+                fast
+            }
+        }
+    }
 }
 
 /// 解 fast 格式；按首字节的显式标记分派
@@ -474,6 +533,62 @@ pub fn decompress_any(data: &[u8], expect: usize) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tile_tests {
     use super::*;
+
+    #[test]
+    fn tiled_capture_matches_the_existing_encoder_in_both_pixel_formats() {
+        let stride = 256 * 4 + 32;
+        let mut seed = 19u32;
+        let pixels: Vec<u8> = (0..stride * 256).map(|index| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            if index / stride < 128 { 0x4e } else { (seed >> 24) as u8 }
+        }).collect();
+        let tiles: Vec<TileBounds> = (0..8).flat_map(|row| {
+            (0..8).map(move |col| (col * 32, row * 32, 32, 32))
+        }).collect();
+        for format in [FMT_BGRA, FMT_RGB565] {
+            let raw: Vec<Vec<u8>> = tiles.iter().map(|&(x, y, w, h)| {
+                let mut tile = Vec::new();
+                if format == FMT_BGRA {
+                    for row in y..y + h {
+                        let start = row * stride + x * 4;
+                        tile.extend_from_slice(&pixels[start..start + w * 4]);
+                    }
+                } else {
+                    extract_tile_rgb565(&pixels, stride, x, y, w, h, &mut tile);
+                }
+                tile
+            }).collect();
+            let strips: Vec<_> = raw.iter().zip(&tiles).map(|(data, &tile)| (data.as_slice(), tile)).collect();
+            for level in [0, 1] {
+                let previous = compress_tiles(&strips, 4, level);
+                let current = compress_desktop_tiles(&pixels, stride, &tiles, format, 4, level);
+                assert_eq!(current, previous);
+            }
+        }
+    }
+
+    #[test]
+    fn smaller_tiles_cover_every_change_without_adding_descriptors() {
+        let (width, height) = (93, 72);
+        let stride = width * 4;
+        let initial = vec![0; stride * height];
+        let mut current = initial.clone();
+        current[12] = 1;
+        current[70 * stride + 90 * 4] = 1;
+        let coarse = detect_dirty_tiles(&initial, &current, stride, width, height, TILE);
+        let refined = refine_dirty_tiles(&initial, &current, stride, &coarse, 32).unwrap();
+        assert_eq!(refined, [(0, 0, 32, 32), (64, 64, 29, 8)]);
+        let mut assembled = initial.clone();
+        for (x, y, w, h) in refined {
+            for row in y..y + h {
+                let range = row * stride + x * 4..row * stride + (x + w) * 4;
+                assembled[range.clone()].copy_from_slice(&current[range]);
+            }
+        }
+        assert_eq!(assembled, current);
+        current[200] = 1;
+        assert!(refine_dirty_tiles(&initial, &current, stride, &coarse, 32).is_none());
+    }
 
     #[test]
     fn rgb565_tile_packing_preserves_padded_stride_and_short_rows() {
@@ -589,7 +704,7 @@ pub fn blit_tile_rgb565(
     Ok(())
 }
 
-type TileBounds = (usize, usize, usize, usize);
+pub type TileBounds = (usize, usize, usize, usize);
 
 fn tile_at(column: usize, row: usize, tile: usize, w: usize, h: usize) -> TileBounds {
     let x = column * tile;
@@ -603,6 +718,40 @@ fn pixels_changed(prev: &[u8], cur: &[u8], stride: usize, (x, y, w, h): TileBoun
         let end = start + w * 4;
         end <= prev.len() && prev[start..end] != cur[start..end]
     })
+}
+
+/// Keep smaller tiles only if they cover fewer pixels without adding tiles.
+pub fn refine_dirty_tiles(
+    previous: &[u8],
+    current: &[u8],
+    stride: usize,
+    coarse: &[TileBounds],
+    tile: usize,
+) -> Option<Vec<TileBounds>> {
+    if tile == 0 || previous.len() != current.len() {
+        return None;
+    }
+    let mut refined = Vec::with_capacity(coarse.len());
+    let mut shrunk = false;
+    for &(x, y, width, height) in coarse {
+        let mut area = 0;
+        for dy in (0..height).step_by(tile) {
+            for dx in (0..width).step_by(tile) {
+                let w = tile.min(width - dx);
+                let h = tile.min(height - dy);
+                let bounds = (x + dx, y + dy, w, h);
+                if pixels_changed(previous, current, stride, bounds) {
+                    if refined.len() == coarse.len() {
+                        return None;
+                    }
+                    refined.push(bounds);
+                    area += w * h;
+                }
+            }
+        }
+        shrunk |= area < width * height;
+    }
+    shrunk.then_some(refined)
 }
 
 /// Compare two frames and report changed tiles in row order.

@@ -78,13 +78,12 @@ void convert_four(const BYTE* top, const BYTE* bottom, BYTE* y0, BYTE* y1, BYTE*
 
     const auto vertical0 = _mm_add_epi16(t0, b0);
     const auto vertical1 = _mm_add_epi16(t1, b1);
-    const auto u = dot4(vertical0, vertical1, _mm_setr_epi16(112, -86, -26, 0, 112, -86, -26, 0));
-    const auto v = dot4(vertical0, vertical1, _mm_setr_epi16(-10, -102, 112, 0, -10, -102, 112, 0));
-    const auto left = _mm_unpacklo_epi32(_mm_shuffle_epi32(u, _MM_SHUFFLE(2, 0, 2, 0)),
-                                         _mm_shuffle_epi32(v, _MM_SHUFFLE(2, 0, 2, 0)));
-    const auto right = _mm_unpacklo_epi32(_mm_shuffle_epi32(u, _MM_SHUFFLE(3, 1, 3, 1)),
-                                          _mm_shuffle_epi32(v, _MM_SHUFFLE(3, 1, 3, 1)));
-    const auto chroma = _mm_srai_epi32(_mm_add_epi32(_mm_add_epi32(left, right),
+    // Sum and duplicate each 2x2 BGRA block before applying U and V weights.
+    // The channel sums fit in 16 bits, and dot4 produces U0, V0, U1, V1.
+    const auto block0 = _mm_add_epi16(vertical0, _mm_shuffle_epi32(vertical0, _MM_SHUFFLE(1, 0, 3, 2)));
+    const auto block1 = _mm_add_epi16(vertical1, _mm_shuffle_epi32(vertical1, _MM_SHUFFLE(1, 0, 3, 2)));
+    const auto uv_weights = _mm_setr_epi16(112, -86, -26, 0, -10, -102, 112, 0);
+    const auto chroma = _mm_srai_epi32(_mm_add_epi32(dot4(block0, block1, uv_weights),
                                                      _mm_set1_epi32(128 * 1024 + 512)), 10);
     _mm_storeu_si32(uv, _mm_packus_epi16(_mm_packs_epi32(chroma, zero), zero));
 }

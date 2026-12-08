@@ -53,6 +53,8 @@ pub struct Policy {
     pub max_frame_age_ms: u64,
     pub keyframe_deadline_ms: u64,
     pub dense_tiles_percent: u32,
+    /// Prefer smaller tiles for localized changes. Zero keeps the base grid.
+    pub sparse_tile_size: u16,
     pub balanced: Vec<Stage>,
     pub data_saver: Vec<Stage>,
     pub sharp: Vec<Stage>,
@@ -78,6 +80,7 @@ impl Default for Policy {
             max_frame_age_ms: 180,
             keyframe_deadline_ms: 4_000,
             dense_tiles_percent: 50,
+            sparse_tile_size: 32,
             balanced: vec![
                 stage(8_000, 0, 0, false),
                 stage(4_000, 1920, 30, false),
@@ -124,6 +127,7 @@ impl Policy {
             || !(30..=5_000).contains(&self.max_frame_age_ms)
             || !(self.max_frame_age_ms..=15_000).contains(&self.keyframe_deadline_ms)
             || !(1..=100).contains(&self.dense_tiles_percent)
+            || !matches!(self.sparse_tile_size, 0 | 16 | 32)
         {
             return Err("invalid media sample, pressure, freshness or tile threshold");
         }

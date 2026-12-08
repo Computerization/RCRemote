@@ -33,6 +33,13 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.26
+
+- 桌面差分会用更小的瓦片传输局部变化，并重用瓦片工作缓冲。 Desktop updates can use smaller tiles for localized changes and reuse tile buffers during encoding.
+- Windows 硬编减少 NV12 色度转换的计算量。显示布局变化后，从临时 GDI 回退状态重新尝试 DXGI。 Windows hardware encoding performs less work during NV12 chroma conversion. A display layout change lets the Windows host retry DXGI after a temporary GDI fallback.
+- QUIC 保留乱序期间已经可以解码的画面，并修正相邻缺口共用截止时间导致的过早恢复。 QUIC keeps decodable frames during reordering and avoids premature recovery when successive gaps have different deadlines.
+- 鼠标和键盘可先于待发送的上传块。组织会话在等待线路准备时短暂加快查询。 Mouse and keyboard input can pass unsent upload chunks. Managed sessions briefly check more frequently while a route is being prepared.
+
 ### v1.8.25
 
 - QUIC 视频流暂时没有额度时，Windows 被控端继续采集。桌面差分可用更新的画面替换待发帧。 The Windows host keeps capturing when QUIC video stream credit runs out and can replace a pending desktop update with a newer one.
@@ -179,7 +186,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.25**。 The table describes **v1.8.25**.
+下表对应 **v1.8.26**。 The table describes **v1.8.26**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

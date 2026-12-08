@@ -155,6 +155,15 @@ struct PasteRequest {
     stroke: PasteStroke,
 }
 
+const MAX_INPUT_BYPASSES: usize = 8;
+
+fn is_input(kind: MsgType) -> bool {
+    matches!(
+        kind,
+        MsgType::MouseMove | MsgType::MouseButton | MsgType::MouseWheel | MsgType::KeyEvent
+    )
+}
+
 fn queue_message(queue: &mut VecDeque<Command>, message: Outgoing) -> bool {
     if let Some(Command::Send(last)) = queue.back_mut() {
         if message.kind == MsgType::MouseMove && last.kind == MsgType::MouseMove {
@@ -423,7 +432,7 @@ impl Outbox {
         receipt.recv().map_err(|_| ())
     }
 
-    fn next_command(&self) -> Option<Command> {
+    fn next_command(&self, input_bypasses: &mut usize) -> Option<Command> {
         let queue = self.queue.lock().unwrap();
         let mut queue = self
             .ready
@@ -431,12 +440,34 @@ impl Outbox {
                 q.is_empty() && !self.closed.load(Ordering::Acquire)
             })
             .unwrap();
-        // The producer waits for each receipt, so there is at most one such item.
-        if queue.len() > 1 && matches!(queue.front(), Some(Command::Clipboard(..))) {
-            queue.remove(1)
-        } else {
-            queue.pop_front()
+
+        // Live input can pass unsent file chunks and clipboard work. Keep
+        // other commands (including file boundaries) ahead of later input.
+        let first_ordered = queue.iter().position(|command| {
+            !matches!(
+                command,
+                Command::Send(Outgoing { kind: MsgType::FileChunk, .. }) | Command::Clipboard(..)
+            )
+        });
+        if let Some(index) = first_ordered.filter(|&index| {
+            index > 0
+                && match &queue[index] {
+                    Command::Send(message) => is_input(message.kind),
+                    Command::RefreshForPaste(_) => true,
+                    Command::Clipboard(..) => false,
+                }
+        }) {
+            if *input_bypasses < MAX_INPUT_BYPASSES {
+                *input_bypasses += 1;
+                return queue.remove(index);
+            }
+        } else if queue.len() > 1 && matches!(queue.front(), Some(Command::Clipboard(..))) {
+            // Keep the budget used so far while the same clipboard item waits.
+            return queue.remove(1);
         }
+
+        *input_bypasses = 0;
+        queue.pop_front()
     }
 
     fn clipboard_pong(&self, seq: u32) {
@@ -484,7 +515,8 @@ impl Outbox {
     ) -> std::io::Result<bool> {
         let mut keys = PasteKeys::default();
         let mut part_ping = 0u32;
-        while let Some(command) = self.next_command() {
+        let mut input_bypasses = 0;
+        while let Some(command) = self.next_command(&mut input_bypasses) {
             let message = match command {
                 Command::RefreshForPaste(version) => {
                     keys.armed = Some(version);
@@ -541,10 +573,7 @@ impl Outbox {
             if message.kind == MsgType::Disconnect {
                 return Ok(true);
             }
-            if matches!(
-                message.kind,
-                MsgType::MouseMove | MsgType::MouseButton | MsgType::MouseWheel | MsgType::KeyEvent
-            ) {
+            if is_input(message.kind) {
                 self.sent.lock().unwrap().record(elapsed);
             }
         }
@@ -2211,6 +2240,144 @@ mod input_tests {
     use super::*;
 
     #[test]
+    fn live_input_passes_an_unsent_upload_chunk_in_order() {
+        use rcremote::filetx::FILE_CHUNK;
+        use MsgType::*;
+
+        let out = Outbox::default();
+        let id = 42;
+        out.send_tagged(FileOffer, id, vec![]);
+        let mut chunk = Writer::new();
+        chunk.u32(0).bytes(&vec![0; FILE_CHUNK]);
+        let (flushed, receipt) = mpsc::sync_channel(1);
+        out.enqueue(FileChunk, id, chunk.finish(), Some(flushed));
+        for x in [1, 2] {
+            let mut position = Writer::new();
+            position.i32(x).i32(0);
+            out.send(MouseMove, position.finish());
+        }
+        out.send(MouseButton, vec![0, 1]);
+        out.send(MouseWheel, vec![120, 0, 0]);
+        out.send(KeyEvent, vec![0, 0x41, 0, 1]);
+        out.send(KeyEvent, vec![0, 0x41, 0, 0]);
+        out.send(MouseButton, vec![0, 0]);
+        out.send(Disconnect, vec![]);
+
+        let (requests, _) = mpsc::channel();
+        let mut sent = Vec::new();
+        let mut file_bytes = 0;
+        assert!(out
+            .write_commands(requests, |frame| {
+                let kind = MsgType::from_u16(frame.msg_type).unwrap();
+                if kind == FileChunk {
+                    assert_eq!(frame.seq, id);
+                    file_bytes += frame.payload.len() - 4;
+                } else if is_input(kind) {
+                    assert_eq!(file_bytes, 0, "{kind:?} waited behind queued upload bytes");
+                    sent.push((kind, frame.payload.clone()));
+                }
+                Ok(())
+            })
+            .unwrap());
+        assert_eq!(file_bytes, FILE_CHUNK);
+        receipt.try_recv().unwrap();
+        assert_eq!(
+            sent,
+            [
+                (MouseMove, vec![2, 0, 0, 0, 0, 0, 0, 0]),
+                (MouseButton, vec![0, 1]),
+                (MouseWheel, vec![120, 0, 0]),
+                (KeyEvent, vec![0, 0x41, 0, 1]),
+                (KeyEvent, vec![0, 0x41, 0, 0]),
+                (MouseButton, vec![0, 0]),
+            ]
+        );
+    }
+
+    #[test]
+    fn input_yields_at_file_and_control_boundaries() {
+        use MsgType::*;
+
+        for barrier in [FileDone, FileCancel, SelectMonitor] {
+            let out = Outbox::default();
+            let queued = [
+                (FileOffer, vec![]),
+                (FileChunk, vec![0]),
+                (FileChunk, vec![1]),
+                (KeyEvent, vec![0, 0x41, 0, 1]),
+                (FileChunk, vec![2]),
+                (barrier, vec![]),
+                (KeyEvent, vec![0, 0x41, 0, 0]),
+                (Disconnect, vec![]),
+            ];
+            for (kind, payload) in &queued {
+                out.send(*kind, payload.clone());
+            }
+            let (requests, _) = mpsc::channel();
+            let mut sent = Vec::new();
+            assert!(out
+                .write_commands(requests, |frame| {
+                    sent.push((MsgType::from_u16(frame.msg_type).unwrap(), frame.payload.clone()));
+                    Ok(())
+                })
+                .unwrap());
+            let [offer, first, second, press, third, barrier, release, disconnect] = queued;
+            assert_eq!(sent, [offer, press, first, second, third, barrier, release, disconnect]);
+        }
+    }
+
+    #[test]
+    fn queued_file_and_clipboard_work_progress_under_continuous_input() {
+        use MsgType::*;
+
+        let out = Outbox::default();
+        let (flushed, file_receipt) = mpsc::sync_channel(1);
+        out.enqueue(FileChunk, 42, vec![], Some(flushed));
+        let (done, clipboard_receipt) = mpsc::sync_channel(1);
+        out.queue.lock().unwrap().push_back(Command::Clipboard(
+            ClipboardWork::Part(Frame::new(ClipboardSync, 0, vec![])),
+            0,
+            done,
+        ));
+
+        let (requests, _) = mpsc::channel();
+        let mut sent_inputs = 0;
+        let mut bulk_writes = Vec::new();
+        let total_inputs = MAX_INPUT_BYPASSES * 2 + 1;
+        out.send(MouseWheel, vec![120, 0, 0]);
+        assert!(out
+            .write_commands(requests, |frame| {
+                let kind = MsgType::from_u16(frame.msg_type).unwrap();
+                match kind {
+                    MouseWheel => {
+                        sent_inputs += 1;
+                        if sent_inputs < total_inputs {
+                            out.send(MouseWheel, vec![120, 0, 0]);
+                        } else {
+                            out.send(Disconnect, vec![]);
+                        }
+                    }
+                    FileChunk | ClipboardSync => bulk_writes.push((kind, sent_inputs)),
+                    Disconnect => {}
+                    _ => unreachable!(),
+                }
+                Ok(())
+            })
+            .unwrap());
+
+        assert_eq!(sent_inputs, total_inputs);
+        assert_eq!(
+            bulk_writes,
+            [
+                (FileChunk, MAX_INPUT_BYPASSES),
+                (ClipboardSync, MAX_INPUT_BYPASSES * 2),
+            ]
+        );
+        file_receipt.try_recv().unwrap();
+        clipboard_receipt.try_recv().unwrap();
+    }
+
+    #[test]
     fn image_parts_yield_to_live_input_and_only_the_paste_tap_waits() {
         for (vk, modifier) in [(0x56, 0x11), (0x2d, 0x10)] {
             let out = Outbox::default();
@@ -2241,6 +2408,7 @@ mod input_tests {
                                 events.push((0, frame.seq as u8));
                                 if frame.seq == 1 {
                                     // New inputs arrive while the first write is still in progress.
+                                    out.send(MsgType::FileChunk, vec![]);
                                     out.queue
                                         .lock()
                                         .unwrap()
@@ -2273,6 +2441,7 @@ mod input_tests {
                                 events.push((0xfe, 0));
                                 out.clipboard_pong(delayed_pong.take().unwrap());
                             }
+                            MsgType::FileChunk => events.push((0xfd, 0)),
                             MsgType::Disconnect => events.push((0xff, 0)),
                             _ => unreachable!(),
                         }
@@ -2289,6 +2458,7 @@ mod input_tests {
                         (0x41, 1),
                         (0x41, 0),
                         (0xfe, 0),
+                        (0xfd, 0),
                         (0, 2),
                         (0, 3),
                         (modifier, 1),

@@ -3,10 +3,11 @@
 use crate::capturer::Capturer;
 use crate::display::{DisplayChange, DisplayModes, Resolution};
 use crate::telemetry::{HostTimings, Timing};
+use rcremote::assembler::MAX_FRAME_BYTES;
 use rcremote::codec::{self, FrameBegin, FrameMode, TileDesc};
 use rcremote::net::ConnWriter;
 use rcremote::proto::*;
-use rcremote::quic::video::OfferReport;
+use rcremote::quic::video::{wire_bytes, OfferReport};
 use rcremote::rate::adaptive::{Adaptation, Policy, Stage};
 use rcremote::rate::RateLimiter;
 use rcremote::util;
@@ -350,7 +351,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         waiting_for_stream = false;
         let rate_debt = previous.is_some()
             && !cap.needs_keyframe
-            && !limiter.can_send_frame(rcremote::quic::video::wire_bytes(0, 0));
+            && !limiter.can_send_frame(wire_bytes(0, 0));
         window.rate_debt_ticks += u64::from(rate_debt);
         if rate_debt && !capture_due {
             window.rate_waits += u64::from(pending.is_some() || latest_needs_encoding);
@@ -482,11 +483,12 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                         previous.as_ref().filter(|_| !full).map(|(_, pixels)| Baseline { pixels, damage }),
                         stage,
                         quality,
-                        policy.dense_tiles_percent,
+                        &policy,
                         workers,
                         frame_id,
                         cap.monitor_index as u8,
                         ctx.cfg.chunk_size,
+                        MAX_FRAME_BYTES,
                     )
                 };
                 window.encode.record(start.elapsed());
@@ -497,7 +499,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         let Some(prepared) = pending.as_ref() else {
             continue;
         };
-        let bytes = rcremote::quic::video::wire_bytes(prepared.tiles.len(), prepared.payload.len());
+        let bytes = wire_bytes(prepared.tiles.len(), prepared.payload.len());
         if previous.is_some() && !limiter.can_send_frame(bytes) {
             window.rate_waits += 1;
             continue;
@@ -623,11 +625,12 @@ fn prepare_frame(
     previous: Option<Baseline<'_>>,
     stage: Stage,
     quality: u32,
-    dense_percent: u32,
+    policy: &Policy,
     workers: usize,
     frame_id: u32,
     monitor: u8,
     chunk_size: usize,
+    max_payload_bytes: usize,
 ) -> Option<PreparedFrame> {
     let Picture {
         width,
@@ -635,7 +638,7 @@ fn prepare_frame(
         format,
     } = picture;
     let stride = picture.stride();
-    let dirty = previous.map(|baseline| match baseline.damage {
+    let dirty = previous.as_ref().map(|baseline| match baseline.damage {
         Some(regions) => codec::detect_dirty_tiles_in_regions(
             baseline.pixels, &data, stride, width, height, codec::TILE, regions,
         ),
@@ -645,15 +648,43 @@ fn prepare_frame(
         return None;
     }
     let tile_count = width.div_ceil(codec::TILE) * height.div_ceil(codec::TILE);
-    let dense = dirty
-        .as_ref()
-        .is_some_and(|dirty| dirty.len() * 100 > tile_count * dense_percent as usize);
-    let full = dense || dirty.is_none();
-    let (tiles, payload) = if full {
+    let delta = dirty
+        .filter(|dirty| dirty.len() * 100 <= tile_count * policy.dense_tiles_percent as usize)
+        .zip(previous.as_ref())
+        .and_then(|(coarse, baseline)| {
+            let encode = |dirty: &[codec::TileBounds]| {
+                encode_tiles(
+                    &data,
+                    stride,
+                    dirty,
+                    workers,
+                    format,
+                    stage.tile_zlib_level,
+                    max_payload_bytes,
+                )
+            };
+            let (tiles, payload) = encode(&coarse)?;
+            if coarse.len() <= 8 {
+                // Only encode a second candidate when it covers fewer pixels.
+                // At 32×32 this adds at most 32 KiB of BGRA input to encode.
+                let fine = usize::from(policy.sparse_tile_size);
+                let refined = codec::refine_dirty_tiles(baseline.pixels, &data, stride, &coarse, fine);
+                if let Some((fine_tiles, fine_payload)) = refined.as_deref().and_then(encode) {
+                    let fine_bytes = wire_bytes(fine_tiles.len(), fine_payload.len());
+                    if fine_bytes <= wire_bytes(tiles.len(), payload.len()) {
+                        return Some((policy.sparse_tile_size, fine_tiles, fine_payload));
+                    }
+                }
+            }
+            Some((codec::TILE as u16, tiles, payload))
+        });
+    let (mode, tile_size, tiles, payload) = if let Some((tile_size, tiles, payload)) = delta {
+        (FrameMode::Tiles, tile_size, tiles, payload)
+    } else {
         let level = if stage.full_zlib_level > 0 {
             stage.full_zlib_level
         } else {
-            let baseline = if dense {
+            let baseline = if previous.is_some() {
                 2
             } else {
                 (quality * 8 / 100 + 1).min(3)
@@ -673,16 +704,10 @@ fn prepare_frame(
         } else {
             source.to_vec()
         };
-        (Vec::new(), payload)
-    } else {
-        encode_tiles(
-            &data,
-            stride,
-            &dirty.unwrap(),
-            workers,
-            format,
-            stage.tile_zlib_level,
-        )
+        if payload.len() > max_payload_bytes {
+            return None;
+        }
+        (FrameMode::Full, codec::TILE as u16, Vec::new(), payload)
     };
     let begin = FrameBegin {
         frame_id,
@@ -695,12 +720,8 @@ fn prepare_frame(
         crc: util::crc32(&payload),
         monitor,
         ts_ms: util::now_ms(),
-        mode: if full {
-            FrameMode::Full
-        } else {
-            FrameMode::Tiles
-        } as u8,
-        tile: codec::TILE as u16,
+        mode: mode as u8,
+        tile: tile_size,
         tile_count: tiles.len() as u16,
     };
     Some(PreparedFrame {
@@ -734,34 +755,16 @@ fn encode_tiles(
     workers: usize,
     format: u8,
     zlib_level: u32,
-) -> (Vec<TileDesc>, Vec<u8>) {
+    max_payload_bytes: usize,
+) -> Option<(Vec<TileDesc>, Vec<u8>)> {
+    let bodies = codec::compress_desktop_tiles(data, stride, dirty, format, workers, zlib_level);
+    let payload_bytes = bodies.iter().map(Vec::len).sum();
+    if payload_bytes > max_payload_bytes {
+        return None;
+    }
     let mut tiles = Vec::with_capacity(dirty.len());
-    let mut payload = Vec::new();
-    let strips: Vec<_> = dirty
-        .iter()
-        .map(|&(x, y, w, h)| {
-            let mut rgb = Vec::new();
-            if format == codec::FMT_BGRA {
-                rgb.reserve(w * h * 4);
-                for row in y..y + h {
-                    let start = row * stride + x * 4;
-                    rgb.extend_from_slice(&data[start..start + w * 4]);
-                }
-            } else {
-                codec::extract_tile_rgb565(data, stride, x, y, w, h, &mut rgb);
-            }
-            rgb
-        })
-        .collect();
-    let refs: Vec<_> = strips
-        .iter()
-        .zip(dirty)
-        .map(|(rgb, geometry)| (rgb.as_slice(), *geometry))
-        .collect();
-    for (body, &(x, y, w, h)) in codec::compress_tiles(&refs, workers, zlib_level)
-        .into_iter()
-        .zip(dirty)
-    {
+    let mut payload = Vec::with_capacity(payload_bytes);
+    for (body, &(x, y, w, h)) in bodies.into_iter().zip(dirty) {
         tiles.push(TileDesc {
             x: x as u16,
             y: y as u16,
@@ -772,7 +775,7 @@ fn encode_tiles(
         });
         payload.extend_from_slice(&body);
     }
-    (tiles, payload)
+    Some((tiles, payload))
 }
 
 fn send_screen_info(writer: &Mutex<ConnWriter>, cap: &Capturer, epoch: u32) -> Result<(), String> {
@@ -851,11 +854,12 @@ mod tests {
             None,
             stage,
             78,
-            50,
+            &Policy::default(),
             1,
             1,
             0,
             96 * 1024,
+            MAX_FRAME_BYTES,
         )
         .unwrap();
         let mut discarded = original.as_ref().clone();
@@ -867,11 +871,12 @@ mod tests {
             Some(Baseline { pixels: &initial, damage: None }),
             stage,
             78,
-            50,
+            &Policy::default(),
             1,
             2,
             0,
-            96 * 1024
+            96 * 1024,
+            MAX_FRAME_BYTES,
         )
         .is_some());
         let mut current = original.as_ref().clone();
@@ -884,13 +889,15 @@ mod tests {
             Some(Baseline { pixels: &initial, damage: None }),
             stage,
             78,
-            50,
+            &Policy::default(),
             1,
             2,
             0,
             96 * 1024,
+            MAX_FRAME_BYTES,
         )
         .unwrap();
+        assert_eq!(update.begin.tile, Policy::default().sparse_tile_size);
         let mut assembler = rcremote::assembler::FrameAssembler::new();
         assembler
             .assemble(&first.begin, &first.tiles, &first.payload)
@@ -903,6 +910,106 @@ mod tests {
         assert_eq!(&result[..4], &[0, 0, 0, 255]);
         assert!(result[(picture.width + 160) * 4] > 0);
         assert_eq!((assembler.width, assembler.height), (320, 180));
+    }
+
+    #[test]
+    fn desktop_tile_refinement_keeps_the_smaller_wire_frame_at_a_clipped_edge() {
+        let (width, height) = (97, 96);
+        let picture = Picture::new(width, height, true, Stage::default());
+        let mut pixels = [0, 255, 0, 255].repeat(width * height);
+        for y in 64..height {
+            for x in 95..width {
+                let offset = (y * width + x) * 4;
+                pixels[offset..offset + 4].copy_from_slice(&[1, 255, 1, 255]);
+            }
+        }
+        let mut previous = pixels.clone();
+        previous[(64 * width + 64) * 4] = 2;
+
+        // Including the last column turns each trailing pair of literals into a run.
+        let (_, fine_payload) = encode_tiles(
+            &pixels,
+            picture.stride(),
+            &[(64, 64, 32, 32)],
+            1,
+            picture.format,
+            0,
+            MAX_FRAME_BYTES,
+        )
+        .unwrap();
+        assert_eq!(fine_payload.len(), 197);
+
+        let update = prepare_frame(
+            picture,
+            Arc::new(pixels),
+            Some(Baseline {
+                pixels: &previous,
+                damage: None,
+            }),
+            Stage::default(),
+            78,
+            &Policy::default(),
+            1,
+            2,
+            0,
+            96 * 1024,
+            MAX_FRAME_BYTES,
+        )
+        .unwrap();
+        assert_eq!(update.begin.mode, FrameMode::Tiles as u8);
+        assert_eq!(update.begin.tile, codec::TILE as u16);
+        assert_eq!(update.payload.len(), 167);
+        let [tile] = update.tiles.as_slice() else {
+            panic!("expected one edge tile");
+        };
+        assert_eq!((tile.x, tile.y, tile.w, tile.h), (64, 64, 33, 32));
+    }
+
+    #[test]
+    fn desktop_tile_payload_over_the_limit_falls_back_to_a_full_frame() {
+        let stage = Stage::default();
+        let picture = Picture::new(32, 32, true, stage);
+        let pixels = Arc::new([12, 23, 34, 255].repeat(picture.width * picture.height));
+        let previous = vec![0; pixels.len()];
+        let policy = Policy {
+            dense_tiles_percent: 100,
+            ..Policy::default()
+        };
+        // Both RLE planes alternate bytes, so the tile needs a raw marker.
+        let prepare = |max_payload_bytes| {
+            prepare_frame(
+                picture,
+                pixels.clone(),
+                Some(Baseline {
+                    pixels: &previous,
+                    damage: None,
+                }),
+                stage,
+                78,
+                &policy,
+                1,
+                2,
+                0,
+                96 * 1024,
+                max_payload_bytes,
+            )
+            .unwrap()
+        };
+        let at_limit = prepare(pixels.len() + 1);
+        assert_eq!(at_limit.begin.mode, FrameMode::Tiles as u8);
+        assert_eq!(at_limit.payload.len(), pixels.len() + 1);
+
+        let fallback = prepare(pixels.len());
+        assert_eq!(fallback.begin.mode, FrameMode::Full as u8);
+        assert_eq!(fallback.begin.tile_count, 0);
+        assert!(fallback.tiles.is_empty());
+        assert!(fallback.payload.len() <= pixels.len());
+        let mut assembler = rcremote::assembler::FrameAssembler::new();
+        let assembled = assembler
+            .assemble(&fallback.begin, &fallback.tiles, &fallback.payload)
+            .unwrap()
+            .unwrap();
+        assert_eq!(assembled.as_slice(), pixels.as_slice());
     }
 
     #[test]
@@ -927,7 +1034,16 @@ mod tests {
         };
         let first = assembler.assemble(&begin, &[], &original).unwrap().unwrap();
         assert_eq!(first.as_slice(), original);
-        let (tiles, payload) = encode_tiles(&updated, 8, &[(1, 0, 1, 1)], 1, codec::FMT_BGRA, 0);
+        let (tiles, payload) = encode_tiles(
+            &updated,
+            8,
+            &[(1, 0, 1, 1)],
+            1,
+            codec::FMT_BGRA,
+            0,
+            MAX_FRAME_BYTES,
+        )
+        .unwrap();
         begin.frame_id += 1;
         begin.mode = FrameMode::Tiles as u8;
         begin.tile_count = 1;
@@ -962,7 +1078,8 @@ mod tests {
         }
         let after = vec![255; stride * height];
         let dirty = codec::detect_dirty_tiles(&before, &after, stride, width, height, codec::TILE);
-        let (tiles, payload) = encode_tiles(&after, stride, &dirty, 1, codec::FMT_BGRA, 0);
+        let (tiles, payload) =
+            encode_tiles(&after, stride, &dirty, 1, codec::FMT_BGRA, 0, MAX_FRAME_BYTES).unwrap();
         assert_eq!(tiles.len(), 4);
         let mut assembler = rcremote::assembler::FrameAssembler::new();
         let mut begin = FrameBegin {

@@ -7,15 +7,18 @@ const READY_LIMIT: usize = 2;
 const PENDING_LIMIT: usize = 2;
 const HOLD: Duration = Duration::from_millis(16);
 
+struct PendingPacket {
+    packet: Packet,
+    expires_at: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct ReceiveQueue {
     epoch: Option<u32>,
     last_ready: Option<FrameBegin>,
-    // Ready packets form one ordered chain, with independent frames allowed to rebase it.
+    // Ready packets form one ordered chain. An independent frame replaces it.
     ready: VecDeque<Packet>,
-    pending: Vec<Packet>,
-    // Later arrivals share the first held packet's deadline.
-    deadline: Option<Instant>,
+    pending: Vec<PendingPacket>,
     needs_keyframe: bool,
     recovery_due: bool,
 }
@@ -31,7 +34,6 @@ impl ReceiveQueue {
             self.last_ready = None;
             self.ready.clear();
             self.pending.clear();
-            self.deadline = None;
             self.needs_keyframe = false;
             self.recovery_due = false;
         }
@@ -49,7 +51,8 @@ impl ReceiveQueue {
             // The newer independent picture is already decodable. Skip work
             // on earlier ready pictures even when there is no sequence gap.
             self.ready.clear();
-            self.pending.retain(|next| newer(next.begin.frame_id, id));
+            self.pending
+                .retain(|held| newer(held.packet.begin.frame_id, id));
             self.needs_keyframe = false;
             self.recovery_due = false;
             self.enqueue(packet);
@@ -57,17 +60,24 @@ impl ReceiveQueue {
             return;
         }
 
-        if self.needs_keyframe || self.pending.iter().any(|next| next.begin.frame_id == id) {
+        if self.needs_keyframe
+            || self
+                .pending
+                .iter()
+                .any(|held| held.packet.begin.frame_id == id)
+        {
             return;
         }
         if self.ready.len() < READY_LIMIT && follows(self.last_ready.as_ref(), &packet.begin) {
             self.enqueue(packet);
             self.flush();
         } else if self.pending.len() < PENDING_LIMIT {
-            self.pending.push(packet);
-            self.deadline.get_or_insert(now + HOLD);
+            self.pending.push(PendingPacket {
+                packet,
+                expires_at: now + HOLD,
+            });
         } else {
-            self.recover_from_backpressure();
+            self.recover();
         }
     }
 
@@ -79,7 +89,8 @@ impl ReceiveQueue {
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.deadline
+        // A promoted or superseded frame no longer sets another frame's deadline.
+        self.pending.iter().map(|held| held.expires_at).min()
     }
 
     pub(super) fn has_ready(&self) -> bool {
@@ -91,22 +102,14 @@ impl ReceiveQueue {
     }
 
     pub(super) fn take_recovery(&mut self) -> bool {
-        std::mem::take(&mut self.recovery_due)
+        // A control message may wake the reader before it drains the frames
+        // retained ahead of a gap. Let those frames use the current decoder.
+        self.ready.is_empty() && std::mem::take(&mut self.recovery_due)
     }
 
     pub(super) fn expire(&mut self, now: Instant) {
-        if self.deadline.is_some_and(|at| at <= now) {
-            if self
-                .pending
-                .iter()
-                .any(|packet| follows(self.last_ready.as_ref(), &packet.begin))
-            {
-                self.recover_from_backpressure();
-            } else {
-                // The loss is after the ready chain. Deliver that last
-                // decodable picture while a new independent frame is sought.
-                self.discard_pending();
-            }
+        if self.deadline().is_some_and(|at| at <= now) {
+            self.recover();
         }
     }
 
@@ -124,33 +127,29 @@ impl ReceiveQueue {
             let Some(index) = self
                 .pending
                 .iter()
-                .position(|next| follows(self.last_ready.as_ref(), &next.begin))
+                .position(|held| follows(self.last_ready.as_ref(), &held.packet.begin))
             else {
                 break;
             };
-            let packet = self.pending.swap_remove(index);
+            let packet = self.pending.swap_remove(index).packet;
             self.enqueue(packet);
         }
-        if self.pending.is_empty() {
-            self.deadline = None;
-        }
     }
 
-    fn discard_pending(&mut self) {
+    fn recover(&mut self) {
+        // A held successor means the decoder queue blocked a decodable frame.
+        let decoder_backpressured = self
+            .pending
+            .iter()
+            .any(|held| follows(self.last_ready.as_ref(), &held.packet.begin));
         self.pending.clear();
-        self.deadline = None;
         self.needs_keyframe = true;
         self.recovery_due = true;
-    }
-
-    fn recover_from_backpressure(&mut self) {
-        self.discard_pending();
-        // Without the queued chain, only a standalone image is still useful.
-        let standby = self
-            .ready
-            .drain(..)
-            .rfind(|packet| packet.begin.is_keyframe());
-        self.ready.extend(standby);
+        // A gap after the ready chain leaves all its frames decodable. Under
+        // decoder backpressure, keep only the independent frame, if queued.
+        if decoder_backpressured {
+            self.ready.retain(|packet| packet.begin.is_keyframe());
+        }
     }
 }
 
@@ -225,6 +224,56 @@ mod tests {
     }
 
     #[test]
+    fn filling_one_gap_leaves_the_next_gap_its_remaining_reorder_time() {
+        let mut queue = ReceiveQueue::default();
+        let now = Instant::now();
+        queue.push(packet(1, 10, H264Key), now);
+        assert_eq!(pop_id(&mut queue, now), Some(10));
+        queue.push(packet(1, 12, H264Delta), now);
+        let later = now + HOLD / 2;
+        queue.push(packet(1, 14, H264Delta), later);
+        assert_eq!(queue.deadline(), Some(now + HOLD));
+
+        queue.push(packet(1, 11, H264Delta), later);
+        assert_eq!(pop_id(&mut queue, later), Some(11));
+        assert_eq!(pop_id(&mut queue, later), Some(12));
+        queue.expire(now + HOLD);
+        assert!(!queue.take_recovery());
+        assert_eq!(queue.deadline(), Some(later + HOLD));
+
+        let filled = now + HOLD + HOLD / 4;
+        queue.push(packet(1, 13, H264Delta), filled);
+        assert_eq!(pop_id(&mut queue, filled), Some(13));
+        assert_eq!(pop_id(&mut queue, filled), Some(14));
+        assert_eq!(queue.deadline(), None);
+    }
+
+    #[test]
+    fn reorder_overflow_preserves_the_ready_h264_chain() {
+        let mut queue = ReceiveQueue::default();
+        let now = Instant::now();
+        queue.push(packet(1, 1, H264Key), now);
+        assert_eq!(pop_id(&mut queue, now), Some(1));
+        for id in [2, 3, 5, 6, 7] {
+            queue.push(packet(1, id, H264Delta), now);
+        }
+
+        assert!(queue.needs_keyframe());
+        assert!(!queue.take_recovery());
+        assert_eq!(pop_id(&mut queue, now), Some(2));
+        assert!(!queue.take_recovery());
+        assert_eq!(pop_id(&mut queue, now), Some(3));
+        assert_eq!(pop_id(&mut queue, now), None);
+        assert!(queue.take_recovery());
+        assert!(!queue.take_recovery());
+        queue.push(packet(1, 4, H264Delta), now);
+        assert_eq!(pop_id(&mut queue, now), None);
+        queue.push(packet(1, 8, H264Key), now);
+        assert_eq!(pop_id(&mut queue, now), Some(8));
+        assert!(!queue.needs_keyframe());
+    }
+
+    #[test]
     fn decoder_backpressure_promotes_in_order_and_overflow_keeps_only_a_keyframe() {
         let mut queue = ReceiveQueue::default();
         let now = Instant::now();
@@ -235,7 +284,13 @@ mod tests {
         assert_eq!(pop_id(&mut queue, next), Some(10));
         assert_eq!(pop_id(&mut queue, next), Some(11));
         assert_eq!(queue.deadline(), None);
-        for (id, mode) in [(13, Full), (14, Tiles), (15, Tiles), (16, Tiles), (17, Tiles)] {
+        for (id, mode) in [
+            (13, Full),
+            (14, Tiles),
+            (15, Tiles),
+            (16, Tiles),
+            (17, Tiles),
+        ] {
             queue.push(packet(1, id, mode), next);
         }
         assert!(queue.needs_keyframe());

@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const HEARTBEAT: Duration = Duration::from_secs(2);
+const ROUTE_OFFER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const LEASE: Duration = Duration::from_secs(15);
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(48);
 const PROBE_INTERVAL: Duration = Duration::from_secs(25);
@@ -457,6 +458,7 @@ struct Job {
     relay_node: Option<String>,
     switch: Option<Switch>,
     check: Option<DirectCheck>,
+    offer_poll_until: Option<Instant>,
     request: Option<ConnectRequest>,
     key: SessionKey,
     id: Option<String>,
@@ -776,6 +778,7 @@ impl Worker {
                 relay_node,
                 switch,
                 check: None,
+                offer_poll_until: None,
                 request: Some(request),
                 key,
                 id: None,
@@ -1245,8 +1248,16 @@ impl Worker {
             return;
         };
         match outgoing {
-            Some(Outgoing::Waiting) => {}
+            Some(Outgoing::Waiting) => {
+                // Follow up while the host prepares the offer, for at most one heartbeat.
+                let now = Instant::now();
+                let until = *job.offer_poll_until.get_or_insert(now + HEARTBEAT);
+                if now < until {
+                    self.next_sync = self.next_sync.min((now + ROUTE_OFFER_POLL_INTERVAL).min(until));
+                }
+            }
             Some(Outgoing::CheckDirect { id, addresses }) => {
+                job.offer_poll_until = None;
                 if job.method == ConnectionMethod::Direct
                     && job.check.as_ref().is_none_or(|c| c.id != id)
                 {
@@ -1254,6 +1265,7 @@ impl Worker {
                 }
             }
             Some(Outgoing::Ready { mut route }) if job.id.as_ref() != Some(&route.id) => {
+                job.offer_poll_until = None;
                 job.check = None;
                 let error = if !job.method.allows(&route.path) {
                     Some(tr!("组织服务返回的线路与所选连接方式不符", "The organization service returned a different connection method"))

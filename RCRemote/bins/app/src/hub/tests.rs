@@ -51,6 +51,60 @@ fn direct(id: &str) -> Outgoing {
 }
 
 #[test]
+fn auto_route_polls_early_for_one_heartbeat_per_offer() {
+    let (mut worker, _) = worker();
+    worker.state.multi_session = true;
+    connect(&mut worker, "pc");
+
+    let waiting = || BTreeMap::from([("pc".into(), Outgoing::Waiting)]);
+    let heartbeat = Instant::now() + HEARTBEAT;
+    worker.next_sync = heartbeat;
+    worker.sync_routes(worker.sync_request(), true, None, waiting());
+    let until = worker.jobs["pc"].offer_poll_until.unwrap();
+    assert_eq!(
+        worker.next_sync,
+        until - HEARTBEAT + ROUTE_OFFER_POLL_INTERVAL
+    );
+    assert!(worker.next_sync < heartbeat);
+
+    let scheduled_sync = Instant::now();
+    worker.next_sync = scheduled_sync;
+    worker.sync_routes(worker.sync_request(), true, None, waiting());
+    assert_eq!(worker.next_sync, scheduled_sync);
+    assert_eq!(worker.jobs["pc"].offer_poll_until, Some(until));
+
+    let expired = Instant::now();
+    worker.jobs.get_mut("pc").unwrap().offer_poll_until = Some(expired);
+    worker.next_sync = heartbeat;
+    worker.sync_routes(worker.sync_request(), true, None, waiting());
+    assert_eq!(worker.next_sync, heartbeat);
+    assert_eq!(worker.jobs["pc"].offer_poll_until, Some(expired));
+
+    let outgoing = BTreeMap::from([("pc".into(), direct("direct-route"))]);
+    worker.sync_routes(worker.sync_request(), true, None, outgoing);
+    assert_eq!(worker.jobs["pc"].offer_poll_until, None);
+
+    worker.command(Command::Report {
+        target: "pc".into(),
+        route_id: Some("direct-route".into()),
+        phase: Phase::Failed,
+    });
+    let fallback = worker.sync_request();
+    assert!(matches!(
+        fallback.reports.as_slice(),
+        [Report {
+            phase: Phase::Failed,
+            ..
+        }]
+    ));
+    worker.reports.clear();
+    let heartbeat = Instant::now() + HEARTBEAT;
+    worker.next_sync = heartbeat;
+    worker.sync_routes(fallback, true, None, waiting());
+    assert!(worker.next_sync < heartbeat);
+}
+
+#[test]
 fn relay_roster_joins_loads_and_local_udp_samples_and_clears_when_the_hub_goes_offline() {
     let (mut worker, updates) = worker();
     let mut agent = Agent::isolated();

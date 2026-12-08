@@ -15,6 +15,8 @@ use crate::dxgi::DxgiCapturer;
 use std::time::{Duration, Instant};
 
 const DXGI_RETRY: u32 = 8;
+const GDI_REPROBE_ATTEMPTS: u8 = 3;
+const GDI_REPROBE_INTERVAL: Duration = Duration::from_millis(125);
 const LOG_INTERVAL: Duration = Duration::from_secs(2);
 
 enum Backend {
@@ -33,6 +35,7 @@ pub struct Capturer {
     pub needs_keyframe: bool,
     dxgi_failures: u32,
     force_gdi: bool,
+    gdi_reprobe: Option<(Instant, u8)>,
     /// 连续抓屏失败次数（成功一次就清零）
     pub consecutive_failures: u32,
     /// DXGI 单次等待超时（毫秒）。由上层按目标帧率设置：
@@ -46,12 +49,16 @@ pub struct Capturer {
 }
 
 impl Capturer {
+    fn prefers_dxgi(monitor: usize, force_gdi: bool) -> bool {
+        !force_gdi && monitor != usize::from(rcremote::proto::ALL_MONITORS)
+    }
+
     fn uninitialized(monitor: usize, force_gdi: bool) -> Self {
         Self {
-            inner: if force_gdi || monitor == usize::from(rcremote::proto::ALL_MONITORS) {
-                Backend::Gdi(None)
-            } else {
+            inner: if Self::prefers_dxgi(monitor, force_gdi) {
                 Backend::Dxgi(None)
+            } else {
+                Backend::Gdi(None)
             },
             width: 0,
             height: 0,
@@ -61,6 +68,7 @@ impl Capturer {
             needs_keyframe: false,
             dxgi_failures: 0,
             force_gdi,
+            gdi_reprobe: None,
             consecutive_failures: 0,
             grab_timeout_ms: 30,
             last_log: Instant::now(),
@@ -122,6 +130,7 @@ impl Capturer {
         self.inner = Backend::Dxgi(Some(d));
         self.needs_keyframe = true;
         self.dxgi_failures = 0;
+        self.gdi_reprobe = None;
     }
 
     fn set_gdi(&mut self, g: GdiCapturer) {
@@ -129,6 +138,7 @@ impl Capturer {
             (g.width, g.height, g.stride, g.origin, g.monitor_index);
         self.inner = Backend::Gdi(Some(g));
         self.needs_keyframe = true;
+        self.gdi_reprobe = None;
     }
 
     pub fn poll_desktop(&mut self) -> bool {
@@ -161,9 +171,7 @@ impl Capturer {
             self.recover_retry_at = Instant::now();
             return;
         }
-        self.inner = if !self.force_gdi
-            && self.monitor_index != usize::from(rcremote::proto::ALL_MONITORS)
-        {
+        self.inner = if Self::prefers_dxgi(self.monitor_index, self.force_gdi) {
             Backend::Dxgi(None)
         } else {
             Backend::Gdi(None)
@@ -172,7 +180,30 @@ impl Capturer {
         self.recovering = true;
         self.needs_keyframe = false;
         self.dxgi_failures = 0;
+        self.gdi_reprobe = None;
         self.consecutive_failures = 0;
+    }
+
+    fn is_gdi_fallback(&self) -> bool {
+        matches!(self.inner, Backend::Gdi(_))
+            && Self::prefers_dxgi(self.monitor_index, self.force_gdi)
+    }
+
+    fn schedule_gdi_reprobe(&mut self, now: Instant) {
+        if self.is_gdi_fallback() {
+            self.gdi_reprobe.get_or_insert((now, GDI_REPROBE_ATTEMPTS));
+        }
+    }
+
+    fn take_due_gdi_reprobe(&mut self, now: Instant) -> bool {
+        let Some((due, attempts)) = self.gdi_reprobe else {
+            return false;
+        };
+        if now < due || !self.is_gdi_fallback() {
+            return false;
+        }
+        self.gdi_reprobe = (attempts > 1).then_some((now + GDI_REPROBE_INTERVAL, attempts - 1));
+        true
     }
 
     /// 日志限流：同一类错误 2 秒最多打一条，避免每秒十几行的刷屏
@@ -198,10 +229,29 @@ impl Capturer {
         if !self.poll_desktop() || (self.recovering && Instant::now() < self.recover_retry_at) {
             return Ok(None);
         }
-        let r = self.grab_inner(collect_damage);
+        // GDI updates the capture rectangle when it rebuilds after a layout change.
+        let was_gdi_fallback = self.is_gdi_fallback();
+        let old_layout = (self.origin, self.width, self.height);
+        let mut r = self.grab_inner(collect_damage);
         // The desktop may switch while an OS capture call is in progress.
         if !self.poll_desktop() {
             return Ok(None);
+        }
+        let fallback_layout_changed =
+            was_gdi_fallback && old_layout != (self.origin, self.width, self.height);
+        let now = Instant::now();
+        if fallback_layout_changed {
+            self.schedule_gdi_reprobe(now);
+        }
+        if self.take_due_gdi_reprobe(now) {
+            match self.try_restore_dxgi() {
+                Ok(Some(frame)) => r = Ok(Some(frame)),
+                Ok(None) => {}
+                Err(e) => Self::throttle(&mut self.last_log, format!("DXGI 恢复尝试失败: {e}")),
+            }
+            if !self.poll_desktop() {
+                return Ok(None);
+            }
         }
         if self.recovering {
             match &r {
@@ -349,11 +399,24 @@ impl Capturer {
         Ok(None)
     }
 
+    fn try_restore_dxgi(&mut self) -> Result<Option<Vec<u8>>, String> {
+        // Keep the GDI result for this tick until DXGI can supply a full frame.
+        let mut d = DxgiCapturer::new(self.monitor_index)?;
+        d.set_timeout_ms(self.grab_timeout_ms);
+        if !d.grab_with_damage(false)? {
+            return Ok(None);
+        }
+        let frame = d.take_frame();
+        self.set_dxgi(d);
+        rcremote::info!("已恢复 DXGI 采集");
+        Ok(Some(frame))
+    }
+
     pub fn switch_monitor(&mut self, index: usize) -> Result<(), String> {
         if !self.poll_desktop() {
             return Ok(());
         }
-        if !self.force_gdi && index != usize::from(rcremote::proto::ALL_MONITORS) {
+        if Self::prefers_dxgi(index, self.force_gdi) {
             if let Ok(d) = DxgiCapturer::new(index) {
                 self.set_dxgi(d);
                 return Ok(());
@@ -371,6 +434,8 @@ impl Capturer {
         if let Backend::Dxgi(slot) = &mut self.inner {
             *slot = None;
             self.dxgi_failures = 0;
+        } else {
+            self.schedule_gdi_reprobe(Instant::now());
         }
     }
 
@@ -398,8 +463,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn display_changes_coalesce_into_a_bounded_probe_window() {
+        let mut cap = Capturer::uninitialized(0, false);
+        cap.inner = Backend::Gdi(None);
+
+        assert!(!cap.take_due_gdi_reprobe(Instant::now()));
+        cap.display_changed();
+        let (start, _) = cap.gdi_reprobe.unwrap();
+        cap.display_changed();
+        assert_eq!(cap.gdi_reprobe, Some((start, GDI_REPROBE_ATTEMPTS)));
+        for index in 0..GDI_REPROBE_ATTEMPTS {
+            let due = start + GDI_REPROBE_INTERVAL * u32::from(index);
+            assert!(cap.take_due_gdi_reprobe(due));
+            assert!(!cap.take_due_gdi_reprobe(due));
+        }
+        assert!(!cap.take_due_gdi_reprobe(start + Duration::from_secs(1)));
+        assert!(!cap.needs_keyframe);
+        assert!(matches!(cap.inner, Backend::Gdi(None)));
+
+        cap.display_changed();
+        assert!(cap.take_due_gdi_reprobe(Instant::now()));
+    }
+
+    #[test]
+    fn observed_layout_changes_reopen_the_probe_window() {
+        let mut cap = Capturer::uninitialized(0, false);
+        cap.inner = Backend::Gdi(None);
+
+        let now = Instant::now();
+        cap.schedule_gdi_reprobe(now);
+        assert!(cap.take_due_gdi_reprobe(now));
+        assert!(!cap.take_due_gdi_reprobe(now));
+    }
+
+    #[test]
+    fn forced_gdi_and_all_monitors_skip_dxgi_probes() {
+        for (monitor, force_gdi) in [
+            (0, true),
+            (usize::from(rcremote::proto::ALL_MONITORS), false),
+        ] {
+            let mut cap = Capturer::uninitialized(monitor, force_gdi);
+            assert!(matches!(cap.inner, Backend::Gdi(None)));
+            cap.display_changed();
+            cap.schedule_gdi_reprobe(Instant::now());
+            assert!(cap.gdi_reprobe.is_none());
+            assert!(!cap.take_due_gdi_reprobe(Instant::now()));
+
+            cap.observe_desktop(false);
+            cap.observe_desktop(true);
+            assert!(matches!(cap.inner, Backend::Gdi(None)));
+        }
+    }
+
+    #[test]
     fn desktop_interruption_is_retained_even_if_the_desktop_returns_between_stream_ticks() {
         let mut cap = Capturer::uninitialized(0, false);
+        cap.inner = Backend::Gdi(None);
+        cap.display_changed();
+        assert!(cap.gdi_reprobe.is_some());
         cap.dxgi_failures = DXGI_RETRY - 1;
         cap.consecutive_failures = 2;
         cap.needs_keyframe = true;
@@ -409,6 +530,7 @@ mod tests {
         assert!(matches!(cap.inner, Backend::Dxgi(None)));
         assert_eq!(cap.dxgi_failures, 0);
         assert_eq!(cap.consecutive_failures, 0);
+        assert!(cap.gdi_reprobe.is_none());
         assert!(!cap.needs_keyframe);
 
         cap.recover_retry_at = Instant::now() + Duration::from_secs(60);
