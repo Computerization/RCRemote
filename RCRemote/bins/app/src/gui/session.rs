@@ -7,7 +7,7 @@ mod video_texture;
 use crate::tr;
 use super::{app::Backend, input::RemoteInput, relay_catalog, theme};
 use crate::{
-    client::{ClientHandle, FrameInfo, NetEvent},
+    client::{ClientHandle, FrameInfo, LatestFrame, NetEvent},
     display::DisplayModes,
     frontend::{preset_label, route_label, SessionStats, FRAME_RATES},
     hub::{Agent, RelayLatency, RelayStatus, Switch},
@@ -181,6 +181,7 @@ pub struct Session {
     events: Option<Receiver<NetEvent>>,
     // Events read after candidate authentication during the pre-commit drain.
     promoted_events: std::vec::IntoIter<NetEvent>,
+    pending_frame: Option<LatestFrame>,
     route: Option<TransportKind>,
     route_id: Option<String>,
     current_relay: Option<RelayNode>,
@@ -250,6 +251,7 @@ impl Session {
             handle: None,
             events: None,
             promoted_events: Default::default(),
+            pending_frame: None,
             route: None,
             route_id: None,
             current_relay: None,
@@ -730,6 +732,7 @@ impl Session {
         self.current_relay = None;
         self.events = None;
         self.promoted_events = Default::default();
+        self.pending_frame = None;
         self.texture = VideoTexture::default();
         self.input = RemoteInput::default();
         self.presentation = PresentationStats::default();
@@ -743,8 +746,7 @@ impl Session {
         }
     }
 
-    pub fn poll(&mut self, ctx: &Context) -> Option<Lifecycle> {
-        let mut frame = None;
+    pub fn poll(&mut self) -> Option<Lifecycle> {
         let mut lifecycle = None;
         while let Some(event) = self.promoted_events.next()
             .or_else(|| self.events.as_ref().and_then(|rx| rx.try_recv().ok()))
@@ -774,16 +776,12 @@ impl Session {
                     self.screen_size = [w, h];
                     self.monitor = monitor;
                     self.monitors = monitors;
-                    frame = None;
+                    self.pending_frame = None;
                     if let Some(handle) = &self.handle {
                         self.input.release(handle);
                     }
                 }
-                NetEvent::Frame(latest) => {
-                    if let Some(next) = latest.lock().unwrap().take() {
-                        frame = Some(next);
-                    }
-                }
+                NetEvent::Frame(latest) => self.pending_frame = Some(latest),
                 NetEvent::HardwareVideo { available } => {
                     #[cfg(windows)]
                     self.on_hardware_video(available);
@@ -820,10 +818,6 @@ impl Session {
                 }
             }
         }
-        if let Some(frame) = frame {
-            self.present(ctx, &frame);
-        }
-        self.restore_display();
         lifecycle
     }
 
@@ -881,6 +875,18 @@ impl Session {
         self.presentation.record(frame, start);
     }
 
+    fn present_pending_frame(&mut self, ctx: &Context) {
+        // Leave the slot with the decoder until the session window is ready to draw.
+        let frame = self
+            .pending_frame
+            .take()
+            .and_then(|latest| latest.lock().unwrap().take());
+        if let Some(frame) = frame {
+            self.present(ctx, &frame);
+        }
+        self.restore_display();
+    }
+
     /// The root passes in platform services without moving their state to
     /// another window. The viewport closes when the root stops showing it.
     pub fn show(
@@ -896,6 +902,12 @@ impl Session {
             .with_inner_size([1080.0, 680.0])
             .with_min_inner_size([450.0, 320.0]);
         let closed = ctx.show_viewport_immediate(self.id, builder, |ctx, class| {
+            if class != egui::ViewportClass::Embedded
+                && ctx.input(|i| i.viewport().close_requested())
+            {
+                return true;
+            }
+            self.present_pending_frame(ctx);
             if class == egui::ViewportClass::Embedded {
                 let mut open = true;
                 egui::Window::new(self.title.clone())
@@ -903,9 +915,6 @@ impl Session {
                     .open(&mut open)
                     .show(ctx, |ui| self.picture(ui, true));
                 return !open;
-            }
-            if ctx.input(|i| i.viewport().close_requested()) {
-                return true;
             }
             if std::mem::take(&mut self.focus_requested) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1141,13 +1150,28 @@ impl Session {
                 self.switch_requested = Some(method.into());
             }
         }
-        if row(
+        let selected = self.method() == ConnectionMethod::Relay;
+        let relay = button(
             ui,
-            tr!("中继 ▸", "Relay ▸"),
+            method_label(ConnectionMethod::Relay),
             tr!("查看自动选路和各个中继节点。", "View automatic selection and individual relay nodes."),
-            self.method() == ConnectionMethod::Relay,
+            false,
+            selected,
             self.route_id.is_some(),
-        ) {
+        );
+        let palette = theme::palette();
+        let ink = theme::color(if selected { palette.on_accent } else { palette.ink });
+        let ink = if relay.enabled() { ink } else { ink.gamma_multiply(0.5) };
+        let centre = egui::pos2(relay.rect.right() - 15.0, relay.rect.center().y);
+        ui.painter().add(egui::Shape::line(
+            vec![
+                centre + egui::vec2(-2.0, -4.0),
+                centre + egui::vec2(2.0, 0.0),
+                centre + egui::vec2(-2.0, 4.0),
+            ],
+            (1.5, ink),
+        ));
+        if relay.clicked() {
             self.relay_menu_open = true;
         }
     }
@@ -1853,6 +1877,51 @@ pub(super) mod tests {
         )
     }
 
+    #[test]
+    fn session_draw_uses_a_newer_frame_that_arrived_after_the_root_polled() {
+        let mut session = Session::new(4, "pc".into());
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.events = Some(rx);
+        let video_frame = |frame_id, red| {
+            Arc::new(FrameInfo {
+                width: 1,
+                height: 1,
+                stride: 4,
+                data: Arc::new(vec![0, 0, red, 255]),
+                monitor: 0,
+                true_color: true,
+                hardware_video: false,
+                session: 1,
+                epoch: 1,
+                frame_id,
+                tiles: Vec::new(),
+                damage: Default::default(),
+                ready_at: Instant::now(),
+            })
+        };
+        let latest = LatestFrame::default();
+        latest.lock().unwrap().replace(video_frame(1, 42));
+        tx.send(NetEvent::Frame(latest.clone())).unwrap();
+        assert!(session.poll().is_none());
+        assert!(latest.lock().unwrap().replace(video_frame(2, 99)).is_some());
+        let ctx = Context::default();
+        let rendered = frame(&ctx, 0.0, vec![], |ctx| {
+            assert!(!session.show(ctx, None, &mut NoBackend));
+        });
+        let texture = session.texture.handle.as_ref().unwrap().id();
+        let (_, delta) = rendered
+            .textures_delta
+            .set
+            .iter()
+            .find(|(id, _)| *id == texture)
+            .unwrap();
+        let egui::ImageData::Color(image) = &delta.image else {
+            panic!("the session texture should contain the current frame pixels");
+        };
+        assert_eq!(image.pixels, [Color32::from_rgb(99, 0, 0)]);
+        assert!(latest.lock().unwrap().is_none());
+    }
+
     fn visible_text(output: &FullOutput, label: &str) -> Option<Rect> {
         output.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Text(text) if text.galley.text() == label => {
@@ -2125,7 +2194,7 @@ pub(super) mod tests {
         click(
             &mut session,
             0.1,
-            visible_text(&initial, "中继 ▸").unwrap().center(),
+            visible_text(&initial, "中继").unwrap().center(),
         );
         assert!(session.switch_requested.is_none());
         let mut hub = crate::hub::Agent::isolated();
@@ -2136,7 +2205,7 @@ pub(super) mod tests {
         click(
             &mut session,
             0.4,
-            visible_text(&managed, "中继 ▸").unwrap().center(),
+            visible_text(&managed, "中继").unwrap().center(),
         );
         let relay = draw(&mut session, 0.45, vec![]);
         assert!(visible_text(&relay, "手动选择节点需要较新版本的组织服务。").is_some());
@@ -2191,7 +2260,6 @@ pub(super) mod tests {
 
     pub(in crate::gui) fn live_relay_session() -> (Session, rcremote::net::Conn, rcremote::quic::relay::Service) {
         use rcremote::{hub::{Dial, Path}, net::Conn};
-        let ctx = Context::default();
         let mut session = Session::new(7, "pc".into());
         let timeout = Duration::from_secs(5);
         let root = rcremote::relay::random_secret();
@@ -2247,7 +2315,7 @@ pub(super) mod tests {
         let old_conn = host.join().unwrap();
         let deadline = Instant::now() + timeout;
         while !session.connected() {
-            session.poll(&ctx);
+            session.poll();
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -2324,9 +2392,8 @@ pub(super) mod tests {
         let mut info = rcremote::proto::Writer::new();
         info.u16(1600).u16(900).u8(0).u16(3).u8(4);
         old_peer.send(&Frame::new(MsgType::ScreenInfo, 1, info.finish())).unwrap();
-        let ctx = Context::default();
         while session.screen_size != [1600, 900] {
-            assert!(session.poll(&ctx).is_none());
+            assert!(session.poll().is_none());
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }

@@ -11,7 +11,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinSet;
 
 mod receive_queue;
@@ -209,8 +209,42 @@ async fn complete(mut stream: quinn::SendStream, budget: Duration) -> bool {
     false
 }
 
+pub(super) struct ReceiveState {
+    connection_id: usize,
+    queue: Mutex<ReceiveQueue>,
+    ready: Notify,
+}
+
+impl ReceiveState {
+    pub(super) async fn packet_ready(&self) {
+        loop {
+            {
+                let mut queue = self.queue.lock().unwrap();
+                queue.expire(Instant::now());
+                if queue.has_ready() {
+                    return;
+                }
+            }
+            // There is one control reader. notify_one retains a permit if
+            // the producer published a packet before we started waiting.
+            self.ready.notified().await;
+        }
+    }
+}
+
+tokio::task_local! {
+    static CONTROL_WAKE: Arc<ReceiveState>;
+}
+
+pub(super) fn control_wake(connection: &quinn::Connection) -> Option<Arc<ReceiveState>> {
+    CONTROL_WAKE
+        .try_with(|state| (state.connection_id == connection.stable_id()).then(|| state.clone()))
+        .ok()
+        .flatten()
+}
+
 pub struct Receiver {
-    queue: Arc<Mutex<ReceiveQueue>>,
+    state: Arc<ReceiveState>,
     _closed: oneshot::Sender<()>,
 }
 
@@ -218,12 +252,16 @@ impl Receiver {
     pub(crate) fn new(connection: &quinn::Connection) -> Self {
         let connection = connection.clone();
         let (closed, mut dropped) = oneshot::channel();
-        let queue = Arc::new(Mutex::new(ReceiveQueue::default()));
-        let incoming = queue.clone();
+        let state = Arc::new(ReceiveState {
+            connection_id: connection.stable_id(),
+            queue: Mutex::new(ReceiveQueue::default()),
+            ready: Notify::new(),
+        });
+        let incoming = state.clone();
         runtime().spawn(async move {
             let mut reading = JoinSet::new();
             loop {
-                let deadline = incoming.lock().unwrap().deadline();
+                let deadline = incoming.queue.lock().unwrap().deadline();
                 tokio::select! {
                     _ = &mut dropped => break,
                     _ = async {
@@ -231,7 +269,7 @@ impl Receiver {
                             tokio::time::sleep_until(at.into()).await;
                         }
                     }, if deadline.is_some() => {
-                        incoming.lock().unwrap().expire(Instant::now());
+                        incoming.queue.lock().unwrap().expire(Instant::now());
                     }
                     result = connection.accept_uni(), if reading.len() < VIDEO_STREAMS as usize => {
                         let Ok(mut stream) = result else { break };
@@ -245,27 +283,41 @@ impl Receiver {
                     }
                     result = reading.join_next(), if !reading.is_empty() => {
                         if let Some(Ok(Some(packet))) = result {
-                            incoming.lock().unwrap().push(packet, Instant::now());
+                            let became_ready = {
+                                let mut queue = incoming.queue.lock().unwrap();
+                                let was_empty = !queue.has_ready();
+                                queue.push(packet, Instant::now());
+                                was_empty && queue.has_ready()
+                            };
+                            if became_ready {
+                                incoming.ready.notify_one();
+                            }
                         }
                     }
                 }
             }
         });
         Self {
-            queue,
+            state,
             _closed: closed,
         }
     }
 
+    /// Also wake a synchronous control read for this QUIC connection when
+    /// a video packet can be dequeued. Use this only while consuming video.
+    pub fn with_control_wake<T>(&self, read: impl FnOnce() -> T) -> T {
+        CONTROL_WAKE.sync_scope(self.state.clone(), read)
+    }
+
     pub fn try_recv(&mut self) -> Option<Packet> {
-        self.queue.lock().unwrap().pop(Instant::now())
+        self.state.queue.lock().unwrap().pop(Instant::now())
     }
 
     /// A receive gap broke the delta chain. Poll this alongside `try_recv` and
     /// request a keyframe on the reliable control channel. The flag stays set
     /// until a newer independent frame is available or the screen epoch advances.
     pub fn needs_keyframe(&self) -> bool {
-        self.queue.lock().unwrap().needs_keyframe()
+        self.state.queue.lock().unwrap().needs_keyframe()
     }
 }
 

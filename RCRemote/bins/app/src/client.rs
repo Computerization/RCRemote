@@ -1281,7 +1281,13 @@ fn receive(
         let control = if packet.is_some() {
             None
         } else {
-            match reader.recv() {
+            // A held future-epoch packet needs ScreenInfo on the control stream.
+            let received = if video_epoch != 0 && waiting_video.is_none() {
+                video.with_control_wake(|| reader.recv())
+            } else {
+                reader.recv()
+            };
+            match received {
                 Ok(Some(frame)) => Some(frame),
                 Ok(None) if last_rx.elapsed() > Duration::from_secs(30) => {
                     break tr!("与被控端失联（30 秒无响应）", "Lost connection to the remote device after 30 seconds").into()
@@ -1784,6 +1790,77 @@ mod tests {
             }
         }
         assert!(handle.out.closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn future_epoch_video_waits_for_screen_info_and_control_can_disconnect() {
+        use rcremote::{codec, proto::Frame, util};
+
+        let listener = Listener::bind("127.0.0.1:0").unwrap();
+        let token = "LOCAL-TEST-TOKEN";
+        let timeout = Duration::from_secs(5);
+        let (events_tx, events_rx) = mpsc::channel();
+        let _handle = start(listener.local_addr().unwrap().to_string(), token.into(), true, events_tx);
+        let (transport, _) = listener.accept(timeout).unwrap().establish(TransportKind::Direct).unwrap();
+        let mut host = Conn::new(Box::new(transport)).unwrap();
+        authenticate_host(&mut host, &Mutex::new(token.into()), true).unwrap();
+        wait_event(&events_rx, timeout, |event| matches!(event, NetEvent::Connected(..)));
+        let (mut control, mut writer) = host.into_split();
+        let sender = writer.video_sender().unwrap();
+
+        let mut screen = Writer::new();
+        screen.u16(1).u16(1).u8(0).u16(0).u8(0);
+        let screen = screen.finish();
+        writer.send(&Frame::new(MsgType::ScreenInfo, 1, screen.clone())).unwrap();
+        wait_event(&events_rx, timeout, |event| matches!(event, NetEvent::ScreenInfo { .. }));
+
+        let pixels = [1, 2, 3, 255];
+        let send_video = |epoch, frame_id| {
+            let begin = codec::FrameBegin {
+                frame_id,
+                width: 1,
+                height: 1,
+                stride: 4,
+                fmt: codec::FMT_BGRA,
+                chunks: 0,
+                comp: 0,
+                crc: util::crc32(&pixels),
+                monitor: 0,
+                ts_ms: 0,
+                mode: codec::FrameMode::Full as u8,
+                tile: codec::TILE as u16,
+                tile_count: 0,
+            };
+            assert!(sender.send(epoch, &begin, &[], &pixels, timeout, true).unwrap().delivered);
+        };
+        send_video(2, 1);
+        send_video(2, 2);
+        writer.send(&Frame::new(MsgType::Ping, 0, Vec::new())).unwrap();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let frame = control.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap().unwrap();
+            if frame.msg_type == MsgType::Pong as u16 {
+                break;
+            }
+        }
+        writer.send(&Frame::new(MsgType::ScreenInfo, 2, screen)).unwrap();
+        wait_event(&events_rx, timeout, |event| {
+            assert!(!matches!(event, NetEvent::Frame(_)));
+            matches!(event, NetEvent::ScreenInfo { .. })
+        });
+        wait_event(&events_rx, timeout, |event| {
+            let NetEvent::Frame(latest) = event else { return false };
+            let frame = latest.lock().unwrap();
+            let frame = frame.as_ref().unwrap();
+            assert_eq!(frame.epoch, 2);
+            assert_eq!(frame.data.as_slice(), pixels);
+            true
+        });
+
+        send_video(3, 1);
+        writer.send(&Frame::new(MsgType::Disconnect, 0, Vec::new())).unwrap();
+        wait_event(&events_rx, timeout, |event| matches!(event, NetEvent::Disconnected(_)));
     }
 
     #[test]

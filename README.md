@@ -33,6 +33,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.21
+
+- QUIC 画面就绪时可立即唤醒主控接收循环。会话窗口开始绘制时读取最新一帧。 A ready QUIC video frame can immediately wake the controller's receive loop. The session window reads the latest frame when drawing begins.
+- 修复会话「连接方式」中继条目旁的箭头显示。 Fixed the relay submenu arrow in the session's connection method menu.
+- 远程会话通过原生 UDP 套接字传输，组织信令直连服务端。Windows 更新可使用环境变量或系统手动代理。 Remote sessions use native UDP sockets and organization signaling connects directly to the server. Windows updates can use a proxy configured in the environment or Windows manual proxy settings.
+
 ### v1.8.20
 
 - Windows 更新支持系统手动代理，GitHub 下载失败时尝试官方发布 API。更新包继续核对版本与 SHA256。 Windows updates honor the system's manual proxy and can use the official GitHub Releases API when the download route fails. Updates still verify the version and SHA256.
@@ -146,7 +152,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.20**。 The table describes **v1.8.20**.
+下表对应 **v1.8.21**。 The table describes **v1.8.21**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

@@ -1,6 +1,9 @@
 use super::*;
 use crate::assembler::FrameAssembler;
 use crate::codec::{self, FrameMode};
+use crate::crypto::{self, CipherTx};
+use crate::net::Conn;
+use crate::proto::{Frame, MsgType};
 use crate::quic::{Listener, QuicTransport};
 use crate::transport::{ConnectAttempt, Transport, TransportKind};
 
@@ -206,4 +209,87 @@ fn full_receive_queue_keeps_stream_credit_and_control_moving() {
         assert!(packet.begin.frame_id > last);
         last = packet.begin.frame_id;
     }
+}
+
+fn await_ready(reader: &Receiver) {
+    block(async { tokio::time::timeout(TIMEOUT, reader.state.packet_ready()).await }).unwrap();
+}
+
+#[test]
+fn ready_video_wakes_idle_control_until_the_queue_is_drained() {
+    let (host, mut client) = loopback();
+    client
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+    let sender = Sender::new(host.quic_connection().unwrap());
+    let mut reader = Receiver::new(client.quic_connection().unwrap());
+    send_frame(&sender, 1, &[], &[0x33; FRAME_BYTES]);
+    await_ready(&reader);
+    send_frame(&sender, 2, &[], &[0x33; FRAME_BYTES]);
+
+    for id in [1, 2] {
+        let error = reader
+            .with_control_wake(|| client.read(&mut [0]))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(reader.try_recv().unwrap().begin.frame_id, id);
+    }
+    let error = reader
+        .with_control_wake(|| client.read(&mut [0]))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+}
+
+fn control_wire(tx: &mut CipherTx, frame: &Frame) -> Vec<u8> {
+    let mut plain = Vec::new();
+    frame.encode(&mut plain);
+    let bytes = tx.seal(&plain, b"RCR");
+    let mut wire = (bytes.len() as u32).to_le_bytes().to_vec();
+    wire.extend_from_slice(&bytes);
+    wire
+}
+
+#[test]
+fn video_wake_preserves_fragmented_encrypted_control_order_and_eof() {
+    let (mut host, client) = loopback();
+    let mut client = Conn::new(Box::new(client)).unwrap();
+    let salt = [17; 16];
+    let (client_rx, client_tx) = crypto::make_pair("loopback fixture", &salt, false);
+    client.set_cipher_pair(client_rx, client_tx);
+    let (_, mut host_tx) = crypto::make_pair("loopback fixture", &salt, true);
+    let sender = Sender::new(host.quic_connection().unwrap());
+    let (mut client, _writer) = client.into_split();
+    let mut video = client.video_receiver().unwrap();
+
+    let first = Frame::new(MsgType::Ping, 100, vec![1; 96 * 1024]);
+    let second = Frame::new(MsgType::Ping, 101, vec![2; 32]);
+    let first_wire = control_wire(&mut host_tx, &first);
+    let second_wire = control_wire(&mut host_tx, &second);
+    // Split inside the length prefix and then inside the ciphertext.
+    for (id, fragment) in [(1, &first_wire[..2]), (2, &first_wire[2..16_384])] {
+        host.write_all(fragment).unwrap();
+        send_frame(&sender, id, &[], &[0x33; FRAME_BYTES]);
+        await_ready(&video);
+        assert!(video.with_control_wake(|| client.recv()).unwrap().is_none());
+        assert_eq!(video.try_recv().unwrap().begin.frame_id, id);
+    }
+    host.write_all(&first_wire[16_384..]).unwrap();
+    host.write_all(&second_wire).unwrap();
+    host.finish_write();
+    send_frame(&sender, 3, &[], &[0x33; FRAME_BYTES]);
+    await_ready(&video);
+    for expected in [first, second] {
+        let frame = video.with_control_wake(|| client.recv()).unwrap().unwrap();
+        assert_eq!(frame.seq, expected.seq);
+        assert_eq!(frame.msg_type, expected.msg_type);
+        assert_eq!(frame.payload, expected.payload);
+    }
+    assert_eq!(
+        video
+            .with_control_wake(|| client.recv())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::UnexpectedEof,
+    );
+    assert_eq!(video.try_recv().unwrap().begin.frame_id, 3);
 }

@@ -86,6 +86,10 @@ impl ReceiveQueue {
         self.deadline
     }
 
+    pub(super) fn has_ready(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
     pub(super) fn expire(&mut self, now: Instant) {
         if self.deadline.is_some_and(|at| at <= now) {
             self.recover();

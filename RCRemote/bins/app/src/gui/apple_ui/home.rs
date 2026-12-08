@@ -367,10 +367,9 @@ mod tests {
         let (mut session, mut peer, _relay) = session::tests::live_relay_session();
         peer.send(&Frame::new(MsgType::Disconnect, 0, Vec::new()))
             .unwrap();
-        let ctx = Context::default();
         let deadline = Instant::now() + Duration::from_secs(5);
         while session.connected() {
-            session.poll(&ctx);
+            session.poll();
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }

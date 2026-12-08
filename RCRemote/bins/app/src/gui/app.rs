@@ -500,7 +500,7 @@ impl Controller {
                 session.update_switch_availability(organization);
                 session.update_handover(organization, id);
             }
-            match session.poll(ctx) {
+            match session.poll() {
                 Some(Lifecycle::Connected) => {
                     if let Some(id) = managed {
                         session.report(organization, id, rcremote::hub::Phase::Active);
