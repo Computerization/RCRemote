@@ -1006,7 +1006,13 @@ impl Controller {
                 });
             }).response;
         let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        if response.clicked_elsewhere() || escape {
+        // The canvas opens this menu on press. Its matching release is still
+        // over the opener, so only a new press outside should dismiss it.
+        let pressed_outside = ctx.input(|i| i.events.iter().any(|event| {
+            matches!(event, egui::Event::PointerButton { pos, pressed: true, .. }
+                if !response.interact_rect.contains(*pos))
+        }));
+        if pressed_outside || escape {
             self.menu = None;
         }
         true
@@ -1136,6 +1142,46 @@ mod tests {
 
         fn key(key: Key, pressed: bool) -> Event {
             Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }
+        }
+
+        #[test]
+        fn local_options_survives_opening_release_until_next_toggle_or_escape() {
+            let mut w = Window::new(Page::Home, ThemeStyle::Endfield);
+            let opener = w.button(Action::LocalOptions).center();
+            w.pointer(opener, true);
+            w.frame(vec![]);
+            w.pointer(opener, false);
+            assert!(w.app.menu.is_some(), "opening release is not an outside click");
+            w.frame(vec![Event::PointerMoved(egui::pos2(5.0, 80.0))]);
+            w.frame(vec![]);
+            assert!(w.app.menu.is_some());
+            w.pointer(opener, true);
+            w.pointer(opener, false);
+            assert!(w.app.menu.is_none());
+
+            w.pointer(opener, true);
+            w.pointer(opener, false);
+            assert!(w.app.menu.is_some());
+            w.frame(vec![key(Key::Escape, true)]);
+            assert!(w.app.menu.is_none());
+        }
+
+        #[test]
+        fn local_options_consumes_outside_press_before_home_navigation() {
+            let mut w = Window::new(Page::Home, ThemeStyle::Endfield);
+            let opener = w.button(Action::LocalOptions).center();
+            let relay = w.button(Action::RelayHostPage).center();
+            w.pointer(opener, true);
+            w.pointer(opener, false);
+            w.frame(vec![]);
+            assert!(w.app.menu.is_some());
+            w.pointer(relay, true);
+            w.pointer(relay, false);
+            assert!(w.app.menu.is_none());
+            assert_eq!(w.app.page, Page::Home);
+            w.pointer(relay, true);
+            w.pointer(relay, false);
+            assert_eq!(w.app.page, Page::RelayHost);
         }
 
         #[test]
