@@ -36,6 +36,7 @@ pub struct FrameAssembler {
     /// 当前画面。用 Arc 持有以便零拷贝送出
     canvas: Option<Arc<Vec<u8>>>,
     format: Option<u8>,
+    tile_decoder: codec::TileDecoder,
     /// 上一次成功合成的帧号，用于检测丢帧
     pub last_frame_id: Option<u32>,
     pub need_keyframe: bool,
@@ -52,6 +53,7 @@ impl FrameAssembler {
             height: 0,
             canvas: None,
             format: None,
+            tile_decoder: codec::TileDecoder::default(),
             last_frame_id: None,
             need_keyframe: true,
             lost_frames: 0,
@@ -155,19 +157,21 @@ impl FrameAssembler {
             } else {
                 self.canvas = Some(Arc::new(new_bgra_canvas(&raw)));
             }
+            if (self.width, self.height, self.format) != (w, h, Some(begin.fmt)) {
+                self.tile_decoder = codec::TileDecoder::default();
+            }
             self.width = w;
             self.height = h;
-        } else {
+        } else if !tiles.is_empty() {
             let canvas_stride = w * 4;
-            let mut decoded = Vec::with_capacity(tiles.len());
+            let mut decoder = std::mem::take(&mut self.tile_decoder);
             let mut remaining = w * h;
-            for t in tiles {
+            let ranges = tiles.iter().map(|t| {
                 let s = t.off as usize;
                 let e = s.checked_add(t.len as usize).ok_or("块偏移溢出")?;
                 if e > payload.len() {
                     return Err(format!("块偏移越界 {s}..{e} > {}", payload.len()));
                 }
-                let body = &payload[s..e];
                 let (tw, th) = (t.w as usize, t.h as usize);
                 if tw == 0
                     || th == 0
@@ -178,13 +182,11 @@ impl FrameAssembler {
                     return Err("块尺寸或坐标越界".into());
                 }
                 remaining -= tw * th;
-                let expect = tw * th * bytes_per_pixel;
-                // decompress_any：自动识别 RLE / zlib / 原始，
-                // 这样新旧两版协议的数据都能吃
-                decoded.push(codec::decompress_any(body, expect)?);
-            }
+                Ok((s..e, tw * th * bytes_per_pixel))
+            });
+            decoder.stage_tiles(payload, ranges)?;
             let canvas = self.tile_canvas_mut();
-            for (t, raw) in tiles.iter().zip(decoded) {
+            for (t, raw) in tiles.iter().zip(decoder.tiles(payload)) {
                 if begin.fmt == codec::FMT_BGRA {
                     let line = t.w as usize * 4;
                     for (dy, source) in raw.chunks_exact(line).enumerate() {
@@ -199,10 +201,12 @@ impl FrameAssembler {
                         t.y as usize,
                         t.w as usize,
                         t.h as usize,
-                        &raw,
+                        raw,
                     )?;
                 }
             }
+            decoder.release_large_buffers();
+            self.tile_decoder = decoder;
         }
 
         self.format = Some(begin.fmt);
@@ -389,34 +393,122 @@ mod tests {
     #[test]
     fn malformed_later_tile_does_not_modify_the_canvas() {
         let mut assembler = FrameAssembler::new();
-        let mut header = full(2, 1, codec::FMT_RGB565);
-        let baseline = assembler.assemble(&header, &[], &[0; 4]).unwrap().unwrap();
+        let mut header = full(9, 1, codec::FMT_RGB565);
+        let baseline = assembler.assemble(&header, &[], &[0; 18]).unwrap().unwrap();
         let ptr = baseline.as_ptr();
         drop(baseline);
 
         header.frame_id = 2;
         header.mode = FrameMode::Tiles as u8;
         header.tile_count = 2;
+        let mut payload = codec::compress_fast(&[0, 0xf8].repeat(8));
+        assert_eq!(payload[0], codec::RLE_MAGIC);
+        let packed_len = payload.len() as u32;
         let first = TileDesc {
             x: 0,
             y: 0,
-            w: 1,
+            w: 8,
             h: 1,
             off: 0,
-            len: 2,
+            len: packed_len,
         };
         let truncated = TileDesc {
-            x: 1,
-            off: 2,
+            x: 8,
+            w: 1,
+            off: packed_len,
             len: 1,
             ..first.clone()
         };
+        payload.push(codec::RAW_MAGIC);
         assert!(assembler
-            .assemble(&header, &[first, truncated], &[0, 0xf8, 0xff])
+            .assemble(&header, &[first, truncated], &payload)
             .is_err());
-        assert_eq!(assembler.canvas(), &[0, 0, 0, 255, 0, 0, 0, 255]);
+        assert_eq!(assembler.canvas(), [0, 0, 0, 255].repeat(9));
         assert_eq!(assembler.canvas().as_ptr(), ptr);
         assert_eq!(assembler.last_frame_id, Some(1));
         assert!(assembler.need_keyframe);
+    }
+
+    #[test]
+    fn mixed_tile_encodings_match_full_frame_at_the_right_and_bottom_edges() {
+        let (w, h) = (65, 67);
+        for (format, bpp) in [(codec::FMT_BGRA, 4), (codec::FMT_RGB565, 2)] {
+            let full = full(w, h, format);
+            let mut assembler = FrameAssembler::new();
+            let mut reference = vec![0; usize::from(w) * usize::from(h) * bpp];
+            let retained = assembler.assemble(&full, &[], &reference).unwrap().unwrap();
+            let mut payload = Vec::new();
+            let mut tiles = Vec::new();
+            for (index, (x, y, tw, th)) in
+                [(64, 64, 1, 3), (64, 0, 1, 64), (0, 64, 64, 3), (2, 3, 5, 7)]
+                    .into_iter()
+                    .enumerate()
+            {
+                let mut raw =
+                    [codec::RLE_MAGIC, 0x8d, codec::RLE_MAGIC, 0x8d][..bpp].repeat(tw * th);
+                let last_pixel = raw.len() - bpp;
+                raw[last_pixel..].fill(0xa9);
+                let body = match index {
+                    0 => raw.clone(), // Equal length takes precedence over the RLE marker.
+                    1 => codec::compress_fast(&raw),
+                    2 => codec::compress(&raw, 1),
+                    _ => [&[codec::RAW_MAGIC], raw.as_slice()].concat(),
+                };
+                assert!(index != 1 || (body[0] == codec::RLE_MAGIC && body.len() < raw.len()));
+                assert!(index != 2 || body.len() < raw.len());
+                for (row, source) in raw.chunks_exact(tw * bpp).enumerate() {
+                    let start = ((y + row) * usize::from(w) + x) * bpp;
+                    reference[start..start + source.len()].copy_from_slice(source);
+                }
+                tiles.push(TileDesc {
+                    x: x as u16,
+                    y: y as u16,
+                    w: tw as u16,
+                    h: th as u16,
+                    off: payload.len() as u32,
+                    len: body.len() as u32,
+                });
+                payload.extend_from_slice(&body);
+            }
+            let mut delta = FrameBegin {
+                mode: FrameMode::Tiles as u8,
+                tile_count: tiles.len() as u16,
+                ..full.clone()
+            };
+            let expected = FrameAssembler::new()
+                .assemble(&full, &[], &reference)
+                .unwrap()
+                .unwrap();
+            for frame_id in 2..=3 {
+                delta.frame_id = frame_id;
+                let actual = assembler
+                    .assemble(&delta, &tiles, &payload)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(actual.as_slice(), expected.as_slice());
+                tiles.reverse();
+            }
+            let initial = [0, 0, 0, if format == codec::FMT_BGRA { 0 } else { 255 }];
+            assert!(retained.chunks_exact(4).all(|pixel| pixel == initial));
+            assert_eq!(assembler.stat_copy, 1);
+            assert_eq!(assembler.stat_inplace, 1);
+        }
+    }
+
+    #[test]
+    fn empty_delta_reuses_a_shared_canvas() {
+        let mut assembler = FrameAssembler::new();
+        let mut header = full(1, 1, codec::FMT_BGRA);
+        let retained = assembler
+            .assemble(&header, &[], &[1, 2, 3, 4])
+            .unwrap()
+            .unwrap();
+        header.frame_id += 1;
+        header.mode = FrameMode::Tiles as u8;
+        let empty = assembler.assemble(&header, &[], &[]).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&retained, &empty));
+        assert_eq!(assembler.last_frame_id, Some(2));
+        assert_eq!(assembler.stat_copy, 0);
+        assert_eq!(assembler.stat_inplace, 0);
     }
 }

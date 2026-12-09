@@ -167,7 +167,7 @@ impl Sender {
         confirm: bool,
     ) -> io::Result<SendReport> {
         let start = Instant::now();
-        let stream = match block(bounded(self.connection.open_uni(), budget)) {
+        let stream = match block(within_budget(start, budget, self.connection.open_uni())) {
             Ok(stream) => stream,
             Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(expired(start)),
             Err(error) => return Err(error),
@@ -187,28 +187,25 @@ impl Sender {
         budget: Duration,
         confirm: bool,
     ) -> io::Result<SendReport> {
-        let mut header = Vec::with_capacity(4 + FRAME_HEADER + TILE_HEADER * tiles.len());
-        header.extend_from_slice(&epoch.to_le_bytes());
-        header.extend_from_slice(&begin.encode());
-        for tile in tiles {
-            header.extend_from_slice(&tile.encode());
-        }
-        let queued = block(bounded(
-            async {
-                stream.write_chunk(header.into()).await?;
-                match payload {
-                    // A compressed keyframe can have far more unused capacity
-                    // than data. Avoid retaining that memory until the ACK.
-                    Cow::Owned(bytes) if bytes.capacity() - bytes.len() <= MAX_IN_FLIGHT_SLACK => {
-                        stream.write_chunk(bytes.into()).await?;
-                    }
-                    bytes => stream.write_all(&bytes).await?,
+        let queued = block(within_budget(start, budget, async {
+            let mut header = Vec::with_capacity(4 + FRAME_HEADER + TILE_HEADER * tiles.len());
+            header.extend_from_slice(&epoch.to_le_bytes());
+            header.extend_from_slice(&begin.encode());
+            for tile in tiles {
+                header.extend_from_slice(&tile.encode());
+            }
+            stream.write_chunk(header.into()).await?;
+            match payload {
+                // A compressed keyframe can have far more unused capacity
+                // than data. Avoid retaining that memory until the ACK.
+                Cow::Owned(bytes) if bytes.capacity() - bytes.len() <= MAX_IN_FLIGHT_SLACK => {
+                    stream.write_chunk(bytes.into()).await?;
                 }
-                Ok::<_, quinn::WriteError>(())
-            },
-            budget.saturating_sub(start.elapsed()),
-        ));
-        if queued.is_err() {
+                bytes => stream.write_all(&bytes).await?,
+            }
+            Ok::<_, quinn::WriteError>(())
+        }));
+        if queued.is_err() || start.elapsed() >= budget {
             let _ = stream.reset(EXPIRED.into());
             return if self.connection.close_reason().is_none() {
                 Ok(expired(start))
@@ -218,11 +215,10 @@ impl Sender {
         }
         stream.finish().map_err(io::Error::other)?;
         let queued_in = start.elapsed();
-        let left = budget.saturating_sub(queued_in);
         if confirm {
             // New deltas depend on this image. Control uses its own stream.
             let waiting = Instant::now();
-            let delivered = block(complete(stream, left));
+            let delivered = block(complete(stream, start, budget));
             return Ok(SendReport {
                 delivered,
                 queued_in,
@@ -231,7 +227,7 @@ impl Sender {
         }
         let refresh = self.refresh.clone();
         runtime().spawn(async move {
-            if !complete(stream, left).await {
+            if !complete(stream, start, budget).await {
                 refresh.store(true, Ordering::Release);
             }
         });
@@ -247,11 +243,24 @@ fn expired(start: Instant) -> SendReport {
     SendReport { delivered: false, queued_in: start.elapsed(), confirmed_in: None }
 }
 
-async fn complete(mut stream: quinn::SendStream, budget: Duration) -> bool {
-    if matches!(
-        tokio::time::timeout(budget, stream.stopped()).await,
-        Ok(Ok(None))
-    ) {
+async fn within_budget<T, E: std::fmt::Display>(
+    start: Instant,
+    budget: Duration,
+    future: impl Future<Output = Result<T, E>>,
+) -> io::Result<T> {
+    // Include the wait to be polled, especially for a spawned confirmation.
+    // Tokio's timeout alone can run a ready operation even with zero time left.
+    let left = budget.saturating_sub(start.elapsed());
+    if left.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    bounded(future, left).await
+}
+
+async fn complete(mut stream: quinn::SendStream, start: Instant, budget: Duration) -> bool {
+    if matches!(within_budget(start, budget, stream.stopped()).await, Ok(None))
+        && start.elapsed() < budget
+    {
         return true;
     }
     let _ = stream.reset(EXPIRED.into());

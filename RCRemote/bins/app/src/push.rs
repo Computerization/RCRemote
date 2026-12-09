@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 mod delta;
 mod h264;
 mod picture;
+use delta::DeltaSlice;
 use picture::Picture;
 
 pub struct PushCtx {
@@ -139,6 +140,11 @@ struct PreparedFrame {
     next_tile: usize,
 }
 
+struct PendingFrame {
+    frame: PreparedFrame,
+    retry_slice: Option<DeltaSlice>,
+}
+
 struct Baseline<'a> {
     pixels: &'a [u8],
     damage: Option<&'a [[i32; 4]]>,
@@ -177,7 +183,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut latest = None::<Arc<Vec<u8>>>;
     let mut latest_needs_encoding = false;
     let mut last_partial_tile = None;
-    let mut pending: Option<PreparedFrame> = None;
+    let mut pending: Option<PendingFrame> = None;
     let mut display_change = None::<(DisplayChange, Instant)>;
     let mut limiter = RateLimiter::new(ctx.cfg.bitrate_kbps);
     let mut next_frame = Instant::now();
@@ -285,7 +291,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         let codec_changed = encoding.is_some_and(|(_, _, _, mode)| mode != hardware_settings);
         let settings_changed = encoding != Some(next_encoding);
         if keyframe || expired_video || settings_changed {
-            if let Some(frame) = pending.take() {
+            if let Some(PendingFrame { frame, .. }) = pending.take() {
                 latest_needs_encoding |= !frame.begin.is_h264();
                 recycle(&mut cap, frame.data);
             }
@@ -475,7 +481,9 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                     window.captured_frames.record(capture_time);
                     // Keep one access unit while waiting for bandwidth. The next
                     // H.264 unit depends on it, even if a newer capture is ready.
-                    if let Some(frame) = pending.take_if(|frame| !frame.begin.is_h264()) {
+                    if let Some(PendingFrame { frame, .. }) =
+                        pending.take_if(|pending| !pending.frame.begin.is_h264())
+                    {
                         window.replaced += 1;
                         recycle(&mut cap, frame.data);
                     }
@@ -523,7 +531,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                     None
                 };
                 window.region_scans += u64::from(damage.is_some() && !full);
-                pending = if let Some(settings) = hardware_settings {
+                let frame = if let Some(settings) = hardware_settings {
                     match hardware.prepare(picture, data, settings, frame_id, cap.monitor_index as u8, full, fresh_capture) {
                         Ok(frame) => frame,
                         Err(()) => {
@@ -554,6 +562,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                         MAX_FRAME_BYTES,
                     )
                 };
+                pending = frame.map(|frame| PendingFrame { frame, retry_slice: None });
                 let encode_time = start.elapsed();
                 tick_times.encode = Some(encode_time);
                 window.encode.record(encode_time);
@@ -561,7 +570,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             }
         }
 
-        let Some(prepared) = pending.as_ref() else {
+        let Some(PendingFrame { frame: prepared, .. }) = pending.as_ref() else {
             continue;
         };
         let full_bytes = wire_bytes(prepared.tiles.len(), prepared.payload.len());
@@ -590,14 +599,17 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         if !cap.poll_desktop() {
             continue;
         }
-        let mut prepared = pending.take().unwrap();
         let end = slice_end.filter(|&end| end != prepared.tiles.len() || prepared.next_tile != 0);
+        let mut offered = pending.take().unwrap();
         let (begin, tiles, payload) = if let Some(end) = end {
             let pack_started = Instant::now();
-            let slice = prepared.delta_slice(end, frame_id, ctx.cfg.chunk_size);
+            let DeltaSlice { begin, tiles, payload, .. } =
+                offered.take_delta_slice(end, frame_id, ctx.cfg.chunk_size);
             tick_times.packetize = Some(pack_started.elapsed());
-            slice
+            (begin, tiles, payload)
         } else {
+            offered.retry_slice = None;
+            let prepared = &mut offered.frame;
             (prepared.begin.clone(), std::mem::take(&mut prepared.tiles), std::mem::take(&mut prepared.payload))
         };
         let bytes = wire_bytes(tiles.len(), payload.len());
@@ -613,11 +625,13 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 window.stream_credit_waits += 1;
                 window.network_waits += 1;
                 waiting_for_stream = true;
-                if end.is_none() {
-                    prepared.tiles = tiles;
-                    prepared.payload = payload;
+                if let Some(end) = end {
+                    offered.retry_slice = Some(DeltaSlice { end, begin, tiles, payload });
+                } else {
+                    offered.frame.tiles = tiles;
+                    offered.frame.payload = payload;
                 }
-                pending = Some(prepared);
+                pending = Some(offered);
                 continue;
             }
             Err(error) => {
@@ -645,7 +659,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             hardware = h264::HardwareStream::default();
             frame_id = frame_id.wrapping_add(1);
             latest_needs_encoding |= !begin.is_h264();
-            recycle(&mut cap, prepared.data);
+            recycle(&mut cap, offered.frame.data);
             continue;
         }
         if desktop_waiting && cap.poll_desktop() && ctx.state.lock().unwrap().resume_desktop_input() {
@@ -673,6 +687,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             .bytes
             .fetch_add(payload_len as u64, Ordering::Relaxed);
         frame_id = frame_id.wrapping_add(1);
+        let prepared = &mut offered.frame;
         if let Some(end) = end.filter(|&end| end < prepared.tiles.len()) {
             // Only advance the baseline over bytes already submitted. If a new
             // capture supersedes the remainder, its next comparison sees every
@@ -684,10 +699,11 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 usize::from(tile.x) / codec::TILE * codec::TILE,
             ));
             prepared.apply_delta_slice(end, Arc::make_mut(baseline).as_mut_slice());
-            pending = Some(prepared);
+            pending = Some(offered);
         } else {
             last_partial_tile = None;
-            if let Some((_, old)) = previous.replace((prepared.picture, prepared.data)) {
+            let PreparedFrame { picture, data, .. } = offered.frame;
+            if let Some((_, old)) = previous.replace((picture, data)) {
                 recycle(&mut cap, old);
             }
         }

@@ -9,6 +9,9 @@
 //! 静态文本场景实测：8.1MB → 通常 < 30KB。
 
 use crate::util::crc32;
+use flate2::bufread::ZlibDecoder;
+use std::io::Read;
+use std::ops::Range;
 
 pub const FMT_BGRA: u8 = 0;
 pub const FMT_RGB565: u8 = 1;
@@ -277,32 +280,32 @@ fn rle_encode_plane(mut src: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-fn rle_decode_plane(src: &[u8], expect: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(expect);
+fn rle_decode_plane(src: &[u8], expect: usize, out: &mut Vec<u8>) -> Result<(), String> {
+    let end = out.len() + expect;
     let mut i = 0;
     while i < src.len() {
         let ctl = src[i];
         i += 1;
         if ctl < 0x80 {
             let count = ctl as usize + 1;
-            if count > expect - out.len() || count > src.len() - i {
+            if count > end - out.len() || count > src.len() - i {
                 return Err("RLE 字面块尺寸错误".into());
             }
             out.extend_from_slice(&src[i..i + count]);
             i += count;
         } else {
             let count = (ctl - 0x80) as usize + 3;
-            if count > expect - out.len() || i == src.len() {
+            if count > end - out.len() || i == src.len() {
                 return Err("RLE 游程尺寸错误".into());
             }
             out.resize(out.len() + count, src[i]);
             i += 1;
         }
     }
-    if out.len() != expect {
+    if out.len() != end {
         return Err("RLE 解压尺寸不符".into());
     }
-    Ok(out)
+    Ok(())
 }
 
 /// 脏块快压缩：拆高低字节平面 + RLE
@@ -488,30 +491,26 @@ impl TileCompressor {
     }
 }
 
-/// 解 fast 格式；按首字节的显式标记分派
-fn decompress_fast(data: &[u8], expect: usize) -> Result<Vec<u8>, String> {
-    if data.first() == Some(&RAW_MAGIC) {
-        return if data.len() - 1 == expect {
-            Ok(data[1..].to_vec())
-        } else {
-            Err("RAW 尺寸不符".into())
-        };
-    }
+fn decompress_rle(
+    data: &[u8],
+    expect: usize,
+    planes: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     let header = data.get(1..5).ok_or("RLE 头不完整")?;
     let lo_len = u32::from_le_bytes(header.try_into().unwrap()) as usize;
     let (lo_data, hi_data) = data[5..]
         .split_at_checked(lo_len)
         .ok_or("RLE 平面长度错误")?;
-    let lo = rle_decode_plane(lo_data, expect.div_ceil(2))?;
-    let hi = rle_decode_plane(hi_data, expect / 2)?;
-    let mut out = vec![0; expect];
-    for (pair, (&l, &h)) in out.chunks_exact_mut(2).zip(lo.iter().zip(&hi)) {
-        pair.copy_from_slice(&[l, h]);
-    }
-    if lo.len() > hi.len() {
-        out[expect - 1] = lo[hi.len()];
-    }
-    Ok(out)
+    planes.clear();
+    planes.reserve(expect);
+    let lo_size = expect.div_ceil(2);
+    rle_decode_plane(lo_data, lo_size, planes)?;
+    rle_decode_plane(hi_data, expect / 2, planes)?;
+    let (lo, hi) = planes.split_at(lo_size);
+    out.extend(lo.iter().zip(hi).flat_map(|(&l, &h)| [l, h]));
+    out.extend_from_slice(&lo[hi.len()..]);
+    Ok(())
 }
 
 /// 统一解压入口：自动识别 zlib / RLE / RAW / 无标记原始
@@ -521,12 +520,102 @@ fn decompress_fast(data: &[u8], expect: usize) -> Result<Vec<u8>, String> {
 ///   2. 带 RAW_MAGIC / RLE_MAGIC → 新格式
 ///   3. 其余 → 按 zlib 解（0x78 开头）
 pub fn decompress_any(data: &[u8], expect: usize) -> Result<Vec<u8>, String> {
-    if data.len() == expect {
-        return Ok(data.to_vec());
+    if let Some(raw) = raw_tile(data, expect)? {
+        return Ok(raw.to_vec());
     }
-    match data.first() {
-        Some(&RAW_MAGIC) | Some(&RLE_MAGIC) => decompress_fast(data, expect),
-        _ => decompress(data, expect),
+    let mut out = Vec::new();
+    decompress_tile(data, expect, &mut Vec::new(), &mut out, &mut None)?;
+    Ok(out)
+}
+
+fn raw_tile(data: &[u8], expect: usize) -> Result<Option<&[u8]>, String> {
+    if data.len() == expect {
+        return Ok(Some(data));
+    }
+    if let Some((&RAW_MAGIC, raw)) = data.split_first() {
+        if raw.len() != expect {
+            return Err("RAW 尺寸不符".into());
+        }
+        return Ok(Some(raw));
+    }
+    Ok(None)
+}
+
+fn decompress_tile<'a>(
+    data: &'a [u8],
+    expect: usize,
+    planes: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+    zlib: &mut Option<ZlibDecoder<&'a [u8]>>,
+) -> Result<(), String> {
+    if data.first() == Some(&RLE_MAGIC) {
+        decompress_rle(data, expect, planes, out)
+    } else {
+        let decoder = match zlib {
+            Some(decoder) => {
+                decoder.reset(data);
+                decoder
+            }
+            None => zlib.insert(ZlibDecoder::new(data)),
+        };
+        read_zlib(decoder, expect, out)
+    }
+}
+
+enum TilePixels {
+    Payload(Range<usize>),
+    Decoded(Range<usize>),
+}
+
+/// Stage one batch before touching the canvas. Only compressed tiles need
+/// pixel storage, and RLE tiles share a single pair of plane buffers.
+#[derive(Default)]
+pub(crate) struct TileDecoder {
+    tiles: Vec<TilePixels>,
+    pixels: Vec<u8>,
+    planes: Vec<u8>,
+}
+
+impl TileDecoder {
+    pub(crate) fn stage_tiles(
+        &mut self,
+        payload: &[u8],
+        ranges: impl ExactSizeIterator<Item = Result<(Range<usize>, usize), String>>,
+    ) -> Result<(), String> {
+        self.tiles.clear();
+        self.tiles.reserve(ranges.len());
+        self.pixels.clear();
+        // Reuse the inflater within this payload and reset it for each stream.
+        let mut zlib = None;
+        for range in ranges {
+            let (range, expect) = range?;
+            let data = &payload[range.clone()];
+            let pixels = if let Some(raw) = raw_tile(data, expect)? {
+                TilePixels::Payload(range.end - raw.len()..range.end)
+            } else {
+                let start = self.pixels.len();
+                decompress_tile(data, expect, &mut self.planes, &mut self.pixels, &mut zlib)?;
+                TilePixels::Decoded(start..self.pixels.len())
+            };
+            self.tiles.push(pixels);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn tiles<'a>(&'a self, payload: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        self.tiles.iter().map(move |pixels| match pixels {
+            TilePixels::Payload(range) => &payload[range.clone()],
+            TilePixels::Decoded(range) => &self.pixels[range.clone()],
+        })
+    }
+
+    pub(crate) fn release_large_buffers(&mut self) {
+        // Keep enough for a typical desktop delta without pinning a large
+        // one-off update in memory for the rest of the session.
+        if self.pixels.capacity() + self.planes.capacity() > 8 * 1024 * 1024 {
+            self.pixels = Vec::new();
+            self.planes = Vec::new();
+        }
     }
 }
 
@@ -629,6 +718,42 @@ mod tile_tests {
         let expected = [RLE_MAGIC, 5, 0, 0, 0, 0xff, 7, 1, 7, 7, 0xff, 7, 0, 7];
         assert_eq!(body, expected);
         assert_eq!(decompress_any(&expected, bytes.len()).unwrap(), bytes);
+    }
+
+    #[test]
+    fn tile_zlib_matches_the_existing_zlib_size_and_stream_checks() {
+        let bytes = [9; 512];
+        let body = compress(&bytes, 1);
+        let mut trailing = body.clone();
+        trailing.extend_from_slice(&[0xaa, 0xbb]);
+        let mut bad_checksum = body.clone();
+        *bad_checksum.last_mut().unwrap() ^= 1;
+        for stream in [
+            body.as_slice(),
+            &body[..body.len() / 2],
+            trailing.as_slice(),
+            bad_checksum.as_slice(),
+        ] {
+            for expect in [bytes.len() - 1, bytes.len(), bytes.len() + 1] {
+                assert_eq!(decompress_any(stream, expect), decompress(stream, expect));
+            }
+        }
+    }
+
+    #[test]
+    fn zlib_tiles_are_independent_within_a_payload() {
+        let first = [9; 512];
+        let second = [29; 1024];
+        let mut payload = compress(&first, 1);
+        let split = payload.len();
+        payload.extend_from_slice(&compress(&second, 1));
+        let ranges = [Ok((0..split, first.len())), Ok((split..payload.len(), second.len()))];
+        let mut decoder = TileDecoder::default();
+        decoder.stage_tiles(&payload, ranges.into_iter()).unwrap();
+        assert_eq!(
+            decoder.tiles(&payload).collect::<Vec<_>>(),
+            [first.as_slice(), second.as_slice()]
+        );
     }
 }
 
@@ -846,15 +971,20 @@ pub fn compress(data: &[u8], level: u32) -> Vec<u8> {
 }
 
 pub fn decompress(data: &[u8], expect: usize) -> Result<Vec<u8>, String> {
-    use flate2::read::ZlibDecoder;
-    use std::io::Read;
-    let mut d = ZlibDecoder::new(data).take(expect.saturating_add(1) as u64);
     let mut out = Vec::with_capacity(expect);
-    d.read_to_end(&mut out).map_err(|e| e.to_string())?;
-    if out.len() != expect {
+    read_zlib(flate2::read::ZlibDecoder::new(data), expect, &mut out)?;
+    Ok(out)
+}
+
+fn read_zlib(decoder: impl Read, expect: usize, out: &mut Vec<u8>) -> Result<(), String> {
+    let start = out.len();
+    out.reserve(expect);
+    let mut d = decoder.take(expect.saturating_add(1) as u64);
+    d.read_to_end(out).map_err(|e| e.to_string())?;
+    if out.len() - start != expect {
         return Err("zlib 解压尺寸不符".into());
     }
-    Ok(out)
+    Ok(())
 }
 
 /// 变化矩形（保留给统计/调试用）

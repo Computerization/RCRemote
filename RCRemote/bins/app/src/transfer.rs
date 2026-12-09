@@ -1,6 +1,6 @@
 //! Ordered transfers over the authenticated connection.
 
-use rcremote::filetx::{checksum_with_buffer, read_chunk, sanitize_filename};
+use rcremote::filetx::{checksum_with_buffer, read_chunk_until, roll_crc, sanitize_filename};
 use rcremote::proto::{MsgType, Reader, Writer};
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
@@ -185,6 +185,13 @@ pub(crate) fn send_one_with_preparation(
     }
     progress(0, 1);
     let is_cancelled = || cancelled.load(Ordering::Acquire);
+    let read_error = |error: std::io::Error| {
+        if is_cancelled() {
+            "文件传输已取消".into()
+        } else {
+            error.to_string()
+        }
+    };
     let mut last_report = None;
     let mut buffer = vec![0; SEND_CHUNK];
     let (size, crc) = checksum_with_buffer(&mut file, &mut buffer, is_cancelled, |checked| {
@@ -195,13 +202,7 @@ pub(crate) fn send_one_with_preparation(
         }
         Ok(())
     })
-    .map_err(|error| {
-        if is_cancelled() {
-            "文件传输已取消".into()
-        } else {
-            error.to_string()
-        }
-    })?;
+    .map_err(read_error)?;
     file.seek(SeekFrom::Start(0))
         .map_err(|error| error.to_string())?;
     let name = path
@@ -221,20 +222,27 @@ pub(crate) fn send_one_with_preparation(
     };
     let mut seq = 0u32;
     let mut sent = 0u64;
+    let mut sent_crc = 0;
     let mut last_percent = 0;
     loop {
-        if cancelled.load(Ordering::Acquire) {
-            return Err("文件传输已取消".into());
-        }
         if let Ok(Reply::Failed(error)) = responses.try_recv() {
             return Err(error);
         }
-        let n = read_chunk(&mut file, &mut buffer).map_err(|error| error.to_string())?;
+        let n = read_chunk_until(&mut file, &mut buffer, is_cancelled).map_err(read_error)?;
+        if n as u64 != (size - sent).min(SEND_CHUNK as u64) {
+            return Err("源文件大小已更改".into());
+        }
         if n == 0 {
             break;
         }
-        let mut chunk = Writer::new();
+        sent_crc = roll_crc(sent_crc, &buffer[..n]);
+        let mut chunk = Writer {
+            buf: Vec::with_capacity(4 + n),
+        };
         chunk.u32(seq).bytes(&buffer[..n]);
+        if is_cancelled() {
+            return Err("文件传输已取消".into());
+        }
         send(MsgType::FileChunk, chunk.finish())?;
         seq = seq.wrapping_add(1);
         sent += n as u64;
@@ -243,6 +251,12 @@ pub(crate) fn send_one_with_preparation(
             progress(sent, size);
             last_percent = percent;
         }
+    }
+    if sent_crc != crc {
+        return Err("源文件内容已更改".into());
+    }
+    if is_cancelled() {
+        return Err("文件传输已取消".into());
     }
     let mut done = Writer::new();
     done.u64(sent).u32(crc);
@@ -352,6 +366,49 @@ mod tests {
             }
         }
 
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn changed_source_cancels_legacy_transfer_without_sending_done() {
+        let path =
+            std::env::temp_dir().join(format!("rcr-changed-{}", rcremote::crypto::gen_token()));
+        let original = b"original";
+        for (changed, expected_error, expected_bytes) in [
+            (&b"short"[..], "源文件大小已更改", 0),
+            (&b"original and longer"[..], "源文件大小已更改", 0),
+            (&b"modified"[..], "源文件内容已更改", original.len()),
+        ] {
+            std::fs::write(&path, original).unwrap();
+            let (reply, responses) = std::sync::mpsc::channel();
+            let sent = Cell::new(0);
+            let aborted = Cell::new(false);
+            let result = run(
+                vec![path.clone()],
+                |kind, payload| {
+                    match kind {
+                        MsgType::FileOffer => {
+                            std::fs::write(&path, changed).unwrap();
+                            reply
+                                .send(Reply::Accepted {
+                                    confirmed_save: false,
+                                })
+                                .unwrap();
+                        }
+                        MsgType::FileChunk => sent.set(sent.get() + payload.len() - 4),
+                        _ => panic!("unexpected file frame: {}", kind as u16),
+                    }
+                    Ok(())
+                },
+                responses,
+                || aborted.set(true),
+                &AtomicBool::new(false),
+                |_| {},
+            );
+            assert_eq!(result, expected_error);
+            assert_eq!(sent.get(), expected_bytes);
+            assert!(aborted.get());
+        }
         std::fs::remove_file(path).unwrap();
     }
 

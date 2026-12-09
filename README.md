@@ -33,6 +33,13 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.30
+
+- 终末地界面的「本机选项」在完整点击后打开。拖入按钮再松手或按下后拖出都不会触发。 In the Endfield interface, Options opens on a complete click. Releasing after dragging in or out does not activate it.
+- Windows GDI 采集直接复制像素，减少缺少回收缓冲时的内存写入。主控端复用差分解码缓冲。 Windows GDI capture copies pixels directly to reduce memory writes when there is no recycled buffer. Controllers reuse desktop delta decoding buffers.
+- QUIC 重试可复用已打包的差分。画面发送统一计算时限，乱序恢复保留可解码的帧。 QUIC retries can reuse packed deltas. Video delivery uses a shared deadline and retains decodable frames through reordering recovery.
+- 文件发送会检查源文件变化，并减少发送缓冲区扩容。组织中继减少了房间密钥生成时的内存分配。 File senders check for source changes and reduce chunk-buffer reallocations. Managed relays allocate less when generating room keys.
+
 ### v1.8.29
 
 - 修复首页「本机选项」在松开鼠标时立即收回的问题。 The home screen’s Local Options menu stays open when you release the mouse button.
@@ -198,7 +205,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.29**。 The table describes **v1.8.29**.
+下表对应 **v1.8.30**。 The table describes **v1.8.30**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

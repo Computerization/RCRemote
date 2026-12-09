@@ -1,7 +1,25 @@
-use super::{PreparedFrame, TileDesc};
+use super::{PendingFrame, PreparedFrame, TileDesc};
 use rcremote::codec::{FrameBegin, FrameMode};
 use rcremote::quic::video::wire_bytes;
 use rcremote::util;
+
+pub(super) struct DeltaSlice {
+    pub(super) end: usize,
+    pub(super) begin: FrameBegin,
+    pub(super) tiles: Vec<TileDesc>,
+    pub(super) payload: Vec<u8>,
+}
+
+impl PendingFrame {
+    pub(super) fn take_delta_slice(&mut self, end: usize, frame_id: u32, chunk_size: usize) -> DeltaSlice {
+        // StreamBusy saves the slice with the same frame ID and starting tile.
+        // The rate budget can change the end on the next offer.
+        self.retry_slice
+            .take()
+            .filter(|slice| slice.end == end)
+            .unwrap_or_else(|| self.frame.delta_slice(end, frame_id, chunk_size))
+    }
+}
 
 impl PreparedFrame {
     pub(super) fn slice_end(&self, burst_bytes: usize, allowance: usize) -> Option<usize> {
@@ -20,12 +38,7 @@ impl PreparedFrame {
         (count != 0).then_some(self.next_tile + count)
     }
 
-    pub(super) fn delta_slice(
-        &self,
-        end: usize,
-        frame_id: u32,
-        chunk_size: usize,
-    ) -> (FrameBegin, Vec<TileDesc>, Vec<u8>) {
+    fn delta_slice(&self, end: usize, frame_id: u32, chunk_size: usize) -> DeltaSlice {
         debug_assert_eq!(self.begin.mode, FrameMode::Tiles as u8);
         let tiles = &self.tiles[self.next_tile..end];
         let offset = tiles[0].off;
@@ -42,7 +55,7 @@ impl PreparedFrame {
             tile_count: tiles.len() as u16,
             ..self.begin.clone()
         };
-        (begin, tiles, payload)
+        DeltaSlice { end, begin, tiles, payload }
     }
 
     pub(super) fn apply_delta_slice(&mut self, end: usize, baseline: &mut [u8]) {
@@ -71,7 +84,7 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn relay_delta_starts_with_one_tile_and_reconstructs_the_complete_picture() {
+    fn relay_delta_retries_busy_slices_and_reconstructs_the_complete_picture() {
         let stage = Stage::default();
         let picture = Picture::new(1024, 768, true, stage);
         let stride = picture.stride();
@@ -95,7 +108,7 @@ mod tests {
                 .unwrap()
         };
         let initial = make_frame(original, None, 1);
-        let mut update = make_frame(source.clone(), Some(Baseline {
+        let update = make_frame(source.clone(), Some(Baseline {
             pixels: &baseline,
             damage: None,
             last_partial_tile: None,
@@ -109,22 +122,38 @@ mod tests {
         let first = update.slice_end(burst_bytes, tick_bytes).unwrap();
         assert_eq!(first, 1);
         let first_bytes = wire_bytes(first, update.tiles[first - 1].len as usize);
+        let mut update = PendingFrame { frame: update, retry_slice: None };
+        // StreamBusy on the first tick, then the bucket refills before retrying.
+        update.retry_slice = Some(update.take_delta_slice(first, 2, 96 * 1024));
 
         let mut receiver = FrameAssembler::new();
         receiver.assemble(&initial.begin, &initial.tiles, &initial.payload).unwrap().unwrap();
         let mut parts = 0;
         let mut peak = 0;
         let mut total = 0;
-        while update.next_tile < update.tiles.len() {
-            let end = update.slice_end(burst_bytes, burst_bytes).unwrap();
-            let (begin, tiles, payload) = update.delta_slice(end, 2 + parts, 96 * 1024);
+        while update.frame.next_tile < update.frame.tiles.len() {
+            let start = update.frame.next_tile;
+            let end = update.frame.slice_end(burst_bytes, burst_bytes).unwrap();
+            if parts == 0 {
+                assert!(end > first);
+            }
+            let slice = update.take_delta_slice(end, 2 + parts, 96 * 1024);
+            assert_eq!(slice.tiles.len(), end - start);
+            let buffers = (slice.tiles.as_ptr(), slice.payload.as_ptr());
+            update.retry_slice = Some(slice);
+            let DeltaSlice { begin, tiles, payload, .. } =
+                update.take_delta_slice(end, 2 + parts, 96 * 1024);
+            assert_eq!((tiles.as_ptr(), payload.as_ptr()), buffers);
+            assert_eq!(update.frame.next_tile, start);
+            assert_eq!(begin.frame_id, 2 + parts);
+            assert_eq!(tiles[0].off, 0);
             let bytes = wire_bytes(tiles.len(), payload.len());
             peak = peak.max(bytes);
             total += bytes;
             assert!(bytes <= burst_bytes);
             assert_eq!(begin.crc, util::crc32(&payload));
             let received = receiver.assemble(&begin, &tiles, &payload).unwrap().unwrap();
-            update.apply_delta_slice(end, &mut baseline);
+            update.frame.apply_delta_slice(end, &mut baseline);
             assert_eq!(received.as_slice(), baseline.as_slice());
             parts += 1;
         }

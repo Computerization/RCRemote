@@ -355,7 +355,6 @@ impl Capturer {
                 }
             }
             Backend::Gdi(Some(g)) => {
-                g.buf.resize(g.stride * g.height as usize, 0);
                 match g.grab() {
                     Ok(_) => Ok(Some(std::mem::take(&mut g.buf))),
                     Err(e) => {

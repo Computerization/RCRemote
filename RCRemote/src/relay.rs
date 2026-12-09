@@ -117,7 +117,9 @@ pub(crate) fn reservation_key(root_key: &str, room: &str) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(root_key.as_bytes()).expect("HMAC key");
     mac.update(b"RCRemote managed relay room v1\0");
     mac.update(room.as_bytes());
-    mac.finalize().into_bytes()[..16].iter().map(|byte| format!("{byte:02x}")).collect()
+    let tag = mac.finalize().into_bytes();
+    let prefix = u128::from_be_bytes(tag[..16].try_into().expect("16-byte tag prefix"));
+    format!("{prefix:032x}")
 }
 
 pub(crate) fn reservation_is_live(room: &str) -> bool {

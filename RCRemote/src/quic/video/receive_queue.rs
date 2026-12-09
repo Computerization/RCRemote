@@ -77,7 +77,7 @@ impl ReceiveQueue {
                 expires_at: now + HOLD,
             });
         } else {
-            self.recover();
+            self.recover(|_| true);
         }
     }
 
@@ -109,7 +109,7 @@ impl ReceiveQueue {
 
     pub(super) fn expire(&mut self, now: Instant) {
         if self.deadline().is_some_and(|at| at <= now) {
-            self.recover();
+            self.recover(|held| held.expires_at <= now);
         }
     }
 
@@ -136,12 +136,11 @@ impl ReceiveQueue {
         }
     }
 
-    fn recover(&mut self) {
-        // A held successor means the decoder queue blocked a decodable frame.
-        let decoder_backpressured = self
-            .pending
-            .iter()
-            .any(|held| follows(self.last_ready.as_ref(), &held.packet.begin));
+    fn recover(&mut self, caused_recovery: impl Fn(&PendingPacket) -> bool) {
+        // Trim the ready chain only when a decodable successor hit the limit.
+        let decoder_backpressured = self.pending.iter().any(|held| {
+            caused_recovery(held) && follows(self.last_ready.as_ref(), &held.packet.begin)
+        });
         self.pending.clear();
         self.needs_keyframe = true;
         self.recovery_due = true;
@@ -271,6 +270,26 @@ mod tests {
         queue.push(packet(1, 8, H264Key), now);
         assert_eq!(pop_id(&mut queue, now), Some(8));
         assert!(!queue.needs_keyframe());
+    }
+
+    #[test]
+    fn reorder_expiry_preserves_ready_deltas_when_a_successor_is_still_waiting() {
+        let mut queue = ReceiveQueue::default();
+        let now = Instant::now();
+        queue.push(packet(1, 1, H264Key), now);
+        assert_eq!(pop_id(&mut queue, now), Some(1));
+        for id in [2, 3, 6] {
+            queue.push(packet(1, id, H264Delta), now);
+        }
+        queue.push(packet(1, 4, H264Delta), now + HOLD / 2);
+
+        let deadline = now + HOLD;
+        queue.expire(deadline);
+        assert!(queue.needs_keyframe());
+        assert!(!queue.take_recovery());
+        assert_eq!(pop_id(&mut queue, deadline), Some(2));
+        assert_eq!(pop_id(&mut queue, deadline), Some(3));
+        assert!(queue.take_recovery());
     }
 
     #[test]

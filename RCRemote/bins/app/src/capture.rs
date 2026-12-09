@@ -247,7 +247,6 @@ impl GdiCapturer {
         self.width = width;
         self.height = height;
         self.stride = stride;
-        self.buf.resize(len, 0);
         Ok(())
     }
 
@@ -313,9 +312,10 @@ impl GdiCapturer {
             if !GdiFlush().as_bool() {
                 return Err("GdiFlush failed".into());
             }
-            self.buf.resize(len, 0);
+            // DIB 像素会覆盖整帧，保留 Vec 的容量即可，无需先将其清零。
+            self.buf.clear();
             self.buf
-                .copy_from_slice(std::slice::from_raw_parts(pixels.as_ptr(), len));
+                .extend_from_slice(std::slice::from_raw_parts(pixels.as_ptr(), len));
         }
         Ok(&self.buf)
     }

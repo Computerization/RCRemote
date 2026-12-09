@@ -29,6 +29,7 @@ impl Window {
             motion: Motion::new(true),
             hover: None,
             menu: None,
+            local_options_pressed: false,
             toast_until: None,
             page: Page::Home,
             note_row: None,

@@ -132,6 +132,7 @@ pub struct Controller {
     motion: Motion,
     hover: Option<(Action, u8)>,
     menu: Option<RECT>,
+    local_options_pressed: bool,
     toast_until: Option<Instant>,
     page: Page,
     note_row: Option<u8>,
@@ -163,6 +164,7 @@ impl Controller {
             motion: Motion::new(true),
             hover: None,
             menu: None,
+            local_options_pressed: false,
             toast_until: None,
             page: Page::Home,
             note_row: None,
@@ -482,6 +484,7 @@ impl Controller {
             self.motion.enter();
             self.hover = None;
             self.menu = None;
+            self.local_options_pressed = false;
         }
     }
 
@@ -659,12 +662,6 @@ impl Controller {
             };
             return;
         }
-        if action == LocalOptions {
-            if let Some(button) = self.layout.buttons.iter().find(|b| b.action == action) {
-                self.menu = if self.menu.is_some() { None } else { Some(button.rect) };
-            }
-            return;
-        }
         if action == PasteCode {
             let text = ctx.input(|i| i.events.iter().find_map(|event| match event {
                 egui::Event::Paste(text) => Some(text.clone()),
@@ -775,6 +772,7 @@ impl Controller {
         }
         self.update_code_preview();
         if style == theme::ThemeStyle::Apple {
+            self.local_options_pressed = false;
             self.apple_frame(ctx, close_modal);
             return;
         }
@@ -814,9 +812,11 @@ impl Controller {
         };
 
         let modal_active = close_modal || self.organization_page.confirming_logout() || snapshot.update_prompt.is_some();
-        account_input |= ctx.input(|i| {
-            i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|pos| account_area.contains(pos))
-        });
+        let primary_press = ctx.input(|i| i.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+            _ => None,
+        }));
+        account_input |= primary_press.is_some_and(|pos| account_area.contains(pos));
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
@@ -915,8 +915,18 @@ impl Controller {
             }
         }
         self.layout = layout;
-        if !account_input && !modal_active && !confirming_logout && !self.local_menu(ctx) {
-            self.input(ctx);
+        if !account_input && !modal_active && !confirming_logout {
+            let local_options_click = self.local_options_click(ctx);
+            let menu_was_open = self.local_menu(ctx);
+            // Draw an existing popup before applying a new click so the
+            // release that opens it cannot dismiss it or activate a row.
+            if let Some(anchor) = local_options_click {
+                self.menu = (!menu_was_open).then_some(anchor);
+            } else if !menu_was_open {
+                self.input(ctx, primary_press);
+            }
+        } else {
+            self.local_options_pressed = false;
         }
 
         if self.preview.pending() {
@@ -986,6 +996,41 @@ fn update_prompt_action(ctx: &Context, version: &str) -> Option<Action> {
 /// The geometry of an open menu: a panel under its button with one row per
 /// entry, the same cut-corner shape the buttons use.
 impl Controller {
+    fn local_options_click(&mut self, ctx: &Context) -> Option<RECT> {
+        use egui::{Event, PointerButton};
+
+        let Some(anchor) = self.layout.buttons.iter()
+            .find(|b| b.action == Action::LocalOptions && b.enabled).map(|b| b.rect)
+        else {
+            self.local_options_pressed = false;
+            return None;
+        };
+        let rect = anchor.rect();
+        ctx.input(|input| {
+            if !input.focused {
+                self.local_options_pressed = false;
+                return None;
+            }
+            let mut click = None;
+            for event in &input.events {
+                match *event {
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. } => {
+                        self.local_options_pressed = rect.contains(pos);
+                    }
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => {
+                        if std::mem::take(&mut self.local_options_pressed) && rect.contains(pos) {
+                            click = Some(anchor);
+                        }
+                    }
+                    Event::PointerMoved(pos) if !rect.contains(pos) => self.local_options_pressed = false,
+                    Event::PointerGone | Event::WindowFocused(false) => self.local_options_pressed = false,
+                    _ => {}
+                }
+            }
+            click
+        })
+    }
+
     fn local_menu(&mut self, ctx: &Context) -> bool {
         let Some(anchor) = self.menu else { return false };
         let response = egui::Area::new(egui::Id::new("local-folders"))
@@ -1007,24 +1052,18 @@ impl Controller {
                 });
             }).response;
         let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        // The canvas opens this menu on press. Its matching release is still
-        // over the opener, so only a new press outside should dismiss it.
-        let pressed_outside = ctx.input(|i| i.events.iter().any(|event| {
-            matches!(event, egui::Event::PointerButton { pos, pressed: true, .. }
-                if !response.interact_rect.contains(*pos))
-        }));
-        if pressed_outside || escape {
+        if response.clicked_elsewhere() || escape {
             self.menu = None;
         }
         true
     }
 
-    fn input(&mut self, ctx: &Context) {
-        let point = ctx.input(|i| {
-            i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten()
-        }).map(|pos| Self::point(ctx, pos));
+    fn input(&mut self, ctx: &Context, primary_press: Option<egui::Pos2>) {
+        let point = primary_press.map(|pos| Self::point(ctx, pos));
         if let Some((point, action)) = point.and_then(|point| self.layout.hit(point).map(|action| (point, action))) {
-            self.run(ctx, action, Some(point));
+            if action != Action::LocalOptions {
+                self.run(ctx, action, Some(point));
+            }
             return;
         }
         self.escape(ctx);
@@ -1196,6 +1235,10 @@ mod tests {
             Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }
         }
 
+        fn primary(pos: Pos2, pressed: bool) -> Event {
+            Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+        }
+
         #[test]
         fn local_options_survives_opening_release_until_next_toggle_or_escape() {
             let mut w = Window::new(Page::Home, ThemeStyle::Endfield);
@@ -1219,7 +1262,7 @@ mod tests {
         }
 
         #[test]
-        fn local_options_consumes_outside_press_before_home_navigation() {
+        fn local_options_consumes_outside_click_before_home_navigation() {
             let mut w = Window::new(Page::Home, ThemeStyle::Endfield);
             let opener = w.button(Action::LocalOptions).center();
             let relay = w.button(Action::RelayHostPage).center();
@@ -1274,6 +1317,55 @@ mod tests {
             assert!(!organization::Page::menu_open(&w.ctx));
             w.pointer(pos, true);
             assert_eq!(*w.backend.0.borrow(), [Action::Settings, Action::ToggleStartup]);
+        }
+
+        #[test]
+        fn endfield_local_options_requires_a_complete_click() {
+            let mut w = Window::new(Page::Home, ThemeStyle::Endfield);
+            let button = w.button(Action::LocalOptions).center();
+            let outside = button + egui::vec2(0.0, 60.0);
+
+            w.pointer(button, false);
+            assert!(w.app.menu.is_none());
+            w.pointer(outside, true);
+            w.pointer(button, false);
+            assert!(w.app.menu.is_none());
+
+            w.pointer(button, true);
+            assert!(w.app.menu.is_none(), "pressing must not open the popup");
+            w.pointer(outside, false);
+            assert!(w.app.menu.is_none());
+
+            w.pointer(button, true);
+            w.pointer(button, false);
+            assert!(w.app.menu.is_some());
+            w.frame(vec![]);
+            assert!(w.app.menu.is_some());
+            w.pointer(button, true);
+            assert!(w.app.menu.is_some());
+            w.pointer(button, false);
+            assert!(w.app.menu.is_none());
+            assert!(w.backend.0.borrow().is_empty());
+        }
+
+        #[test]
+        fn endfield_local_options_uses_the_button_event_positions() {
+            let mut w = Window::new(Page::Home, ThemeStyle::Endfield);
+            let button = w.button(Action::LocalOptions);
+            let nearby = egui::pos2(button.center().x, button.top() - 1.0);
+            w.pointer(nearby, true);
+            w.pointer(nearby, false);
+            assert!(w.app.menu.is_none());
+            let edge = egui::pos2(button.center().x, button.top() + 1.0);
+            w.pointer(edge, true);
+            w.pointer(nearby, false);
+            assert!(w.app.menu.is_none());
+
+            let center = button.center();
+            let route = w.button(Action::PublicRoute).center();
+            w.frame(vec![primary(center, true), primary(center, false), Event::PointerMoved(route)]);
+            assert!(w.app.menu.is_some());
+            assert!(w.backend.0.borrow().is_empty());
         }
 
         #[test]

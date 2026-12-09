@@ -11,7 +11,7 @@ use crate::net::Conn;
 use crate::proto::*;
 use crate::util;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -100,9 +100,21 @@ pub fn file_crc(path: &Path) -> std::io::Result<(u64, u32)> {
 }
 
 pub fn read_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<usize> {
+    read_chunk_until(reader, buffer, || false)
+}
+
+/// Fills a wire chunk across short reads, checking cancellation between read calls.
+pub fn read_chunk_until(
+    reader: &mut impl Read,
+    buffer: &mut [u8],
+    cancelled: impl Fn() -> bool,
+) -> io::Result<usize> {
+    check_cancelled(&cancelled)?;
     let mut read = 0;
     while read < buffer.len() {
-        match reader.read(&mut buffer[read..]) {
+        let result = reader.read(&mut buffer[read..]);
+        check_cancelled(&cancelled)?;
+        match result {
             Ok(0) => break,
             Ok(amount) => read += amount,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {},
@@ -110,6 +122,21 @@ pub fn read_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<
         }
     }
     Ok(read)
+}
+
+fn check_cancelled(cancelled: &impl Fn() -> bool) -> io::Result<()> {
+    if cancelled() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "file transfer cancelled",
+        ));
+    }
+    Ok(())
+}
+
+/// Updates the wire CRC with exactly one chunk.
+pub fn roll_crc(acc: u32, chunk: &[u8]) -> u32 {
+    acc.rotate_left(5) ^ util::crc32(chunk)
 }
 
 pub fn checksum(reader: &mut impl Read) -> std::io::Result<(u64, u32)> {
@@ -140,43 +167,48 @@ pub fn checksum_with_buffer(
     if buffer.is_empty() || buffer.len() > FILE_CHUNK {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    let check_cancelled = || {
-        if cancelled() {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "file transfer cancelled",
-            ))
-        } else {
-            Ok(())
-        }
-    };
-    check_cancelled()?;
+    check_cancelled(&cancelled)?;
     progress(0)?;
 
     let mut total = 0;
     let mut acc = 0u32;
     loop {
-        check_cancelled()?;
-        let n = read_chunk(reader, buffer)?;
+        let n = read_chunk_until(reader, buffer, &cancelled)?;
         if n == 0 {
             break;
         }
         total += n as u64;
-        acc = acc.rotate_left(5) ^ util::crc32(&buffer[..n]);
+        acc = roll_crc(acc, &buffer[..n]);
         progress(total)?;
     }
     Ok((total, acc))
 }
 
-pub fn send_file(conn: &Arc<Mutex<Conn>>, src: &Path, limiter: &util::RateLimiter, cancel: &AtomicBool) -> Result<u64, String> {
+pub fn send_file(
+    conn: &Arc<Mutex<Conn>>,
+    src: &Path,
+    limiter: &util::RateLimiter,
+    cancel: &AtomicBool,
+) -> Result<u64, String> {
     let mut f = File::open(src).map_err(|e| format!("打开源文件失败: {e}"))?;
-    let size = f.metadata().map_err(|e| e.to_string())?.len();
     let name = sanitize_filename(
         &src.file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "unnamed".into()),
     );
-    let (_, crc) = file_crc(src).map_err(|e| e.to_string())?;
+    let is_cancelled = || cancel.load(Ordering::Acquire);
+    let read_error = |error: io::Error| {
+        if is_cancelled() {
+            "已取消".into()
+        } else {
+            error.to_string()
+        }
+    };
+    let mut buf = vec![0; FILE_CHUNK];
+    let (size, crc) = checksum_with_buffer(&mut f, &mut buf, is_cancelled, |_| Ok(()))
+        .map_err(read_error)?;
+    f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    check_cancelled(&is_cancelled).map_err(read_error)?;
 
     {
         let mut w = Writer::new();
@@ -189,18 +221,22 @@ pub fn send_file(conn: &Arc<Mutex<Conn>>, src: &Path, limiter: &util::RateLimite
             .map_err(|e| e.to_string())?;
     }
 
+    let abort = |reason: String| {
+        let _ = conn
+            .lock()
+            .unwrap()
+            .send(&Frame::new(MsgType::FileCancel, 0, Vec::new()));
+        reason
+    };
     let mut sent = 0u64;
-    let mut buf = vec![0u8; FILE_CHUNK];
+    let mut sent_crc = 0;
     let mut seq = 0u32;
     loop {
-        if cancel.load(Ordering::SeqCst) {
-            let _ = conn
-                .lock()
-                .unwrap()
-                .send(&Frame::new(MsgType::FileCancel, 0, Vec::new()));
-            return Err("已取消".into());
+        let n = read_chunk_until(&mut f, &mut buf, is_cancelled)
+            .map_err(|error| abort(read_error(error)))?;
+        if n as u64 != (size - sent).min(FILE_CHUNK as u64) {
+            return Err(abort("源文件大小已更改".into()));
         }
-        let n = read_chunk(&mut f, &mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
         }
@@ -208,7 +244,11 @@ pub fn send_file(conn: &Arc<Mutex<Conn>>, src: &Path, limiter: &util::RateLimite
         if wait > 0 {
             std::thread::sleep(std::time::Duration::from_millis(wait.min(200)));
         }
-        let mut w = Writer::new();
+        sent_crc = roll_crc(sent_crc, &buf[..n]);
+        check_cancelled(&is_cancelled).map_err(|error| abort(read_error(error)))?;
+        let mut w = Writer {
+            buf: Vec::with_capacity(4 + n),
+        };
         w.u32(seq);
         w.bytes(&buf[..n]);
         conn.lock()
@@ -219,6 +259,10 @@ pub fn send_file(conn: &Arc<Mutex<Conn>>, src: &Path, limiter: &util::RateLimite
         seq = seq.wrapping_add(1);
     }
 
+    if sent_crc != crc {
+        return Err(abort("源文件内容已更改".into()));
+    }
+    check_cancelled(&is_cancelled).map_err(|error| abort(read_error(error)))?;
     let mut w = Writer::new();
     w.u64(sent);
     w.u32(crc);
@@ -280,7 +324,7 @@ impl RecvState {
         file.write_all(data).map_err(|e| e.to_string())?;
         self.written += data.len() as u64;
         self.next = self.next.wrapping_add(1);
-        self.crc = self.crc.rotate_left(5) ^ util::crc32(data);
+        self.crc = roll_crc(self.crc, data);
         Ok(data.len())
     }
 
@@ -322,4 +366,71 @@ impl RecvState {
 
 impl Drop for RecvState {
     fn drop(&mut self) { self.cancel(); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct ShortReader<'a> {
+        remaining: &'a [u8],
+        calls: &'a Cell<usize>,
+    }
+
+    impl Read for ShortReader<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.calls.set(self.calls.get() + 1);
+            if self.calls.get() % 2 == 1 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let limit = buffer.len().min(4096);
+            self.remaining.read(&mut buffer[..limit])
+        }
+    }
+
+    #[test]
+    fn checksum_keeps_legacy_chunk_boundaries_across_short_reads_and_interrupts() {
+        let bytes: Vec<_> = (0..FILE_CHUNK + 7).map(|i| (i % 251) as u8).collect();
+        let (full, tail) = bytes.split_at(FILE_CHUNK);
+        let expected = util::crc32(full).rotate_left(5) ^ util::crc32(tail);
+        let calls = Cell::new(0);
+        let mut reader = ShortReader {
+            remaining: &bytes,
+            calls: &calls,
+        };
+        assert_eq!(
+            checksum(&mut reader).unwrap(),
+            (bytes.len() as u64, expected)
+        );
+    }
+
+    #[test]
+    fn checksum_cancels_during_a_wire_chunk() {
+        let bytes = [0x5a; 8192];
+        for stop_after in [1, 2] {
+            let calls = Cell::new(0);
+            let mut reader = ShortReader {
+                remaining: &bytes,
+                calls: &calls,
+            };
+            let mut reports = Vec::new();
+            let error = checksum_with_progress(
+                &mut reader,
+                || calls.get() >= stop_after,
+                |checked| {
+                    reports.push(checked);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            assert_eq!(calls.get(), stop_after);
+            assert_eq!(
+                reader.remaining.len(),
+                bytes.len() - (stop_after - 1) * 4096
+            );
+            assert_eq!(reports, [0]);
+        }
+    }
 }

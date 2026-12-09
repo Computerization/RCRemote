@@ -71,14 +71,60 @@ fn exhausted_stream_credit_returns_the_unsent_frame_to_capture() {
         block(bounded(connection.open_uni(), TIMEOUT)).unwrap()
     }).collect::<Vec<_>>();
     let payload = vec![0x42; FRAME_BYTES];
+    let allocation = payload.as_ptr();
+    let capacity = payload.capacity();
     let begin = frame_begin(1, &payload, 0);
     let started = Instant::now();
     let OfferReport::StreamBusy(returned) = video.offer_owned(EPOCH, &begin, &[], payload, TIMEOUT, false).unwrap() else {
         panic!("no video stream credit remains");
     };
     assert!(started.elapsed() < Duration::from_millis(180));
+    assert_eq!(returned.as_ptr(), allocation);
+    assert_eq!(returned.capacity(), capacity);
     assert_eq!(returned, [0x42; FRAME_BYTES]);
     assert_eq!(streams.len(), VIDEO_STREAMS as usize);
+}
+
+#[test]
+fn a_spent_budget_rejects_a_frame_even_with_stream_credit() {
+    let (host, client) = loopback();
+    let video = Sender::new(host.quic_connection().unwrap());
+    let mut reader = Receiver::new(client.quic_connection().unwrap());
+    let payload = vec![0x42; FRAME_BYTES];
+    let begin = frame_begin(1, &payload, 0);
+
+    let report = video
+        .send(EPOCH, &begin, &[], &payload, Duration::ZERO, false)
+        .unwrap();
+    assert!(!report.delivered);
+    let OfferReport::Sent(report) = video
+        .offer_owned(EPOCH, &begin, &[], payload, Duration::ZERO, false)
+        .unwrap()
+    else {
+        panic!("video stream credit is available");
+    };
+    assert!(!report.delivered);
+
+    send_frame(&video, 2, &[], &[0x33; FRAME_BYTES]);
+    assert_eq!(recv_packet(&mut reader).begin.frame_id, 2);
+}
+
+#[test]
+fn confirmation_expires_on_first_poll_if_its_budget_has_elapsed() {
+    let (host, _client) = loopback();
+    let connection = host.quic_connection().unwrap();
+    let stream = block(bounded(connection.open_uni(), TIMEOUT)).unwrap();
+
+    // An unfinished stream keeps the ACK pending. Simulate a confirmation
+    // task first scheduled after the frame's budget, without sleeping.
+    block(async {
+        let start = Instant::now() - TIMEOUT;
+        let mut confirmation = std::pin::pin!(complete(stream, start, TIMEOUT));
+        assert_eq!(
+            confirmation.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(false),
+        );
+    });
 }
 
 pub(super) fn recv_packet(reader: &mut Receiver) -> Packet {
@@ -160,7 +206,7 @@ fn paced_delta_expires_and_a_full_frame_restores_the_chain() {
     assert!(!reader.take_recovery());
     block(bounded(paced.write_all(&large[CHUNK..]), TIMEOUT)).unwrap();
     paced.finish().unwrap();
-    assert!(block(complete(paced, TIMEOUT)));
+    assert!(block(complete(paced, Instant::now(), TIMEOUT)));
     send_frame(&video, 3, &[], &[0x33; FRAME_BYTES]);
     send_frame(&video, 4, &[right], &small);
     let recovery = recv_packet(&mut reader);
@@ -205,7 +251,7 @@ fn full_receive_queue_keeps_stream_credit_and_control_moving() {
         ))
         .unwrap();
         stream.finish().unwrap();
-        assert!(block(complete(stream, TIMEOUT)));
+        assert!(block(complete(stream, Instant::now(), TIMEOUT)));
     }
 
     host.write_all(b"ping").unwrap();
