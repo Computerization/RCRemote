@@ -33,6 +33,11 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.29
+
+- 修复首页「本机选项」在松开鼠标时立即收回的问题。 The home screen’s Local Options menu stays open when you release the mouse button.
+- 同一路线和凭据的连接码即使写法不同，也会回到已有会话，不再重复开窗。不同路线或凭据仍会打开独立会话。 Equivalent codes for the same route and credential now focus the existing session instead of opening a duplicate. Different routes or credentials still open separate sessions.
+
 ### v1.8.28
 
 - 限速中继可按当前发送额度逐批传输大范围桌面差分，先显示能发出的区域，并保留会话所选分辨率。 On rate-limited relays, large desktop deltas can update the display in batches as bandwidth becomes available, at the selected resolution.
@@ -193,7 +198,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.28**。 The table describes **v1.8.28**.
+下表对应 **v1.8.29**。 The table describes **v1.8.29**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

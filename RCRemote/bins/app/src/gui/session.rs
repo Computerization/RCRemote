@@ -2,6 +2,7 @@
 //! input focus, video texture, and stream preferences.
 
 mod remember;
+pub(super) use remember::code_key;
 mod video_texture;
 
 use crate::tr;

@@ -1,6 +1,6 @@
 [package]
 name = "rcremote"
-version = "1.8.28"
+version = "1.8.29"
 edition = "2021"
 description = "RCRemote - 低延迟自建远程控制软件"
 authors = ["RCRemote"]

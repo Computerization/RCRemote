@@ -7,7 +7,7 @@
 use super::layout::{scale, Action, Layout, Page};
 use super::motion::Motion;
 use super::organization;
-use super::session::{Lifecycle, RelayRates, Session};
+use super::session::{self, Lifecycle, RelayRates, Session};
 use super::state::Snapshot;
 use super::theme::{self, Canvas, RECT};
 use super::view;
@@ -95,7 +95,7 @@ impl Backend for NoBackend {
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Target {
-    Code(String),
+    Code(rcremote::session::DeviceId),
     Organization(String),
 }
 
@@ -276,7 +276,8 @@ impl Controller {
             self.motion.status();
             return;
         }
-        let target = Target::Code(code);
+        let key = session::code_key(&address, &token);
+        let target = Target::Code(key);
         if let Some(session) = self.sessions.get_mut(&target) {
             session.focus();
             return;
@@ -284,7 +285,7 @@ impl Controller {
         let (tx, rx) = mpsc::channel();
         let number = self.next_session + 1;
         let mut session = self.new_session(tr!(format!("远程会话 {number}"), format!("Remote session {number}")));
-        session.remember_code(&address, &token);
+        session.remember_code(key);
         session.attach(client::start(address, token, true, tx), rx, None);
         self.sessions.insert(target, session);
         self.status = tr!("正在连接", "Connecting…").into();
@@ -1056,6 +1057,57 @@ impl eframe::App for Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_reuses_the_pending_session_for_equivalent_codes() {
+        use rcremote::conncode;
+        let mut app = Controller::new(String::new(), Box::new(NoBackend));
+        let token = "ABCD-EFGH-2345";
+        let direct = "127.0.0.1:9000";
+        let relay = "rcr-relay://localhost:9100/0123456789abcdef0123456789abcdef";
+        let relay_token = "abcdef0123456789abcdef0123456789";
+        let compact = conncode::encode_compact([127, 0, 0, 1].into(), 9000, token).unwrap();
+        for (address, token, aliases) in [
+            (direct, token, vec![
+                compact.to_ascii_lowercase().replace('-', ""), compact,
+                conncode::encode("127.0.0.1", 9000, token), format!("  {direct}\t{token}  "),
+            ]),
+            (relay, relay_token, vec![format!("{relay}/{relay_token}"), format!("{relay}  {relay_token}")]),
+        ] {
+            let pending = app.new_session("existing".into());
+            app.sessions.insert(Target::Code(session::code_key(address, token)), pending);
+            let allocated = app.next_session;
+            for alias in aliases {
+                app.fields[FIELD_CODE].clone_from(&alias);
+                app.connect();
+                assert_eq!(app.next_session, allocated);
+                assert!(app.status.is_empty());
+                assert_eq!(app.fields[FIELD_CODE], alias);
+            }
+        }
+        assert_eq!(app.sessions.len(), 2);
+        assert!(app.code_pending());
+        app.cancel_code();
+        assert!(!app.code_pending());
+    }
+
+    #[test]
+    fn session_keys_do_not_merge_different_credentials_or_routes() {
+        let room = "0123456789abcdef0123456789abcdef";
+        let token = "abcdef0123456789abcdef0123456789";
+        let address = format!("rcr-relay://localhost:9100/{room}");
+        let key = session::code_key(&address, token);
+        for (address, credential) in [
+            (address.clone(), token.to_ascii_uppercase()),
+            (address.replace(":9100", ":9101"), token.into()),
+            (address.replace(room, &room.to_ascii_uppercase()), token.into()),
+            (address.replace("rcr-relay:", "relay:"), token.into()),
+        ] {
+            assert_ne!(key, session::code_key(&address, &credential));
+        }
+        assert_ne!(session::code_key("host:9000", "ABCD-EFGH-2345"),
+                   session::code_key("host:9000", "ABCDEFGH2345"));
+    }
 
     fn input() -> egui::RawInput {
         egui::RawInput {

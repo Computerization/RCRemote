@@ -61,6 +61,12 @@ fn fallback_key(kind: &[u8], first: &str, second: &str) -> DeviceId {
     hash.finalize().into()
 }
 
+/// Before peer authentication, identify a code by its parsed route and exact
+/// credential, not its display spelling. Keep the existing preference key format.
+pub(in crate::gui) fn code_key(address: &str, token: &str) -> DeviceId {
+    fallback_key(b"code\0", address, token)
+}
+
 impl Remembered {
     fn new(fallback: DeviceId, organization: Option<(String, String)>, limits: Limits) -> Self {
         Self {
@@ -95,9 +101,9 @@ impl Remembered {
 }
 
 impl Session {
-    pub(in crate::gui) fn remember_code(&mut self, address: &str, token: &str) {
+    pub(in crate::gui) fn remember_code(&mut self, key: DeviceId) {
         self.remembered = Some(Remembered::new(
-            fallback_key(b"code\0", address, token),
+            key,
             None,
             Limits {
                 max: rate::BITRATE_MAX_KBPS,
@@ -320,7 +326,7 @@ mod tests {
         let first = [10; 32];
         let second = [20; 32];
         let mut session = Session::new(1, "host".into());
-        session.remember_code("192.0.2.1:9000", "fixture");
+        session.remember_code(code_key("192.0.2.1:9000", "fixture"));
         let previous = Preferences {
             fps: 60,
             bitrate: 75_000,
