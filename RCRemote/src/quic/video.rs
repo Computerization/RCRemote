@@ -1,18 +1,15 @@
 //! A QUIC stream per video update. A stalled update expires without delaying the
 //! next stream or holding the reliable control stream's writer.
 
-use super::{block, bounded, runtime, VIDEO_STREAMS};
+use super::{block, bounded, runtime, INITIAL_VIDEO_STREAMS, VIDEO_STREAMS};
 use crate::assembler::MAX_FRAME_BYTES;
 use crate::codec::{FrameBegin, TileDesc};
 use std::borrow::Cow;
 use std::future::Future;
 use std::io;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
-};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinSet;
 
@@ -78,7 +75,72 @@ impl Packet {
 
 pub struct Sender {
     connection: quinn::Connection,
-    refresh: Arc<AtomicBool>,
+    acks: Arc<Mutex<SendAcks>>,
+}
+
+#[derive(Default)]
+struct SendAcks {
+    epoch: Option<u32>,
+    confirmed_keyframe: Option<u32>,
+    failed: Option<u32>,
+}
+
+impl SendAcks {
+    fn observe_epoch(&mut self, epoch: u32) {
+        if self.epoch.is_none_or(|current| newer(epoch, current)) {
+            *self = Self {
+                epoch: Some(epoch),
+                ..Self::default()
+            };
+        }
+    }
+
+    fn confirm_keyframe(&mut self, epoch: u32, id: u32) {
+        if self.epoch == Some(epoch) && self.confirmed_keyframe.is_none_or(|key| newer(id, key)) {
+            self.confirmed_keyframe = Some(id);
+            if self.failed.is_some_and(|failed| !newer(failed, id)) {
+                self.failed = None;
+            }
+        }
+    }
+
+    fn fail(&mut self, epoch: u32, id: u32) {
+        if self.epoch == Some(epoch)
+            && self.confirmed_keyframe.is_none_or(|key| newer(id, key))
+            && self.failed.is_none_or(|failed| newer(id, failed))
+        {
+            self.failed = Some(id);
+        }
+    }
+}
+
+fn newer(id: u32, previous: u32) -> bool {
+    matches!(id.wrapping_sub(previous), 1..=0x7fff_ffff)
+}
+
+struct FrameAck {
+    epoch: u32,
+    id: u32,
+    keyframe: bool,
+}
+
+impl FrameAck {
+    async fn wait(
+        self,
+        stream: quinn::SendStream,
+        start: Instant,
+        budget: Duration,
+        acks: &Mutex<SendAcks>,
+        report_failure: bool,
+    ) -> bool {
+        let delivered = complete(stream, start, budget).await;
+        if delivered && self.keyframe {
+            acks.lock().unwrap().confirm_keyframe(self.epoch, self.id);
+        } else if !delivered && report_failure {
+            acks.lock().unwrap().fail(self.epoch, self.id);
+        }
+        delivered
+    }
 }
 
 pub struct SendReport {
@@ -96,12 +158,26 @@ impl Sender {
     pub(crate) fn new(connection: &quinn::Connection) -> Self {
         Self {
             connection: connection.clone(),
-            refresh: Arc::default(),
+            acks: Arc::default(),
         }
     }
 
     pub fn needs_keyframe(&self) -> bool {
-        self.refresh.swap(false, Ordering::AcqRel)
+        self.acks.lock().unwrap().failed.take().is_some()
+    }
+
+    pub fn take_failed_frame(&self, epoch: u32) -> Option<u32> {
+        let mut acks = self.acks.lock().unwrap();
+        if acks.epoch == Some(epoch) {
+            acks.failed.take()
+        } else {
+            None
+        }
+    }
+
+    pub fn keyframe_confirmed(&self, epoch: u32, id: u32) -> bool {
+        let acks = self.acks.lock().unwrap();
+        acks.epoch == Some(epoch) && acks.confirmed_keyframe == Some(id)
     }
 
     pub fn rtt(&self) -> Duration {
@@ -148,13 +224,23 @@ impl Sender {
         confirm: bool,
     ) -> io::Result<OfferReport> {
         let start = Instant::now();
+        self.acks.lock().unwrap().observe_epoch(epoch);
         let mut open = std::pin::pin!(self.connection.open_uni());
         let stream = match open.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(result) => result.map_err(io::Error::other)?,
             Poll::Pending => return Ok(OfferReport::StreamBusy(payload)),
         };
-        self.write_frame(stream, epoch, begin, tiles, Cow::Owned(payload), start, budget, confirm)
-            .map(OfferReport::Sent)
+        self.write_frame(
+            stream,
+            epoch,
+            begin,
+            tiles,
+            Cow::Owned(payload),
+            start,
+            budget,
+            confirm,
+        )
+        .map(OfferReport::Sent)
     }
 
     fn send_frame(
@@ -167,6 +253,7 @@ impl Sender {
         confirm: bool,
     ) -> io::Result<SendReport> {
         let start = Instant::now();
+        self.acks.lock().unwrap().observe_epoch(epoch);
         let stream = match block(within_budget(start, budget, self.connection.open_uni())) {
             Ok(stream) => stream,
             Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(expired(start)),
@@ -215,21 +302,24 @@ impl Sender {
         }
         stream.finish().map_err(io::Error::other)?;
         let queued_in = start.elapsed();
+        let ack = FrameAck {
+            epoch,
+            id: begin.frame_id,
+            keyframe: begin.is_keyframe(),
+        };
         if confirm {
             // New deltas depend on this image. Control uses its own stream.
             let waiting = Instant::now();
-            let delivered = block(complete(stream, start, budget));
+            let delivered = block(ack.wait(stream, start, budget, &self.acks, false));
             return Ok(SendReport {
                 delivered,
                 queued_in,
                 confirmed_in: Some(waiting.elapsed()),
             });
         }
-        let refresh = self.refresh.clone();
+        let acks = self.acks.clone();
         runtime().spawn(async move {
-            if !complete(stream, start, budget).await {
-                refresh.store(true, Ordering::Release);
-            }
+            ack.wait(stream, start, budget, &acks, true).await;
         });
         Ok(SendReport {
             delivered: true,
@@ -240,7 +330,11 @@ impl Sender {
 }
 
 fn expired(start: Instant) -> SendReport {
-    SendReport { delivered: false, queued_in: start.elapsed(), confirmed_in: None }
+    SendReport {
+        delivered: false,
+        queued_in: start.elapsed(),
+        confirmed_in: None,
+    }
 }
 
 async fn within_budget<T, E: std::fmt::Display>(
@@ -258,8 +352,10 @@ async fn within_budget<T, E: std::fmt::Display>(
 }
 
 async fn complete(mut stream: quinn::SendStream, start: Instant, budget: Duration) -> bool {
-    if matches!(within_budget(start, budget, stream.stopped()).await, Ok(None))
-        && start.elapsed() < budget
+    if matches!(
+        within_budget(start, budget, stream.stopped()).await,
+        Ok(None)
+    ) && start.elapsed() < budget
     {
         return true;
     }
@@ -303,12 +399,14 @@ pub(super) fn control_wake(connection: &quinn::Connection) -> Option<Arc<Receive
 
 pub struct Receiver {
     state: Arc<ReceiveState>,
+    connection: quinn::Connection,
+    credits: u32,
     _closed: oneshot::Sender<()>,
 }
 
 impl Receiver {
     pub(crate) fn new(connection: &quinn::Connection) -> Self {
-        let connection = connection.clone();
+        let transport = connection.clone();
         let (closed, mut dropped) = oneshot::channel();
         let state = Arc::new(ReceiveState {
             connection_id: connection.stable_id(),
@@ -333,18 +431,17 @@ impl Receiver {
                             incoming.ready.notify_one();
                         }
                     }
-                    result = connection.accept_uni(), if reading.len() < VIDEO_STREAMS as usize => {
+                    result = transport.accept_uni(), if reading.len() < VIDEO_STREAMS as usize => {
                         let Ok(mut stream) = result else { break };
+                        let incoming = incoming.clone();
                         reading.spawn(async move {
                             let started = Instant::now();
-                            let bytes = tokio::time::timeout(
+                            let Ok(Ok(bytes)) = tokio::time::timeout(
                                 Duration::from_secs(15), stream.read_to_end(MAX_WIRE_SIZE),
-                            ).await.ok()?.ok()?;
-                            Packet::decode(bytes, started).ok()
-                        });
-                    }
-                    result = reading.join_next(), if !reading.is_empty() => {
-                        if let Some(Ok(Some(packet))) = result {
+                            ).await else { return };
+                            let Ok(packet) = Packet::decode(bytes, started) else { return };
+                            // Publish on completion so polling the join set cannot
+                            // age a filled reorder gap or shuffle completed streams.
                             let became_ready = {
                                 let mut queue = incoming.queue.lock().unwrap();
                                 let was_idle = !queue.can_wake_reader();
@@ -354,15 +451,33 @@ impl Receiver {
                             if became_ready {
                                 incoming.ready.notify_one();
                             }
-                        }
+                        });
                     }
+                    _ = reading.join_next(), if !reading.is_empty() => {}
                 }
             }
         });
         Self {
             state,
+            connection: connection.clone(),
+            credits: INITIAL_VIDEO_STREAMS,
             _closed: closed,
         }
+    }
+
+    pub fn tune_stream_credit(&mut self, fps: u32) {
+        // Credit can take a round trip after the last video byte arrives.
+        // Keep some room for reordering and constrain memory on long paths.
+        let in_flight = (self.connection.rtt().as_micros() * 2 * u128::from(fps)).div_ceil(1_000_000);
+        let credits = (in_flight + 2).clamp(INITIAL_VIDEO_STREAMS.into(), VIDEO_STREAMS.into()) as u32;
+        if self.credits != credits {
+            self.connection.set_max_concurrent_uni_streams(credits.into());
+            self.credits = credits;
+        }
+    }
+
+    pub fn rtt(&self) -> Duration {
+        self.connection.rtt()
     }
 
     /// Also wake a synchronous control read for this QUIC connection when
@@ -383,7 +498,18 @@ impl Receiver {
 
     /// Take one recovery request for this gap. Call after draining ready packets.
     pub fn take_recovery(&self) -> bool {
-        self.state.queue.lock().unwrap().take_recovery()
+        let recovery = self.state.queue.lock().unwrap().take_recovery();
+        let Some(recovery) = recovery else {
+            return false;
+        };
+        crate::warn2!(
+            "[quic-video] recovery reason={:?} epoch={} expected={:?} frame_id={}",
+            recovery.reason,
+            recovery.epoch,
+            recovery.expected,
+            recovery.frame_id
+        );
+        true
     }
 }
 
@@ -394,22 +520,15 @@ mod latency_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quic::{Listener, QuicTransport};
-    use crate::transport::{ConnectAttempt, Transport, TransportKind};
+    use crate::transport::Transport;
     use std::sync::mpsc;
 
     #[test]
     fn an_incomplete_update_does_not_block_control_or_a_new_frame() {
-        let listener = Listener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap().to_string();
+        let (mut transport, mut endpoint) = super::latency_tests::loopback();
         let timeout = Duration::from_secs(3);
         let (done, received) = mpsc::channel();
         let host = std::thread::spawn(move || {
-            let (mut transport, _) = listener
-                .accept(timeout)
-                .unwrap()
-                .establish(TransportKind::Direct)
-                .unwrap();
             let connection = transport.quic_connection().unwrap();
             let mut stalled = block(async {
                 let mut stream = connection.open_uni().await.unwrap();
@@ -436,17 +555,17 @@ mod tests {
             for spare in [0, MAX_IN_FLIGHT_SLACK + 1] {
                 let mut payload = Vec::with_capacity(4 + spare);
                 payload.extend_from_slice(&[1, 2, 3, 4]);
-                assert!(video
-                    .send_owned(1, &begin, &[], payload, timeout, true)
-                    .unwrap()
-                    .delivered);
+                assert!(
+                    video
+                        .send_owned(1, &begin, &[], payload, timeout, true)
+                        .unwrap()
+                        .delivered
+                );
                 received.recv_timeout(timeout).unwrap();
                 begin.frame_id += 1;
             }
             stalled.reset(EXPIRED.into()).unwrap();
         });
-        let mut endpoint =
-            QuicTransport::connect(&address, timeout, &ConnectAttempt::default()).unwrap();
         endpoint.set_read_timeout(Some(timeout)).unwrap();
         let mut reader = Receiver::new(endpoint.quic_connection().unwrap());
         let mut ping = [0; 4];

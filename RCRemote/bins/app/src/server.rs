@@ -1,10 +1,8 @@
 //! 被控端服务：QUIC 监听、握手鉴权、会话管理、输入/剪贴板/文件传输
 //!
 //! 线程模型：
-//!   accept 线程 → 每会话 2 线程（采集推送 push / 控制接收）
-//!   会话鉴权后拆分读写端，控制接收与画面推送并行。
+//!   会话鉴权后拆分控制与画面推送。协商批量流的会话另有文件与剪贴板线程。
 
-use crate::clip_sync::{send_parts, ClipboardSync};
 use crate::device::{self, Direction};
 use crate::telemetry::HostTimings;
 use crate::transfer::{self, Reply, DOWNLOAD_FLAG};
@@ -26,6 +24,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod bulk;
 mod caret;
 
 #[derive(Clone)]
@@ -230,12 +229,10 @@ pub struct SessionState {
     pub injector: InputInjector,
     input_session: u64,
     desktop_input_blocked: bool,
+    pub(crate) desktop_interrupted_by_input: bool,
     pub origin: (i32, i32),
     pub size: (i32, i32),
     pub alive: Arc<AtomicBool>,
-    /// 接收文件落地目录
-    pub recv: rcremote::filetx::RecvState,
-    receiving_file: Option<u32>,
 }
 
 impl SessionState {
@@ -245,7 +242,7 @@ impl SessionState {
     }
 
     pub(crate) fn resume_desktop_input(&mut self) -> bool {
-        if !self.alive.load(Ordering::Acquire)
+        if self.desktop_interrupted_by_input || !self.alive.load(Ordering::Acquire)
             || !crate::capture::is_input_desktop().unwrap_or(false)
         {
             return false;
@@ -263,7 +260,8 @@ impl SessionState {
             return true;
         }
         // Input can observe a switch before capture does.
-        self.release_desktop_input();
+        self.desktop_interrupted_by_input = true;
+        self.block_desktop_input();
         false
     }
 
@@ -411,8 +409,6 @@ pub(crate) fn handle_client(
 
     // ---- 会话状态 ----
     let alive = Arc::new(AtomicBool::new(true));
-    let recv_dir = crate::paths::received_dir();
-    let _ = std::fs::create_dir_all(&recv_dir);
     let state = Arc::new(Mutex::new(SessionState {
         quality: cfg.quality,
         fps: cfg.fps,
@@ -429,15 +425,19 @@ pub(crate) fn handle_client(
         injector: InputInjector::new(),
         input_session: session,
         desktop_input_blocked: false,
+        desktop_interrupted_by_input: false,
         origin: (0, 0),
         size: crate::capture::GdiCapturer::virtual_desktop(),
         alive: alive.clone(),
-        recv: rcremote::filetx::RecvState::new(recv_dir),
-        receiving_file: None,
     }));
 
+    let bulk_stream = conn.take_bulk();
     let (mut reader, writer) = conn.into_split();
     let writer = Arc::new(Mutex::new(writer));
+    let bulk = bulk_stream.map(|(reader, bulk_writer)| {
+        bulk::Worker::start(reader, bulk_writer, writer.clone(), alive.clone(), session)
+    });
+    let mut legacy = bulk.is_none().then(|| bulk::Traffic::new(session));
     let stats = Arc::new(Stats::default());
 
     let push_ctx = crate::push::PushCtx {
@@ -460,10 +460,6 @@ pub(crate) fn handle_client(
     let mut last_stat = Instant::now();
     let mut controls = 0;
     let mut caret = caret::Tracker::default();
-    let mut clipboard = ClipboardSync::new(false).for_host(session);
-    let mut clipboard_mode = None;
-    let download = Arc::new(Mutex::new(None::<Download>));
-    let mut progress_request = None;
     let mut audio = None;
     let mut dispatch = crate::telemetry::Timing::default();
     let reason = loop {
@@ -476,16 +472,22 @@ pub(crate) fn handle_client(
         if let Err(error) = caret.poll(&writer) {
             break error.to_string();
         }
-        if let Some((kind, payload)) = clipboard.poll(false) {
-            if let Err(error) = send_parts(kind, payload, |part, bytes| {
-                writer.lock().unwrap().send(&Frame::new(kind, part, bytes))
-            }) {
-                break error.to_string();
+        if let Some(legacy) = legacy.as_mut() {
+            if let Err(error) = legacy.poll(&writer) {
+                break error;
             }
         }
         match reader.recv() {
             Ok(Some(frame)) => {
                 last_rx = Instant::now();
+                if frame.uses_bulk_stream() {
+                    if let Some(legacy) = legacy.as_mut() {
+                        if let Err(error) = legacy.handle_legacy(frame, &writer) {
+                            break error;
+                        }
+                    }
+                    continue;
+                }
                 let input = matches!(
                     MsgType::from_u16(frame.msg_type),
                     Some(
@@ -504,31 +506,9 @@ pub(crate) fn handle_client(
                         caret.subscribe(&frame);
                         continue;
                     }
-                    Some(MsgType::ClipboardMode) => {
-                        if let [mode @ 0..=1] = frame.payload.as_slice() {
-                            let enabled = *mode == 1;
-                            clipboard_mode = Some(enabled);
-                            clipboard.set_enabled(enabled);
-                        }
-                        continue;
-                    }
-                    Some(MsgType::ClipboardImageCapability) => {
-                        if clipboard.accept_image_capability(&frame.payload) {
-                            if let Err(error) = writer.lock().unwrap().send(&frame) {
-                                break error.to_string();
-                            }
-                        }
-                        continue;
-                    }
-                    Some(kind @ (MsgType::ClipboardSync | MsgType::ClipboardImage))
-                        if clipboard_mode.is_some() =>
-                    {
-                        clipboard.receive_part(kind, frame.seq, &frame.payload);
-                        continue;
-                    }
-                    Some(MsgType::ClipboardRequest) if clipboard_mode.is_some() => continue,
                     Some(MsgType::KeyEvent)
-                        if matches!(frame.payload.as_slice(), [0, 0x56 | 0x2D, 0, 1]) =>
+                        if (bulk.is_none() || frame.seq != 0)
+                            && matches!(frame.payload.as_slice(), [0, 0x56 | 0x2D, 0, 1]) =>
                     {
                         let (left, right) = if frame.payload[1] == 0x56 {
                             (0xA2, 0xA3) // Ctrl+V
@@ -536,19 +516,20 @@ pub(crate) fn handle_client(
                             (0xA0, 0xA1) // Shift+Insert
                         };
                         let paste = state.lock().unwrap().holds_modifier(left, right);
-                        if paste || frame.seq != 0 {
+                        if let Some(bulk) = bulk.as_ref() {
+                            if let Err(reason) = bulk.check_paste(frame.seq, paste) {
+                                bulk.paste_error(frame.seq, reason);
+                                continue;
+                            }
+                        } else if paste || frame.seq != 0 {
                             let result = if paste {
-                                clipboard.ready_to_paste(frame.seq)
+                                legacy.as_mut().unwrap().ready_to_paste(frame.seq)
                             } else {
                                 Err("粘贴已取消：快捷键状态已更改。")
                             };
                             if let Err(reason) = result {
-                                let mut message = Writer::new();
-                                message.str(reason);
-                                if let Err(error) = writer.lock().unwrap().send(
-                                    &Frame::new(MsgType::Error, frame.seq, message.finish())
-                                ) {
-                                    break error.to_string();
+                                if let Err(error) = send_error(&writer, frame.seq, reason) {
+                                    break error;
                                 }
                                 continue;
                             }
@@ -562,52 +543,6 @@ pub(crate) fn handle_client(
                             }
                             if *mode == 1 {
                                 audio = Some(start_audio(writer.clone(), frame.seq, session));
-                            }
-                        }
-                        continue;
-                    }
-                    Some(MsgType::FileQuery) if frame.payload.is_empty() => {
-                        let files = transfer::list_shared(&crate::paths::shared_dir());
-                        let list =
-                            Frame::new(MsgType::FileList, frame.seq, transfer::encode_list(&files));
-                        if let Err(error) = writer.lock().unwrap().send(&list) {
-                            break error.to_string();
-                        }
-                        continue;
-                    }
-                    Some(MsgType::FileQuery)
-                        if frame.seq & DOWNLOAD_FLAG != 0
-                            && frame.payload == DOWNLOAD_PROGRESS_QUERY =>
-                    {
-                        // One pending opt-in per session, consumed by the next download request.
-                        progress_request = Some(frame.seq);
-                        continue;
-                    }
-                    Some(MsgType::FileRequest) if frame.seq & DOWNLOAD_FLAG != 0 => {
-                        let report_preparation = progress_request.take() == Some(frame.seq);
-                        start_download(frame, &download, &writer, report_preparation);
-                        continue;
-                    }
-                    Some(
-                        kind @ (MsgType::FileAccept | MsgType::FileResult | MsgType::FileCancel),
-                    ) if frame.seq & DOWNLOAD_FLAG != 0 => {
-                        if kind == MsgType::FileCancel && progress_request == Some(frame.seq) {
-                            progress_request = None;
-                        }
-                        let mut active = download.lock().unwrap();
-                        if let Some(job) = active.as_ref().filter(|job| job.id == frame.seq) {
-                            let accepted = if kind == MsgType::FileCancel {
-                                false
-                            } else {
-                                let reply = transfer::reply(kind, &frame.payload);
-                                let accepted = matches!(reply, transfer::Reply::Accepted { .. });
-                                let _ = job.replies.send(reply);
-                                accepted
-                            };
-                            if !accepted {
-                                // Cancellation, a rejected offer, and the final result release the slot.
-                                job.cancelled.store(true, Ordering::Release);
-                                active.take();
                             }
                         }
                         continue;
@@ -649,17 +584,21 @@ pub(crate) fn handle_client(
     };
 
     alive.store(false, Ordering::Release);
+    if let Some(bulk) = bulk.as_ref() {
+        bulk.clear_paste();
+    }
     state.lock().unwrap().block_desktop_input();
     if let Some(playing) = audio {
         playing.store(false, Ordering::Release);
     }
-    if let Some(job) = download.lock().unwrap().take() {
-        job.cancelled.store(true, Ordering::Release);
-    }
+    drop(legacy);
     reader.shutdown();
     if state.lock().unwrap().lock_after_disconnect {
         let locked = unsafe { windows::Win32::System::Shutdown::LockWorkStation() }.is_ok();
         info!("[host:{session:016x}] lock_requested submitted={locked}");
+    }
+    if let Some(bulk) = bulk {
+        bulk.join();
     }
     if let Ok(Err(e)) = cap_thread.join() {
         warn2!("[host:{session:016x}] stream_ended error={e}");
@@ -681,12 +620,7 @@ fn handle_control(
     };
     match mt {
         MsgType::Ping => {
-            let mut w = Writer::new();
-            w.u64(util::now_ms());
-            let _ = writer
-                .lock()
-                .unwrap()
-                .send(&Frame::new(MsgType::Pong, f.seq, w.finish()));
+            let _ = reply_ping(writer, f.seq);
         }
         MsgType::Pong => {}
         MsgType::OpenDisplaySettings if f.payload.is_empty() => {
@@ -837,97 +771,6 @@ fn handle_control(
             s.alive.store(false, Ordering::SeqCst);
             return Err("主控端主动断开".into());
         }
-        MsgType::ClipboardSync => {
-            if let Some(text) = crate::clip_sync::decode_text(&f.payload) {
-                rcremote::clipboard::set_synchronized_text(&text, rcremote::clipboard::sequence_number());
-            }
-        }
-        MsgType::ClipboardRequest => {
-            let Some(text) = rcremote::clipboard::get_text() else {
-                return Ok(());
-            };
-            let mut w = Writer::new();
-            w.str(&text);
-            let _ =
-                writer
-                    .lock()
-                    .unwrap()
-                    .send(&Frame::new(MsgType::ClipboardSync, f.seq, w.finish()));
-        }
-        MsgType::FileOffer => {
-            let result = {
-                let mut state = state.lock().unwrap();
-                let result = state.recv.begin(&f.payload);
-                if result.is_ok() {
-                    state.receiving_file = Some(f.seq);
-                }
-                result
-            };
-            let mut w = Writer::new();
-            match result {
-                Ok((name, size)) => {
-                    info!("[host:{session:016x}] file_accepted bytes={size}");
-                    w.u8(1).str(&name).u8(1);
-                }
-                Err(e) => {
-                    warn2!("[host:{session:016x}] file_offer_rejected");
-                    let _ = e;
-                    w.u8(0).str("远端无法接收文件，可能存在同名文件");
-                }
-            }
-            let _ =
-                writer
-                    .lock()
-                    .unwrap()
-                    .send(&Frame::new(MsgType::FileAccept, f.seq, w.finish()));
-        }
-        MsgType::FileChunk => {
-            let error = {
-                let mut state = state.lock().unwrap();
-                if !accepts_file_frame(state.receiving_file, f.seq) {
-                    return Ok(());
-                }
-                let failed = state.recv.write_chunk(&f.payload).err();
-                if failed.is_some() {
-                    state.receiving_file = None;
-                    state.recv.cancel();
-                }
-                failed
-            };
-            if error.is_some() {
-                warn2!("[host:{session:016x}] file_chunk_rejected");
-                send_file_result(writer, f.seq, false, "写入远端文件失败")?;
-            }
-        }
-        MsgType::FileDone => {
-            let saved = {
-                let mut state = state.lock().unwrap();
-                if !accepts_file_frame(state.receiving_file, f.seq) {
-                    return Ok(());
-                }
-                state.receiving_file = None;
-                state.recv.finish(&f.payload).is_ok()
-            };
-            if saved {
-                info!("[host:{session:016x}] file_saved");
-            } else {
-                warn2!("[host:{session:016x}] file_integrity_check_failed");
-            }
-            send_file_result(
-                writer,
-                f.seq,
-                saved,
-                if saved { "" } else { "远端校验失败" },
-            )?;
-        }
-        MsgType::FileCancel => {
-            let mut state = state.lock().unwrap();
-            if accepts_file_frame(state.receiving_file, f.seq) {
-                state.receiving_file = None;
-                state.recv.cancel();
-                info!("对端取消了文件传输");
-            }
-        }
         MsgType::Stat => {}
         other => {
             rcremote::dbg2!("忽略消息 {:?}", other);
@@ -938,6 +781,25 @@ fn handle_control(
 
 #[allow(dead_code)]
 fn _unused(_: codec::FrameBegin) {}
+
+fn reply_ping(writer: &Mutex<ConnWriter>, seq: u32) -> std::io::Result<()> {
+    let mut payload = Writer::new();
+    payload.u64(util::now_ms());
+    writer
+        .lock()
+        .unwrap()
+        .send(&Frame::new(MsgType::Pong, seq, payload.finish()))
+}
+
+fn send_error(writer: &Mutex<ConnWriter>, seq: u32, reason: &str) -> Result<(), String> {
+    let mut payload = Writer::new();
+    payload.str(reason);
+    let mut writer = writer.lock().unwrap();
+    writer
+        .send(&Frame::new(MsgType::Error, seq, payload.finish()))
+        .inspect_err(|_| writer.shutdown())
+        .map_err(|error| error.to_string())
+}
 
 fn send_file_result(
     writer: &Mutex<ConnWriter>,
@@ -994,20 +856,18 @@ fn start_download(
     active: &Arc<Mutex<Option<Download>>>,
     writer: &Arc<Mutex<ConnWriter>>,
     report_preparation: bool,
-) {
+) -> Result<(), String> {
     let path = std::str::from_utf8(&frame.payload)
         .ok()
         .and_then(|name| transfer::shared_file(&crate::paths::shared_dir(), name));
     let mut active_job = active.lock().unwrap();
     if active_job.is_some() {
         drop(active_job);
-        let _ = send_file_result(writer, frame.seq, false, "远端正在准备另一个文件");
-        return;
+        return send_file_result(writer, frame.seq, false, "远端正在准备另一个文件");
     }
     let Some(path) = path else {
         drop(active_job);
-        let _ = send_file_result(writer, frame.seq, false, "远端共享文件已移除");
-        return;
+        return send_file_result(writer, frame.seq, false, "远端共享文件已移除");
     };
     let id = frame.seq;
     let (tx, rx) = mpsc::channel();
@@ -1030,6 +890,7 @@ fn start_download(
             report_preparation,
         );
     });
+    Ok(())
 }
 
 fn run_download(

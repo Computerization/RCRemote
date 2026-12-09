@@ -4,49 +4,172 @@ use eframe::egui::{self, Color32, ColorImage, Context, ImageData, TextureHandle}
 use std::sync::Arc;
 
 const OPTIONS: egui::TextureOptions = egui::TextureOptions::LINEAR;
+const BLOCK: usize = 64;
+const MAX_VIDEO_UPLOADS: usize = 8;
+const MAX_COMPARE_PIXELS: usize = 4096 * 2160;
 
 #[derive(Default)]
 pub(super) struct VideoTexture {
     pub(super) handle: Option<TextureHandle>,
     baseline: Option<FrameStamp>,
     full_image: Option<Arc<ColorImage>>,
+    video_pixels: Option<Arc<Vec<u8>>>,
 }
 
 impl VideoTexture {
     pub(super) fn invalidate(&mut self) {
         self.baseline = None;
         self.full_image = None;
+        self.video_pixels = None;
     }
 
-    pub(super) fn submit(&mut self, ctx: &Context, frame: &FrameInfo) {
+    pub(super) fn submit(&mut self, ctx: &Context, frame: &FrameInfo) -> usize {
         let full = Region::full([frame.width, frame.height]);
-        if let Some(texture) = &mut self.handle {
-            let damage = self.baseline.and_then(|base| frame.damage.since(base));
-            let regions = damage
-                .as_ref()
-                .map_or(&[][..], |damage| damage.upload_regions(full));
-            if regions.is_empty() {
-                texture.set(full_image(&mut self.full_image, frame, full), OPTIONS);
+        let [width, height] = full.size();
+        let stamp = frame.damage.stamp();
+        let compare_video = frame.hardware_video && frame.stride * height <= MAX_COMPARE_PIXELS * 4;
+        let video_damage = self.baseline.zip(stamp).and_then(|(base, stamp)| {
+            // H.264 produces a complete canvas. Comparing against the last presented
+            // image also covers decoded frames replaced in the mailbox.
+            let compatible = stamp.serial > base.serial
+                && base
+                    == FrameStamp {
+                        serial: base.serial,
+                        id: base.id,
+                        ..stamp
+                    };
+            if compare_video && compatible {
+                video_damage(self.video_pixels.as_deref()?, frame)
             } else {
-                self.full_image = None;
-                // Every region comes from the newest complete canvas.
-                for &region in regions {
-                    texture.set_partial(region.origin(), color_image(frame, region), OPTIONS);
+                None
+            }
+        });
+        self.video_pixels = compare_video.then(|| Arc::clone(&frame.data));
+        let baseline = std::mem::replace(&mut self.baseline, stamp);
+
+        if let Some(texture) = &mut self.handle {
+            if let Some(damage) = video_damage {
+                for region in &damage.regions[..damage.count] {
+                    let size = [
+                        region.end[0] - region.start[0],
+                        region.end[1] - region.start[1],
+                    ];
+                    texture.set_partial(
+                        region.start,
+                        color_image(frame, region.start, size),
+                        OPTIONS,
+                    );
+                }
+                return damage.area * 4;
+            }
+            if let Some(damage) = baseline
+                .filter(|_| !frame.hardware_video)
+                .and_then(|base| frame.damage.since(base))
+            {
+                let regions = damage.upload_regions(full);
+                if !regions.is_empty() {
+                    self.full_image = None;
+                    // Every region comes from the newest complete canvas.
+                    return regions
+                        .iter()
+                        .map(|region| {
+                            let [width, height] = region.size();
+                            texture.set_partial(
+                                region.origin(),
+                                color_image(frame, region.origin(), region.size()),
+                                OPTIONS,
+                            );
+                            width * height * 4
+                        })
+                        .sum();
                 }
             }
+            texture.set(full_image(&mut self.full_image, frame, full), OPTIONS);
         } else {
             let image = full_image(&mut self.full_image, frame, full);
             self.handle = Some(ctx.load_texture("remote-screen", image, OPTIONS));
         }
-        self.baseline = frame.damage.stamp();
+        width * height * 4
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct VideoRegion {
+    start: [usize; 2],
+    end: [usize; 2],
+}
+
+#[derive(Default)]
+struct VideoDamage {
+    regions: [VideoRegion; MAX_VIDEO_UPLOADS],
+    count: usize,
+    area: usize,
+}
+
+impl VideoDamage {
+    fn add_run(&mut self, start: [usize; 2], end: [usize; 2]) -> Option<()> {
+        self.area += (end[0] - start[0]) * (end[1] - start[1]);
+        let above = self.regions[..self.count].iter_mut().find(|region| {
+            region.start[0] == start[0] && region.end[0] == end[0] && region.end[1] == start[1]
+        });
+        if let Some(above) = above {
+            above.end[1] = end[1];
+        } else {
+            *self.regions.get_mut(self.count)? = VideoRegion { start, end };
+            self.count += 1;
+        }
+        Some(())
+    }
+}
+
+fn video_damage(previous: &[u8], frame: &FrameInfo) -> Option<VideoDamage> {
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    let max_area = width * height / 4;
+    let mut damage = VideoDamage::default();
+    let current = frame.data.as_slice();
+    for y in (0..height).step_by(BLOCK) {
+        let bottom = (y + BLOCK).min(height);
+        let band = y * frame.stride..bottom * frame.stride;
+        if current[band.clone()] == previous[band] {
+            continue;
+        }
+        let mut run = None;
+        for x in (0..width).step_by(BLOCK) {
+            let right = (x + BLOCK).min(width);
+            let changed = (y..bottom).any(|row| {
+                let offset = row * frame.stride;
+                let range = offset + x * 4..offset + right * 4;
+                let (now, before) = (&current[range.clone()], &previous[range]);
+                now != before
+                    && now
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(before.as_chunks::<4>().0)
+                        .any(|(now, before)| now[..3] != before[..3])
+            });
+            if changed {
+                let start = *run.get_or_insert(x);
+                // Stop early even if an entire band forms a single changed run.
+                if damage.area + (right - start) * (bottom - y) > max_area {
+                    return None;
+                }
+            } else if let Some(start) = run.take() {
+                damage.add_run([start, y], [x, bottom])?;
+            }
+        }
+        if let Some(start) = run {
+            damage.add_run([start, y], [width, bottom])?;
+        }
+    }
+    Some(damage)
 }
 
 fn full_image(cache: &mut Option<Arc<ColorImage>>, frame: &FrameInfo, full: Region) -> ImageData {
     let [width, height] = full.size();
     if width * 4 != frame.stride {
         *cache = None;
-        return color_image(frame, full).into();
+        return color_image(frame, full.origin(), full.size()).into();
     }
     // An outstanding texture delta owns its pixels until the renderer finishes with it.
     if let Some(image) = cache
@@ -59,7 +182,7 @@ fn full_image(cache: &mut Option<Arc<ColorImage>>, frame: &FrameInfo, full: Regi
             *pixel = opaque_bgra(bgra);
         }
     } else {
-        *cache = Some(Arc::new(color_image(frame, full)));
+        *cache = Some(Arc::new(color_image(frame, full.origin(), full.size())));
     }
     ImageData::Color(Arc::clone(cache.as_ref().unwrap()))
 }
@@ -72,9 +195,7 @@ fn opaque_bgra(bgra: [u8; 4]) -> Color32 {
     Color32::from_rgba_premultiplied(r, g, b, a)
 }
 
-fn color_image(frame: &FrameInfo, region: Region) -> ColorImage {
-    let [x, y] = region.origin();
-    let [width, height] = region.size();
+fn color_image(frame: &FrameInfo, [x, y]: [usize; 2], [width, height]: [usize; 2]) -> ColorImage {
     let rows = &frame.data[y * frame.stride..(y + height) * frame.stride];
     let line = width * 4;
     let opaque_rgb = |p: &[u8]| Color32::from_rgb(p[2], p[1], p[0]);
@@ -179,8 +300,9 @@ mod tests {
         }
         let rgba: Vec<_> = frame
             .data
-            .chunks_exact(4)
-            .map(|p| Color32::from_rgb(p[2], p[1], p[0]))
+            .chunks_exact(frame.stride)
+            .flat_map(|row| row[..frame.width as usize * 4].chunks_exact(4))
+            .map(|pixel| Color32::from_rgb(pixel[2], pixel[1], pixel[0]))
             .collect();
         assert_eq!(*canvas, rgba);
     }
@@ -398,7 +520,10 @@ mod tests {
                 "monitor" => frame.monitor += 1,
                 "color" => frame.true_color = false,
                 "codec" => frame.hardware_video = true,
-                "invalidate" => video.invalidate(),
+                "invalidate" => {
+                    frame.hardware_video = false;
+                    video.invalidate();
+                }
                 _ => unreachable!(),
             }
             frame.tiles.clear();
@@ -472,5 +597,89 @@ mod tests {
             &mut canvas,
             &[(None, [8, 6]), (Some([1, 1]), [1, 1])],
         );
+    }
+
+    #[test]
+    fn h264_uses_the_last_presented_canvas_across_skips_and_joins_adjacent_blocks() {
+        let ctx = Context::default();
+        let mut video = VideoTexture::default();
+        let mut frame = frame(321, 257);
+        frame.hardware_video = true;
+        let mut canvas = Vec::new();
+        decoded(&mut frame);
+        check_upload(&mut video, &ctx, &frame, &mut canvas, &[(None, [321, 257])]);
+
+        // The change in the skipped decode still needs to reach the texture.
+        frame.frame_id += 1;
+        tile(&mut frame, [70, 70, 1, 1], [5, 6, 7, 0]);
+        frame.tiles.clear();
+        decoded(&mut frame);
+        frame.frame_id += 1;
+        tile(&mut frame, [70, 135, 1, 1], [8, 9, 10, 0]);
+        tile(&mut frame, [320, 256, 1, 1], [11, 12, 13, 0]);
+        frame.tiles.clear();
+        decoded(&mut frame);
+        check_upload(
+            &mut video,
+            &ctx,
+            &frame,
+            &mut canvas,
+            &[(Some([64, 64]), [64, 128]), (Some([320, 256]), [1, 1])],
+        );
+
+        frame.frame_id += 1;
+        decoded(&mut frame);
+        check_upload(&mut video, &ctx, &frame, &mut canvas, &[]);
+
+        frame.frame_id += 1;
+        frame.epoch += 1;
+        decoded(&mut frame);
+        check_upload(&mut video, &ctx, &frame, &mut canvas, &[(None, [321, 257])]);
+    }
+
+    #[test]
+    fn h264_ignores_alpha_and_padding_and_falls_back_for_dense_or_fragmented_frames() {
+        let ctx = Context::default();
+        let mut video = VideoTexture::default();
+        let mut frame = frame(640, 383);
+        frame.hardware_video = true;
+        frame.stride += 16;
+        frame.data = Arc::new(vec![0; frame.stride * frame.height as usize]);
+        let mut canvas = Vec::new();
+        decoded(&mut frame);
+        check_upload(&mut video, &ctx, &frame, &mut canvas, &[(None, [640, 383])]);
+
+        for row in Arc::make_mut(&mut frame.data).chunks_exact_mut(frame.stride) {
+            let (pixels, padding) = row.split_at_mut(640 * 4);
+            padding.fill(128);
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel[3] = 128;
+            }
+        }
+        frame.frame_id += 1;
+        decoded(&mut frame);
+        check_upload(&mut video, &ctx, &frame, &mut canvas, &[]);
+
+        // Nine isolated blocks exceed the upload count while staying under the area cap.
+        for y in [0, 128] {
+            for x in [0, 128, 256, 384, 512] {
+                if x != 512 || y != 128 {
+                    tile(&mut frame, [x, y, 1, 1], [1, 0, 0, 0]);
+                }
+            }
+        }
+        frame.tiles.clear();
+        frame.frame_id += 1;
+        decoded(&mut frame);
+        check_upload(&mut video, &ctx, &frame, &mut canvas, &[(None, [640, 383])]);
+
+        Arc::make_mut(&mut frame.data).fill(42);
+        frame.frame_id += 1;
+        decoded(&mut frame);
+        check_upload(&mut video, &ctx, &frame, &mut canvas, &[(None, [640, 383])]);
+
+        frame.frame_id += 1;
+        decoded(&mut frame);
+        check_upload(&mut video, &ctx, &frame, &mut canvas, &[]);
     }
 }

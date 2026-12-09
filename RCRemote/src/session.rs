@@ -16,6 +16,8 @@ use identity::{IdentityProof, CAPABILITY};
 const TIMEOUT: Duration = Duration::from_secs(10);
 const PREVIEW: u8 = 1;
 const ADAPTIVE_VIEWPORT: &[u8] = b"RCRV\x01";
+// Legacy peers ignore the sequence on Auth and return a zero sequence.
+const BULK_STREAM_CAPABILITY: u32 = 1;
 
 fn quic_proof(token: &str, binding: &[u8; 32], salt: &[u8; 16], side: &[u8]) -> [u8; 32] {
     let mut mac = Hmac::<Sha256>::new_from_slice(token.as_bytes()).expect("HMAC key");
@@ -200,7 +202,9 @@ fn authenticate<T>(
     } else {
         auth.str(token).bytes(auth_extension);
     }
-    send(conn, MsgType::Auth, auth)?;
+    let bulk = cfg!(feature = "quic") && binding.is_some() && registration.is_some();
+    conn.send(&Frame::new(MsgType::Auth, if bulk { BULK_STREAM_CAPABILITY } else { 0 }, auth.finish()))
+        .map_err(|error| error.to_string())?;
     let result = recv(conn, MsgType::AuthResult)?;
     let mut r = Reader::new(&result.payload);
     let accepted = r.u8()? == 1;
@@ -235,6 +239,10 @@ fn authenticate<T>(
         }
     }
     conn.session_id = u64::from_le_bytes(salt[..8].try_into().unwrap());
+    #[cfg(feature = "quic")]
+    if bulk && result.seq == BULK_STREAM_CAPABILITY {
+        conn.open_bulk(true).map_err(|error| error.to_string())?;
+    }
     Ok((peer.version.unwrap_or_default(), lease))
 }
 
@@ -299,6 +307,8 @@ fn authenticate_inbound<T>(
         conn.set_cipher_pair(rx, tx);
     }
     let frame = recv(conn, MsgType::Auth)?;
+    let bulk = cfg!(feature = "quic") && binding.is_some() && registration.is_some()
+        && frame.seq == BULK_STREAM_CAPABILITY;
     let mut auth = Reader::new(&frame.payload);
     let controller_proof =
         binding.map(|binding| quic_proof(&snapshot, &binding, &salt, b"controller"));
@@ -347,7 +357,8 @@ fn authenticate_inbound<T>(
     } else {
         (auth.rest() == ADAPTIVE_VIEWPORT, None)
     };
-    send(conn, MsgType::AuthResult, result)?;
+    conn.send(&Frame::new(MsgType::AuthResult, if bulk { BULK_STREAM_CAPABILITY } else { 0 }, result.finish()))
+        .map_err(|error| error.to_string())?;
     if lease.is_some() {
         if !recv(conn, MsgType::Auth)?.payload.is_empty() {
             return Err("设备身份确认消息格式无效".into());
@@ -358,6 +369,10 @@ fn authenticate_inbound<T>(
     }
     conn.session_id = u64::from_le_bytes(salt[..8].try_into().unwrap());
     conn.adaptive_viewport = adaptive_viewport;
+    #[cfg(feature = "quic")]
+    if bulk {
+        conn.open_bulk(false).map_err(|error| error.to_string())?;
+    }
     Ok(Some((client, lease)))
 }
 

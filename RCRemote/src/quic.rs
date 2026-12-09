@@ -17,7 +17,11 @@ pub const VERSION: u16 = 2;
 const ALPN: &[u8] = b"rcremote/2";
 const SERVER_NAME: &str = "rcremote.invalid";
 const STREAM_TIMEOUT: Duration = Duration::from_secs(8);
-const VIDEO_STREAMS: u32 = 4;
+const INITIAL_VIDEO_STREAMS: u32 = 4;
+// A 120 Hz sender can keep several independent updates in flight on a WAN.
+// Receiver queue limits separately bound how much dependent video is decoded.
+const VIDEO_STREAMS: u32 = 16;
+const BULK_STREAM_TAG: &[u8; 8] = b"RCRBULK1";
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -69,8 +73,8 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
     config
         .max_idle_timeout(Some(Duration::from_secs(18).try_into().unwrap()))
         .keep_alive_interval(Some(Duration::from_secs(4)))
-        .max_concurrent_bidi_streams(1u32.into())
-        .max_concurrent_uni_streams(VIDEO_STREAMS.into())
+        .max_concurrent_bidi_streams(2u32.into())
+        .max_concurrent_uni_streams(INITIAL_VIDEO_STREAMS.into())
         .datagram_receive_buffer_size(None);
     Arc::new(config)
 }
@@ -287,6 +291,7 @@ pub struct QuicTransport {
     rx: Option<quinn::RecvStream>,
     read_timeout: Duration,
     kind: TransportKind,
+    control_stream: bool,
     pub(crate) relay_lease: Option<Arc<relay::Lease>>,
 }
 
@@ -306,6 +311,7 @@ impl QuicTransport {
             rx: Some(rx),
             read_timeout: STREAM_TIMEOUT,
             kind,
+            control_stream: true,
             relay_lease: None,
         }
     }
@@ -406,7 +412,7 @@ impl Transport for QuicTransport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let reader = self.rx.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
         let read = bounded(reader.read(buf), self.read_timeout);
-        let received = match video::control_wake(&self.connection) {
+        let received = match self.control_stream.then(|| video::control_wake(&self.connection)).flatten() {
             Some(video) => block(async {
                 // A single Quinn read is cancel-safe. Keep ready control bytes
                 // and stream closure ahead of the video wake.
@@ -454,6 +460,30 @@ impl Transport for QuicTransport {
     fn quic_connection(&self) -> Option<&quinn::Connection> {
         Some(&self.connection)
     }
+
+    fn open_bulk_stream(&self, controller: bool) -> io::Result<Box<dyn Transport>> {
+        let (tx, rx) = block(async {
+            bounded(async {
+                if controller {
+                    let (mut tx, rx) = self.connection.open_bi().await.map_err(io::Error::other)?;
+                    tx.write_all(BULK_STREAM_TAG).await.map_err(io::Error::other)?;
+                    Ok::<_, io::Error>((tx, rx))
+                } else {
+                    let (tx, mut rx) = self.connection.accept_bi().await.map_err(io::Error::other)?;
+                    let mut tag = [0; BULK_STREAM_TAG.len()];
+                    rx.read_exact(&mut tag).await.map_err(io::Error::other)?;
+                    if &tag != BULK_STREAM_TAG {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    Ok((tx, rx))
+                }
+            }, STREAM_TIMEOUT).await
+        })?;
+        let mut stream = Self::new(self.endpoint.clone(), self.connection.clone(), tx, rx, self.kind);
+        stream.control_stream = false;
+        let _ = stream.tx.lock().unwrap().set_priority(-10);
+        Ok(Box::new(stream))
+    }
     fn try_clone_write(&self) -> io::Result<Box<dyn Transport>> {
         Ok(Box::new(Self {
             endpoint: self.endpoint.clone(),
@@ -462,6 +492,7 @@ impl Transport for QuicTransport {
             rx: None,
             read_timeout: STREAM_TIMEOUT,
             kind: self.kind,
+            control_stream: self.control_stream,
             relay_lease: self.relay_lease.clone(),
         }))
     }

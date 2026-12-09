@@ -12,6 +12,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -37,6 +38,7 @@ using namespace std::chrono_literals;
 constexpr unsigned max_pending = 8;
 constexpr HRESULT timed_out = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
 constexpr BYTE start_code[] = {0, 0, 0, 1};
+constexpr LONGLONG no_pts = -1;
 
 void check(HRESULT hr) {
     if (FAILED(hr)) throw hr;
@@ -177,6 +179,7 @@ void append_nal(std::vector<BYTE>& bytes, const BYTE* begin, const BYTE* end) {
 struct Packet {
     std::vector<BYTE> bytes;
     bool idr = false;
+    LONGLONG pts = no_pts;
 };
 
 class H264 {
@@ -434,16 +437,23 @@ public:
                                                TIMER_MODIFY_STATE | SYNCHRONIZE);
     }
 
-    int push(const BYTE* bgra, UINT32 stride, bool force_idr) {
+    int set_bitrate(UINT32 bitrate) {
+        if (bitrate == format_.bitrate) return 1;
+        if (set_u32(CODECAPI_AVEncCommonMeanBitRate, bitrate) != S_OK) return 0;
+        format_.bitrate = bitrate;
+        return 1;
+    }
+
+    int push(const BYTE* bgra, UINT32 stride, bool force_idr, LONGLONG& input_pts) {
         delivered_ = {};
         ComPtr<IMFSample> sample;
         const auto input_deadline = Clock::now() + 60ms;
-        while (!input_credits_ || !prepare_input(bgra, stride, sample)) {
+        while (in_flight_count_ == in_flight_.size() || !input_credits_ ||
+               !prepare_input(bgra, stride, sample)) {
             if (Clock::now() >= input_deadline) check(timed_out);
             if (!poll_event()) pause_polling();
         }
 
-        if (in_flight_ >= max_pending) check(MF_E_NOTACCEPTING);
         const LONGLONG pts = format_.time(frame_);
         check(sample->SetSampleTime(pts));
         check(sample->SetSampleDuration(format_.time(frame_ + 1) - pts));
@@ -451,7 +461,8 @@ public:
         check(mft_->ProcessInput(input_, sample.Get(), 0));
         sample.Reset();
         --input_credits_;
-        ++in_flight_;
+        in_flight_[in_flight_count_++] = pts;
+        input_pts = pts;
         ++frame_;
 
         const auto output_wait = std::clamp(1000ms / format_.fps, 4ms, 25ms);
@@ -552,9 +563,13 @@ private:
         if (!lock.length) return;
         auto packet = h264_.normalize(lock.bytes, lock.length, mft_.Get(), output_);
         if (packet.bytes.empty()) return;
-        if (!in_flight_ || pending_.size() >= max_pending) check(MF_E_INVALID_STREAM_DATA);
+        check(sample->GetSampleTime(&packet.pts));
+        auto end = in_flight_.begin() + in_flight_count_;
+        const auto match = std::find(in_flight_.begin(), end, packet.pts);
+        if (match == end || pending_.size() >= max_pending) check(MF_E_INVALID_STREAM_DATA);
+        // Retire the input identified by the transform, even if it returned out of order.
+        *match = in_flight_[--in_flight_count_];
         pending_.push_back(std::move(packet));
-        --in_flight_;
     }
 
     Format format_;
@@ -567,9 +582,10 @@ private:
     Timer timer_;
     DWORD input_ = 0, output_ = 0;
     uint64_t frame_ = 0;
-    unsigned input_credits_ = 0, in_flight_ = 0;
+    unsigned input_credits_ = 0, in_flight_count_ = 0;
     bool streaming_ = false;
     H264 h264_;
+    std::array<LONGLONG, max_pending> in_flight_{};
     std::deque<Packet> pending_;
     Packet delivered_;
 };
@@ -626,10 +642,12 @@ struct MfRuntime {
 };
 
 struct Request {
-    const BYTE* bgra;
-    UINT32 stride;
-    bool force_idr;
+    const BYTE* bgra = nullptr;
+    UINT32 stride = 0;
+    bool force_idr = false;
+    UINT32 bitrate = 0;
     int status = 0;
+    LONGLONG input_pts = no_pts;
     const Packet* packet = nullptr;
 };
 
@@ -694,8 +712,13 @@ private:
                 lock.unlock();
                 if (!failure) {
                     try {
-                        request.status = encoder->push(request.bgra, request.stride, request.force_idr);
-                        if (request.status == 1) request.packet = &encoder->delivered();
+                        if (request.bitrate) {
+                            request.status = encoder->set_bitrate(request.bitrate);
+                        } else {
+                            request.status = encoder->push(request.bgra, request.stride, request.force_idr,
+                                                           request.input_pts);
+                            if (request.status == 1) request.packet = &encoder->delivered();
+                        }
                     } catch (HRESULT hr) {
                         failure = hr;
                     } catch (const std::bad_alloc&) {
@@ -745,27 +768,47 @@ extern "C" void* rcr_mf_encoder_new(uint32_t width, uint32_t height, uint32_t fp
     }
 }
 
-// Serialize calls for each handle, including free. Status 0 or 1 consumes the
-// input frame. Status 1 borrows one Annex B access unit until the next push or
-// free. It may belong to an earlier input if the encoder buffered that frame.
-// Any supplied out-parameters are cleared on status 0 or a negative HRESULT.
+// Serialize calls for each handle, including free. Status 1 applies the CBR
+// target on the running transform, status 0 requests a rebuild, and a negative
+// HRESULT indicates an invalid argument or a failed encoder.
+extern "C" int rcr_mf_encoder_set_bitrate(void* ctx, uint32_t kbps) noexcept {
+    auto* encoder = static_cast<Encoder*>(ctx);
+    if (!encoder || !kbps || kbps > UINT32_MAX / 1000) return E_INVALIDARG;
+    try {
+        Request request;
+        request.bitrate = kbps * 1000;
+        encoder->submit(request);
+        return request.status;
+    } catch (...) {
+        return E_FAIL;
+    }
+}
+
+// Status 0 or 1 consumes the frame and reports its input PTS in 100 ns units.
+// Status 1 borrows one Annex B access unit until the next push or free and
+// reports its transform-provided output PTS in the same units. Unset PTS is -1.
 extern "C" int rcr_mf_encoder_push(void* ctx, const uint8_t* bgra, size_t bgra_len,
                                    uint32_t stride, int force_idr, const uint8_t** data,
-                                   size_t* len, int* is_idr) noexcept {
+                                   size_t* len, int* is_idr, int64_t* input_pts, int64_t* output_pts) noexcept {
     if (data) *data = nullptr;
     if (len) *len = 0;
     if (is_idr) *is_idr = 0;
+    if (input_pts) *input_pts = no_pts;
+    if (output_pts) *output_pts = no_pts;
     auto* encoder = static_cast<Encoder*>(ctx);
-    if (!encoder || !bgra || !data || !len || !is_idr || !encoder->valid_input(bgra_len, stride)) {
+    if (!encoder || !bgra || !data || !len || !is_idr || !input_pts || !output_pts ||
+        !encoder->valid_input(bgra_len, stride)) {
         return E_INVALIDARG;
     }
     try {
         Request request{bgra, stride, force_idr != 0};
         encoder->submit(request);
+        if (request.status >= 0) *input_pts = request.input_pts;
         if (request.status == 1) {
             *data = request.packet->bytes.data();
             *len = request.packet->bytes.size();
             *is_idr = request.packet->idr;
+            *output_pts = request.packet->pts;
         }
         return request.status;
     } catch (...) {

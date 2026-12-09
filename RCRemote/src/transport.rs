@@ -139,6 +139,11 @@ pub trait Transport: Send {
         None
     }
 
+    #[cfg(feature = "quic")]
+    fn open_bulk_stream(&self, _controller: bool) -> io::Result<Box<dyn Transport>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// 克隆出独立的写端（用于读写分离，避免阻塞读拖慢发送）
     fn try_clone_write(&self) -> std::io::Result<Box<dyn Transport>>;
 }

@@ -33,6 +33,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.32
+
+- Windows H.264 优先在原编码器上应用码率调整，使用实际输出时间戳恢复关键帧。主控端使用异步读回。 Windows H.264 applies supported bitrate changes in place and uses output timestamps to recover keyframes. The Windows viewer reads back frames asynchronously.
+- 新版两端将文件和剪贴板流量放到独立的 QUIC 流，键盘与鼠标继续走控制流。候选线路有首帧后才接管会话。 Current peers use a dedicated QUIC stream for file and clipboard traffic. Keyboard and mouse events remain on the control stream. A replacement route takes over after its first frame arrives.
+- 修复 Windows 返回普通桌面后偶尔丢失首帧的问题。UAC 安全桌面仍需现场处理。 Fixed a race that could drop the first frame after returning to the regular Windows desktop. UAC prompts on the secure desktop still require local interaction.
+
 ### v1.8.31
 
 - 支持的 Windows 会话默认启用 H.264。控制中心的「使用 H.264 编码」可按设备关闭，已有保存设置继续生效。 Supported Windows sessions enable H.264 by default. Use H.264 encoding in Control Center can be turned off per device, and existing choices are preserved.
@@ -210,7 +216,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.31**。 The table describes **v1.8.31**.
+下表对应 **v1.8.32**。 The table describes **v1.8.32**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 

@@ -327,6 +327,7 @@ pub enum WriteError {
 }
 
 /// The native revision and unique marker of a published clipboard write.
+#[derive(Clone)]
 pub struct WriteReceipt {
     sequence: u32,
     marker: [u8; 24],

@@ -1,15 +1,32 @@
-use super::Packet;
+use super::{newer, Packet};
 use crate::codec::FrameBegin;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-const READY_LIMIT: usize = 2;
-const PENDING_LIMIT: usize = 2;
+// Keep the same total frame budget regardless of the QUIC stream window.
+// The ordered chain can use every slot while there is no gap.
+const BUFFER_LIMIT: usize = 4;
+const REORDER_LIMIT: usize = 2;
 const HOLD: Duration = Duration::from_millis(16);
 
-struct PendingPacket {
+struct ReorderedPacket {
     packet: Packet,
     expires_at: Instant,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RecoveryReason {
+    ReorderTimeout,
+    ReorderOverflow,
+    ConsumerBacklog,
+    IncompatibleDelta,
+}
+
+pub(super) struct Recovery {
+    pub(super) reason: RecoveryReason,
+    pub(super) epoch: u32,
+    pub(super) expected: Option<u32>,
+    pub(super) frame_id: u32,
 }
 
 #[derive(Default)]
@@ -18,9 +35,9 @@ pub(super) struct ReceiveQueue {
     last_ready: Option<FrameBegin>,
     // Ready packets form one ordered chain. An independent frame replaces it.
     ready: VecDeque<Packet>,
-    pending: Vec<PendingPacket>,
+    reordered: Vec<ReorderedPacket>,
     needs_keyframe: bool,
-    recovery_due: bool,
+    recovery_due: Option<Recovery>,
 }
 
 impl ReceiveQueue {
@@ -33,9 +50,9 @@ impl ReceiveQueue {
             self.epoch = Some(packet.epoch);
             self.last_ready = None;
             self.ready.clear();
-            self.pending.clear();
+            self.reordered.clear();
             self.needs_keyframe = false;
-            self.recovery_due = false;
+            self.recovery_due = None;
         }
 
         let id = packet.begin.frame_id;
@@ -51,10 +68,10 @@ impl ReceiveQueue {
             // The newer independent picture is already decodable. Skip work
             // on earlier ready pictures even when there is no sequence gap.
             self.ready.clear();
-            self.pending
+            self.reordered
                 .retain(|held| newer(held.packet.begin.frame_id, id));
             self.needs_keyframe = false;
-            self.recovery_due = false;
+            self.recovery_due = None;
             self.enqueue(packet);
             self.flush();
             return;
@@ -62,54 +79,58 @@ impl ReceiveQueue {
 
         if self.needs_keyframe
             || self
-                .pending
+                .reordered
                 .iter()
                 .any(|held| held.packet.begin.frame_id == id)
         {
             return;
         }
-        if self.ready.len() < READY_LIMIT && follows(self.last_ready.as_ref(), &packet.begin) {
-            self.enqueue(packet);
-            self.flush();
-        } else if self.pending.len() < PENDING_LIMIT {
-            self.pending.push(PendingPacket {
+        if self.expected() == Some(id) {
+            if self.enqueue_delta(packet) {
+                self.flush();
+            }
+        } else if self.reordered.len() < REORDER_LIMIT && self.buffered() < BUFFER_LIMIT {
+            self.reordered.push(ReorderedPacket {
                 packet,
                 expires_at: now + HOLD,
             });
         } else {
-            self.recover(|_| true);
+            self.recover(RecoveryReason::ReorderOverflow, id);
         }
     }
 
     pub(super) fn pop(&mut self, now: Instant) -> Option<Packet> {
         self.expire(now);
-        let packet = self.ready.pop_front()?;
-        self.flush();
-        Some(packet)
+        self.ready.pop_front()
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
         // A promoted or superseded frame no longer sets another frame's deadline.
-        self.pending.iter().map(|held| held.expires_at).min()
-    }
-
-    pub(super) fn has_ready(&self) -> bool {
-        !self.ready.is_empty()
+        self.reordered.iter().map(|held| held.expires_at).min()
     }
 
     pub(super) fn can_wake_reader(&self) -> bool {
-        self.has_ready() || self.recovery_due
+        !self.ready.is_empty() || self.recovery_due.is_some()
     }
 
-    pub(super) fn take_recovery(&mut self) -> bool {
+    pub(super) fn take_recovery(&mut self) -> Option<Recovery> {
         // A control message may wake the reader before it drains the frames
         // retained ahead of a gap. Let those frames use the current decoder.
-        self.ready.is_empty() && std::mem::take(&mut self.recovery_due)
+        if self.ready.is_empty() {
+            self.recovery_due.take()
+        } else {
+            None
+        }
     }
 
     pub(super) fn expire(&mut self, now: Instant) {
-        if self.deadline().is_some_and(|at| at <= now) {
-            self.recover(|held| held.expires_at <= now);
+        if let Some(held) = self
+            .reordered
+            .iter()
+            .min_by_key(|held| held.expires_at)
+            .filter(|held| held.expires_at <= now)
+        {
+            self.recover(RecoveryReason::ReorderTimeout, held.packet.begin.frame_id);
         }
     }
 
@@ -122,49 +143,75 @@ impl ReceiveQueue {
         self.ready.push_back(packet);
     }
 
+    fn expected(&self) -> Option<u32> {
+        self.last_ready
+            .as_ref()
+            .map(|last| last.frame_id.wrapping_add(1))
+    }
+
+    fn buffered(&self) -> usize {
+        self.ready.len() + self.reordered.len()
+    }
+
+    fn enqueue_delta(&mut self, packet: Packet) -> bool {
+        let last = self
+            .last_ready
+            .as_ref()
+            .expect("a delta follows an ordered frame");
+        let next = &packet.begin;
+        if next.width != last.width
+            || next.height != last.height
+            || next.fmt != last.fmt
+            || next.monitor != last.monitor
+            || next.is_h264() != last.is_h264()
+        {
+            self.recover(RecoveryReason::IncompatibleDelta, next.frame_id);
+        } else if self.ready.len() == BUFFER_LIMIT {
+            self.recover(RecoveryReason::ConsumerBacklog, next.frame_id);
+        } else {
+            self.enqueue(packet);
+            return true;
+        }
+        false
+    }
+
     fn flush(&mut self) {
-        while self.ready.len() < READY_LIMIT {
+        while let Some(id) = self.expected() {
             let Some(index) = self
-                .pending
+                .reordered
                 .iter()
-                .position(|held| follows(self.last_ready.as_ref(), &held.packet.begin))
+                .position(|held| held.packet.begin.frame_id == id)
             else {
                 break;
             };
-            let packet = self.pending.swap_remove(index).packet;
-            self.enqueue(packet);
+            let packet = self.reordered.swap_remove(index).packet;
+            if !self.enqueue_delta(packet) {
+                return;
+            }
+        }
+        if self.buffered() > BUFFER_LIMIT {
+            // A newly arrived predecessor takes priority over packets still
+            // beyond a different gap. Preserve the whole decodable prefix.
+            let id = self.reordered[0].packet.begin.frame_id;
+            self.recover(RecoveryReason::ReorderOverflow, id);
         }
     }
 
-    fn recover(&mut self, caused_recovery: impl Fn(&PendingPacket) -> bool) {
-        // Trim the ready chain only when a decodable successor hit the limit.
-        let decoder_backpressured = self.pending.iter().any(|held| {
-            caused_recovery(held) && follows(self.last_ready.as_ref(), &held.packet.begin)
-        });
-        self.pending.clear();
-        self.needs_keyframe = true;
-        self.recovery_due = true;
+    fn recover(&mut self, reason: RecoveryReason, frame_id: u32) {
         // A gap after the ready chain leaves all its frames decodable. Under
         // decoder backpressure, keep only the independent frame, if queued.
-        if decoder_backpressured {
+        if reason == RecoveryReason::ConsumerBacklog {
             self.ready.retain(|packet| packet.begin.is_keyframe());
         }
+        self.reordered.clear();
+        self.needs_keyframe = true;
+        self.recovery_due = Some(Recovery {
+            reason,
+            epoch: self.epoch.expect("recovery belongs to a screen epoch"),
+            expected: self.expected(),
+            frame_id,
+        });
     }
-}
-
-fn newer(id: u32, previous: u32) -> bool {
-    matches!(id.wrapping_sub(previous), 1..=0x7fff_ffff)
-}
-
-fn follows(last: Option<&FrameBegin>, next: &FrameBegin) -> bool {
-    last.is_some_and(|last| {
-        next.frame_id == last.frame_id.wrapping_add(1)
-            && next.width == last.width
-            && next.height == last.height
-            && next.fmt == last.fmt
-            && next.monitor == last.monitor
-            && next.is_h264() == last.is_h264()
-    })
 }
 
 #[cfg(test)]
@@ -237,7 +284,7 @@ mod tests {
         assert_eq!(pop_id(&mut queue, later), Some(11));
         assert_eq!(pop_id(&mut queue, later), Some(12));
         queue.expire(now + HOLD);
-        assert!(!queue.take_recovery());
+        assert!(queue.take_recovery().is_none());
         assert_eq!(queue.deadline(), Some(later + HOLD));
 
         let filled = now + HOLD + HOLD / 4;
@@ -258,13 +305,16 @@ mod tests {
         }
 
         assert!(queue.needs_keyframe());
-        assert!(!queue.take_recovery());
+        assert!(queue.take_recovery().is_none());
         assert_eq!(pop_id(&mut queue, now), Some(2));
-        assert!(!queue.take_recovery());
+        assert!(queue.take_recovery().is_none());
         assert_eq!(pop_id(&mut queue, now), Some(3));
         assert_eq!(pop_id(&mut queue, now), None);
-        assert!(queue.take_recovery());
-        assert!(!queue.take_recovery());
+        let recovery = queue.take_recovery().unwrap();
+        assert_eq!(recovery.reason, RecoveryReason::ReorderOverflow);
+        assert_eq!(recovery.expected, Some(4));
+        assert_eq!(recovery.frame_id, 7);
+        assert!(queue.take_recovery().is_none());
         queue.push(packet(1, 4, H264Delta), now);
         assert_eq!(pop_id(&mut queue, now), None);
         queue.push(packet(1, 8, H264Key), now);
@@ -273,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn reorder_expiry_preserves_ready_deltas_when_a_successor_is_still_waiting() {
+    fn reorder_expiry_preserves_the_whole_contiguous_prefix() {
         let mut queue = ReceiveQueue::default();
         let now = Instant::now();
         queue.push(packet(1, 1, H264Key), now);
@@ -286,14 +336,39 @@ mod tests {
         let deadline = now + HOLD;
         queue.expire(deadline);
         assert!(queue.needs_keyframe());
-        assert!(!queue.take_recovery());
+        assert!(queue.take_recovery().is_none());
         assert_eq!(pop_id(&mut queue, deadline), Some(2));
         assert_eq!(pop_id(&mut queue, deadline), Some(3));
-        assert!(queue.take_recovery());
+        assert_eq!(pop_id(&mut queue, deadline), Some(4));
+        let recovery = queue.take_recovery().unwrap();
+        assert_eq!(recovery.reason, RecoveryReason::ReorderTimeout);
+        assert_eq!(recovery.expected, Some(5));
+        assert_eq!(recovery.frame_id, 6);
     }
 
     #[test]
-    fn decoder_backpressure_promotes_in_order_and_overflow_keeps_only_a_keyframe() {
+    fn an_ordered_arrival_takes_capacity_from_a_remaining_gap() {
+        let mut queue = ReceiveQueue::default();
+        let now = Instant::now();
+        queue.push(packet(1, 1, H264Key), now);
+        for id in [2, 3, 6] {
+            queue.push(packet(1, id, H264Delta), now);
+        }
+        assert_eq!(queue.buffered(), BUFFER_LIMIT);
+        queue.push(packet(1, 4, H264Delta), now);
+        assert_eq!(queue.buffered(), BUFFER_LIMIT);
+        assert_eq!(queue.deadline(), None);
+        for id in 1..=4 {
+            assert_eq!(pop_id(&mut queue, now), Some(id));
+        }
+        let recovery = queue.take_recovery().unwrap();
+        assert_eq!(recovery.reason, RecoveryReason::ReorderOverflow);
+        assert_eq!(recovery.expected, Some(5));
+        assert_eq!(recovery.frame_id, 6);
+    }
+
+    #[test]
+    fn ordered_backlog_overflow_keeps_only_a_keyframe() {
         let mut queue = ReceiveQueue::default();
         let now = Instant::now();
         for (id, mode) in [(10, Full), (11, Tiles), (12, Tiles)] {
@@ -313,12 +388,69 @@ mod tests {
             queue.push(packet(1, id, mode), next);
         }
         assert!(queue.needs_keyframe());
+        assert_eq!(queue.deadline(), None);
         assert_eq!(pop_id(&mut queue, next), Some(13));
+        let recovery = queue.take_recovery().unwrap();
+        assert_eq!(recovery.reason, RecoveryReason::ConsumerBacklog);
+        assert_eq!(recovery.expected, Some(17));
+        assert_eq!(recovery.frame_id, 17);
         queue.push(packet(1, 14, Tiles), next);
         assert_eq!(pop_id(&mut queue, next), None);
         queue.push(packet(1, 18, Full), next);
         assert_eq!(pop_id(&mut queue, next), Some(18));
         assert!(!queue.needs_keyframe());
+    }
+
+    #[test]
+    fn four_contiguous_frames_stay_ordered_over_multiple_reorder_intervals() {
+        let mut queue = ReceiveQueue::default();
+        let start = Instant::now();
+        let frame_interval = Duration::from_millis(17);
+        queue.push(packet(1, 1, H264Key), start);
+        for id in 2..=4 {
+            queue.push(packet(1, id, H264Delta), start + frame_interval * (id - 1));
+            assert_eq!(queue.deadline(), None);
+        }
+        let consume = start + 4 * frame_interval;
+        for id in 1..=4 {
+            assert_eq!(pop_id(&mut queue, consume), Some(id));
+        }
+        assert!(!queue.needs_keyframe());
+        assert!(queue.take_recovery().is_none());
+    }
+
+    #[test]
+    fn genuine_reorder_at_15_ms_is_repaired_and_at_17_ms_requests_recovery() {
+        let start = Instant::now();
+        for delay in [15, 17] {
+            let mut queue = ReceiveQueue::default();
+            queue.push(packet(1, 1, H264Key), start);
+            queue.push(packet(1, 2, H264Delta), start);
+            queue.push(packet(1, 4, H264Delta), start);
+            assert_eq!(queue.deadline(), Some(start + HOLD));
+
+            let arrives = start + Duration::from_millis(delay);
+            queue.push(packet(1, 3, H264Delta), arrives);
+            for id in [1, 2] {
+                assert_eq!(pop_id(&mut queue, arrives), Some(id));
+            }
+            if delay == 15 {
+                for id in [3, 4] {
+                    assert_eq!(pop_id(&mut queue, arrives), Some(id));
+                }
+                assert!(!queue.needs_keyframe());
+                assert!(queue.take_recovery().is_none());
+            } else {
+                assert_eq!(pop_id(&mut queue, arrives), None);
+                assert!(queue.needs_keyframe());
+                let recovery = queue.take_recovery().unwrap();
+                assert_eq!(recovery.reason, RecoveryReason::ReorderTimeout);
+                assert_eq!(recovery.epoch, 1);
+                assert_eq!(recovery.expected, Some(3));
+                assert_eq!(recovery.frame_id, 4);
+            }
+            assert_eq!(queue.deadline(), None);
+        }
     }
 
     #[test]
@@ -368,8 +500,11 @@ mod tests {
 
         queue.push(packet(1, 12, Tiles), now);
         assert_eq!(pop_id(&mut queue, now), None);
-        queue.expire(now + HOLD);
+        assert_eq!(queue.deadline(), None);
         assert!(queue.needs_keyframe());
+        let recovery = queue.take_recovery().unwrap();
+        assert_eq!(recovery.reason, RecoveryReason::IncompatibleDelta);
+        assert_eq!(recovery.expected, Some(12));
         queue.push(packet(1, 13, H264Delta), now + HOLD);
         assert_eq!(pop_id(&mut queue, now + HOLD), None);
     }

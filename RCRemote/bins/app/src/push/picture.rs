@@ -1,5 +1,7 @@
+use rcremote::assembler::MAX_FRAME_BYTES;
 use rcremote::codec;
 use rcremote::rate::adaptive::Stage;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,10 +23,7 @@ impl Picture {
         } else {
             (width, height)
         };
-        let format = if true_color
-            && !stage.standard_color
-            && width * height * 4 <= rcremote::assembler::MAX_FRAME_BYTES
-        {
+        let format = if true_color && !stage.standard_color {
             codec::FMT_BGRA
         } else {
             codec::FMT_RGB565
@@ -38,6 +37,55 @@ impl Picture {
 
     pub fn stride(self) -> usize {
         self.width * 4
+    }
+
+    /// Keep a delivered RGB565 baseline when its full-size BGRA alternative
+    /// needs compression to fit. Retry the preferred format on a keyframe or settings change.
+    pub fn for_update(
+        self,
+        previous: Option<Self>,
+        retry_true_color: bool,
+        max_payload_bytes: usize,
+    ) -> Self {
+        let fallback = Self {
+            format: codec::FMT_RGB565,
+            ..self
+        };
+        if self.format == codec::FMT_BGRA
+            && !retry_true_color
+            && self.stride() * self.height > max_payload_bytes.min(MAX_FRAME_BYTES)
+            && previous == Some(fallback)
+        {
+            fallback
+        } else {
+            self
+        }
+    }
+
+    /// Encode a complete frame and return the format actually sent on the wire.
+    pub fn encode_full(
+        self,
+        bgra: &[u8],
+        level: u32,
+        max_payload_bytes: usize,
+    ) -> Option<(Self, Vec<u8>)> {
+        let pixels = self.width * self.height;
+        if bgra.len() != pixels * 4 {
+            return None;
+        }
+        let limit = max_payload_bytes.min(MAX_FRAME_BYTES);
+        if self.format == codec::FMT_BGRA {
+            if let Some(payload) = full_payload(Cow::Borrowed(bgra), level, limit) {
+                return Some((self, payload));
+            }
+        }
+        let mut rgb565 = Vec::new();
+        codec::bgra_to_rgb565(bgra, pixels, &mut rgb565);
+        let picture = Self {
+            format: codec::FMT_RGB565,
+            ..self
+        };
+        full_payload(Cow::Owned(rgb565), level, limit).map(|payload| (picture, payload))
     }
 
     pub fn pixels(
@@ -77,6 +125,23 @@ impl Picture {
     }
 }
 
+fn full_payload(source: Cow<'_, [u8]>, level: u32, limit: usize) -> Option<Vec<u8>> {
+    let mut compressed = codec::compress_frame(&source, level);
+    if source.len() > limit {
+        if compressed.len() > limit {
+            return None;
+        }
+        // Keep the complete stream without retaining the large compression buffer.
+        compressed.shrink_to_fit();
+        return Some(compressed);
+    }
+    Some(if compressed.len() + 128 < source.len() {
+        compressed
+    } else {
+        source.into_owned()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +173,72 @@ mod tests {
         assert_eq!(
             picture.pixels(&source, 4, 2, 20).as_slice(),
             &[50, 70, 90, 255, 20, 40, 60, 255]
+        );
+    }
+
+    #[test]
+    fn full_frame_accepts_the_exact_compressed_limit() {
+        let source = [17u8; 4096];
+        let payload = full_payload(Cow::Borrowed(&source), 1, 512).unwrap();
+        assert_eq!(
+            full_payload(Cow::Borrowed(&source), 1, payload.len()).unwrap(),
+            payload
+        );
+        assert!(full_payload(Cow::Borrowed(&source), 1, payload.len() - 1).is_none());
+        let picture = Picture::new(32, 32, true, Stage::default());
+        assert!(picture.encode_full(&source, 1, 1).is_none());
+    }
+
+    #[test]
+    fn native_8k_full_frames_choose_the_format_that_fits() {
+        let (width, height) = (7680, 4320);
+        let picture = Picture::new(width, height, true, Stage::default());
+        assert_eq!(picture.format, codec::FMT_BGRA);
+        let mut pixels =
+            [3u8, 6, 5, 255, 4, 5, 6, 255, 5, 4, 7, 255, 6, 7, 4, 255].repeat(width * height / 4);
+        assert!(pixels.len() > MAX_FRAME_BYTES);
+        {
+            let start = std::time::Instant::now();
+            let (sent, payload) = picture.encode_full(&pixels, 1, MAX_FRAME_BYTES).unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(sent, picture);
+            assert!(payload.len() <= MAX_FRAME_BYTES);
+            assert!(codec::decompress(&payload, pixels.len()).unwrap() == pixels);
+            eprintln!(
+                "native 8K BGRA: raw={} wire={} encode_ms={}",
+                pixels.len(),
+                payload.len(),
+                elapsed.as_millis(),
+            );
+        }
+
+        let mut noise = 0xfc6a_9e43_e2f8_510du64;
+        for pixel in pixels.chunks_exact_mut(4) {
+            noise ^= noise << 13;
+            noise ^= noise >> 7;
+            noise ^= noise << 17;
+            pixel[..3].copy_from_slice(&noise.to_le_bytes()[..3]);
+            pixel[3] = 255;
+        }
+        let start = std::time::Instant::now();
+        let (sent, payload) = picture.encode_full(&pixels, 1, MAX_FRAME_BYTES).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!((sent.width, sent.height), (width, height));
+        assert_eq!(sent.format, codec::FMT_RGB565);
+        assert_eq!(payload.len(), width * height * 2);
+        let mut expected = Vec::new();
+        codec::bgra_to_rgb565(&pixels[..64], 16, &mut expected);
+        assert!(payload.starts_with(&expected));
+        assert_eq!(picture.for_update(Some(sent), false, MAX_FRAME_BYTES), sent);
+        assert_eq!(
+            picture.for_update(Some(sent), true, MAX_FRAME_BYTES),
+            picture
+        );
+        eprintln!(
+            "native 8K noise: raw={} RGB565_wire={} encode_ms={}",
+            pixels.len(),
+            payload.len(),
+            elapsed.as_millis(),
         );
     }
 }

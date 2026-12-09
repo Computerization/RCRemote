@@ -11,7 +11,7 @@
 #![cfg(windows)]
 
 use crate::capture::{is_input_desktop, GdiCapturer};
-use crate::dxgi::DxgiCapturer;
+use crate::dxgi::{DxgiCapturer, GrabError as DxgiGrabError};
 use std::time::{Duration, Instant};
 
 const DXGI_RETRY: u32 = 8;
@@ -22,6 +22,12 @@ const LOG_INTERVAL: Duration = Duration::from_secs(2);
 enum Backend {
     Dxgi(Option<DxgiCapturer>),
     Gdi(Option<GdiCapturer>),
+}
+
+enum Grab {
+    Frame(Vec<u8>),
+    Idle,
+    Failed,
 }
 
 pub struct Capturer {
@@ -36,8 +42,9 @@ pub struct Capturer {
     dxgi_failures: u32,
     force_gdi: bool,
     gdi_reprobe: Option<(Instant, u8)>,
-    /// 连续抓屏失败次数（成功一次就清零）
+    /// 供调用方识别本轮无画面是故障还是空闲。空闲轮显示 0。
     pub consecutive_failures: u32,
+    failure_streak: u32,
     /// DXGI 单次等待超时（毫秒）。由上层按目标帧率设置：
     /// 必须明显小于帧间隔，否则一次超时直接吃掉两帧。
     grab_timeout_ms: u32,
@@ -70,6 +77,7 @@ impl Capturer {
             force_gdi,
             gdi_reprobe: None,
             consecutive_failures: 0,
+            failure_streak: 0,
             grab_timeout_ms: 30,
             last_log: Instant::now(),
             desktop_unavailable: false,
@@ -88,7 +96,11 @@ impl Capturer {
             for attempt in 1..=3 {
                 match DxgiCapturer::new(monitor) {
                     Ok(d) => {
-                        rcremote::info!("采集后端: DXGI Desktop Duplication ({}x{})", d.width, d.height);
+                        rcremote::info!(
+                            "采集后端: DXGI Desktop Duplication ({}x{})",
+                            d.width,
+                            d.height
+                        );
                         cap.set_dxgi(d);
                         return Ok(cap);
                     }
@@ -125,17 +137,26 @@ impl Capturer {
     }
 
     fn set_dxgi(&mut self, d: DxgiCapturer) {
-        (self.width, self.height, self.stride, self.origin, self.monitor_index) =
-            (d.width, d.height, d.stride, d.origin, d.monitor_index);
+        (
+            self.width,
+            self.height,
+            self.stride,
+            self.origin,
+            self.monitor_index,
+        ) = (d.width, d.height, d.stride, d.origin, d.monitor_index);
         self.inner = Backend::Dxgi(Some(d));
         self.needs_keyframe = true;
-        self.dxgi_failures = 0;
         self.gdi_reprobe = None;
     }
 
     fn set_gdi(&mut self, g: GdiCapturer) {
-        (self.width, self.height, self.stride, self.origin, self.monitor_index) =
-            (g.width, g.height, g.stride, g.origin, g.monitor_index);
+        (
+            self.width,
+            self.height,
+            self.stride,
+            self.origin,
+            self.monitor_index,
+        ) = (g.width, g.height, g.stride, g.origin, g.monitor_index);
         self.inner = Backend::Gdi(Some(g));
         self.needs_keyframe = true;
         self.gdi_reprobe = None;
@@ -171,6 +192,10 @@ impl Capturer {
             self.recover_retry_at = Instant::now();
             return;
         }
+        self.interrupt_capture();
+    }
+
+    pub(crate) fn interrupt_capture(&mut self) {
         self.inner = if Self::prefers_dxgi(self.monitor_index, self.force_gdi) {
             Backend::Dxgi(None)
         } else {
@@ -178,10 +203,12 @@ impl Capturer {
         };
         self.desktop_interrupted = true;
         self.recovering = true;
+        self.recover_retry_at = Instant::now();
         self.needs_keyframe = false;
         self.dxgi_failures = 0;
         self.gdi_reprobe = None;
         self.consecutive_failures = 0;
+        self.failure_streak = 0;
     }
 
     fn is_gdi_fallback(&self) -> bool {
@@ -215,18 +242,9 @@ impl Capturer {
     }
 
     /// 抓一帧，`Ok(None)` 表示本轮无新内容。可请求 DXGI 提供桌面更新范围。
-    ///
-    /// 返回值是 `Vec` 而不是借用，原因见下：
-    ///   借用版本要求 `&mut self` 的生命周期覆盖整个使用期，
-    ///   但调用方在同一循环里还要读 `consecutive_failures`、切显示器、
-    ///   改帧率 —— 全都会和借用冲突，最后被迫在调用方做大段重构，
-    ///   收益还不如直接把缓冲"换"出来。
-    ///
-    /// 真正的优化点在这里：不再 `to_vec()` 复制，而是**把内部缓冲 swap 出去**，
-    /// 调用方用完再用 `recycle` 还回来。这样稳态下零分配、零拷贝，
-    /// 而类型仍是 `Vec`，所有调用点都不用改。
     pub fn grab_with_damage(&mut self, collect_damage: bool) -> Result<Option<Vec<u8>>, String> {
         if !self.poll_desktop() || (self.recovering && Instant::now() < self.recover_retry_at) {
+            self.consecutive_failures = 0;
             return Ok(None);
         }
         // GDI updates the capture rectangle when it rebuilds after a layout change.
@@ -245,7 +263,7 @@ impl Capturer {
         }
         if self.take_due_gdi_reprobe(now) {
             match self.try_restore_dxgi() {
-                Ok(Some(frame)) => r = Ok(Some(frame)),
+                Ok(Some(frame)) => r = Ok(Grab::Frame(frame)),
                 Ok(None) => {}
                 Err(e) => Self::throttle(&mut self.last_log, format!("DXGI 恢复尝试失败: {e}")),
             }
@@ -253,25 +271,35 @@ impl Capturer {
                 return Ok(None);
             }
         }
-        if self.recovering {
-            match &r {
-                Ok(Some(_)) => self.recovering = false,
-                Err(e) => {
-                    Self::throttle(&mut self.last_log, format!("桌面采集恢复中: {e}"));
+        self.finish_grab(r)
+    }
+
+    fn finish_grab(&mut self, result: Result<Grab, String>) -> Result<Option<Vec<u8>>, String> {
+        match result {
+            Ok(Grab::Frame(frame)) => {
+                self.recovering = false;
+                self.dxgi_failures = 0;
+                self.failure_streak = 0;
+                self.consecutive_failures = 0;
+                Ok(Some(frame))
+            }
+            Ok(Grab::Idle) => {
+                self.consecutive_failures = 0;
+                Ok(None)
+            }
+            failure => {
+                self.failure_streak = self.failure_streak.saturating_add(1);
+                self.consecutive_failures = self.failure_streak;
+                if self.recovering {
+                    if let Err(e) = failure {
+                        Self::throttle(&mut self.last_log, format!("桌面采集恢复中: {e}"));
+                    }
                     self.recover_retry_at = Instant::now() + Duration::from_millis(300);
                     return Ok(None);
                 }
-                Ok(None) => {}
+                failure.map(|_| None)
             }
         }
-        match &r {
-            Ok(Some(_)) => self.consecutive_failures = 0,
-            Ok(None) if matches!(self.inner, Backend::Dxgi(Some(_))) => {
-                self.consecutive_failures = 0;
-            }
-            _ => self.consecutive_failures = self.consecutive_failures.saturating_add(1),
-        }
-        r
     }
 
     /// 本次抓帧相对前一次成功采集的更新范围，坐标为采集纹理像素。
@@ -301,62 +329,45 @@ impl Capturer {
         }
     }
 
-    fn grab_inner(&mut self, collect_damage: bool) -> Result<Option<Vec<u8>>, String> {
-        if matches!(self.inner, Backend::Gdi(None)) {
-            let g = GdiCapturer::new(self.monitor_index)?;
-            self.set_gdi(g);
+    fn grab_inner(&mut self, collect_damage: bool) -> Result<Grab, String> {
+        match self.inner {
+            Backend::Dxgi(None) => match DxgiCapturer::new(self.monitor_index) {
+                Ok(d) => {
+                    self.set_dxgi(d);
+                    rcremote::info!("DXGI 已重建");
+                }
+                Err(e) => {
+                    let result = self.dxgi_failed("重建", e);
+                    if matches!(result, Ok(Grab::Failed))
+                        && !self.recovering
+                        && !self.is_gdi_fallback()
+                    {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    return result;
+                }
+            },
+            Backend::Gdi(None) => self.set_gdi(GdiCapturer::new(self.monitor_index)?),
+            _ => {}
         }
         match &mut self.inner {
-            Backend::Dxgi(slot) => {
-                if slot.is_none() {
-                    match DxgiCapturer::new(self.monitor_index) {
-                        Ok(d) => {
-                            self.width = d.width;
-                            self.height = d.height;
-                            self.stride = d.stride;
-                            self.origin = d.origin;
-                            self.needs_keyframe = true;
-                            *slot = Some(d);
-                            self.dxgi_failures = 0;
-                            rcremote::info!("DXGI 已重建");
-                        }
-                        Err(e) => {
-                            if !self.poll_desktop() {
-                                return Ok(None);
-                            }
-                            self.dxgi_failures += 1;
-                            if self.dxgi_failures >= DXGI_RETRY {
-                                Self::throttle(
-                                    &mut self.last_log,
-                                    format!("DXGI 重建失败 {DXGI_RETRY} 次（{e}），降级 GDI"),
-                                );
-                                return self.fallback_to_gdi();
-                            }
-                            Self::throttle(
-                                &mut self.last_log,
-                                format!("DXGI 重建失败({e})，稍后重试"),
-                            );
-                            std::thread::sleep(Duration::from_millis(200));
-                            return Ok(None);
-                        }
-                    }
-                }
-                let d = slot.as_mut().unwrap();
+            Backend::Dxgi(Some(d)) => {
                 // 让 DXGI 的等待时间跟着当前帧率走，避免一次超时吃掉多帧
                 d.set_timeout_ms(self.grab_timeout_ms);
-                match d.grab_with_damage(collect_damage) {
-                    Ok(true) => Ok(Some(d.take_frame())),
-                    Ok(false) => Ok(None),
-                    Err(e) => {
-                        Self::throttle(&mut self.last_log, format!("DXGI 采集中断: {e}，准备重建"));
-                        *slot = None;
-                        Ok(None)
-                    }
+                match d.grab_frame(collect_damage) {
+                    Ok(true) => Ok(Grab::Frame(d.take_frame())),
+                    Ok(false) => Ok(Grab::Idle),
+                    Err(DxgiGrabError::Capture(e)) => self.dxgi_failed("采集", e),
+                    Err(DxgiGrabError::Readback(e)) => self.dxgi_failed("读回", e),
                 }
             }
             Backend::Gdi(Some(g)) => {
-                match g.grab() {
-                    Ok(_) => Ok(Some(std::mem::take(&mut g.buf))),
+                // 推流可用上一次像素响应网络恢复、关键帧和编码器尾部补帧。
+                let force_frame =
+                    self.needs_keyframe || self.recovering || self.failure_streak != 0;
+                match g.grab_changed(force_frame) {
+                    Ok(true) => Ok(Grab::Frame(std::mem::take(&mut g.buf))),
+                    Ok(false) => Ok(Grab::Idle),
                     Err(e) => {
                         Self::throttle(
                             &mut self.last_log,
@@ -366,7 +377,7 @@ impl Capturer {
                             // 重建都失败就当作"本轮没拿到画面"，让上层按失败计数处理，
                             // 而不是在这里无限重试刷屏。
                             std::thread::sleep(Duration::from_millis(300));
-                            return Ok(None);
+                            return Ok(Grab::Failed);
                         }
                         self.width = g.width;
                         self.height = g.height;
@@ -374,28 +385,52 @@ impl Capturer {
                         self.origin = g.origin;
                         self.needs_keyframe = true;
                         match g.grab() {
-                            Ok(_) => Ok(Some(std::mem::take(&mut g.buf))),
+                            Ok(_) => Ok(Grab::Frame(std::mem::take(&mut g.buf))),
                             Err(e2) => {
                                 Self::throttle(
                                     &mut self.last_log,
                                     format!("GDI 抓屏仍然失败: {e2}"),
                                 );
                                 std::thread::sleep(Duration::from_millis(300));
-                                Ok(None)
+                                Ok(Grab::Failed)
                             }
                         }
                     }
                 }
             }
-            Backend::Gdi(None) => unreachable!("GDI initialized above"),
+            _ => unreachable!("capture backend initialized above"),
         }
     }
 
-    fn fallback_to_gdi(&mut self) -> Result<Option<Vec<u8>>, String> {
-        let g = GdiCapturer::new(self.monitor_index)?;
-        self.set_gdi(g);
-        rcremote::info!("已降级为 GDI 采集");
-        Ok(None)
+    fn dxgi_failed(&mut self, stage: &str, error: String) -> Result<Grab, String> {
+        // 先释放 DXGI 资源，GDI 才能取得屏幕 DC。
+        self.inner = Backend::Dxgi(None);
+        if !self.poll_desktop() {
+            return Ok(Grab::Idle);
+        }
+        if self.count_dxgi_failure() {
+            Self::throttle(
+                &mut self.last_log,
+                format!(
+                    "DXGI 连续失败 {} 次（{stage}: {error}），降级 GDI",
+                    self.dxgi_failures
+                ),
+            );
+            self.inner = Backend::Gdi(None);
+            self.set_gdi(GdiCapturer::new(self.monitor_index)?);
+            rcremote::info!("已降级为 GDI 采集");
+        } else {
+            Self::throttle(
+                &mut self.last_log,
+                format!("DXGI {stage}失败（{error}），准备重建"),
+            );
+        }
+        Ok(Grab::Failed)
+    }
+
+    fn count_dxgi_failure(&mut self) -> bool {
+        self.dxgi_failures = self.dxgi_failures.saturating_add(1);
+        self.dxgi_failures >= DXGI_RETRY
     }
 
     fn try_restore_dxgi(&mut self) -> Result<Option<Vec<u8>>, String> {
@@ -418,6 +453,7 @@ impl Capturer {
         if Self::prefers_dxgi(index, self.force_gdi) {
             if let Ok(d) = DxgiCapturer::new(index) {
                 self.set_dxgi(d);
+                self.dxgi_failures = 0;
                 return Ok(());
             }
         }
@@ -426,15 +462,22 @@ impl Capturer {
         }
         let g = GdiCapturer::new(index)?;
         self.set_gdi(g);
+        self.dxgi_failures = 0;
         Ok(())
     }
 
     pub fn display_changed(&mut self) {
-        if let Backend::Dxgi(slot) = &mut self.inner {
-            *slot = None;
-            self.dxgi_failures = 0;
-        } else {
-            self.schedule_gdi_reprobe(Instant::now());
+        match &mut self.inner {
+            Backend::Dxgi(slot) => {
+                *slot = None;
+                self.dxgi_failures = 0;
+            }
+            Backend::Gdi(g) => {
+                if let Some(g) = g {
+                    g.display_changed();
+                }
+                self.schedule_gdi_reprobe(Instant::now());
+            }
         }
     }
 
@@ -460,6 +503,48 @@ impl Capturer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_valid_frame_clears_dxgi_failures_during_rebuilds() {
+        let mut cap = Capturer::uninitialized(0, false);
+        for i in 1..=DXGI_RETRY {
+            assert_eq!(cap.count_dxgi_failure(), i == DXGI_RETRY);
+            assert_eq!(cap.finish_grab(Ok(Grab::Failed)).unwrap(), None);
+            assert_eq!(cap.consecutive_failures, i);
+            assert_eq!(cap.finish_grab(Ok(Grab::Idle)).unwrap(), None);
+            assert_eq!(cap.consecutive_failures, 0);
+            assert_eq!(cap.dxgi_failures, i);
+        }
+        assert_eq!(
+            cap.finish_grab(Ok(Grab::Frame(vec![1]))).unwrap(),
+            Some(vec![1])
+        );
+        assert_eq!(cap.dxgi_failures, 0);
+        assert_eq!(cap.consecutive_failures, 0);
+        assert!(!cap.count_dxgi_failure());
+        assert_eq!(cap.finish_grab(Ok(Grab::Failed)).unwrap(), None);
+        assert_eq!(cap.consecutive_failures, 1);
+    }
+
+    #[test]
+    fn desktop_recovery_counts_failures_and_waits_for_a_frame() {
+        let mut cap = Capturer::uninitialized(0, true);
+        cap.observe_desktop(false);
+        cap.observe_desktop(true);
+        assert_eq!(cap.finish_grab(Err("rebuild failed".into())).unwrap(), None);
+        assert_eq!(cap.consecutive_failures, 1);
+        assert!(cap.recover_retry_at > Instant::now());
+        assert_eq!(cap.finish_grab(Ok(Grab::Idle)).unwrap(), None);
+        assert!(cap.recovering);
+        assert_eq!(cap.finish_grab(Ok(Grab::Failed)).unwrap(), None);
+        assert_eq!(cap.consecutive_failures, 2);
+        assert_eq!(
+            cap.finish_grab(Ok(Grab::Frame(vec![1]))).unwrap(),
+            Some(vec![1])
+        );
+        assert!(!cap.recovering);
+        assert_eq!(cap.consecutive_failures, 0);
+    }
 
     #[test]
     fn display_changes_coalesce_into_a_bounded_probe_window() {

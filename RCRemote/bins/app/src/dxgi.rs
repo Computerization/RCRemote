@@ -4,7 +4,7 @@
 //! 而 DXGI 桌面复制走 GPU 拷贝，通常 1~4ms/帧。
 //!
 //! 设计：
-//! * staging texture 保留上一帧，小范围更新时只从 GPU 拷贝变更区域
+//! * staging texture 和 CPU 基线保留上一帧，小范围更新时只读取变更区域
 //! * 每次成功采集仍输出完整 BGRA 帧
 //! * 无更新时返回 false 复用上一帧（不黑屏）
 //! * 初始化失败（远程桌面会话/虚拟机/驱动不支持）由调用方回退 GDI
@@ -22,6 +22,20 @@ use windows::Win32::Graphics::Dxgi::*;
 const MAX_DAMAGE_METADATA_BYTES: usize = 64 * 1024;
 const MAX_REGION_COPIES: usize = 8;
 
+#[derive(Debug)]
+pub(crate) enum GrabError {
+    Capture(String),
+    Readback(String),
+}
+
+impl std::fmt::Display for GrabError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Capture(error) | Self::Readback(error) => f.write_str(error),
+        }
+    }
+}
+
 pub struct DxgiCapturer {
     _device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -36,6 +50,8 @@ pub struct DxgiCapturer {
     have_frame: bool,
     // 上次桌面已完整存入 staging，且可作为 DXGI 更新元数据的基准。
     damage_base_valid: bool,
+    // 仅在局部复制时使用。对外移交的 Vec 可以被改写或延后回收。
+    cpu_baseline: Vec<u8>,
     move_rects: Vec<DXGI_OUTDUPL_MOVE_RECT>,
     dirty_rects: Vec<RECT>,
     damage: Vec<[i32; 4]>,
@@ -122,11 +138,12 @@ impl DxgiCapturer {
                 width,
                 height,
                 stride,
-                buf: vec![0u8; stride * height as usize],
+                buf: vec![0; stride * height as usize],
                 origin: (desc.DesktopCoordinates.left, desc.DesktopCoordinates.top),
                 monitor_index,
                 have_frame: false,
                 damage_base_valid: false,
+                cpu_baseline: Vec::new(),
                 move_rects: Vec::new(),
                 dirty_rects: Vec::new(),
                 damage: Vec::new(),
@@ -150,9 +167,13 @@ impl DxgiCapturer {
     ///   如果超时设 30ms（旧默认 100ms 更糟），一次超时就直接吃掉两帧。
     ///   所以由调用方按当前帧率传入，见 `Capturer::set_grab_timeout`。
     pub fn grab_with_damage(&mut self, collect_damage: bool) -> Result<bool, String> {
+        self.grab_frame(collect_damage).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn grab_frame(&mut self, collect_damage: bool) -> Result<bool, GrabError> {
         self.damage.clear();
         if self.lost {
-            return Err("DXGI access lost".into());
+            return Err(GrabError::Capture("DXGI access lost".into()));
         }
         unsafe {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -162,93 +183,82 @@ impl DxgiCapturer {
                 .AcquireNextFrame(self.timeout_ms, &mut frame_info, &mut resource);
 
             if let Err(err) = hr {
-                let code = err.code().0 as u32;
-                if code == DXGI_ERROR_WAIT_TIMEOUT.0 as u32 {
+                if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
                     return Ok(false);
                 }
-                self.damage_base_valid = false;
-                if code == DXGI_ERROR_ACCESS_LOST.0 as u32 {
-                    self.lost = true;
-                    return Err("DXGI access lost（分辨率/会话切换）".into());
-                }
-                return Err(format!("AcquireNextFrame: {err}"));
+                self.invalidate_frame();
+                self.lost = err.code() == DXGI_ERROR_ACCESS_LOST;
+                return Err(GrabError::Capture(format!("AcquireNextFrame: {err}")));
             }
 
             let desktop_updated = frame_info.LastPresentTime != 0;
-            if self.have_frame && !desktop_updated {
+            if self.have_frame && !desktop_updated && resource.is_some() {
                 self.release_frame()?;
                 return Ok(false);
             }
             // DXGI 元数据以此前获取的桌面为基准。拿到新桌面后，只有成功读回
             // 才能让下一帧继续用这个基准。
-            let can_compare = std::mem::take(&mut self.damage_base_valid);
-            let res = match resource {
-                Some(r) => r,
-                None => {
-                    self.release_frame()?;
-                    return Ok(false);
-                }
-            };
-            let texture: ID3D11Texture2D = match res.cast() {
-                Ok(t) => t,
-                Err(e) => {
-                    self.release_frame()?;
-                    return Err(format!("cast texture: {e}"));
-                }
-            };
-            let known_damage = collect_damage
-                && can_compare
-                && desktop_updated
-                && frame_info.AccumulatedFrames != 0
-                && self
-                    .collect_frame_damage(frame_info.TotalMetadataBufferSize)
-                    .is_some();
-            let copy = if known_damage {
-                copy_plan(&self.damage, self.width, self.height)
-            } else {
-                CopyPlan::Full
-            };
-            // The staging texture retains the baseline regardless of which CPU
-            // buffer recycle returned. All regions come from the same new image.
-            match copy {
-                CopyPlan::Full => self.context.CopyResource(&self.staging, &texture),
-                CopyPlan::Bounds(region) => self.copy_region(&texture, &region),
-                CopyPlan::Regions(regions) => {
-                    for &rect in regions {
-                        self.copy_region(&texture, &copy_box(rect));
-                    }
-                }
-                CopyPlan::Groups(groups) => {
-                    for rect in groups.into_iter().flatten() {
-                        self.copy_region(&texture, &copy_box(rect));
-                    }
-                }
+            let read = self.read_frame(resource, &frame_info, desktop_updated);
+            let released = self.release_frame();
+            if let Err(error) = released.and(read) {
+                self.invalidate_frame();
+                return Err(error);
             }
-            let ok = self.readback();
-            self.release_frame()?;
-            if !known_damage || !ok {
+            if !collect_damage {
                 self.damage.clear();
             }
-            if ok {
-                self.have_frame = true;
-                self.damage_base_valid = desktop_updated;
-            }
-            Ok(ok)
+            self.have_frame = true;
+            self.damage_base_valid = desktop_updated;
+            Ok(true)
         }
     }
 
-    unsafe fn copy_region(&self, texture: &ID3D11Texture2D, region: &D3D11_BOX) {
-        self.context.CopySubresourceRegion(
-            &self.staging, 0, region.left, region.top, 0, texture, 0, Some(region),
-        );
+    unsafe fn read_frame(
+        &mut self,
+        resource: Option<IDXGIResource>,
+        frame_info: &DXGI_OUTDUPL_FRAME_INFO,
+        desktop_updated: bool,
+    ) -> Result<(), GrabError> {
+        let texture: ID3D11Texture2D = resource
+            .ok_or_else(|| GrabError::Capture("AcquireNextFrame returned no resource".into()))?
+            .cast()
+            .map_err(|e| GrabError::Capture(format!("cast texture: {e}")))?;
+        let known_damage = self.damage_base_valid
+            && desktop_updated
+            && frame_info.AccumulatedFrames != 0
+            && self
+                .collect_frame_damage(frame_info.TotalMetadataBufferSize)
+                .is_some();
+        if !known_damage {
+            self.damage.clear();
+        }
+        // 采集基线独立于发送进度。移动区域从当前纹理取最终像素，
+        // staging 和 CPU 缓冲均按相同范围更新。
+        let plan = copy_plan(&self.damage, self.width, self.height);
+        plan.copy_texture(&self.context, &self.staging, &texture);
+        readback(
+            &self.context,
+            &self.staging,
+            self.stride,
+            self.height as usize,
+            &plan,
+            &mut self.cpu_baseline,
+            &mut self.buf,
+        )
     }
 
-    unsafe fn release_frame(&mut self) -> Result<(), String> {
+    fn invalidate_frame(&mut self) {
+        self.have_frame = false;
+        self.damage.clear();
+        self.damage_base_valid = false;
+        self.cpu_baseline.clear();
+    }
+
+    unsafe fn release_frame(&mut self) -> Result<(), GrabError> {
         self.dupl.ReleaseFrame().map_err(|error| {
-            self.damage.clear();
-            self.damage_base_valid = false;
+            self.invalidate_frame();
             self.lost = error.code() == DXGI_ERROR_ACCESS_LOST;
-            format!("ReleaseFrame: {error}")
+            GrabError::Capture(format!("ReleaseFrame: {error}"))
         })
     }
 
@@ -320,67 +330,16 @@ impl DxgiCapturer {
         self.timeout_ms = ms.clamp(1, 500);
     }
 
-    unsafe fn readback(&mut self) -> bool {
-        let need = self.stride * self.height as usize;
-        // 自愈：缓冲被 take 走后如果调用方没还回来（或还原了错的长度），
-        // 这里补上。少了这一步，take/recycle 的配错会直接写越界 → 进程 abort，
-        // 而 panic=abort 下连日志都留不下，极难排查。
-        if self.buf.len() != need {
-            self.buf = vec![0u8; need];
-        }
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        if self
-            .context
-            .Map(
-                &self.staging,
-                0,
-                D3D11_MAP_READ,
-                0,
-                Some(&mut mapped as *mut _),
-            )
-            .is_err()
-        {
-            return false;
-        }
-        let src = mapped.pData as *const u8;
-        let src_pitch = mapped.RowPitch as usize;
-        let dst_pitch = self.stride;
-        let rows = self.height as usize;
-        if src.is_null() || src_pitch < dst_pitch {
-            self.context.Unmap(&self.staging, 0);
-            return false;
-        }
-        if src_pitch == dst_pitch {
-            std::ptr::copy_nonoverlapping(src, self.buf.as_mut_ptr(), dst_pitch * rows);
-        } else {
-            for (y, row) in self.buf.chunks_exact_mut(dst_pitch).enumerate() {
-                std::ptr::copy_nonoverlapping(src.add(y * src_pitch), row.as_mut_ptr(), dst_pitch);
-            }
-        }
-        self.context.Unmap(&self.staging, 0);
-        true
-    }
-
     pub fn frame(&self) -> &[u8] {
         &self.buf
     }
 
-    /// 把缓冲 swap 出去交给调用方，自己留一个空的
-    ///
-    /// 这样调用方拿到的是原缓冲（零拷贝），下一帧 `readback` 之前
-    /// 必须通过 `recycle` 把等长缓冲还回来，否则 `readback` 会写越界。
-    /// 所以 `readback` 里也做了尺寸自愈，见那段注释。
+    /// 移交完整帧。回收同尺寸缓冲可减少后续分配。
     pub fn take_frame(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.buf)
     }
 
-    /// 回收缓冲
-    ///
-    /// 接受任何长度 —— 只要和当前分辨率匹配就用，否则丢弃。
-    /// 旧实现写成 `if buf.len() == need && self.buf.len() != need`，
-    /// take 之后 self.buf 长度为 0，条件永远成立，
-    /// 但如果调用方 recycle 了错误长度的缓冲（比如分辨率刚变），
-    /// 下一次 readback 就会踩越界，最终进程 abort。
+    /// 回收同尺寸的内存。下一次成功采集会覆盖所有像素。
     pub fn recycle(&mut self, buf: Vec<u8>) {
         let need = self.stride * self.height as usize;
         if buf.len() == need {
@@ -390,6 +349,98 @@ impl DxgiCapturer {
 
     pub fn has_frame(&self) -> bool {
         self.have_frame
+    }
+}
+
+unsafe fn readback(
+    context: &ID3D11DeviceContext,
+    staging: &ID3D11Texture2D,
+    stride: usize,
+    rows: usize,
+    plan: &CopyPlan<'_>,
+    baseline: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) -> Result<(), GrabError> {
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    context
+        .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        .map_err(|e| GrabError::Readback(format!("Map: {e}")))?;
+    let frame = MappedFrame::new(&mapped, stride, rows);
+    if let Some(frame) = &frame {
+        if matches!(plan, CopyPlan::Full) {
+            // 高运动时直接写入输出，避免额外整帧拷贝。容量留给下次局部更新。
+            baseline.clear();
+            frame.copy_full(out);
+        } else if baseline.is_empty() {
+            frame.copy_full(baseline);
+        } else {
+            plan.for_each_region(|region| frame.copy_region(region, baseline));
+        }
+    }
+    context.Unmap(staging, 0);
+    if frame.is_none() {
+        return Err(GrabError::Readback(
+            "Map returned an invalid surface".into(),
+        ));
+    }
+    if !baseline.is_empty() {
+        // 输出 Vec 的来源和内容未知。用 CPU 内存生成完整帧，避免整帧读取映射内存。
+        out.clear();
+        out.extend_from_slice(baseline);
+    }
+    Ok(())
+}
+
+struct MappedFrame {
+    src: *const u8,
+    pitch: usize,
+    stride: usize,
+    rows: usize,
+}
+
+impl MappedFrame {
+    fn new(mapped: &D3D11_MAPPED_SUBRESOURCE, stride: usize, rows: usize) -> Option<Self> {
+        let src = mapped.pData.cast::<u8>();
+        let pitch = mapped.RowPitch as usize;
+        (!src.is_null() && pitch >= stride && pitch.checked_mul(rows)? <= isize::MAX as usize)
+            .then_some(Self {
+                src,
+                pitch,
+                stride,
+                rows,
+            })
+    }
+
+    unsafe fn copy_full(&self, out: &mut Vec<u8>) {
+        let len = self.stride * self.rows;
+        out.clear();
+        if self.pitch == self.stride {
+            out.extend_from_slice(std::slice::from_raw_parts(self.src, len));
+        } else {
+            out.reserve(len);
+            for y in 0..self.rows {
+                let row = std::slice::from_raw_parts(self.src.add(y * self.pitch), self.stride);
+                out.extend_from_slice(row);
+            }
+        }
+    }
+
+    unsafe fn copy_region(&self, region: D3D11_BOX, out: &mut [u8]) {
+        let x = region.left as usize * 4;
+        let len = region.right as usize * 4 - x;
+        let top = region.top as usize;
+        let bottom = region.bottom as usize;
+        if len == self.stride && self.pitch == self.stride {
+            let range = top * self.stride..bottom * self.stride;
+            let src = std::slice::from_raw_parts(self.src.add(range.start), range.len());
+            out[range].copy_from_slice(src);
+        } else {
+            for y in top..bottom {
+                let start = y * self.stride + x;
+                let src = std::slice::from_raw_parts(self.src.add(y * self.pitch + x), len);
+                out[start..start + len].copy_from_slice(src);
+            }
+        }
     }
 }
 
@@ -411,12 +462,51 @@ enum CopyPlan<'a> {
     Groups([Option<[i32; 4]>; 4]),
 }
 
+impl CopyPlan<'_> {
+    fn for_each_region(&self, mut copy: impl FnMut(D3D11_BOX)) {
+        match self {
+            Self::Full => {}
+            Self::Bounds(region) => copy(*region),
+            Self::Regions(regions) => regions.iter().for_each(|&rect| copy(copy_box(rect))),
+            Self::Groups(groups) => groups
+                .iter()
+                .flatten()
+                .for_each(|&rect| copy(copy_box(rect))),
+        }
+    }
+
+    unsafe fn copy_texture(
+        &self,
+        context: &ID3D11DeviceContext,
+        staging: &ID3D11Texture2D,
+        texture: &ID3D11Texture2D,
+    ) {
+        if matches!(self, Self::Full) {
+            context.CopyResource(staging, texture);
+        } else {
+            self.for_each_region(|region| {
+                context.CopySubresourceRegion(
+                    staging,
+                    0,
+                    region.left,
+                    region.top,
+                    0,
+                    texture,
+                    0,
+                    Some(&region),
+                );
+            });
+        }
+    }
+}
+
 fn copy_plan(damage: &[[i32; 4]], width: i32, height: i32) -> CopyPlan<'_> {
     // collect_frame_damage has validated these rectangles against the surface.
     let Some(bounds) = damage.iter().copied().reduce(enclose) else {
         return CopyPlan::Full;
     };
-    let area = |[left, top, right, bottom]: [i32; 4]| i64::from(right - left) * i64::from(bottom - top);
+    let area =
+        |[left, top, right, bottom]: [i32; 4]| i64::from(right - left) * i64::from(bottom - top);
     let budget = i64::from(width) * i64::from(height) / 8;
     let bounded = area(bounds);
     if (2..=MAX_REGION_COPIES).contains(&damage.len()) {
@@ -479,10 +569,17 @@ fn copy_box([left, top, right, bottom]: [i32; 4]) -> D3D11_BOX {
 fn distant_small_regions_do_not_force_a_full_surface_copy() {
     let size = (1920, 1080);
     let far = [[0, 0, 64, 64], [1856, 1016, 1920, 1080]];
-    assert!(matches!(copy_plan(&far, size.0, size.1), CopyPlan::Regions(regions) if regions == far));
+    assert!(
+        matches!(copy_plan(&far, size.0, size.1), CopyPlan::Regions(regions) if regions == far)
+    );
     let adjacent = [[0, 0, 64, 64], [64, 0, 128, 64]];
-    assert!(matches!(copy_plan(&adjacent, size.0, size.1), CopyPlan::Bounds(region) if region.right == 128));
-    assert!(matches!(copy_plan(&[[0, 0, 1920, 1080]], size.0, size.1), CopyPlan::Full));
+    assert!(
+        matches!(copy_plan(&adjacent, size.0, size.1), CopyPlan::Bounds(region) if region.right == 128)
+    );
+    assert!(matches!(
+        copy_plan(&[[0, 0, 1920, 1080]], size.0, size.1),
+        CopyPlan::Full
+    ));
 }
 
 #[cfg(test)]
@@ -566,5 +663,151 @@ fn create_staging(
             .CreateTexture2D(&desc, None, Some(&mut tex))
             .map_err(|e| format!("CreateTexture2D: {e}"))?;
         tex.ok_or_else(|| "staging texture 创建失败".into())
+    }
+}
+
+#[cfg(test)]
+mod readback_tests {
+    use super::*;
+
+    fn upload(device: &ID3D11Device, width: i32, height: i32, pixels: &[u8]) -> ID3D11Texture2D {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width as u32,
+            Height: height as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            ..Default::default()
+        };
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr().cast(),
+            SysMemPitch: width as u32 * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut texture = None;
+        unsafe {
+            device
+                .CreateTexture2D(&desc, Some(&data), Some(&mut texture))
+                .unwrap()
+        };
+        texture.unwrap()
+    }
+
+    #[test]
+    fn offscreen_readback_patches_the_private_baseline_across_stale_and_missing_recycle() {
+        let (device, context) = create_device().unwrap();
+        let (width, height) = (1937, 192);
+        let stride = width as usize * 4;
+        let staging = create_staging(&device, width, height).unwrap();
+        let mut pixels: Vec<_> = (0..stride * height as usize)
+            .map(|i| (i ^ (i >> 9)) as u8)
+            .collect();
+        let mut baseline = Vec::new();
+        let mut out = Vec::new();
+
+        let sparse = [
+            [7, 5, 23, 19],
+            [1810, 131, 1826, 145],
+            [1800, 155, 1809, 165],
+        ];
+        let groups: Vec<_> = [4, width - 60]
+            .into_iter()
+            .flat_map(|x| {
+                [6, 145].into_iter().flat_map(move |y| {
+                    [0, 12, 24]
+                        .into_iter()
+                        .map(move |d| [x + d, y + d, x + d + 8, y + d + 8])
+                })
+            })
+            .collect();
+        let full = [[0, 0, width, height]];
+        let scroll = [[1, 0, width, height - 10], [1, 10, width, height]];
+        for (i, (changes, metadata)) in [
+            (&full[..], &[][..]),
+            (&sparse, &sparse[..]),
+            (&groups, &groups[..]),
+            (&sparse, &sparse[..]),
+            (&scroll, &[][..]), // no usable metadata after missed frames or a layout reset
+            (&sparse, &sparse[..]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut changes = changes;
+            if i == 3 {
+                let [left, top, right, bottom] = sparse[0];
+                let [dest_x, dest_y, ..] = sparse[1];
+                for y in 0..(bottom - top) as usize {
+                    let src = (top as usize + y) * stride + left as usize * 4;
+                    let dst = (dest_y as usize + y) * stride + dest_x as usize * 4;
+                    pixels.copy_within(src..src + (right - left) as usize * 4, dst);
+                }
+                changes = &sparse[2..];
+            }
+            if i == 4 {
+                pixels.copy_within(..(height as usize - 10) * stride, 10 * stride);
+            }
+            for &[left, top, right, bottom] in changes {
+                for y in top as usize..bottom as usize {
+                    for pixel in
+                        &mut pixels[y * stride + left as usize * 4..y * stride + right as usize * 4]
+                    {
+                        *pixel ^= 0x39;
+                    }
+                }
+            }
+            if i == 2 {
+                out.fill(0xa5); // same-size modified recycle
+            }
+            if i == 3 {
+                out = Vec::new(); // released by the caller without recycling
+            }
+            let allocation = (out.capacity() >= pixels.len()).then(|| out.as_ptr());
+            let texture = upload(&device, width, height, &pixels);
+            let plan = copy_plan(metadata, width, height);
+            unsafe {
+                plan.copy_texture(&context, &staging, &texture);
+                readback(
+                    &context,
+                    &staging,
+                    stride,
+                    height as usize,
+                    &plan,
+                    &mut baseline,
+                    &mut out,
+                )
+                .unwrap();
+            }
+            assert_eq!(out, pixels, "frame {i}");
+            if let Some(allocation) = allocation {
+                assert_eq!(out.as_ptr(), allocation);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_map_is_a_readback_error() {
+        let (device, context) = create_device().unwrap();
+        let pixels = vec![0; 16 * 16 * 4];
+        // A GPU-only default texture cannot be mapped for CPU read access.
+        let texture = upload(&device, 16, 16, &pixels);
+        let mut out = pixels;
+        let result = unsafe {
+            readback(
+                &context,
+                &texture,
+                16 * 4,
+                16,
+                &CopyPlan::Full,
+                &mut Vec::new(),
+                &mut out,
+            )
+        };
+        assert!(matches!(result, Err(GrabError::Readback(_))));
     }
 }

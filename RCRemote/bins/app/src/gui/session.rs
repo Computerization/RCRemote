@@ -1,13 +1,14 @@
 //! A controller connection and its native window. Each window owns its
 //! input focus, video texture, and stream preferences.
 
+#[path = "session/remember.rs"]
 mod remember;
 pub(super) use remember::code_key;
+#[path = "session/video_texture.rs"]
 mod video_texture;
 
 use crate::tr;
 use super::{
-    app::Backend,
     input::{CanvasInput, RemoteInput},
     relay_catalog, session_preferences::Preferences, theme,
 };
@@ -27,13 +28,15 @@ use rcremote::{
     transport::TransportKind,
 };
 use std::{
-    sync::{mpsc::Receiver, Arc},
+    path::PathBuf,
+    sync::{atomic::{AtomicBool, Ordering}, mpsc::Receiver, Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 use video_texture::VideoTexture;
 
 const BITRATE_EDIT_DELAY: Duration = Duration::from_millis(220);
 const PRESENTATION_WINDOW: Duration = Duration::from_secs(2);
+const HANDOVER_FRAME_TIMEOUT: Duration = Duration::from_secs(8);
 const RELAY_METRICS_HINT: &str =
     "百分比为已预留带宽占节点配置带宽的比例。延迟为本机到该节点的 UDP 探测往返时间。";
 
@@ -109,7 +112,7 @@ impl From<ConnectionMethod> for RouteChoice {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ReservationRefresh {
     Unavailable,
     Reconnect,
@@ -130,22 +133,159 @@ struct Candidate {
     handle: ClientHandle,
     events: Receiver<NetEvent>,
     cap: Option<u32>,
+    active: Arc<AtomicBool>,
+    video: CandidateVideo,
 }
 
 impl Candidate {
-    fn start(route: Dial, token: String) -> Self {
+    fn start(route: Dial, token: String, frame_wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (tx, events) = std::sync::mpsc::channel();
         let relay_node = match &route.path {
             Path::Relay { relay, .. } => Some(relay.clone()),
             Path::Direct { .. } => None,
         };
+        let active = Arc::new(AtomicBool::new(false));
+        let promoted = active.clone();
+        let wake = Arc::new(move || {
+            if promoted.load(Ordering::Acquire) {
+                frame_wake();
+            } else {
+                super::wake();
+            }
+        });
         Self {
             id: route.id.clone(),
             cap: relay_node.as_ref().map(|_| route.bitrate_kbps),
             relay_node,
             events,
-            handle: crate::client::start_organization(route, token, tx),
+            handle: crate::client::start_organization_with_frame_wake(route, token, tx, wake),
+            active,
+            video: CandidateVideo::default(),
         }
+    }
+
+    fn poll_video(
+        &mut self,
+        progress: &mut String,
+        repaint: &mut bool,
+        monitor: u8,
+    ) -> Result<Option<(ScreenInfo, Arc<FrameInfo>)>, String> {
+        let video = &mut self.video;
+        if video.peer.is_some() && video.desired_monitor != monitor {
+            video.desired_monitor = monitor;
+            self.handle.select_monitor(monitor);
+        }
+        let mut ready = None;
+        loop {
+            let event = match self.events.try_recv() {
+                Ok(event) => event,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(tr!("候选连接已关闭", "Candidate connection closed").into());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    if ready.is_some() {
+                        return Ok(ready);
+                    }
+                    if let Some(frame) = video.ready() {
+                        // The mailbox can change while the ordered control events
+                        // arrive. Recheck them after taking our frame reference.
+                        ready = Some(frame);
+                        continue;
+                    }
+                    if video.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        return Err(tr!("候选线路未及时收到可用画面", "Candidate route did not deliver a usable picture in time").into());
+                    }
+                    return Ok(None);
+                }
+            };
+            ready = None;
+            match event {
+                NetEvent::Connecting(message) => {
+                    *repaint |= *progress != message;
+                    *progress = message;
+                }
+                NetEvent::ConnectionFailed(message) | NetEvent::Disconnected(message) => return Err(message),
+                NetEvent::DeviceIdentified(device) => video.device = Some(device),
+                NetEvent::Connected(route, peer) => {
+                    video.peer = Some((route, peer));
+                    video.deadline = Some(Instant::now() + HANDOVER_FRAME_TIMEOUT);
+                    video.desired_monitor = monitor;
+                    if monitor != 0 {
+                        self.handle.select_monitor(monitor);
+                    }
+                    *progress = tr!("正在等待候选线路画面", "Waiting for a picture on the candidate route…").into();
+                    *repaint = true;
+                }
+                NetEvent::ScreenInfo { w, h, monitor, monitors } => {
+                    video.screen = Some(ScreenInfo { size: [w, h], monitor, monitors });
+                    video.modes = None;
+                    video.latest = None;
+                }
+                NetEvent::DisplayModes(modes) => video.modes = Some(modes),
+                NetEvent::HardwareVideo { available } => video.codec = Some(available),
+                NetEvent::DesktopAvailable(available) => {
+                    video.paused = !available;
+                    if video.paused {
+                        video.latest = None;
+                    }
+                }
+                NetEvent::Frame(latest) => video.latest = Some(latest),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScreenInfo {
+    size: [u32; 2],
+    monitor: u8,
+    monitors: usize,
+}
+
+impl ScreenInfo {
+    fn matches(self, frame: &FrameInfo) -> bool {
+        !self.size.contains(&0)
+            && self.size == [frame.width, frame.height]
+            && self.monitor == frame.monitor
+            && frame.stride >= frame.width as usize * 4
+            && frame.stride.checked_mul(frame.height as usize).is_some_and(|bytes| frame.data.len() >= bytes)
+    }
+
+    fn has_monitor(self, monitor: u8) -> bool {
+        if monitor == rcremote::proto::ALL_MONITORS {
+            self.monitors > 1
+        } else {
+            usize::from(monitor) < self.monitors
+        }
+    }
+}
+
+#[derive(Default)]
+struct CandidateVideo {
+    peer: Option<(TransportKind, PeerInfo)>,
+    device: Option<DeviceId>,
+    deadline: Option<Instant>,
+    desired_monitor: u8,
+    screen: Option<ScreenInfo>,
+    modes: Option<DisplayModes>,
+    codec: Option<bool>,
+    paused: bool,
+    latest: Option<LatestFrame>,
+}
+
+impl CandidateVideo {
+    fn ready(&self) -> Option<(ScreenInfo, Arc<FrameInfo>)> {
+        self.peer.as_ref()?;
+        let screen = self.screen.filter(|screen| {
+            !self.paused && (screen.monitor == self.desired_monitor || !screen.has_monitor(self.desired_monitor))
+        })?;
+        let mut latest = self.latest.as_ref()?.lock().unwrap();
+        if !screen.matches(latest.as_ref()?) {
+            latest.take();
+            return None;
+        }
+        Some((screen, latest.as_ref()?.clone()))
     }
 }
 
@@ -157,7 +297,6 @@ struct Handover {
     progress: String,
     dial_error: Option<String>,
     candidate: Option<Candidate>,
-    device: Option<DeviceId>,
 }
 
 impl Drop for Handover {
@@ -182,15 +321,21 @@ pub struct Session {
     pending_device: Option<DeviceId>,
     opened: bool,
     focus_requested: bool,
+    native_viewport: Arc<AtomicBool>,
+    repaint: bool,
+    appearance: Option<(theme::ThemeStyle, u32, crate::locale::Language)>,
+    closed: bool,
+    viewport_lifecycle: Option<Lifecycle>,
+    pick_files_requested: Option<u64>,
     handle: Option<ClientHandle>,
     events: Option<Receiver<NetEvent>>,
-    // Events read after candidate authentication during the pre-commit drain.
-    promoted_events: std::vec::IntoIter<NetEvent>,
     pending_frame: Option<LatestFrame>,
+    handover_frame: Option<Arc<FrameInfo>>,
     desktop_available: bool,
     route: Option<TransportKind>,
     route_id: Option<String>,
     current_relay: Option<RelayNode>,
+    relay_presets: Option<Arc<RelayPresets>>,
     relay_nodes: Option<Arc<[RelayStatus]>>,
     device_region: String,
     can_retry: bool,
@@ -237,6 +382,74 @@ pub struct Session {
     overlay: bool,
 }
 
+pub(super) struct SessionWindow {
+    state: Arc<Mutex<Session>>,
+    builder: egui::ViewportBuilder,
+    title: String,
+}
+
+impl SessionWindow {
+    pub(super) fn new(index: u64, title: String) -> Self {
+        Self::from_state(Session::new(index, title))
+    }
+
+    pub(super) fn from_state(session: Session) -> Self {
+        let title = session.title().to_owned();
+        let builder = egui::ViewportBuilder::default()
+            .with_title(format!("{title} · RCRemote"))
+            .with_icon(super::window_icon())
+            .with_inner_size([1080.0, 680.0])
+            .with_min_inner_size([450.0, 320.0]);
+        Self { state: Arc::new(Mutex::new(session)), builder, title }
+    }
+
+    pub(super) fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub(super) fn opened(&self) -> bool {
+        self.lock().opened()
+    }
+
+    pub(super) fn connected(&self) -> bool {
+        self.lock().connected()
+    }
+
+    #[cfg(test)]
+    pub(super) fn retry(&mut self) -> bool {
+        self.lock().retry()
+    }
+
+    #[cfg(test)]
+    pub(super) fn poll(&mut self) -> Option<Lifecycle> {
+        self.lock().poll()
+    }
+
+    pub(super) fn lock(&self) -> MutexGuard<'_, Session> {
+        self.state.lock().unwrap()
+    }
+
+    pub(super) fn show(&self, ctx: &Context, managed: bool) {
+        let (id, repaint) = {
+            let mut session = self.lock();
+            let appearance = (theme::theme_style(), theme::palette().bar, crate::locale::language());
+            let appearance_changed = session.appearance.replace(appearance) != Some(appearance);
+            (session.id, std::mem::take(&mut session.repaint) || appearance_changed)
+        };
+        // Egui retains this callback until it processes the removed viewport.
+        // The controller still owns the connection and drops it on removal.
+        let state = Arc::downgrade(&self.state);
+        ctx.show_viewport_deferred(id, self.builder.clone(), move |ctx, class| {
+            if let Some(state) = state.upgrade() {
+                state.lock().unwrap().draw_viewport(ctx, class, managed);
+            }
+        });
+        if repaint && !ctx.embed_viewports() {
+            ctx.request_repaint_of(id);
+        }
+    }
+}
+
 impl Session {
     pub fn new(index: u64, title: String) -> Self {
         Self {
@@ -253,14 +466,21 @@ impl Session {
             pending_device: None,
             opened: false,
             focus_requested: false,
+            native_viewport: Arc::default(),
+            repaint: false,
+            appearance: None,
+            closed: false,
+            viewport_lifecycle: None,
+            pick_files_requested: None,
             handle: None,
             events: None,
-            promoted_events: Default::default(),
             pending_frame: None,
+            handover_frame: None,
             desktop_available: true,
             route: None,
             route_id: None,
             current_relay: None,
+            relay_presets: None,
             relay_nodes: None,
             device_region: String::new(),
             can_retry: true,
@@ -318,10 +538,22 @@ impl Session {
     }
 
     pub fn dial(&mut self, route: Dial, token: String) {
-        self.attach_dial(Candidate::start(route, token), self.bitrate);
+        self.attach_dial(Candidate::start(route, token, self.frame_wake()), self.bitrate);
+    }
+
+    pub(super) fn frame_wake(&self) -> Arc<dyn Fn() + Send + Sync> {
+        self.frame_wake_with(super::wake_viewport)
+    }
+
+    fn frame_wake_with(&self, wake: impl Fn(ViewportId) + Send + Sync + 'static) -> Arc<dyn Fn() + Send + Sync> {
+        let (id, native) = (self.id, self.native_viewport.clone());
+        Arc::new(move || {
+            wake(if native.load(Ordering::Acquire) { id } else { ViewportId::ROOT });
+        })
     }
 
     fn attach_dial(&mut self, candidate: Candidate, bitrate: u32) {
+        candidate.active.store(true, Ordering::Release);
         self.attach(candidate.handle, candidate.events, candidate.cap);
         self.route_id = Some(candidate.id);
         self.current_relay = candidate.relay_node;
@@ -330,6 +562,28 @@ impl Session {
 
     pub fn opened(&self) -> bool {
         self.opened
+    }
+
+    pub(super) fn close_requested(&self, ctx: &Context) -> bool {
+        self.closed || ctx.input(|input| {
+            input.raw.viewports.get(&self.id).is_some_and(egui::ViewportInfo::close_requested)
+        })
+    }
+
+    pub(super) fn take_viewport_lifecycle(&mut self) -> Option<Lifecycle> {
+        self.viewport_lifecycle.take()
+    }
+
+    pub(super) fn take_file_picker(&mut self) -> Option<u64> {
+        self.pick_files_requested.take()
+    }
+
+    pub(super) fn send_picked_files(&self, connection: u64, paths: Vec<PathBuf>) {
+        if let Some(handle) = self.handle.as_ref().filter(|handle| {
+            handle.session == connection && !self.view_only && self.handover.is_none() && !paths.is_empty()
+        }) {
+            handle.send_files(paths);
+        }
     }
 
     pub fn title(&self) -> &str {
@@ -361,9 +615,22 @@ impl Session {
     }
 
     pub fn update_switch_availability(&mut self, agent: &Agent) {
-        self.update_preference_limits(agent.state.relay_presets.as_ref());
-        self.relay_nodes.clone_from(&agent.relay_nodes);
-        agent.relay_region().clone_into(&mut self.device_region);
+        let presets = agent.state.relay_presets.as_ref();
+        self.update_preference_limits(presets);
+        if self.relay_presets.as_deref() != presets {
+            self.relay_presets = presets.cloned().map(Arc::new);
+            self.repaint = true;
+        }
+        let same_nodes = match (&self.relay_nodes, &agent.relay_nodes) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_nodes || self.device_region != agent.relay_region() {
+            self.relay_nodes.clone_from(&agent.relay_nodes);
+            agent.relay_region().clone_into(&mut self.device_region);
+            self.repaint = true;
+        }
         let blocked = if !agent.state.online {
             Some(tr!("等待组织服务恢复连接后可切换。", "Routing can change when the organization service reconnects."))
         } else if !self.connected() {
@@ -373,15 +640,19 @@ impl Session {
         } else {
             None
         };
-        self.switch_unavailable = blocked.or_else(|| {
+        let switch_unavailable = blocked.or_else(|| {
             (!agent.supports_route_switch)
                 .then_some(tr!("当前组织服务仅支持自动选路，升级组织服务后可切换。", "Upgrade the organization service to change routes."))
         });
-        self.reservation_refresh = match (blocked, agent.supports_route_switch) {
+        let reservation_refresh = match (blocked, agent.supports_route_switch) {
             (Some(_), _) => ReservationRefresh::Unavailable,
             (None, false) => ReservationRefresh::Reconnect,
             (None, true) => ReservationRefresh::Handover { can_reduce: agent.relay_nodes.is_some() },
         };
+        self.repaint |= self.switch_unavailable != switch_unavailable
+            || self.reservation_refresh != reservation_refresh;
+        self.switch_unavailable = switch_unavailable;
+        self.reservation_refresh = reservation_refresh;
     }
 
     fn relay_name(&self, id: &str) -> Option<String> {
@@ -451,6 +722,7 @@ impl Session {
         };
         self.switch_result.clear();
         self.status.clear();
+        self.repaint = true;
         self.handover = Some(Handover {
             switch: switch.clone(),
             choice,
@@ -459,7 +731,6 @@ impl Session {
             progress,
             dial_error: None,
             candidate: None,
-            device: None,
         });
         Some(switch)
     }
@@ -483,6 +754,7 @@ impl Session {
             tr!("已取消切换", "Route change cancelled").into()
         };
         self.status = self.switch_result.clone();
+        self.repaint = true;
     }
 
     pub fn switch_failed(&mut self, switch: &Switch, reason: String) {
@@ -490,14 +762,14 @@ impl Session {
     }
 
     pub fn dial_switch(&mut self, switch: &Switch, route: Dial, token: String) {
+        let frame_wake = self.frame_wake();
         let Some(h) = self.handover.as_mut().filter(|h| &h.switch == switch) else {
             return;
         };
         if let Some(prev) = h.candidate.take() {
             prev.handle.cancel_connection();
         }
-        h.device = None;
-        let candidate = Candidate::start(route, token);
+        let candidate = Candidate::start(route, token, frame_wake);
         h.progress = if candidate.cap.is_some() {
             tr!("正在建立中继连接", "Connecting to relay…")
         } else {
@@ -505,6 +777,7 @@ impl Session {
         }
         .into();
         h.candidate = Some(candidate);
+        self.repaint = true;
     }
 
     pub fn cancel_switch(&mut self, agent: &Agent) {
@@ -514,11 +787,12 @@ impl Session {
         }
     }
 
-    pub fn update_handover(&mut self, agent: &Agent, target: &str) {
+    pub fn update_handover(&mut self, agent: &Agent, target: &str) -> bool {
         if std::mem::take(&mut self.cancel_requested) {
             self.cancel_switch(agent);
         }
         if let Some(choice) = self.switch_requested.take() {
+            self.repaint = true;
             let previous = self.choice.clone();
             if let Some(switch) = self.begin_switch(choice.clone()) {
                 agent.switch_route_via(switch, target, self.bitrate, choice.method, choice.relay_node);
@@ -528,41 +802,30 @@ impl Session {
                 }
             }
         }
-        let Some(h) = &mut self.handover else { return };
-        let Some(candidate) = &h.candidate else { return };
-        let mut authenticated = None;
-        let mut queued = Vec::new();
-        loop {
-            let event = match candidate.events.try_recv() {
-                Ok(event) => event,
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    NetEvent::Disconnected(tr!("候选连接已关闭", "Candidate connection closed").into())
-                }
-            };
-            match event {
-                NetEvent::Connecting(msg) => h.progress = msg,
-                NetEvent::ConnectionFailed(msg) | NetEvent::Disconnected(msg) => {
-                    h.progress = tr!("正在等待组织服务确认可用线路", "Waiting for the organization service to confirm the route…").into();
-                    h.dial_error = Some(msg);
-                    agent.report_route(
-                        &rcremote::hub::switch_slot(&h.switch.current_id),
-                        &candidate.id,
-                        rcremote::hub::Phase::Failed,
-                    );
-                    h.candidate = None;
-                    return;
-                }
-                NetEvent::DeviceIdentified(device) => h.device = Some(device),
-                NetEvent::Connected(route, peer) => authenticated = Some((route, peer)),
-                event if authenticated.is_some() => queued.push(event),
-                _ => {}
+        let Some(h) = &mut self.handover else { return false };
+        let Some(candidate) = &mut h.candidate else { return false };
+        let ready = candidate.poll_video(&mut h.progress, &mut self.repaint, self.monitor);
+        let (screen, frame) = match ready {
+            Ok(Some(ready)) => ready,
+            Ok(None) => return false,
+            Err(message) => {
+                self.repaint = true;
+                h.progress = tr!("正在等待组织服务确认可用线路", "Waiting for the organization service to confirm the route…").into();
+                h.dial_error = Some(message);
+                candidate.handle.cancel_connection();
+                agent.report_route(
+                    &rcremote::hub::switch_slot(&h.switch.current_id),
+                    &candidate.id,
+                    rcremote::hub::Phase::Failed,
+                );
+                h.candidate = None;
+                return false;
             }
-        }
-        let Some((route, peer)) = authenticated else { return };
-        let next = h.candidate.take().unwrap();
+        };
+        let mut next = h.candidate.take().unwrap();
+        let video = std::mem::take(&mut next.video);
+        let (route, peer) = video.peer.unwrap();
         let handover = self.handover.take().unwrap();
-        // Only retire the original after checking for an already queued failure.
         if self.lock_after_disconnect {
             self.tune_lock(false);
         }
@@ -570,15 +833,24 @@ impl Session {
         let last_frame = self.texture.handle.take();
         let id = next.id.clone();
         self.attach_dial(next, handover.bitrate);
-        self.promoted_events = queued.into_iter();
         self.texture.handle = last_frame;
         self.rtt = None;
         self.kbps = 0;
         self.fps = 0;
         self.limited = false;
         self.choice = handover.choice.clone();
-        self.pending_device = handover.device;
+        self.pending_device = video.device;
         self.on_connected(route, peer);
+        self.screen_size = screen.size;
+        self.monitor = screen.monitor;
+        self.monitors = screen.monitors;
+        self.modes = video.modes.filter(|modes| modes.monitor == screen.monitor);
+        self.pending_frame = video.latest;
+        self.handover_frame = Some(frame);
+        #[cfg(windows)]
+        if let Some(available) = video.codec {
+            self.on_hardware_video(available);
+        }
         self.switch_result = match self.allocated_cap.filter(|_| handover.refresh_reservation) {
             Some(cap) => {
                 let limit = preset_label(cap);
@@ -594,6 +866,11 @@ impl Session {
         if handover.refresh_reservation && self.method() != ConnectionMethod::Relay {
             agent.set_route_method(target, &id, self.method(), None);
         }
+        true
+    }
+
+    pub(super) fn handover_deadline(&self) -> Option<Instant> {
+        self.handover.as_ref()?.candidate.as_ref()?.video.deadline
     }
 
     pub fn reconnect(&self, agent: &Agent, target: &str) {
@@ -669,6 +946,10 @@ impl Session {
 
     pub fn focus(&mut self) {
         self.focus_requested = self.opened;
+        self.repaint |= self.focus_requested;
+        if self.focus_requested {
+            super::wake_viewport(if self.native_viewport.load(Ordering::Acquire) { self.id } else { ViewportId::ROOT });
+        }
     }
 
     pub fn requested_bitrate(&self) -> u32 {
@@ -733,11 +1014,14 @@ impl Session {
             }
         }
         self.route = None;
+        self.repaint = true;
+        self.viewport_lifecycle = None;
+        self.pick_files_requested = None;
         self.pending_device = None;
         self.current_relay = None;
         self.events = None;
-        self.promoted_events = Default::default();
         self.pending_frame = None;
+        self.handover_frame = None;
         self.desktop_available = true;
         self.texture = VideoTexture::default();
         self.input = RemoteInput::default();
@@ -754,9 +1038,8 @@ impl Session {
 
     pub fn poll(&mut self) -> Option<Lifecycle> {
         let mut lifecycle = None;
-        while let Some(event) = self.promoted_events.next()
-            .or_else(|| self.events.as_ref().and_then(|rx| rx.try_recv().ok()))
-        {
+        while let Some(event) = self.events.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.repaint = true;
             match event {
                 NetEvent::DeviceIdentified(device) => self.pending_device = Some(device),
                 NetEvent::Connected(route, peer) => {
@@ -783,6 +1066,7 @@ impl Session {
                     self.monitor = monitor;
                     self.monitors = monitors;
                     self.pending_frame = None;
+                    self.handover_frame = None;
                     if let Some(handle) = &self.handle {
                         self.input.release(handle);
                     }
@@ -791,6 +1075,7 @@ impl Session {
                 NetEvent::DesktopAvailable(available) => {
                     self.desktop_available = available;
                     if !available {
+                        self.handover_frame = None;
                         self.pending_frame = None;
                         self.texture.invalidate();
                         self.texture.handle = None;
@@ -885,8 +1170,8 @@ impl Session {
         self.monitor = frame.monitor;
         self.actual_true_color = frame.true_color;
         self.actual_hardware_video = frame.hardware_video;
-        self.texture.submit(ctx, frame);
-        self.presentation.record(frame, start);
+        let bytes = self.texture.submit(ctx, frame);
+        self.presentation.record(frame, start, bytes);
     }
 
     fn present_pending_frame(&mut self, ctx: &Context) {
@@ -898,58 +1183,80 @@ impl Session {
             .pending_frame
             .take()
             .and_then(|latest| latest.lock().unwrap().take());
+        let frame = if let Some(first) = self.handover_frame.take() {
+            frame.filter(|frame| {
+                ScreenInfo { size: self.screen_size, monitor: self.monitor, monitors: self.monitors }.matches(frame)
+            }).or(Some(first))
+        } else {
+            frame
+        };
         if let Some(frame) = frame {
             self.present(ctx, &frame);
         }
         self.restore_display();
     }
 
-    /// The root passes in platform services without moving their state to
-    /// another window. The viewport closes when the root stops showing it.
-    pub fn show(
-        &mut self,
-        ctx: &Context,
-        rates: Option<RelayRates<'_>>,
-        backend: &mut dyn Backend,
-    ) -> bool {
+    fn draw_viewport(&mut self, ctx: &Context, class: egui::ViewportClass, managed: bool) {
+        let embedded = class == egui::ViewportClass::Embedded;
+        if self.closed || (!embedded && ctx.input(|i| i.viewport().close_requested())) {
+            self.close(ctx);
+            return;
+        }
+        self.native_viewport.store(!embedded, Ordering::Release);
+        if self.viewport_lifecycle.is_none() {
+            // The root and this callback run on the GUI thread. Either can
+            // drain the ordered connection events, but only the root owns
+            // lifecycle reports, automatic retries and organization actions.
+            self.viewport_lifecycle = self.poll();
+            if self.viewport_lifecycle.is_some() {
+                ctx.request_repaint_of(ViewportId::ROOT);
+            }
+        }
         let previous = self.current_preferences();
-        let builder = egui::ViewportBuilder::default()
-            .with_title(format!("{} · RCRemote", self.title))
-            .with_icon(super::window_icon())
-            .with_inner_size([1080.0, 680.0])
-            .with_min_inner_size([450.0, 320.0]);
-        let closed = ctx.show_viewport_immediate(self.id, builder, |ctx, class| {
-            if class != egui::ViewportClass::Embedded
-                && ctx.input(|i| i.viewport().close_requested())
-            {
-                return true;
-            }
-            self.present_pending_frame(ctx);
-            if class == egui::ViewportClass::Embedded {
-                let mut open = true;
-                egui::Window::new(self.title.clone())
-                    .id(self.id.0)
-                    .open(&mut open)
-                    .show(ctx, |ui| self.picture(ui, CanvasInput::Enabled));
-                return !open;
-            }
+        let reallocate = self.reallocate;
+        self.present_pending_frame(ctx);
+        let closed = if embedded {
+            let mut open = true;
+            egui::Window::new(&self.title)
+                .id(self.id.0)
+                .open(&mut open)
+                .show(ctx, |ui| self.picture(ui, CanvasInput::Enabled));
+            !open
+        } else {
             if std::mem::take(&mut self.focus_requested) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
-            self.draw(ctx, rates, backend)
-        });
-        if !closed {
-            self.apply_bitrate_edit();
+            let presets = self.relay_presets.clone();
+            let rates = managed.then(|| RelayRates::organization(presets.as_deref()));
+            self.draw(ctx, rates)
+        };
+        if closed {
+            self.close(ctx);
+            return;
         }
+        self.apply_bitrate_edit();
         self.save_changed_preferences(previous);
-        closed
+        self.repaint = false;
+        if self.pick_files_requested.is_some()
+            || (managed && (self.switch_requested.is_some() || self.cancel_requested || (!reallocate && self.reallocate)))
+        {
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+    }
+
+    fn close(&mut self, ctx: &Context) {
+        if !self.closed {
+            self.closed = true;
+            self.native_viewport.store(false, Ordering::Release);
+            self.detach();
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
     }
 
     fn draw(
         &mut self,
         ctx: &Context,
         rates: Option<RelayRates<'_>>,
-        backend: &mut dyn Backend,
     ) -> bool {
         let pal = theme::palette();
         track_menu_navigation(ctx);
@@ -1025,7 +1332,7 @@ impl Session {
                         .stroke(egui::Stroke::new(1.0_f32, theme::color(pal.rule)))
                         .inner_margin(8)
                         .show(ui, |ui| {
-                            self.controls(ui, bounds.size() - egui::Vec2::splat(18.0), rates, backend)
+                            self.controls(ui, bounds.size() - egui::Vec2::splat(18.0), rates)
                         })
                 })
                 .response;
@@ -1105,7 +1412,6 @@ impl Session {
         ui: &mut Ui,
         available: egui::Vec2,
         rates: Option<RelayRates<'_>>,
-        backend: &mut dyn Backend,
     ) {
         let pal = theme::palette();
         let width = available.x.clamp(1.0, 400.0);
@@ -1135,7 +1441,7 @@ impl Session {
                             Section::Bitrate => self.bitrate_controls(ui, rates),
                             Section::Controls => self.operation_controls(ui),
                             Section::Advanced => self.route_controls(ui),
-                            Section::Files => self.file_controls(ui, backend),
+                            Section::Files => self.file_controls(ui),
                         });
                     });
                 });
@@ -1599,7 +1905,7 @@ impl Session {
         }
     }
 
-    fn file_controls(&mut self, ui: &mut Ui, backend: &mut dyn Backend) {
+    fn file_controls(&mut self, ui: &mut Ui) {
         let Some(handle) = &self.handle else { return };
         if let Some(progress) = handle.download_progress() {
             ui.label(RichText::new(progress).strong());
@@ -1621,10 +1927,7 @@ impl Session {
             tr!("请将本机文件拖入远程画面窗口发送。", "Drop a local file on the remote screen to send it.")
         });
         if row(ui, tr!("发送文件…", "Send file…"), send_hint, false, enabled && cfg!(windows)) {
-            let paths = backend.pick_files();
-            if !paths.is_empty() {
-                handle.send_files(paths);
-            }
+            self.pick_files_requested = Some(handle.session);
         }
         let refresh_hint = if self.view_only {
             tr!("退出「仅观看」后可以查看远端共享文件。", "Turn off view only to view remote shared files.")
@@ -1716,6 +2019,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        self.native_viewport.store(false, Ordering::Release);
         self.detach();
     }
 }
@@ -1864,17 +2168,21 @@ struct PresentationStats {
     wait: Timing,
     prepare: Timing,
     frame_gap: Timing,
+    upload_bytes: u64,
+    unchanged: u64,
     last_frame: Option<(u64, u32, Instant)>,
     latest_prepare: Option<(Instant, u64)>,
 }
 
 impl PresentationStats {
-    fn record(&mut self, frame: &FrameInfo, start: Instant) {
+    fn record(&mut self, frame: &FrameInfo, start: Instant, upload_bytes: usize) {
         if self.last_frame.is_some_and(|(session, epoch, _)| (session, epoch) != (frame.session, frame.epoch)) {
             *self = Self::default();
         }
         let since = *self.since.get_or_insert(start);
         self.wait.record(start.saturating_duration_since(frame.ready_at));
+        self.upload_bytes += upload_bytes as u64;
+        self.unchanged += u64::from(upload_bytes == 0);
         let prepared = Instant::now();
         self.prepare.record(prepared - start);
         if let Some((_, _, previous)) = self.last_frame.replace((frame.session, frame.epoch, prepared)) {
@@ -1885,8 +2193,8 @@ impl PresentationStats {
         if elapsed >= PRESENTATION_WINDOW {
             let fps = self.prepare.count() as f64 / elapsed.as_secs_f64();
             rcremote::info!(
-                "[client:{:016x}] render window_ms={} frame={} submitted={} fps={fps:.1} ready_to_prepare_ms={} texture_prepare_ms={} submit_gap_ms={} submit_gap_p90_p99_ms={} ready_p90_p99_ms={} prepare_p90_p99_ms={}",
-                frame.session, elapsed.as_millis(), frame.frame_id, self.prepare.count(), self.wait, self.prepare,
+                "[client:{:016x}] render window_ms={} frame={} submitted={} fps={fps:.1} upload_bytes={} unchanged={} ready_to_prepare_ms={} texture_prepare_ms={} submit_gap_ms={} submit_gap_p90_p99_ms={} ready_p90_p99_ms={} prepare_p90_p99_ms={}",
+                frame.session, elapsed.as_millis(), frame.frame_id, self.prepare.count(), self.upload_bytes, self.unchanged, self.wait, self.prepare,
                 self.frame_gap, self.frame_gap.tails(), self.wait.tails(), self.prepare.tails(),
             );
             *self = Self { latest_prepare: self.latest_prepare, last_frame: self.last_frame, ..Self::default() };
@@ -1901,7 +2209,6 @@ impl PresentationStats {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::app::NoBackend;
     use super::*;
     use egui::{accesskit, Event, FullOutput, Pos2, RawInput, Rect};
     use rcremote::hub::{RelayLoad, RelayNode};
@@ -1947,7 +2254,7 @@ pub(super) mod tests {
         assert!(latest.lock().unwrap().replace(video_frame(2, 99)).is_some());
         let ctx = Context::default();
         let rendered = frame(&ctx, 0.0, vec![], |ctx| {
-            assert!(!session.show(ctx, None, &mut NoBackend));
+            session.draw_viewport(ctx, egui::ViewportClass::Embedded, false);
         });
         let texture = session.texture.handle.as_ref().unwrap().id();
         let (_, delta) = rendered
@@ -1971,6 +2278,221 @@ pub(super) mod tests {
             }
             _ => None,
         })
+    }
+
+    fn synthetic_frame(width: u32, height: u32, monitor: u8, epoch: u32, red: u8) -> Arc<FrameInfo> {
+        Arc::new(FrameInfo {
+            width, height, stride: width as usize * 4,
+            data: Arc::new([0, 0, red, 255].repeat((width * height) as usize)),
+            monitor, true_color: true, hardware_video: false, session: 1, epoch,
+            frame_id: u32::from(red), tiles: Vec::new(), damage: Default::default(), ready_at: Instant::now(),
+        })
+    }
+
+    fn queue_frame(events: &std::sync::mpsc::Sender<NetEvent>, frame: Arc<FrameInfo>) -> LatestFrame {
+        let latest = LatestFrame::default();
+        latest.lock().unwrap().replace(frame);
+        events.send(NetEvent::Frame(latest.clone())).unwrap();
+        latest
+    }
+
+    #[test]
+    fn deferred_frames_wake_one_viewport_and_close_preempts_presentation() {
+        let ctx = Context::default();
+        theme::load_fonts(&ctx);
+        ctx.set_embed_viewports(false);
+        let (wake, wakes) = std::sync::mpsc::channel();
+        let connect = |index| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut session = Session::new(index, format!("Viewer {index}"));
+            session.events = Some(rx);
+            session.opened = true;
+            let target = wake.clone();
+            let notify = session.frame_wake_with(move |id| target.send(id).unwrap());
+            let id = session.id;
+            (SessionWindow::from_state(session), id, tx, notify)
+        };
+        let (a, a_id, a_events, a_notify) = connect(1);
+        let (b, b_id, b_events, b_notify) = connect(2);
+        a_notify();
+        assert_eq!(wakes.try_recv().unwrap(), ViewportId::ROOT);
+        let root = frame(&ctx, 0.0, vec![], |ctx| {
+            a.show(ctx, false);
+            b.show(ctx, false);
+        });
+        assert!(a.lock().texture.handle.is_none());
+        assert!(b.lock().texture.handle.is_none());
+
+        let render = |id, close| {
+            let mut input = RawInput { viewport_id: id, ..Default::default() };
+            let info = input.viewports.entry(id).or_default();
+            info.parent = Some(ViewportId::ROOT);
+            if close {
+                info.events.push(egui::ViewportEvent::Close);
+            }
+            let callback = root.viewport_output[&id].viewport_ui_cb.as_ref().unwrap();
+            ctx.run(input, |ctx| callback(ctx))
+        };
+        render(a_id, false);
+        render(b_id, false);
+        let b_frame = queue_frame(&b_events, synthetic_frame(1, 1, 0, 1, 15));
+        let a_frame = queue_frame(&a_events, synthetic_frame(1, 1, 0, 1, 42));
+        a_notify();
+        assert_eq!(wakes.try_iter().collect::<Vec<_>>(), [a_id]);
+        a.lock().focus_requested = true;
+        let output = render(a_id, false);
+        assert!(output.viewport_output[&a_id].commands.iter().any(|cmd| matches!(cmd, egui::ViewportCommand::Focus)));
+        assert!(a_frame.lock().unwrap().is_none());
+        assert!(a.lock().texture.handle.is_some());
+        assert!(b_frame.lock().unwrap().is_some());
+        assert!(b.lock().texture.handle.is_none());
+
+        b_notify();
+        assert_eq!(wakes.try_iter().collect::<Vec<_>>(), [b_id]);
+        render(b_id, true);
+        assert!(b.lock().closed);
+        assert!(b_frame.lock().unwrap().is_some());
+        assert!(b.lock().texture.handle.is_none());
+    }
+
+    // An empty address list gives the fixture a real handle without opening a socket.
+    fn synthetic_candidate(id: &str) -> (Candidate, std::sync::mpsc::Sender<NetEvent>) {
+        let mut candidate = Candidate::start(Dial {
+            id: id.into(), path: Path::Direct { addresses: vec![] }, peer_key: [0; 32], bitrate_kbps: 0,
+        }, String::new(), Arc::new(|| {}));
+        let (events, rx) = std::sync::mpsc::channel();
+        candidate.events = rx;
+        (candidate, events)
+    }
+
+    fn synthetic_handover() -> (Session, Agent, std::sync::mpsc::Sender<NetEvent>, std::sync::mpsc::Sender<NetEvent>) {
+        let mut session = Session::new(3, "Viewer".into());
+        let (old, old_events) = synthetic_candidate("old");
+        session.attach_dial(old, 30_000);
+        session.on_connected(TransportKind::Relay, PeerInfo::local(rcremote::quic::VERSION));
+        let mut hub = Agent::isolated();
+        hub.state.online = true;
+        hub.supports_route_switch = true;
+        session.update_switch_availability(&hub);
+        session.begin_switch(ConnectionMethod::Direct.into()).unwrap();
+        let (candidate, events) = synthetic_candidate("candidate");
+        session.handover.as_mut().unwrap().candidate = Some(candidate);
+        events.send(NetEvent::Connected(TransportKind::Direct, PeerInfo::local(rcremote::quic::VERSION))).unwrap();
+        (session, hub, old_events, events)
+    }
+
+    #[test]
+    fn handover_waits_for_current_picture_and_never_presents_queued_old_line_frames() {
+        let (mut session, hub, old, candidate) = synthetic_handover();
+        let ctx = Context::default();
+        let old_handle = session.handle.as_ref().unwrap().session;
+        assert!(!session.update_handover(&hub, "viewer"));
+        assert_eq!(session.handle.as_ref().unwrap().session, old_handle);
+
+        old.send(NetEvent::ScreenInfo { w: 2, h: 2, monitor: 0, monitors: 1 }).unwrap();
+        queue_frame(&old, synthetic_frame(2, 2, 0, 1, 31));
+        assert!(session.poll().is_none());
+        session.present_pending_frame(&ctx);
+        let original_texture = session.texture.handle.as_ref().unwrap().id();
+        let old_slot = queue_frame(&old, synthetic_frame(2, 2, 0, 1, 63));
+        assert!(session.poll().is_none());
+
+        candidate.send(NetEvent::ScreenInfo { w: 2, h: 2, monitor: 0, monitors: 1 }).unwrap();
+        queue_frame(&candidate, synthetic_frame(2, 2, 0, 1, 92));
+        candidate.send(NetEvent::ScreenInfo { w: 3, h: 2, monitor: 0, monitors: 1 }).unwrap();
+        let stale = queue_frame(&candidate, synthetic_frame(2, 2, 0, 1, 94));
+        assert!(!session.update_handover(&hub, "viewer"));
+        assert!(stale.lock().unwrap().is_none());
+        assert_eq!(session.route_id.as_deref(), Some("old"));
+
+        let latest = queue_frame(&candidate, synthetic_frame(3, 2, 0, 2, 111));
+        // Replacement in the same slot must win over the picture used to qualify the route.
+        old.send(NetEvent::Disconnected("retired".into())).unwrap();
+        assert!(session.update_handover(&hub, "viewer"));
+        assert_eq!(session.route_id.as_deref(), Some("candidate"));
+        assert!(session.poll().is_none());
+        latest.lock().unwrap().replace(synthetic_frame(3, 2, 0, 2, 117));
+        session.present_pending_frame(&ctx);
+        assert_eq!(session.texture.handle.as_ref().unwrap().id(), original_texture);
+        assert!(old_slot.lock().unwrap().is_some());
+        assert!(latest.lock().unwrap().is_none());
+        assert_eq!(session.size, [3, 2]);
+        let deltas = ctx.tex_manager().write().take_delta();
+        let (_, delta) = deltas.set.last().unwrap();
+        let egui::ImageData::Color(image) = &delta.image else { panic!("expected video pixels") };
+        assert_eq!(image.pixels, [Color32::from_rgb(117, 0, 0); 6]);
+    }
+
+    #[test]
+    fn handover_timeout_and_queued_candidate_failure_leave_the_old_slot_usable() {
+        for timeout in [true, false] {
+            let (mut session, hub, old, candidate) = synthetic_handover();
+            assert!(!session.update_handover(&hub, "viewer"));
+            let old_slot = queue_frame(&old, synthetic_frame(2, 2, 0, 1, 51));
+            assert!(session.poll().is_none());
+            if timeout {
+                session.handover.as_mut().unwrap().candidate.as_mut().unwrap().video.deadline = Some(Instant::now());
+            } else {
+                candidate.send(NetEvent::ScreenInfo { w: 3, h: 2, monitor: 0, monitors: 1 }).unwrap();
+                queue_frame(&candidate, synthetic_frame(3, 2, 0, 2, 112));
+                candidate.send(NetEvent::Disconnected("candidate failed".into())).unwrap();
+            }
+            assert!(!session.update_handover(&hub, "viewer"));
+            assert!(session.handover.as_ref().unwrap().candidate.is_none());
+            assert_eq!(session.route_id.as_deref(), Some("old"));
+            assert!(candidate.send(NetEvent::DesktopAvailable(true)).is_err());
+            let ctx = Context::default();
+            session.present_pending_frame(&ctx);
+            assert!(old_slot.lock().unwrap().is_none());
+            assert_eq!(session.size, [2, 2]);
+        }
+    }
+
+    #[test]
+    fn paused_viewport_keeps_the_recovery_frame_until_the_desktop_resumes() {
+        let mut session = Session::new(1, "Viewer".into());
+        let (events, rx) = std::sync::mpsc::channel();
+        session.events = Some(rx);
+        let ctx = Context::default();
+        session.present(&ctx, &synthetic_frame(2, 2, 0, 1, 31));
+        ctx.tex_manager().write().take_delta();
+
+        events.send(NetEvent::DesktopAvailable(false)).unwrap();
+        events.send(NetEvent::ScreenInfo { w: 2, h: 2, monitor: 0, monitors: 1 }).unwrap();
+        let recovery = queue_frame(&events, synthetic_frame(2, 2, 0, 2, 57));
+        assert!(session.poll().is_none());
+        session.present_pending_frame(&ctx);
+        assert!(session.texture.handle.is_none());
+        assert!(recovery.lock().unwrap().is_some());
+        assert!(ctx.tex_manager().write().take_delta().set.is_empty());
+
+        session.repaint = false;
+        events.send(NetEvent::DesktopAvailable(true)).unwrap();
+        assert!(session.poll().is_none());
+        assert!(session.repaint);
+        session.present_pending_frame(&ctx);
+        assert!(recovery.lock().unwrap().is_none());
+        let delta = ctx.tex_manager().write().take_delta().set.pop().unwrap().1;
+        let egui::ImageData::Color(image) = delta.image else { panic!("expected video pixels") };
+        assert_eq!(image.pixels, [Color32::from_rgb(57, 0, 0); 4]);
+    }
+
+    #[test]
+    fn paused_candidate_qualifies_only_after_the_recovery_notice() {
+        let (mut session, hub, _old, candidate) = synthetic_handover();
+        candidate.send(NetEvent::DesktopAvailable(false)).unwrap();
+        candidate.send(NetEvent::ScreenInfo { w: 3, h: 2, monitor: 0, monitors: 1 }).unwrap();
+        let recovery = queue_frame(&candidate, synthetic_frame(3, 2, 0, 2, 112));
+        assert!(!session.update_handover(&hub, "viewer"));
+        assert_eq!(session.route_id.as_deref(), Some("old"));
+        assert!(recovery.lock().unwrap().is_some());
+
+        candidate.send(NetEvent::DesktopAvailable(true)).unwrap();
+        assert!(session.update_handover(&hub, "viewer"));
+        session.present_pending_frame(&Context::default());
+        assert_eq!(session.route_id.as_deref(), Some("candidate"));
+        assert_eq!(session.size, [3, 2]);
+        assert!(recovery.lock().unwrap().is_none());
     }
 
     #[test]
@@ -2139,7 +2661,7 @@ pub(super) mod tests {
         s.update_switch_availability(&hub);
         let draw = |s: &mut Session, time, events| {
             frame(&ctx, time, events, |ctx| {
-                assert!(!s.draw(ctx, None, &mut NoBackend));
+                assert!(!s.draw(ctx, None));
             })
         };
         draw(&mut s, 0.0, vec![]);
@@ -2558,14 +3080,13 @@ pub(super) mod tests {
 
     #[test]
     fn selecting_bitrate_queues_automatic_reallocation_until_the_line_is_ready() {
-        use super::super::organization::DeviceSession;
         let ctx = Context::default();
         theme::load_fonts(&ctx);
         let mut hub = crate::hub::Agent::isolated();
         hub.state.online = true;
         hub.relay_nodes = Some(Vec::new().into());
         let mut s = Session::new(5, "pc".into());
-        assert_eq!(DeviceSession::from_session(Some(&s)), DeviceSession::Connecting);
+        assert!(!s.opened());
         s.on_connected(TransportKind::Relay, PeerInfo::local(rcremote::quic::VERSION));
         s.route_id = Some("old".into());
         s.allocated_cap = Some(30_000);
@@ -2597,15 +3118,15 @@ pub(super) mod tests {
         assert_eq!(h.choice.method, ConnectionMethod::Auto);
         assert_eq!(s.route_id.as_deref(), Some("old"));
         assert_eq!(s.allocated_cap, Some(30_000));
-        assert_eq!(DeviceSession::from_session(Some(&s)), DeviceSession::Connected);
+        assert!(s.opened() && s.connected());
         s.focus_requested = false;
         s.focus();
         assert!(s.focus_requested);
     }
 
     #[test]
-    fn authenticated_candidate_reuses_viewport_texture_and_selected_stream_settings() {
-        use rcremote::proto::{MsgType, Reader};
+    fn candidate_with_first_frame_reuses_viewport_texture_and_selected_stream_settings() {
+        use rcremote::{codec, proto::{Frame, MsgType, Reader, Writer}};
         let ctx = Context::default();
         let timeout = Duration::from_secs(5);
         let (mut session, mut old_conn, _relay) = live_relay_session();
@@ -2636,6 +3157,24 @@ pub(super) mod tests {
         assert_eq!(session.route, Some(TransportKind::Relay));
         rcremote::session::authenticate_host(&mut conn, &std::sync::Mutex::new("test".into()), true).unwrap();
         let deadline = Instant::now() + timeout;
+        while session.handover_deadline().is_none() {
+            assert!(!session.update_handover(&hub, "pc"));
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.route, Some(TransportKind::Relay));
+        let (mut incoming, mut outgoing) = conn.into_split();
+        let mut screen = Writer::new();
+        screen.u16(1).u16(1).u8(0).u16(2).u8(3);
+        outgoing.send(&Frame::new(MsgType::ScreenInfo, 1, screen.finish())).unwrap();
+        let pixels = [1, 2, 3, 255];
+        let begin = codec::FrameBegin {
+            frame_id: 1, width: 1, height: 1, stride: 4, fmt: codec::FMT_BGRA, chunks: 0, comp: 0,
+            crc: rcremote::util::crc32(&pixels), monitor: 2, ts_ms: 0, mode: codec::FrameMode::Full as u8,
+            tile: codec::TILE as u16, tile_count: 0,
+        };
+        let sender = outgoing.video_sender().unwrap();
+        assert!(sender.send(1, &begin, &[], &pixels, timeout, true).unwrap().delivered);
         while session.handover.is_some() {
             session.update_handover(&hub, "pc");
             assert!(Instant::now() < deadline);
@@ -2663,7 +3202,7 @@ pub(super) mod tests {
         }
         let mut restored = false;
         loop {
-            let packet = conn.recv_timeout(timeout).unwrap().unwrap();
+            let packet = incoming.recv_timeout(timeout).unwrap().unwrap();
             if packet.msg_type == MsgType::SetQuality as u16 {
                 let mut r = Reader::new(&packet.payload);
                 let _quality = r.u32().unwrap();
@@ -2673,9 +3212,10 @@ pub(super) mod tests {
                 assert_eq!(r.u8().unwrap(), 1); // Restore lock-on-disconnect on the new route.
                 restored = true;
             } else if packet.msg_type == MsgType::SelectMonitor as u16 {
-                assert!(restored);
                 assert_eq!(packet.payload, [2]);
-                break;
+                if restored {
+                    break;
+                }
             }
             assert!(Instant::now() < deadline);
         }
@@ -2698,7 +3238,7 @@ pub(super) mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             let out = ctx.run(RawInput::default(), |ctx| {
-                assert!(!session.draw(ctx, None, &mut NoBackend));
+                assert!(!session.draw(ctx, None));
             });
             assert_eq!(visible_text(&out, paused).is_some(), !available);
             assert!(session.connected());
@@ -2737,7 +3277,7 @@ pub(super) mod tests {
                     events,
                     ..Default::default()
                 },
-                |ctx| assert!(!s.draw(ctx, None, &mut NoBackend)),
+                |ctx| assert!(!s.draw(ctx, None)),
             )
         };
         let output = draw(&mut session, 0.0, vec![]);
@@ -2796,7 +3336,7 @@ pub(super) mod tests {
                 modifiers: egui::Modifiers::NONE,
             })
         }).collect();
-        let output = ctx.run(full_screen, |ctx| assert!(!session.draw(ctx, None, &mut NoBackend)));
+        let output = ctx.run(full_screen, |ctx| assert!(!session.draw(ctx, None)));
         assert!(output.viewport_output[&ViewportId::ROOT].commands.is_empty());
         assert_eq!(read_input(&session), [
             PointerInput::Key(0x72, true), PointerInput::Key(0x72, false),
@@ -2858,7 +3398,7 @@ pub(super) mod tests {
         session.menu = Some(Section::Quality);
         let draw = |s: &mut Session, time, events| {
             frame(&ctx, time, events, |ctx| {
-                assert!(!s.draw(ctx, None, &mut NoBackend));
+                assert!(!s.draw(ctx, None));
             })
         };
         draw(&mut session, 0.0, vec![]);

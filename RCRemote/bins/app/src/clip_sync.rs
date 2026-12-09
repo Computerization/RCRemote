@@ -72,6 +72,20 @@ trait Clipboard {
 #[derive(Default)]
 pub struct SystemClipboard;
 
+#[cfg(windows)]
+impl ClipboardSync {
+    pub(crate) fn prepare_remote_paste(
+        &mut self,
+        transfer: u32,
+    ) -> Result<rcremote::clipboard::WriteReceipt, &'static str> {
+        self.ready_to_paste(transfer)?;
+        match &self.delivery {
+            Delivery::Written { receipt, .. } => Ok(receipt.clone()),
+            _ => Err("粘贴已取消：剪贴板内容尚未同步。"),
+        }
+    }
+}
+
 impl SystemClipboard {
     pub(crate) fn paste_sequence(&self) -> u32 {
         self.sequence(true)

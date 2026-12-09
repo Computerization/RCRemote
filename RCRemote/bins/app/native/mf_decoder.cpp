@@ -11,12 +11,14 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <utility>
 
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
@@ -27,6 +29,18 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using Clock = std::chrono::steady_clock;
 constexpr LONGLONG frameTick = 166667;
+constexpr DWORD maxReadbackWaitMs = 30;
+constexpr size_t stagingSlots = 2;
+constexpr HRESULT mapPending = MAKE_HRESULT(SEVERITY_SUCCESS, FACILITY_ITF, 0x201);
+
+enum DecodeResult : int { NoOutput, FrameReady, NeedsIdr, ReadbackPending };
+
+int readbackResult(HRESULT hr) {
+    if (hr == S_OK) return FrameReady;
+    if (hr == S_FALSE) return NoOutput;
+    if (hr == mapPending) return ReadbackPending;
+    return FAILED(hr) ? hr : E_UNEXPECTED;
+}
 
 // An implicit MTA stays available to the decoder even on a caller without
 // CoInitializeEx. Release every MF/D3D object before dropping the runtime.
@@ -156,7 +170,8 @@ bool isIdr(const BYTE* data, size_t size) {
     return false;
 }
 
-HRESULT makeInput(const BYTE* data, DWORD size, LONGLONG time, bool idr, IMFSample** result) {
+HRESULT makeInput(const BYTE* data, DWORD size, LONGLONG time, bool idr, bool discontinuity,
+                  IMFSample** result) {
     ComPtr<IMFMediaBuffer> buffer;
     HRESULT hr = MFCreateMemoryBuffer(size, &buffer);
     if (FAILED(hr)) return hr;
@@ -173,32 +188,61 @@ HRESULT makeInput(const BYTE* data, DWORD size, LONGLONG time, bool idr, IMFSamp
     if (FAILED(hr = sample->SetSampleDuration(frameTick))) return hr;
     // RCRemote sends complete access units in presentation order, without B-frames.
     if (FAILED(hr = sample->SetUINT64(MFSampleExtension_DecodeTimestamp, static_cast<UINT64>(time)))) return hr;
-    if (!time && FAILED(hr = sample->SetUINT32(MFSampleExtension_Discontinuity, TRUE))) return hr;
+    if (discontinuity && FAILED(hr = sample->SetUINT32(MFSampleExtension_Discontinuity, TRUE))) return hr;
     if (idr && FAILED(hr = sample->SetUINT32(MFSampleExtension_CleanPoint, TRUE))) return hr;
     *result = sample.Detach();
     return S_OK;
 }
+
+struct FrameLayout {
+    UINT height{}, cropX{}, cropY{}, pitch{};
+    ColorMatrix color{};
+};
+
+struct FrameSlot {
+    ComPtr<ID3D11Texture2D> staging;
+    UINT textureWidth{}, textureHeight{};
+    // Hold the MFT surface until the GPU copy is complete.
+    ComPtr<IMFSample> sample;
+    ComPtr<IMFMediaBuffer> buffer;
+    FrameLayout layout;
+    LONGLONG pts{};
+    bool dxgi{};
+};
 
 class Decoder {
     MediaFoundation mf;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> immediate;
     ComPtr<IMFDXGIDeviceManager> manager;
-    ComPtr<ID3D11Texture2D> staging;
     ComPtr<IMFTransform> transform;
+    ComPtr<IMFSample> unusedOutput;
+    std::array<FrameSlot, stagingSlots> frames;
+    size_t firstFrame{}, pendingFrames{};
+    bool copiesQueued{};
     MFT_OUTPUT_STREAM_INFO outInfo{};
     DWORD inputId{}, outputId{};
-    UINT frameWidth{}, frameHeight{}, cropX{}, cropY{}, linearPitch{};
-    ColorMatrix color{};
+    FrameLayout layout;
     const UINT width, height;
-    LONGLONG time{};
-    bool streaming{}, hardware{}, awaitingIdr{};
+    LONGLONG legacyTime{};
+    bool streaming{}, hardware{}, awaitingIdr{}, discontinuity{}, softwareOnIdr{};
+
+    void clearReadback() {
+        for (auto& frame : frames) {
+            frame.buffer.Reset();
+            frame.sample.Reset();
+        }
+        firstFrame = pendingFrames = 0;
+    }
 
     void stop() {
+        clearReadback();
+        unusedOutput.Reset();
         if (streaming) transform->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
         streaming = false;
         transform.Reset();
-        staging.Reset();
+        for (auto& frame : frames) frame.staging.Reset();
+        copiesQueued = false;
         manager.Reset();
         immediate.Reset();
         device.Reset();
@@ -220,6 +264,7 @@ class Decoder {
     }
 
     HRESULT selectNv12() {
+        unusedOutput.Reset();
         for (DWORD i = 0; ; ++i) {
             ComPtr<IMFMediaType> type;
             HRESULT hr = transform->GetOutputAvailableType(outputId, i, &type);
@@ -227,8 +272,9 @@ class Decoder {
             GUID subtype{};
             if (FAILED(type->GetGUID(MF_MT_SUBTYPE, &subtype)) || subtype != MFVideoFormat_NV12) continue;
 
-            if (FAILED(hr = MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &frameWidth, &frameHeight))) return hr;
-            cropX = cropY = 0;
+            UINT frameWidth = 0;
+            FrameLayout next;
+            if (FAILED(hr = MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &frameWidth, &next.height))) return hr;
             MFVideoArea area{};
             UINT32 size = 0;
             hr = type->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<BYTE*>(&area), sizeof(area), &size);
@@ -239,15 +285,16 @@ class Decoder {
                 if (area.OffsetX.value < 0 || area.OffsetY.value < 0 || area.OffsetX.fract || area.OffsetY.fract
                     || area.Area.cx <= 0 || area.Area.cy <= 0 || static_cast<UINT>(area.Area.cx) < width
                     || static_cast<UINT>(area.Area.cy) < height) return MF_E_INVALIDMEDIATYPE;
-                cropX = area.OffsetX.value;
-                cropY = area.OffsetY.value;
+                next.cropX = area.OffsetX.value;
+                next.cropY = area.OffsetY.value;
             }
-            if (UINT64(cropX) + width > frameWidth || UINT64(cropY) + height > frameHeight)
+            if (UINT64(next.cropX) + width > frameWidth || UINT64(next.cropY) + height > next.height)
                 return MF_E_INVALIDMEDIATYPE;
 
-            linearPitch = MFGetAttributeUINT32(type.Get(), MF_MT_DEFAULT_STRIDE, (frameWidth + 1) & ~1u);
-            color = colorMatrix(type.Get());
+            next.pitch = MFGetAttributeUINT32(type.Get(), MF_MT_DEFAULT_STRIDE, (frameWidth + 1) & ~1u);
+            next.color = colorMatrix(type.Get());
             if (FAILED(hr = transform->SetOutputType(outputId, type.Get(), 0))) return hr;
+            layout = next;
             return transform->GetOutputStreamInfo(outputId, &outInfo);
         }
     }
@@ -255,6 +302,8 @@ class Decoder {
     HRESULT configure(bool useHardware) {
         stop();
         hardware = useHardware;
+        discontinuity = true;
+        softwareOnIdr = false;
         inputId = outputId = 0;
         HRESULT hr = CoCreateInstance(__uuidof(CMSH264DecoderMFT), nullptr, CLSCTX_INPROC_SERVER,
                                       IID_PPV_ARGS(&transform));
@@ -291,7 +340,9 @@ class Decoder {
         return transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     }
 
-    HRESULT convertNv12(const BYTE* top, UINT pitch, UINT surfaceHeight, BYTE* dst) {
+    HRESULT convertNv12(const BYTE* top, UINT pitch, UINT surfaceHeight, const FrameLayout& format, BYTE* dst) {
+        const UINT cropX = format.cropX, cropY = format.cropY;
+        const auto& color = format.color;
         const UINT right = cropX + width;
         if (!top || pitch < ((right + 1) & ~1u) || surfaceHeight < cropY + height)
             return MF_E_INVALIDMEDIATYPE;
@@ -322,7 +373,7 @@ class Decoder {
         return S_OK;
     }
 
-    HRESULT readTexture(IMFDXGIBuffer* buffer, BYTE* dst) {
+    HRESULT stageTexture(IMFDXGIBuffer* buffer, FrameSlot& slot) {
         if (!device) return E_UNEXPECTED;
         ComPtr<ID3D11Texture2D> texture;
         HRESULT hr = buffer->GetResource(IID_PPV_ARGS(&texture));
@@ -332,60 +383,109 @@ class Decoder {
         D3D11_TEXTURE2D_DESC desc{};
         texture->GetDesc(&desc);
         if (desc.Format != DXGI_FORMAT_NV12) return MF_E_INVALIDMEDIATYPE;
-        if (!staging) {
+        if (!slot.staging || slot.textureWidth != desc.Width || slot.textureHeight != desc.Height) {
             auto copy = desc;
             copy.MipLevels = copy.ArraySize = 1;
             copy.Usage = D3D11_USAGE_STAGING;
             copy.BindFlags = copy.MiscFlags = 0;
             copy.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            if (FAILED(hr = device->CreateTexture2D(&copy, nullptr, &staging))) return hr;
+            if (FAILED(hr = device->CreateTexture2D(&copy, nullptr, slot.staging.ReleaseAndGetAddressOf()))) return hr;
+            slot.textureWidth = desc.Width;
+            slot.textureHeight = desc.Height;
         }
 
-        immediate->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, texture.Get(), index, nullptr);
-        immediate->Flush();
+        immediate->CopySubresourceRegion(slot.staging.Get(), 0, 0, 0, 0, texture.Get(), index, nullptr);
+        copiesQueued = true;
+        return S_OK;
+    }
+
+    HRESULT readTexture(const FrameSlot& slot, BYTE* dst, DWORD waitMs) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         const auto start = Clock::now();
+        HRESULT hr;
         for (;;) {
-            hr = immediate->Map(staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+            hr = immediate->Map(slot.staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
             if (hr != DXGI_ERROR_WAS_STILL_DRAWING) break;
+            if (!waitMs) return hr;
             const auto elapsed = Clock::now() - start;
-            if (elapsed >= std::chrono::milliseconds(30)) return S_FALSE;
+            if (elapsed >= std::chrono::milliseconds(waitMs)) return hr;
             if (elapsed < std::chrono::milliseconds(2)) SwitchToThread();
             else Sleep(1);
         }
         if (FAILED(hr)) return hr;
-        hr = convertNv12(static_cast<const BYTE*>(mapped.pData), mapped.RowPitch, desc.Height, dst);
-        immediate->Unmap(staging.Get(), 0);
+        hr = convertNv12(static_cast<const BYTE*>(mapped.pData), mapped.RowPitch, slot.textureHeight, slot.layout, dst);
+        immediate->Unmap(slot.staging.Get(), 0);
         return hr;
     }
 
-    HRESULT readFrame(IMFSample* sample, BYTE* dst) {
-        ComPtr<IMFMediaBuffer> buffer;
-        HRESULT hr = sample->GetBufferByIndex(0, &buffer);
-        if (FAILED(hr)) return hr;
-        ComPtr<IMFDXGIBuffer> dxgi;
-        if (SUCCEEDED(buffer.As(&dxgi))) return readTexture(dxgi.Get(), dst);
-
+    HRESULT readMemory(const FrameSlot& slot, BYTE* dst) {
+        auto* buffer = slot.buffer.Get();
+        const auto& format = slot.layout;
         ComPtr<IMF2DBuffer> surface;
         BYTE* top = nullptr;
-        if (SUCCEEDED(buffer.As(&surface))) {
+        HRESULT hr;
+        if (SUCCEEDED(buffer->QueryInterface(IID_PPV_ARGS(&surface)))) {
             LONG pitch = 0;
             if (FAILED(hr = surface->Lock2D(&top, &pitch))) return hr;
-            hr = pitch > 0 ? convertNv12(top, static_cast<UINT>(pitch), frameHeight, dst) : MF_E_INVALIDMEDIATYPE;
+            hr = pitch > 0 ? convertNv12(top, static_cast<UINT>(pitch), format.height, format, dst) : MF_E_INVALIDMEDIATYPE;
             const HRESULT unlock = surface->Unlock2D();
             return hr == S_OK ? unlock : hr;
         }
 
         DWORD bytes = 0;
         if (FAILED(hr = buffer->Lock(&top, nullptr, &bytes))) return hr;
-        const UINT64 rows = UINT64(frameHeight) + (UINT64(frameHeight) + 1) / 2;
-        hr = UINT64(linearPitch) * rows <= bytes
-            ? convertNv12(top, linearPitch, frameHeight, dst) : MF_E_BUFFERTOOSMALL;
+        const UINT64 rows = UINT64(format.height) + (UINT64(format.height) + 1) / 2;
+        hr = UINT64(format.pitch) * rows <= bytes
+            ? convertNv12(top, format.pitch, format.height, format, dst) : MF_E_BUFFERTOOSMALL;
         const HRESULT unlock = buffer->Unlock();
         return hr == S_OK ? unlock : hr;
     }
 
-    HRESULT pull(BYTE* dst) {
+    HRESULT queueFrame(ComPtr<IMFSample> sample) {
+        // Only presentation can be dropped. The MFT still sees every input and
+        // retains its reference chain. Never grow the staging queue under load.
+        if (pendingFrames == frames.size()) return S_OK;
+        auto& slot = frames[(firstFrame + pendingFrames) % frames.size()];
+        HRESULT hr = sample->GetSampleTime(&slot.pts);
+        if (FAILED(hr)) return hr;
+        if (slot.pts < 0) return MF_E_NO_SAMPLE_TIMESTAMP;
+        ComPtr<IMFMediaBuffer> buffer;
+        if (FAILED(hr = sample->GetBufferByIndex(0, &buffer))) return hr;
+        ComPtr<IMFDXGIBuffer> dxgi;
+        slot.dxgi = SUCCEEDED(buffer.As(&dxgi));
+        if (slot.dxgi) {
+            if (FAILED(hr = stageTexture(dxgi.Get(), slot))) return hr;
+        } else {
+            slot.buffer = std::move(buffer);
+        }
+        slot.sample = std::move(sample);
+        slot.layout = layout;
+        ++pendingFrames;
+        return S_OK;
+    }
+
+    void flushCopies() {
+        if (copiesQueued) {
+            immediate->Flush();
+            copiesQueued = false;
+        }
+    }
+
+    HRESULT readback(BYTE* dst, DWORD waitMs, LONGLONG* pts) {
+        flushCopies();
+        if (!pendingFrames) return S_FALSE;
+        auto& slot = frames[firstFrame];
+        const HRESULT hr = slot.dxgi ? readTexture(slot, dst, waitMs) : readMemory(slot, dst);
+        if (slot.dxgi && hr == DXGI_ERROR_WAS_STILL_DRAWING) return mapPending;
+        if (hr == S_OK) *pts = slot.pts;
+        slot.buffer.Reset();
+        slot.sample.Reset();
+        --pendingFrames;
+        firstFrame = pendingFrames ? (firstFrame + 1) % frames.size() : 0;
+        return hr;
+    }
+
+    HRESULT pull() {
         // The decoder can announce a padded output type when it reads the SPS.
         for (unsigned attempt = 0; attempt < 8; ++attempt) {
             ComPtr<IMFSample> sample;
@@ -393,40 +493,69 @@ class Decoder {
             output.dwStreamID = outputId;
             if (!(outInfo.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))) {
                 ComPtr<IMFMediaBuffer> buffer;
-                HRESULT hr = MFCreateAlignedMemoryBuffer(outInfo.cbSize,
-                    outInfo.cbAlignment ? outInfo.cbAlignment - 1 : 0, &buffer);
-                if (FAILED(hr)) return hr;
-                if (FAILED(hr = MFCreateSample(&sample))) return hr;
-                if (FAILED(hr = sample->AddBuffer(buffer.Get()))) return hr;
+                HRESULT hr;
+                if (unusedOutput) {
+                    sample = std::move(unusedOutput);
+                    if (FAILED(hr = sample->GetBufferByIndex(0, &buffer))) return hr;
+                    if (FAILED(hr = buffer->SetCurrentLength(0))) return hr;
+                    if (FAILED(hr = sample->DeleteAllItems())) return hr;
+                    if (FAILED(hr = sample->SetSampleFlags(0))) return hr;
+                } else {
+                    if (FAILED(hr = MFCreateAlignedMemoryBuffer(outInfo.cbSize,
+                        outInfo.cbAlignment ? outInfo.cbAlignment - 1 : 0, &buffer))) return hr;
+                    if (FAILED(hr = MFCreateSample(&sample))) return hr;
+                    if (FAILED(hr = sample->AddBuffer(buffer.Get()))) return hr;
+                }
+                if (FAILED(hr = sample->SetSampleTime(-1))) return hr;
                 output.pSample = sample.Get();
             }
             DWORD status = 0;
             HRESULT hr = transform->ProcessOutput(0, 1, &output, &status);
             if (output.pEvents) output.pEvents->Release();
+            const bool provided = sample && output.pSample == sample.Get();
             if (output.pSample != sample.Get()) sample.Attach(output.pSample);
-            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return S_FALSE;
+            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+                if (provided) unusedOutput = std::move(sample);
+                return S_FALSE;
+            }
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
                 sample.Reset();
                 if (FAILED(hr = selectNv12())) return hr;
-                staging.Reset();
                 continue;
             }
             if (FAILED(hr)) return hr;
             if (sample && (output.dwStatus & MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE) != MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE)
-                return readFrame(sample.Get(), dst);
+                return queueFrame(std::move(sample));
+            if (provided) unusedOutput = std::move(sample);
         }
         return E_UNEXPECTED;
     }
 
-    HRESULT decode(IMFSample* sample, BYTE* dst) {
-        HRESULT hr = transform->ProcessInput(inputId, sample, 0);
-        if (hr == MF_E_NOTACCEPTING) {
-            const HRESULT pending = pull(dst);
-            if (FAILED(pending)) return pending;
-            hr = transform->ProcessInput(inputId, sample, 0);
-            if (SUCCEEDED(hr) && pending == S_OK) return S_OK;
+    HRESULT decode(IMFSample* sample) {
+        for (unsigned attempt = 0; attempt < 8; ++attempt) {
+            HRESULT hr = transform->ProcessInput(inputId, sample, 0);
+            if (hr != MF_E_NOTACCEPTING) {
+                if (FAILED(hr)) return hr;
+                discontinuity = false;
+                return pull();
+            }
+            if (FAILED(hr = pull())) return hr;
         }
-        return FAILED(hr) ? hr : pull(dst);
+        return MF_E_NOTACCEPTING;
+    }
+
+    HRESULT decodeAndRead(IMFSample* input, BYTE* dst, DWORD waitMs, LONGLONG* pts) {
+        // Reclaim a completed slot before admitting the next output when full.
+        HRESULT previous = S_FALSE;
+        if (pendingFrames == frames.size()) {
+            previous = readback(dst, 0, pts);
+            if (FAILED(previous)) return previous;
+        }
+        const HRESULT hr = decode(input);
+        if (FAILED(hr)) return hr;
+        if (previous != S_OK) return readback(dst, waitMs, pts);
+        flushCopies();
+        return S_OK;
     }
 
 public:
@@ -441,24 +570,44 @@ public:
     }
 
     bool flush() {
+        clearReadback();
         if (!streaming || FAILED(transform->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0))
             || FAILED(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))) return false;
-        time = 0;
+        legacyTime = 0;
+        discontinuity = true;
         awaitingIdr = false;
         return true;
     }
 
-    int push(const BYTE* data, DWORD size, BYTE* dst) {
+    int push(const BYTE* data, DWORD size, LONGLONG time, BYTE* dst, DWORD waitMs, LONGLONG* pts) {
         if (!transform) return E_FAIL;
+        if (!data) {
+            const HRESULT hr = readback(dst, waitMs, pts);
+            if (FAILED(hr) && hardware) {
+                // Keep transform creation off the idle poll. The next IDR can
+                // start the software decoder and be submitted in the same call.
+                clearReadback();
+                softwareOnIdr = true;
+                return NeedsIdr;
+            }
+            return readbackResult(hr);
+        }
+
         const bool idr = isIdr(data, size);
-        if (awaitingIdr && !idr) return 0;
-        awaitingIdr = false;
+        if (awaitingIdr && !idr) return NoOutput;
+        if (softwareOnIdr) {
+            if (!idr) return NoOutput;
+            const HRESULT fallback = configure(false);
+            if (FAILED(fallback)) {
+                stop();
+                return fallback;
+            }
+        }
         ComPtr<IMFSample> sample;
-        // The ABI has no clock. Supply monotonic, matching PTS/DTS to the MFT.
-        HRESULT hr = makeInput(data, size, time, idr, &sample);
+        HRESULT hr = makeInput(data, size, time, idr, discontinuity, &sample);
         if (FAILED(hr)) return hr;
-        time += frameTick;
-        hr = decode(sample.Get(), dst);
+        awaitingIdr = false;
+        hr = decodeAndRead(sample.Get(), dst, waitMs, pts);
         if (FAILED(hr) && hardware) {
             const HRESULT fallback = configure(false);
             if (FAILED(fallback)) {
@@ -468,16 +617,24 @@ public:
             // A fresh decoder needs the parameter sets and references of a new IDR.
             if (!idr) {
                 awaitingIdr = true;
-                return 2;
+                return NeedsIdr;
             }
-            hr = decode(sample.Get(), dst);
+            if (FAILED(hr = sample->SetUINT32(MFSampleExtension_Discontinuity, TRUE))) return hr;
+            hr = decodeAndRead(sample.Get(), dst, waitMs, pts);
         }
-        if (hr == S_OK) return 1;
-        if (hr == S_FALSE) return 0;
-        return FAILED(hr) ? hr : E_UNEXPECTED;
+        return readbackResult(hr);
+    }
+
+    int pushLegacy(const BYTE* data, DWORD size, BYTE* dst) {
+        LONGLONG pts;
+        const auto time = legacyTime;
+        legacyTime += frameTick;
+        const int result = push(data, size, time, dst, maxReadbackWaitMs, &pts);
+        return result == ReadbackPending ? NoOutput : result;
     }
 
     size_t outputBytes() const { return size_t(width) * height * 4; }
+    bool hasReadback() const { return pendingFrames != 0; }
 };
 
 } // namespace
@@ -505,10 +662,33 @@ extern "C" int rcr_mf_decoder_push(void* ctx, const uint8_t* annex_b, size_t byt
     try {
         auto* decoder = static_cast<Decoder*>(ctx);
         if (bgra_len != decoder->outputBytes()) return E_INVALIDARG;
-        return decoder->push(annex_b, static_cast<DWORD>(bytes), bgra);
+        return decoder->pushLegacy(annex_b, static_cast<DWORD>(bytes), bgra);
     } catch (...) {
         return E_FAIL;
     }
+}
+
+// Timestamps are in 100 ns units. A null/empty input only polls staged output.
+// 0: no output, 1: BGRA and MFT sample timestamp written, 2: software fallback needs an IDR,
+// 3: queued readback still pending, negative: failure (HRESULT). A zero-wait
+// poll attempts Map once. No output pointer survives this call.
+extern "C" int rcr_mf_decoder_push_timed(void* ctx, const uint8_t* annex_b, size_t bytes,
+                                         int64_t input_pts, uint8_t* bgra, size_t bgra_len,
+                                         uint32_t wait_ms, int64_t* output_pts) {
+    if (!ctx || (annex_b == nullptr) != (bytes == 0) || bytes > MAXDWORD || input_pts < 0
+        || !bgra || !output_pts) return E_INVALIDARG;
+    try {
+        auto* decoder = static_cast<Decoder*>(ctx);
+        if (bgra_len != decoder->outputBytes()) return E_INVALIDARG;
+        return decoder->push(annex_b, static_cast<DWORD>(bytes), input_pts, bgra,
+                             std::min<DWORD>(wait_ms, maxReadbackWaitMs), output_pts);
+    } catch (...) {
+        return E_FAIL;
+    }
+}
+
+extern "C" int rcr_mf_decoder_has_readback(void* ctx) {
+    return ctx && static_cast<Decoder*>(ctx)->hasReadback();
 }
 
 extern "C" void rcr_mf_decoder_free(void* ctx) {

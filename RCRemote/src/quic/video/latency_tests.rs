@@ -6,6 +6,7 @@ use crate::net::Conn;
 use crate::proto::{Frame, MsgType};
 use crate::quic::{Listener, QuicTransport};
 use crate::transport::{ConnectAttempt, Transport, TransportKind};
+use std::net::UdpSocket;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const EPOCH: u32 = 1;
@@ -14,9 +15,9 @@ const HEIGHT: u16 = 64;
 const STRIDE: usize = WIDTH as usize * 4;
 const FRAME_BYTES: usize = STRIDE * HEIGHT as usize;
 
-fn loopback() -> (QuicTransport, QuicTransport) {
+pub(super) fn loopback() -> (QuicTransport, QuicTransport) {
     let listener = Listener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap().to_string();
+    let address = listener.local_addr().unwrap();
     let host = std::thread::spawn(move || {
         listener
             .accept(TIMEOUT)
@@ -25,7 +26,15 @@ fn loopback() -> (QuicTransport, QuicTransport) {
             .unwrap()
             .0
     });
-    let client = QuicTransport::connect(&address, TIMEOUT, &ConnectAttempt::default()).unwrap();
+    let client = QuicTransport::dial(
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
+        address,
+        TransportKind::Direct,
+        TIMEOUT,
+        &ConnectAttempt::default(),
+        |_| vec![0],
+    )
+    .unwrap();
     (host.join().unwrap(), client)
 }
 
@@ -61,28 +70,41 @@ fn send_frame(video: &Sender, id: u32, tiles: &[TileDesc], payload: &[u8]) {
     );
 }
 
+fn open_available_streams(connection: &quinn::Connection) -> Vec<quinn::SendStream> {
+    std::iter::from_fn(|| {
+        let mut open = std::pin::pin!(connection.open_uni());
+        match open.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(stream) => Some(stream.unwrap()),
+            Poll::Pending => None,
+        }
+    })
+    .collect()
+}
+
 #[test]
 fn exhausted_stream_credit_returns_the_unsent_frame_to_capture() {
     let (host, _client) = loopback();
     let connection = host.quic_connection().unwrap();
     let video = Sender::new(connection);
-    // Keep every stream open without creating a video reader on the peer.
-    let streams = (0..VIDEO_STREAMS).map(|_| {
-        block(bounded(connection.open_uni(), TIMEOUT)).unwrap()
-    }).collect::<Vec<_>>();
+    // Exhaust the credit negotiated by this session without a peer reader.
+    let streams = open_available_streams(connection);
+    assert!(!streams.is_empty());
     let payload = vec![0x42; FRAME_BYTES];
     let allocation = payload.as_ptr();
     let capacity = payload.capacity();
     let begin = frame_begin(1, &payload, 0);
     let started = Instant::now();
-    let OfferReport::StreamBusy(returned) = video.offer_owned(EPOCH, &begin, &[], payload, TIMEOUT, false).unwrap() else {
+    let OfferReport::StreamBusy(returned) = video
+        .offer_owned(EPOCH, &begin, &[], payload, TIMEOUT, false)
+        .unwrap()
+    else {
         panic!("no video stream credit remains");
     };
     assert!(started.elapsed() < Duration::from_millis(180));
     assert_eq!(returned.as_ptr(), allocation);
     assert_eq!(returned.capacity(), capacity);
     assert_eq!(returned, [0x42; FRAME_BYTES]);
-    assert_eq!(streams.len(), VIDEO_STREAMS as usize);
+    drop(streams);
 }
 
 #[test]
@@ -121,10 +143,112 @@ fn confirmation_expires_on_first_poll_if_its_budget_has_elapsed() {
         let start = Instant::now() - TIMEOUT;
         let mut confirmation = std::pin::pin!(complete(stream, start, TIMEOUT));
         assert_eq!(
-            confirmation.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            confirmation
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
             Poll::Ready(false),
         );
     });
+}
+
+#[test]
+fn ack_failures_follow_the_epoch_and_the_newest_confirmed_keyframe_across_wrap() {
+    let mut acks = SendAcks::default();
+    acks.observe_epoch(u32::MAX);
+    acks.fail(u32::MAX, u32::MAX - 1);
+    acks.confirm_keyframe(u32::MAX, 0);
+    assert_eq!(acks.failed, None);
+    acks.fail(u32::MAX, u32::MAX);
+    acks.fail(u32::MAX, 0);
+    assert_eq!(acks.failed, None);
+
+    acks.fail(u32::MAX, 2);
+    acks.fail(u32::MAX, 1);
+    acks.confirm_keyframe(u32::MAX, 1);
+    acks.confirm_keyframe(u32::MAX, u32::MAX);
+    assert_eq!(acks.confirmed_keyframe, Some(1));
+    assert_eq!(acks.failed, Some(2));
+
+    acks.observe_epoch(1);
+    assert_eq!(acks.failed, None);
+    acks.observe_epoch(u32::MAX);
+    acks.fail(u32::MAX, 3);
+    acks.confirm_keyframe(u32::MAX, 4);
+    assert_eq!(acks.confirmed_keyframe, None);
+    assert_eq!(acks.failed, None);
+    acks.fail(1, 1);
+    assert_eq!(acks.failed, Some(1));
+}
+
+#[test]
+fn confirmed_idr_covers_earlier_quic_stops_in_either_completion_order() {
+    for confirm in [true, false] {
+        let (host, client) = loopback();
+        let connection = host.quic_connection().unwrap();
+        let peer = client.quic_connection().unwrap();
+        let sender = Sender::new(connection);
+        sender.acks.lock().unwrap().observe_epoch(EPOCH);
+
+        // Hold FIN on the delta streams so their ACK watchers can only see
+        // STOP_SENDING when we inject it, even though the bytes arrived.
+        let open_delta = || {
+            block(async {
+                let mut tx = bounded(connection.open_uni(), TIMEOUT).await.unwrap();
+                bounded(tx.write_all(&[0]), TIMEOUT).await.unwrap();
+                let rx = bounded(peer.accept_uni(), TIMEOUT).await.unwrap();
+                (tx, rx)
+            })
+        };
+        let (early, mut early_rx) = open_delta();
+        let (late, mut late_rx) = open_delta();
+        let stop_delta = |tx, id| {
+            let ack = FrameAck {
+                epoch: EPOCH,
+                id,
+                keyframe: false,
+            };
+            assert!(!block(ack.wait(
+                tx,
+                Instant::now(),
+                TIMEOUT,
+                &sender.acks,
+                true
+            )));
+        };
+
+        early_rx.stop(EXPIRED.into()).unwrap();
+        stop_delta(early, 10);
+        assert_eq!(sender.acks.lock().unwrap().failed, Some(10));
+
+        let payload = [0, 0, 0, 1, 0x65];
+        let mut begin = frame_begin(12, &payload, 0);
+        begin.mode = FrameMode::H264Key as u8;
+        assert!(
+            sender
+                .send(EPOCH, &begin, &[], &payload, TIMEOUT, confirm)
+                .unwrap()
+                .delivered
+        );
+        block(async {
+            tokio::time::timeout(TIMEOUT, async {
+                while sender.acks.lock().unwrap().confirmed_keyframe != Some(12) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+        });
+        assert!(!sender.needs_keyframe());
+        late_rx.stop(EXPIRED.into()).unwrap();
+        stop_delta(late, 11);
+        assert!(!sender.needs_keyframe());
+
+        let mut receiver = Receiver::new(peer);
+        let keyframe = recv_packet(&mut receiver);
+        assert_eq!(keyframe.begin.frame_id, 12);
+        assert!(keyframe.begin.is_h264() && keyframe.begin.is_keyframe());
+        assert_eq!(keyframe.payload(), payload);
+    }
 }
 
 pub(super) fn recv_packet(reader: &mut Receiver) -> Packet {
@@ -149,6 +273,49 @@ fn apply(assembler: &mut FrameAssembler, packet: &Packet) -> bool {
         .assemble(&packet.begin, &packet.tiles, packet.payload())
         .unwrap()
         .is_some()
+}
+
+#[test]
+fn idle_consumer_keeps_contiguous_video_beyond_the_reorder_deadline() {
+    let (host, client) = loopback();
+    let sender = Sender::new(host.quic_connection().unwrap());
+    let mut reader = Receiver::new(client.quic_connection().unwrap());
+    let tile = TileDesc {
+        x: 64,
+        y: 0,
+        w: 1,
+        h: HEIGHT,
+        off: 0,
+        len: HEIGHT as u32 * 4,
+    };
+    send_frame(&sender, 1, &[], &[0x33; FRAME_BYTES]);
+    await_ready(&reader);
+    for id in 2..=4 {
+        send_frame(
+            &sender,
+            id,
+            std::slice::from_ref(&tile),
+            &[id as u8; HEIGHT as usize * 4],
+        );
+        // Real time only establishes a pause longer than the hold. Exact
+        // reorder boundaries are covered with injected times in ReceiveQueue.
+        std::thread::sleep(Duration::from_millis(24));
+    }
+
+    let mut assembler = FrameAssembler::new();
+    for id in 1..=4 {
+        let packet = recv_packet(&mut reader);
+        assert_eq!(packet.begin.frame_id, id);
+        assert!(apply(&mut assembler, &packet));
+        let right = if id == 1 { 0x33 } else { id as u8 };
+        for row in assembler.canvas().chunks_exact(STRIDE) {
+            assert_eq!(&row[..64 * 4], &[0x33; 64 * 4]);
+            assert_eq!(&row[64 * 4..], &[right; 4]);
+        }
+    }
+    assert!(!reader.needs_keyframe());
+    assert!(!reader.take_recovery());
+    assert_eq!(assembler.lost_frames, 0);
 }
 
 #[test]
@@ -197,7 +364,9 @@ fn paced_delta_expires_and_a_full_frame_restores_the_chain() {
     // must declare the gap on its own, even when the consumer is idle.
     send_frame(&video, 2, std::slice::from_ref(&right), &small);
     let started = Instant::now();
-    let wake = reader.with_control_wake(|| client.read(&mut [0])).unwrap_err();
+    let wake = reader
+        .with_control_wake(|| client.read(&mut [0]))
+        .unwrap_err();
     assert_eq!(wake.kind(), io::ErrorKind::WouldBlock);
     assert!(started.elapsed() < Duration::from_millis(180));
     assert!(reader.needs_keyframe());
@@ -235,11 +404,15 @@ fn full_receive_queue_keeps_stream_credit_and_control_moving() {
     let video = Sender::new(&connection);
     let mut reader = Receiver::new(client.quic_connection().unwrap());
     let pixels = [0x33; FRAME_BYTES];
-    // Leave the decoder idle for more frames than the old mailbox and stream
-    // credit combined could hold.
-    let sent = 2 + 3 * VIDEO_STREAMS;
+    // Use more streams than the session initially grants while the decoder
+    // stays idle. Each completed stream must return credit independently.
+    let mut initial = open_available_streams(&connection).into_iter();
+    assert!(initial.len() > 0);
+    let sent = 2 + 3 * initial.len() as u32;
     for id in 0..sent {
-        let mut stream = block(bounded(connection.open_uni(), OPEN_BUDGET)).unwrap();
+        let mut stream = initial
+            .next()
+            .unwrap_or_else(|| block(bounded(connection.open_uni(), OPEN_BUDGET)).unwrap());
         let begin = frame_begin(id, &pixels, 0);
         block(bounded(
             async {
@@ -277,7 +450,8 @@ fn full_receive_queue_keeps_stream_credit_and_control_moving() {
 }
 
 fn await_ready(reader: &Receiver) {
-    block(async { tokio::time::timeout(TIMEOUT, reader.state.packet_or_recovery_ready()).await }).unwrap();
+    block(async { tokio::time::timeout(TIMEOUT, reader.state.packet_or_recovery_ready()).await })
+        .unwrap();
 }
 
 #[test]

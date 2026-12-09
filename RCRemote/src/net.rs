@@ -22,6 +22,8 @@ pub struct Conn {
     pub kind: TransportKind,
     pub session_id: u64,
     pub adaptive_viewport: bool,
+    #[cfg(feature = "quic")]
+    bulk: Option<(ConnReader, ConnWriter)>,
 }
 
 pub struct ConnReader {
@@ -68,6 +70,8 @@ impl Conn {
             kind,
             session_id: 0,
             adaptive_viewport: false,
+            #[cfg(feature = "quic")]
+            bulk: None,
         })
     }
 
@@ -78,6 +82,18 @@ impl Conn {
 
     pub fn into_split(self) -> (ConnReader, ConnWriter) {
         (self.reader, self.writer)
+    }
+
+    #[cfg(feature = "quic")]
+    pub(crate) fn open_bulk(&mut self, controller: bool) -> std::io::Result<()> {
+        let transport = self.reader.transport.open_bulk_stream(controller)?;
+        self.bulk = Some(Self::new(transport)?.into_split());
+        Ok(())
+    }
+
+    #[cfg(feature = "quic")]
+    pub fn take_bulk(&mut self) -> Option<(ConnReader, ConnWriter)> {
+        self.bulk.take()
     }
 
     pub fn sent_counter(&self) -> Arc<AtomicU64> {

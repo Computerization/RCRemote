@@ -7,7 +7,7 @@
 use super::layout::{scale, Action, Layout, Page};
 use super::motion::Motion;
 use super::organization;
-use super::session::{self, Lifecycle, RelayRates, Session};
+use super::session::{self, Lifecycle, Session};
 use super::state::Snapshot;
 use super::theme::{self, Canvas, RECT};
 use super::view;
@@ -280,16 +280,20 @@ impl Controller {
         }
         let key = session::code_key(&address, &token);
         let target = Target::Code(key);
-        if let Some(session) = self.sessions.get_mut(&target) {
-            session.focus();
+        if let Some(window) = self.sessions.get(&target) {
+            window.lock().focus();
             return;
         }
         let (tx, rx) = mpsc::channel();
         let number = self.next_session + 1;
-        let mut session = self.new_session(tr!(format!("远程会话 {number}"), format!("Remote session {number}")));
-        session.remember_code(key);
-        session.attach(client::start(address, token, true, tx), rx, None);
-        self.sessions.insert(target, session);
+        let window = self.new_session(tr!(format!("远程会话 {number}"), format!("Remote session {number}")));
+        {
+            let mut session = window.lock();
+            session.remember_code(key);
+            let wake = session.frame_wake();
+            session.attach(client::start_with_frame_wake(address, token, true, tx, wake), rx, None);
+        }
+        self.sessions.insert(target, window);
         self.status = tr!("正在连接", "Connecting…").into();
         self.motion.status();
     }
@@ -301,8 +305,8 @@ impl Controller {
 
     fn connect_organization(&mut self, id: String) {
         let target = Target::Organization(id.clone());
-        if let Some(session) = self.sessions.get_mut(&target) {
-            session.focus();
+        if let Some(window) = self.sessions.get(&target) {
+            window.lock().focus();
             return;
         }
         if !self.organization.state.online {
@@ -311,14 +315,18 @@ impl Controller {
         let Some(device) = self.organization.state.devices.iter().find(|device| device.id == id) else {
             return;
         };
-        let mut session = self.new_session(device.name.clone());
-        session.remember_organization(
-            &self.organization.state.settings.url,
-            &id,
-            self.organization.state.relay_presets.as_ref(),
-        );
-        self.organization.connect(id, session.requested_bitrate(), false);
-        self.sessions.insert(target, session);
+        let window = self.new_session(device.name.clone());
+        let bitrate = {
+            let mut session = window.lock();
+            session.remember_organization(
+                &self.organization.state.settings.url,
+                &id,
+                self.organization.state.relay_presets.as_ref(),
+            );
+            session.requested_bitrate()
+        };
+        self.organization.connect(id, bitrate, false);
+        self.sessions.insert(target, window);
     }
 
     fn code_pending(&self) -> bool {
@@ -355,22 +363,23 @@ impl Controller {
                     }
                 }
                 hub::Event::Dial(id, route, token) => {
-                    if let Some(session) = self.sessions.get_mut(&Target::Organization(id)) {
-                        session.dial(route, token);
+                    if let Some(window) = self.sessions.get(&Target::Organization(id)) {
+                        window.lock().dial(route, token);
                     }
                 }
                 hub::Event::SwitchDial(id, switch, route, token) => {
-                    if let Some(s) = self.sessions.get_mut(&Target::Organization(id)) {
-                        s.dial_switch(&switch, route, token);
+                    if let Some(window) = self.sessions.get(&Target::Organization(id)) {
+                        window.lock().dial_switch(&switch, route, token);
                     }
                 }
                 hub::Event::SwitchFailed(id, switch, reason) => {
-                    if let Some(s) = self.sessions.get_mut(&Target::Organization(id)) {
-                        s.switch_failed(&switch, reason);
+                    if let Some(window) = self.sessions.get(&Target::Organization(id)) {
+                        window.lock().switch_failed(&switch, reason);
                     }
                 }
                 hub::Event::Stop(id, message) => {
-                    if let Some(session) = self.sessions.remove(&Target::Organization(id)) {
+                    if let Some(window) = self.sessions.remove(&Target::Organization(id)) {
+                        let session = window.lock();
                         if session.opened() {
                             self.start_disconnect_notice();
                         } else {
@@ -498,13 +507,29 @@ impl Controller {
         let backend = self.backend.as_mut();
         let status = &mut self.status;
         let motion = &mut self.motion;
-        self.sessions.retain(|target, session| {
+        self.sessions.retain(|target, window| {
             let managed = if let Target::Organization(id) = target { Some(id.as_str()) } else { None };
+            let mut session = window.lock();
+            if session.close_requested(ctx) {
+                if let Some(id) = managed {
+                    organization.cancel(id);
+                }
+                disconnected |= session.opened();
+                return false;
+            }
+            let mut lifecycle = session.take_viewport_lifecycle();
             if let Some(id) = managed {
                 session.update_switch_availability(organization);
-                session.update_handover(organization, id);
+                if session.update_handover(organization, id) {
+                    // A deferred draw may already have observed the old route's
+                    // exit. The replacement has its own authenticated picture.
+                    lifecycle = None;
+                }
+                if let Some(deadline) = session.handover_deadline() {
+                    ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+                }
             }
-            match session.poll() {
+            match session.poll().or(lifecycle) {
                 Some(Lifecycle::Connected) => {
                     if let Some(id) = managed {
                         session.report(organization, id, rcremote::hub::Phase::Active);
@@ -537,17 +562,16 @@ impl Controller {
             }
 
             if session.opened() {
-                let policy = managed.map(|_| RelayRates::organization(organization.state.relay_presets.as_ref()));
-                if session.show(ctx, policy, backend) {
-                    if let Some(id) = managed {
-                        organization.cancel(id);
-                    }
-                    disconnected = true;
-                    return false;
-                }
                 if let Some(id) = managed {
                     session.update_reallocation(organization, id);
                 }
+                let pick_files = session.take_file_picker();
+                drop(session);
+                if let Some(connection) = pick_files {
+                    let paths = backend.pick_files();
+                    window.lock().send_picked_files(connection, paths);
+                }
+                window.show(ctx, managed.is_some());
             } else if managed.is_none() && !session.status().is_empty() && status != session.status() {
                 *status = session.status().into();
                 motion.status();

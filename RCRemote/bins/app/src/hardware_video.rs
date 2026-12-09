@@ -12,6 +12,7 @@ use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_
 
 extern "C" {
     fn rcr_mf_encoder_new(width: u32, height: u32, fps: u32, kbps: u32) -> *mut c_void;
+    fn rcr_mf_encoder_set_bitrate(encoder: *mut c_void, kbps: u32) -> i32;
     fn rcr_mf_encoder_push(
         encoder: *mut c_void,
         bgra: *const u8,
@@ -21,18 +22,10 @@ extern "C" {
         output: *mut *const u8,
         output_len: *mut usize,
         is_idr: *mut i32,
+        input_pts: *mut i64,
+        output_pts: *mut i64,
     ) -> i32;
     fn rcr_mf_encoder_free(encoder: *mut c_void);
-    fn rcr_mf_decoder_new(width: u32, height: u32) -> *mut c_void;
-    fn rcr_mf_decoder_flush(decoder: *mut c_void) -> i32;
-    fn rcr_mf_decoder_push(
-        decoder: *mut c_void,
-        annex_b: *const u8,
-        bytes: usize,
-        bgra: *mut u8,
-        bgra_len: usize,
-    ) -> i32;
-    fn rcr_mf_decoder_free(decoder: *mut c_void);
 }
 
 pub(crate) fn supports_size(width: u32, height: u32) -> bool {
@@ -55,6 +48,7 @@ pub(crate) fn available() -> bool {
 pub(crate) struct AccessUnit {
     pub bytes: Vec<u8>,
     pub idr: bool,
+    pub pts: i64,
 }
 
 pub(crate) struct Encoder(NonNull<c_void>);
@@ -68,15 +62,23 @@ impl Encoder {
         NonNull::new(unsafe { rcr_mf_encoder_new(width, height, fps, kbps) }).map(Self)
     }
 
+    pub fn set_bitrate(&mut self, kbps: u32) -> bool {
+        unsafe { rcr_mf_encoder_set_bitrate(self.0.as_ptr(), kbps) == 1 }
+    }
+
+    /// Returns the accepted input PTS and any available access unit. Both
+    /// timestamps are in 100 ns units. The output may belong to an older input.
     pub fn push(
         &mut self,
         bgra: &[u8],
         stride: u32,
         force_idr: bool,
-    ) -> Result<Option<AccessUnit>, ()> {
+    ) -> Result<(i64, Option<AccessUnit>), ()> {
         let mut bytes = ptr::null();
         let mut len = 0;
         let mut idr = 0;
+        let mut input_pts = -1;
+        let mut output_pts = -1;
         let status = unsafe {
             rcr_mf_encoder_push(
                 self.0.as_ptr(),
@@ -87,15 +89,26 @@ impl Encoder {
                 &mut bytes,
                 &mut len,
                 &mut idr,
+                &mut input_pts,
+                &mut output_pts,
             )
         };
         match status {
-            0 => Ok(None),
-            // Native output is owned by the encoder through this call.
-            1 if !bytes.is_null() && (1..=MAX_FRAME_BYTES).contains(&len) => Ok(Some(AccessUnit {
-                bytes: unsafe { slice::from_raw_parts(bytes, len) }.to_vec(),
-                idr: idr != 0,
-            })),
+            0 if input_pts >= 0 => Ok((input_pts, None)),
+            1 if !bytes.is_null()
+                && (1..=MAX_FRAME_BYTES).contains(&len)
+                && (0..=input_pts).contains(&output_pts) =>
+            {
+                Ok((
+                    input_pts,
+                    Some(AccessUnit {
+                        // The encoder owns the output until the next push or drop.
+                        bytes: unsafe { slice::from_raw_parts(bytes, len) }.to_vec(),
+                        idr: idr != 0,
+                        pts: output_pts,
+                    }),
+                ))
+            }
             _ => Err(()),
         }
     }
@@ -104,65 +117,5 @@ impl Encoder {
 impl Drop for Encoder {
     fn drop(&mut self) {
         unsafe { rcr_mf_encoder_free(self.0.as_ptr()) };
-    }
-}
-
-pub(crate) struct Decoder {
-    handle: NonNull<c_void>,
-    bytes: usize,
-}
-
-#[derive(Debug)]
-pub(crate) enum DecodeFailure {
-    NeedsKeyframe,
-    Failed,
-}
-
-impl Decoder {
-    pub fn new(width: u32, height: u32) -> Option<Self> {
-        if !supports_size(width, height) || !available() {
-            return None;
-        }
-        Some(Self {
-            handle: NonNull::new(unsafe { rcr_mf_decoder_new(width, height) })?,
-            bytes: (width * height * 4) as usize,
-        })
-    }
-
-    pub fn flush(&mut self) -> bool {
-        unsafe { rcr_mf_decoder_flush(self.handle.as_ptr()) != 0 }
-    }
-
-    pub fn push(&mut self, data: &[u8]) -> Result<Option<Vec<u8>>, DecodeFailure> {
-        let mut bgra = Vec::new();
-        bgra.try_reserve_exact(self.bytes)
-            .map_err(|_| DecodeFailure::Failed)?;
-        // SAFETY: The allocation covers self.bytes writable bytes and stays
-        // borrowed only during this call. Native code checks the exact span size.
-        let status = unsafe {
-            rcr_mf_decoder_push(
-                self.handle.as_ptr(),
-                data.as_ptr(),
-                data.len(),
-                bgra.as_mut_ptr(),
-                self.bytes,
-            )
-        };
-        match status {
-            0 => Ok(None),
-            1 => {
-                // SAFETY: A status of 1 guarantees the entire span was initialized.
-                unsafe { bgra.set_len(self.bytes) };
-                Ok(Some(bgra))
-            }
-            2 => Err(DecodeFailure::NeedsKeyframe),
-            _ => Err(DecodeFailure::Failed),
-        }
-    }
-}
-
-impl Drop for Decoder {
-    fn drop(&mut self) {
-        unsafe { rcr_mf_decoder_free(self.handle.as_ptr()) };
     }
 }

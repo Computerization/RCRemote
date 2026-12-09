@@ -143,6 +143,7 @@ struct PreparedFrame {
 struct PendingFrame {
     frame: PreparedFrame,
     retry_slice: Option<DeltaSlice>,
+    prepared_at: Instant,
 }
 
 struct Baseline<'a> {
@@ -196,8 +197,10 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut window = StreamWindow::default();
     let mut last_fps = 0;
     let mut need_keyframe = true;
+    let mut recovery_ack = None::<(u32, Instant)>;
     let mut waiting_for_stream = false;
     let mut encoding = None;
+    let mut bitrate_refresh = false;
     let mut hardware = h264::HardwareStream::default();
     let mut desktop_waiting = false;
 
@@ -215,6 +218,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             profile,
             keyframe,
             display_request,
+            desktop_interrupted_by_input,
         ) = {
             let mut s = ctx.state.lock().unwrap();
             (
@@ -229,25 +233,30 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 s.stream_profile,
                 std::mem::take(&mut s.want_keyframe),
                 if desktop_active { s.display_request.take() } else { None },
+                std::mem::take(&mut s.desktop_interrupted_by_input),
             )
         };
         if !alive || util::is_shutdown() {
             break;
+        }
+        if desktop_interrupted_by_input {
+            cap.interrupt_capture();
         }
         if cap.take_desktop_interruption() {
             ctx.state.lock().unwrap().block_desktop_input();
             previous = None;
             latest = None;
             pending = None;
+            recovery_ack = None;
             latest_needs_encoding = false;
             last_sent = None;
             hardware = h264::HardwareStream::default();
             need_keyframe = true;
+            send_desktop_available(&ctx.writer, false)?;
             if !desktop_waiting {
-                send_desktop_available(&ctx.writer, false)?;
                 rcremote::info!("[host:{:016x}] desktop_paused", ctx.session);
-                desktop_waiting = true;
             }
+            desktop_waiting = true;
         }
         if !desktop_active {
             last_tick = None;
@@ -289,11 +298,38 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             (fps, h264::target_bitrate(cap.width as u32, cap.height as u32, fps, limit))
         };
         let next_encoding = (true_color, quality, stage, hardware_settings);
-        let expired_video = video.needs_keyframe();
+        let failed_frame = video.take_failed_frame(epoch);
+        let expired_video = failed_frame.is_some();
         window.network_waits += u64::from(expired_video);
-        let encoder_changed = encoding.and_then(|(_, _, _, mode)| mode).map(encoder_settings)
-            != hardware_settings.map(encoder_settings);
+        if let Some((id, queued_at)) = recovery_ack {
+            if video.keyframe_confirmed(epoch, id) {
+                let confirmed_in = queued_at.elapsed();
+                window.confirm.record(confirmed_in);
+                tick_times.confirm = Some(confirmed_in);
+                recovery_ack = None;
+                if desktop_waiting && desktop_active && ctx.state.lock().unwrap().resume_desktop_input() {
+                    send_desktop_available(&ctx.writer, true)?;
+                    rcremote::info!("[host:{:016x}] desktop_resumed", ctx.session);
+                    desktop_waiting = false;
+                }
+                if let Some((change, _)) = display_change.take() {
+                    change.confirm();
+                }
+            } else if failed_frame == Some(id) || queued_at.elapsed() >= keyframe_deadline {
+                recovery_ack = None;
+                need_keyframe = true;
+            }
+        }
+        let old_encoder = encoding.and_then(|(_, _, _, mode)| mode).map(encoder_settings);
+        let new_encoder = hardware_settings.map(encoder_settings);
+        let encoder_changed = old_encoder.map(|(fps, _)| fps) != new_encoder.map(|(fps, _)| fps);
+        if encoder_changed {
+            bitrate_refresh = false;
+        } else if old_encoder != new_encoder {
+            bitrate_refresh = true;
+        }
         let settings_changed = encoding != Some(next_encoding);
+        let expired_video = expired_video && recovery_ack.is_none();
         if encoder_changed {
             hardware = h264::HardwareStream::default();
         }
@@ -310,6 +346,17 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         }
         encoding = Some(next_encoding);
         need_keyframe |= keyframe || expired_video || encoder_changed;
+        if let Some(expired) = pending.take_if(|item| {
+            item.frame.begin.is_h264()
+                && !item.frame.begin.is_keyframe()
+                && item.prepared_at.elapsed() > max_frame_age.max(video.rtt().saturating_mul(3))
+        }) {
+            // Skipping a predictive unit invalidates its dependents. Recover
+            // from a fresh IDR using the latest pixels, even on a static screen.
+            window.replaced += 1;
+            need_keyframe = true;
+            recycle(&mut cap, expired.frame.data);
+        }
         limiter.set_kbps(bitrate);
         cap.set_target_fps(fps);
         if last_fps != fps {
@@ -335,6 +382,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                         previous = None;
                         latest = None;
                         hardware = h264::HardwareStream::default();
+                        recovery_ack = None;
                         need_keyframe = true;
                         cap.display_changed();
                     }
@@ -358,6 +406,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             previous = None;
             latest = None;
             hardware = h264::HardwareStream::default();
+            recovery_ack = None;
             need_keyframe = true;
             cap.display_changed();
             send_error(
@@ -432,7 +481,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             && !cap.needs_keyframe
             && !limiter.can_send_frame(wire_bytes(0, 0));
         window.rate_debt_ticks += u64::from(rate_debt);
-        if rate_debt && !capture_due {
+        if rate_debt && !capture_due && recovery_ack.is_none() {
             window.rate_waits += u64::from(pending.is_some() || latest_needs_encoding);
             continue;
         }
@@ -459,6 +508,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 latest = None;
                 latest_needs_encoding = false;
                 pending = None;
+                recovery_ack = None;
                 last_partial_tile = None;
                 hardware = h264::HardwareStream::default();
                 need_keyframe = true;
@@ -522,6 +572,11 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 Err(e) => return Err(format!("采集失败: {e}")),
             };
             latest_needs_encoding |= changed;
+            if recovery_ack.is_some() {
+                // Keep capturing the freshest pixels. Dependent updates wait
+                // for the recovery frame to be acknowledged by QUIC.
+                continue;
+            }
             if rate_debt && previous.is_some() {
                 window.rate_waits += u64::from(pending.is_some() || latest_needs_encoding);
                 continue;
@@ -529,15 +584,20 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             let picture = if hardware_video {
                 Picture { width, height, format: codec::FMT_BGRA }
             } else {
-                Picture::new(width, height, true_color, stage)
+                Picture::new(width, height, true_color, stage).for_update(
+                    previous.as_ref().map(|(picture, _)| *picture),
+                    need_keyframe || settings_changed,
+                    MAX_FRAME_BYTES,
+                )
             };
             let full = need_keyframe || previous.as_ref().is_none_or(|(sent, _)| *sent != picture);
             if let Some(source) = latest
                 .as_ref()
-                .filter(|_| pending.is_none() && (latest_needs_encoding || full || hardware.needs_input()))
+                .filter(|_| pending.is_none() && (latest_needs_encoding || full || bitrate_refresh || hardware.needs_input()))
             {
                 let fresh_capture = latest_needs_encoding || (full && !hardware.needs_input());
                 latest_needs_encoding = false;
+                bitrate_refresh = false;
                 let start = Instant::now();
                 let data = picture.pixels(source, width, height, stride);
                 let damage = if damage_matches_baseline && changed && Arc::ptr_eq(source, &data) {
@@ -577,7 +637,11 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                         MAX_FRAME_BYTES,
                     )
                 };
-                pending = frame.map(|frame| PendingFrame { frame, retry_slice: None });
+                pending = frame.map(|frame| PendingFrame {
+                    frame,
+                    retry_slice: None,
+                    prepared_at: start,
+                });
                 let encode_time = start.elapsed();
                 tick_times.encode = Some(encode_time);
                 window.encode.record(encode_time);
@@ -634,7 +698,9 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             max_frame_age.max(video.rtt().saturating_mul(3)).min(keyframe_deadline)
         };
         let payload_len = payload.len();
-        let delivery = match video.offer_owned(epoch, &begin, &tiles, payload, deadline, need_keyframe) {
+        let confirms_recovery = need_keyframe && begin.is_keyframe();
+        let send_started = Instant::now();
+        let delivery = match video.offer_owned(epoch, &begin, &tiles, payload, deadline, false) {
             Ok(OfferReport::Sent(report)) => report,
             Ok(OfferReport::StreamBusy(payload)) => {
                 window.stream_credit_waits += 1;
@@ -659,13 +725,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         };
         window.queue.record(delivery.queued_in);
         tick_times.enqueue = Some(delivery.queued_in);
-        tick_times.confirm = delivery.confirmed_in;
-        if let Some(confirmed_in) = delivery.confirmed_in {
-            window.confirm.record(confirmed_in);
-        }
-        // A failed confirmation still follows a completed QUIC write. Debit
-        // those bytes before retrying so a timeout cannot reuse that credit.
-        if delivery.delivered || delivery.confirmed_in.is_some() {
+        if delivery.delivered {
             limiter.consume(bytes);
         }
         if !delivery.delivered {
@@ -676,13 +736,8 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             recycle(&mut cap, offered.frame.data);
             continue;
         }
-        if desktop_waiting && cap.poll_desktop() && ctx.state.lock().unwrap().resume_desktop_input() {
-            send_desktop_available(&ctx.writer, true)?;
-            rcremote::info!("[host:{:016x}] desktop_resumed", ctx.session);
-            desktop_waiting = false;
-        }
-        if let Some((change, _)) = display_change.take() {
-            change.confirm();
+        if confirms_recovery {
+            recovery_ack = Some((begin.frame_id, send_started));
         }
         if let Some(previous) = last_sent.replace(Instant::now()) {
             window.send_gap.record(previous.elapsed());
@@ -823,8 +878,8 @@ fn prepare_frame(
             }
             Some((codec::TILE as u16, tiles, payload))
         });
-    let (mode, tile_size, tiles, payload) = if let Some((tile_size, tiles, payload)) = delta {
-        (FrameMode::Tiles, tile_size, tiles, payload)
+    let (sent_picture, mode, tile_size, tiles, payload) = if let Some((tile_size, tiles, payload)) = delta {
+        (picture, FrameMode::Tiles, tile_size, tiles, payload)
     } else {
         let level = if stage.full_zlib_level > 0 {
             stage.full_zlib_level
@@ -836,30 +891,15 @@ fn prepare_frame(
             };
             codec::adaptive_level(baseline, width * height)
         };
-        let mut rgb = Vec::new();
-        let source = if format == codec::FMT_BGRA {
-            data.as_slice()
-        } else {
-            codec::bgra_to_rgb565(&data, width * height, &mut rgb);
-            &rgb
-        };
-        let comp = codec::compress_frame(source, level);
-        let payload = if comp.len() + 128 < source.len() {
-            comp
-        } else {
-            source.to_vec()
-        };
-        if payload.len() > max_payload_bytes {
-            return None;
-        }
-        (FrameMode::Full, codec::TILE as u16, Vec::new(), payload)
+        let (sent_picture, payload) = picture.encode_full(&data, level, max_payload_bytes)?;
+        (sent_picture, FrameMode::Full, codec::TILE as u16, Vec::new(), payload)
     };
     let begin = FrameBegin {
         frame_id,
         width: width as u16,
         height: height as u16,
         stride: stride as u32,
-        fmt: format,
+        fmt: sent_picture.format,
         chunks: payload.len().div_ceil(chunk_size) as u16,
         comp: 1,
         crc: util::crc32(&payload),
@@ -874,7 +914,7 @@ fn prepare_frame(
         tiles,
         payload,
         data,
-        picture,
+        picture: sent_picture,
         next_tile: 0,
     })
 }

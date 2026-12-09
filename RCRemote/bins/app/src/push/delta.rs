@@ -122,7 +122,7 @@ mod tests {
         let first = update.slice_end(burst_bytes, tick_bytes).unwrap();
         assert_eq!(first, 1);
         let first_bytes = wire_bytes(first, update.tiles[first - 1].len as usize);
-        let mut update = PendingFrame { frame: update, retry_slice: None };
+        let mut update = PendingFrame { frame: update, retry_slice: None, prepared_at: std::time::Instant::now() };
         // StreamBusy on the first tick, then the bucket refills before retrying.
         update.retry_slice = Some(update.take_delta_slice(first, 2, 96 * 1024));
 

@@ -16,8 +16,22 @@ mod file_picker;
 mod input;
 mod organization;
 mod relay_catalog;
-mod session;
+mod session {
+    pub(super) use super::session_state::{code_key, Lifecycle, SessionWindow as Session};
+
+    #[cfg(test)]
+    pub(super) mod tests {
+        use super::Session;
+
+        pub(in crate::gui) fn live_relay_session() -> (Session, rcremote::net::Conn, rcremote::quic::relay::Service) {
+            let (state, peer, relay) = super::super::session_state::tests::live_relay_session();
+            (Session::from_state(state), peer, relay)
+        }
+    }
+}
 mod session_preferences;
+#[path = "session.rs"]
+mod session_state;
 #[cfg(windows)]
 mod windows;
 
@@ -70,8 +84,12 @@ pub(super) fn paint_app_icon(painter: &egui::Painter, rect: egui::Rect) {
 }
 
 pub(crate) fn wake() {
+    wake_viewport(egui::ViewportId::ROOT);
+}
+
+fn wake_viewport(id: egui::ViewportId) {
     if let Some(ctx) = CONTEXT.get() {
-        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        ctx.request_repaint_of(id);
     }
 }
 
@@ -80,8 +98,8 @@ pub fn run(code: String, token: String) -> Result<(), String> {
     #[cfg(not(windows))]
     let _ = token;
     let options = eframe::NativeOptions {
-        // Glow swaps each immediate session surface and then the root surface
-        // on the same thread. A blocking swap can hold up the next video frame.
+        // Glow presents all surfaces on the event-loop thread. A blocking
+        // swap can hold up input and video for other windows.
         // Let the Windows compositor schedule display of submitted surfaces.
         #[cfg(windows)]
         vsync: false,

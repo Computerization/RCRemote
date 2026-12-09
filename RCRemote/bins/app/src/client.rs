@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 mod caret;
 pub(crate) mod frame_damage;
 mod video_decode;
+mod bulk;
 use frame_damage::{DamageHistory, FrameStamp};
 use video_decode::{DecodeError, Decoded, VideoDecoder};
 
@@ -141,6 +142,7 @@ struct ClipboardVersion {
 
 enum ClipboardWork {
     Part(Frame),
+    Prepare(u32),
     Paste(PasteStroke, u32),
 }
 
@@ -158,9 +160,55 @@ struct PasteRequest {
 const MAX_INPUT_BYPASSES: usize = 8;
 const FILE_WINDOW_CHUNKS: usize = 8;
 // Reserve the high bit for bulk acknowledgements, with separate file and image counters.
-const BULK_PING: u32 = 1 << 31;
+const BULK_PING: u32 = rcremote::proto::BULK_PING_FLAG;
 const FILE_PING: u32 = 1 << 30;
 const REGULAR_PING_MASK: u32 = BULK_PING - 1;
+const PING_INTERVAL: Duration = Duration::from_secs(2);
+const PING_LIFETIME: Duration = Duration::from_secs(12);
+
+#[derive(Default)]
+struct PingSamples {
+    pending: VecDeque<(u32, Instant)>,
+    last: Option<(Instant, u32)>,
+}
+
+impl PingSamples {
+    fn sent(&mut self, seq: u32, now: Instant) {
+        self.pending.retain(|&(_, sent)| now.duration_since(sent) < PING_LIFETIME);
+        self.pending.push_back((seq, now));
+    }
+
+    fn pong(&mut self, seq: u32, now: Instant) {
+        let Some(index) = self.pending.iter().position(|&(pending, _)| seq == pending) else {
+            return;
+        };
+        let (_, sent) = self.pending.remove(index).unwrap();
+        let elapsed = now.duration_since(sent);
+        if elapsed < PING_LIFETIME && self.last.is_none_or(|(previous, _)| sent > previous) {
+            self.last = Some((sent, elapsed.as_millis() as u32));
+        }
+    }
+
+    fn latest(&self, now: Instant) -> Option<u32> {
+        self.last.filter(|&(sent, _)| now.duration_since(sent) < PING_LIFETIME).map(|(_, ms)| ms)
+    }
+}
+
+#[test]
+fn overlaps_ping_samples_without_replacing_a_newer_measurement() {
+    let start = Instant::now();
+    let after = |ms| start + Duration::from_millis(ms);
+    let mut samples = PingSamples::default();
+    samples.sent(1, start);
+    samples.sent(2, after(2_000));
+    samples.pong(1, after(2_500));
+    assert_eq!(samples.latest(after(2_500)), Some(2_500));
+    samples.sent(3, after(4_000));
+    samples.pong(3, after(4_010));
+    samples.pong(2, after(4_500));
+    assert_eq!(samples.latest(after(4_500)), Some(10));
+    assert_eq!(samples.latest(after(16_000)), None);
+}
 const BULK_WRITE_TIMEOUT: Duration = Duration::from_secs(9);
 
 fn next_bulk_ping(seq: u32) -> u32 {
@@ -196,8 +244,10 @@ struct Outbox {
     clipboard_epoch: AtomicU64,
     cached_image_transfer: AtomicU32,
     hardware_video: AtomicBool,
+    target_fps: AtomicU32,
     file_credit: FileCredit,
     clipboard_ping: Mutex<Option<(u32, SyncSender<()>)>>,
+    clipboard_prepare: Mutex<Option<(u32, SyncSender<()>)>>,
 }
 
 #[derive(Default)]
@@ -334,6 +384,7 @@ fn clipboard_worker(
     clipboard: &Mutex<ClipboardSync>,
     requests: mpsc::Receiver<PasteRequest>,
     events: &Sender<NetEvent>,
+    bulk_stream: bool,
 ) {
     let mut sent_image: Option<ClipboardVersion> = None;
     let mut transfer = 0;
@@ -422,6 +473,12 @@ fn clipboard_worker(
             }
         }
         if let Some(request) = request {
+            if bulk_stream && transfer != 0
+                && out.write_clipboard(ClipboardWork::Prepare(transfer), epoch).is_err()
+            {
+                cancelled(tr!("被控端无法确认剪贴板内容。", "The remote device could not confirm the clipboard contents."));
+                continue;
+            }
             if out
                 .write_clipboard(ClipboardWork::Paste(request.stroke, transfer), epoch)
                 .is_err()
@@ -492,6 +549,10 @@ impl Outbox {
     // At most one clipboard item per session can be queued or in write_all.
     // Disconnect/close drops its receipt and wakes the producer.
     fn write_clipboard(&self, work: ClipboardWork, epoch: u64) -> Result<(), ()> {
+        let prepare = match &work {
+            ClipboardWork::Prepare(transfer) => Some(*transfer),
+            _ => None,
+        };
         let (done, receipt) = mpsc::sync_channel(1);
         let mut queue = self.queue.lock().unwrap();
         if self.closed.load(Ordering::Acquire)
@@ -502,7 +563,18 @@ impl Outbox {
         queue.push_back(Command::Clipboard(work, epoch, done));
         self.ready.notify_one();
         drop(queue);
-        receipt.recv().map_err(|_| ())
+        let Some(transfer) = prepare else { return receipt.recv().map_err(|_| ()); };
+        if receipt.recv_timeout(BULK_WRITE_TIMEOUT).is_ok() {
+            return Ok(());
+        }
+        let mut pending = self.clipboard_prepare.lock().unwrap();
+        if pending.as_ref().is_some_and(|(expected, _)| *expected == transfer) {
+            pending.take();
+        }
+        // A retry sends the clipboard under a new transfer ID. A late reply
+        // for the expired request cannot authorize the next paste.
+        let _ = self.cached_image_transfer.compare_exchange(transfer, 0, Ordering::AcqRel, Ordering::Acquire);
+        Err(())
     }
 
     fn next_command(&self, input_bypasses: &mut usize) -> Option<Command> {
@@ -562,20 +634,46 @@ impl Outbox {
         queue.clear();
         self.file_credit.reset();
         self.clipboard_ping.lock().unwrap().take();
+        self.clipboard_prepare.lock().unwrap().take();
         self.ready.notify_one();
     }
 
     fn write(
         &self,
         mut writer: ConnWriter,
+        bulk_writer: Option<ConnWriter>,
         session: u64,
         clipboard: &Mutex<ClipboardSync>,
         events: &Sender<NetEvent>,
     ) -> Result<(), String> {
         std::thread::scope(|scope| {
             let (requests, rx) = mpsc::channel();
-            scope.spawn(move || clipboard_worker(self, session, clipboard, rx, events));
-            let result = self.write_commands(requests, |f| writer.send(f));
+            let separate = bulk_writer.is_some();
+            let bulk = bulk_writer.map(|mut bulk_writer| {
+                let (tx, rx) = mpsc::sync_channel::<Frame>(32);
+                scope.spawn(move || {
+                    while let Ok(frame) = rx.recv() {
+                        if self.closed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if bulk_writer.send(&frame).is_err() {
+                            self.close();
+                            bulk_writer.shutdown();
+                            break;
+                        }
+                    }
+                });
+                tx
+            });
+            scope.spawn(move || clipboard_worker(self, session, clipboard, rx, events, separate));
+            let result = self.write_commands(requests, |f| {
+                if let Some(tx) = bulk.as_ref().filter(|_| f.uses_bulk_stream()) {
+                    tx.try_send(f).map_err(|_| std::io::Error::other("QUIC bulk writer is unavailable"))
+                } else {
+                    writer.send(&f)
+                }
+            });
+            drop(bulk);
             if matches!(result, Ok(true)) {
                 writer.finish_write();
             }
@@ -589,7 +687,7 @@ impl Outbox {
     fn write_commands(
         &self,
         requests: Sender<PasteRequest>,
-        mut send: impl FnMut(&Frame) -> std::io::Result<()>,
+        mut send: impl FnMut(Frame) -> std::io::Result<()>,
     ) -> std::io::Result<bool> {
         let mut keys = PasteKeys::default();
         let mut part_ping = BULK_PING;
@@ -606,23 +704,29 @@ impl Outbox {
                     if epoch == self.clipboard_epoch.load(Ordering::Acquire) {
                         match work {
                             ClipboardWork::Part(frame) => {
-                                send(&frame)?;
                                 if frame.msg_type == MsgType::ClipboardImage as u16
                                     && matches!(frame.seq & 3, 1 | 2)
                                 {
+                                    send(frame)?;
                                     // QUIC write_all can accept megabytes before they reach the
                                     // peer. An echoed ping bounds the queued image to one part.
                                     // Only the clipboard producer waits for it.
                                     part_ping = next_bulk_ping(part_ping);
                                     *self.clipboard_ping.lock().unwrap() = Some((part_ping, done));
-                                    send(&Frame::new(MsgType::Ping, part_ping, Vec::new()))?;
+                                    send(Frame::new(MsgType::Ping, part_ping, Vec::new()))?;
                                     continue;
                                 }
+                                send(frame)?;
+                            }
+                            ClipboardWork::Prepare(transfer) => {
+                                *self.clipboard_prepare.lock().unwrap() = Some((transfer, done));
+                                send(Frame::new(MsgType::PreparePaste, transfer, Vec::new()))?;
+                                continue;
                             }
                             ClipboardWork::Paste(stroke, transfer) => {
                                 keys.replay(stroke, |vk, down| {
                                     let seq = if vk == stroke.vk && down { transfer } else { 0 };
-                                    send(&Frame::new(
+                                    send(Frame::new(
                                         MsgType::KeyEvent,
                                         seq,
                                         vec![0, vk, 0, u8::from(down)],
@@ -646,7 +750,7 @@ impl Outbox {
                 seq = u32::from_le_bytes(message.payload[..4].try_into().unwrap());
             }
             let elapsed = message.queued.elapsed();
-            send(&Frame::new(message.kind, seq, message.payload))?;
+            send(Frame::new(message.kind, seq, message.payload))?;
             if message.kind == MsgType::FileChunk {
                 file_chunks += 1;
                 if file_chunks == FILE_WINDOW_CHUNKS {
@@ -654,7 +758,7 @@ impl Outbox {
                     // confirms the host has consumed this window before we add another.
                     file_ping = next_bulk_ping(file_ping);
                     self.file_credit.expect_pong(file_ping);
-                    send(&Frame::new(MsgType::Ping, file_ping, Vec::new()))?;
+                    send(Frame::new(MsgType::Ping, file_ping, Vec::new()))?;
                     file_chunks = 0;
                 }
             }
@@ -856,6 +960,7 @@ impl ClientHandle {
         lock_after_disconnect: bool,
         profile: rcremote::rate::adaptive::Profile,
     ) {
+        self.out.target_fps.store(fps, Ordering::Relaxed);
         let mut w = Writer::new();
         w.u32(quality)
             .u32(fps)
@@ -1096,17 +1201,30 @@ fn emit(tx: &Sender<NetEvent>, event: NetEvent) {
 }
 
 pub fn start(addr: String, token: String, encrypt: bool, events: Sender<NetEvent>) -> ClientHandle {
-    start_with(events, move |events, pending| connect(&addr, &token, encrypt, events, pending))
+    start_with(events, None, move |events, pending| connect(&addr, &token, encrypt, events, pending))
 }
 
-pub(crate) fn start_organization(
+pub(crate) fn start_with_frame_wake(
+    addr: String,
+    token: String,
+    encrypt: bool,
+    events: Sender<NetEvent>,
+    frame_wake: Arc<dyn Fn() + Send + Sync>,
+) -> ClientHandle {
+    start_with(events, Some(frame_wake), move |events, pending| {
+        connect(&addr, &token, encrypt, events, pending)
+    })
+}
+
+pub(crate) fn start_organization_with_frame_wake(
     route: rcremote::hub::Dial,
     token: String,
     events: Sender<NetEvent>,
+    frame_wake: Arc<dyn Fn() + Send + Sync>,
 ) -> ClientHandle {
     use rcremote::hub::Path;
     use rcremote::{quic, transport::Transport};
-    start_with(events, move |events, pending| match route.path {
+    start_with(events, Some(frame_wake), move |events, pending| match route.path {
         Path::Relay { relay, room } => connect(
             &format!("rcr-relay://{}/{room}", relay.address),
             &token,
@@ -1164,6 +1282,7 @@ fn authenticate(mut conn: Conn, token: &str, encrypt: bool) -> Result<Establishe
 
 fn start_with(
     events: Sender<NetEvent>,
+    frame_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     establish: impl FnOnce(&Sender<NetEvent>, &ConnectAttempt) -> Result<Established, String>
         + Send
         + 'static,
@@ -1210,6 +1329,7 @@ fn start_with(
                     &worker_clipboard,
                     &worker_transfers,
                     &worker_audio,
+                    frame_wake.as_deref(),
                 ))
             }
             Err(error) => {
@@ -1301,6 +1421,7 @@ struct ReceiveWindow {
     quic_read: Timing,
     decode_wait: Timing,
     decode: Timing,
+    frames: u64,
     bytes: u64,
     replaced_frames: u64,
     gap_recoveries: u64,
@@ -1338,62 +1459,139 @@ fn take_video(
     None
 }
 
+struct Presentation {
+    latest: LatestFrame,
+    damage: DamageHistory,
+    frames: u64,
+}
+
+impl Presentation {
+    fn new() -> Self {
+        Self { latest: LatestFrame::default(), damage: DamageHistory::default(), frames: 0 }
+    }
+
+    fn invalidate(&mut self) {
+        self.latest.lock().unwrap().take();
+        self.latest = LatestFrame::default();
+        self.damage.clear();
+    }
+
+    fn submit(&mut self, mut frame: FrameInfo, events: &Sender<NetEvent>, wake: Option<&(dyn Fn() + Send + Sync)>) -> bool {
+        self.frames += 1;
+        frame.damage = self.damage;
+        frame.record_damage(self.frames);
+        self.damage = frame.damage;
+        let replaced = self.latest.lock().unwrap().replace(Arc::new(frame)).is_some();
+        if !replaced {
+            if let Some(wake) = wake {
+                if events.send(NetEvent::Frame(self.latest.clone())).is_ok() {
+                    wake();
+                }
+            } else {
+                emit(events, NetEvent::Frame(self.latest.clone()));
+            }
+        }
+        replaced
+    }
+}
+
+fn ready_frame(
+    begin: &codec::FrameBegin,
+    canvas: Arc<Vec<u8>>,
+    session: u64,
+    epoch: u32,
+    frame_id: u32,
+    tiles: Vec<codec::TileDesc>,
+) -> FrameInfo {
+    FrameInfo {
+        width: begin.width.into(),
+        height: begin.height.into(),
+        stride: usize::from(begin.width) * 4,
+        data: canvas,
+        monitor: begin.monitor,
+        true_color: !begin.is_h264() && begin.fmt == codec::FMT_BGRA,
+        hardware_video: begin.is_h264(),
+        session,
+        epoch,
+        frame_id,
+        tiles,
+        damage: DamageHistory::default(),
+        ready_at: Instant::now(),
+    }
+}
+
 fn receive(
-    conn: Conn,
+    mut conn: Conn,
     event_session: u64,
     out: Arc<Outbox>,
     disconnecting: &AtomicBool,
     events: &Sender<NetEvent>,
     caret: &Mutex<caret::State>,
     clipboard: &Arc<Mutex<ClipboardSync>>,
-    transfers: &Transfers,
+    transfers: &Arc<Transfers>,
     audio: &Mutex<Option<Playback>>,
+    frame_wake: Option<&(dyn Fn() + Send + Sync)>,
 ) -> String {
     let session = conn.session_id;
+    let bulk_stream = conn.take_bulk();
+    let separated = bulk_stream.is_some();
+    let (bulk_reader, bulk_writer) = match bulk_stream {
+        Some((reader, writer)) => (Some(reader), Some(writer)),
+        None => (None, None),
+    };
     let (mut reader, writer) = conn.into_split();
     let Some(mut video) = reader.video_receiver() else { return tr!("画面需要 QUIC 会话", "Video requires a QUIC session").into() };
     let mut video_epoch = 0;
+    let mut blocked_epoch = None;
     let mut waiting_video = None;
     let mut prefer_video = false;
     let tx = out.clone();
     let outbound_clipboard = clipboard.clone();
     let writer_events = events.clone();
-    let write_thread =
-        std::thread::spawn(move || tx.write(writer, event_session, &outbound_clipboard, &writer_events));
+    let bulk_thread = bulk_reader.map(|reader| {
+        let (out, clipboard, transfers, events) =
+            (out.clone(), clipboard.clone(), transfers.clone(), events.clone());
+        std::thread::spawn(move || bulk::receive(reader, &out, &transfers, &clipboard, &events, event_session))
+    });
+    let write_thread = std::thread::spawn(move || {
+        tx.write(writer, bulk_writer, event_session, &outbound_clipboard, &writer_events)
+    });
     let start = Instant::now();
     let mut decoder = VideoDecoder::default();
-    let mut damage = DamageHistory::default();
-    let mut latest = LatestFrame::default();
+    let mut presentation = Presentation::new();
+    let mut last_h264 = None::<codec::FrameBegin>;
     let mut last_rx = start;
     let mut report = start;
-    let mut ping = None;
-    let mut last_ping = start - Duration::from_secs(2);
+    let mut pings = PingSamples::default();
+    let mut last_ping = start - PING_INTERVAL;
     let mut ping_seq = 0u32;
-    let mut rtt = None;
     let mut last_recovery = start - Duration::from_secs(1);
     let mut window = ReceiveWindow::default();
-    let mut total_frames = 0u64;
     let mut video_codec = "-";
 
     let mut reason = loop {
         if util::is_shutdown() {
             break tr!("程序退出", "Application exited").into();
         }
-        if last_ping.elapsed() >= Duration::from_secs(2) {
+        if last_ping.elapsed() >= PING_INTERVAL {
             last_ping = Instant::now();
             ping_seq = ping_seq.wrapping_add(1) & REGULAR_PING_MASK;
-            ping = Some((ping_seq, last_ping));
+            pings.sent(ping_seq, last_ping);
             out.send(MsgType::Ping, u64::from(ping_seq).to_le_bytes().to_vec());
         }
-        transfers.stop_download(&out, events, event_session, |job| job.timeout(Instant::now()));
+        if !separated {
+            transfers.stop_download(&out, events, event_session, |job| job.timeout(Instant::now()));
+        }
         if report.elapsed() >= Duration::from_secs(2) {
             let elapsed = report.elapsed();
-            let fps = (window.decode.count() as f64 / elapsed.as_secs_f64()).round() as u32;
+            let rtt = pings.latest(Instant::now());
+            video.tune_stream_credit(out.target_fps.load(Ordering::Relaxed).clamp(1, 120));
+            let fps = (window.frames as f64 / elapsed.as_secs_f64()).round() as u32;
             let kbps = (window.bytes as f64 * 0.008 / elapsed.as_secs_f64()).round() as u32;
             let input = std::mem::take(&mut *out.sent.lock().unwrap());
             let merged = out.merged.swap(0, Ordering::Relaxed);
-            rcremote::info!("[client:{session:016x}] receive window_ms={} frames={} fps={fps} kbps={kbps} rtt_ms={} codec={video_codec} invalid={} replaced={} gap_recoveries={} receive_ms={} decode_wait_ms={} decode_ms={} inputs={} merged_moves={merged} input_queue_ms={input}",
-                elapsed.as_millis(), window.decode.count(), rtt.map_or("-".into(), |ms: u32| ms.to_string()),
+            rcremote::info!("[client:{session:016x}] receive window_ms={} frames={} fps={fps} kbps={kbps} rtt_ms={} quic_rtt_ms={} codec={video_codec} invalid={} replaced={} gap_recoveries={} receive_ms={} decode_wait_ms={} decode_ms={} inputs={} merged_moves={merged} input_queue_ms={input}",
+                elapsed.as_millis(), window.frames, rtt.map_or("-".into(), |ms: u32| ms.to_string()), video.rtt().as_millis(),
                 window.invalid, window.replaced_frames, window.gap_recoveries, window.quic_read, window.decode_wait, window.decode, input.count());
             rcremote::info!("[client:{session:016x}] receive_p90_p99_ms assembly={} decode_wait={} decode={} input_queue={}",
                 window.quic_read.tails(), window.decode_wait.tails(), window.decode.tails(), input.tails());
@@ -1409,6 +1607,36 @@ fn receive(
             );
             window = ReceiveWindow::default();
             report = Instant::now();
+        }
+
+        let now = Instant::now();
+        if let Some(begin) = last_h264.as_ref().filter(|_| decoder.readback_wake_at().is_some_and(|at| now >= at)) {
+            match decoder.poll_readback(now) {
+                Ok(Decoded::Frame(canvas)) => {
+                    if let Some(id) = decoder.output_frame_id {
+                        let frame = ready_frame(begin, canvas, session, video_epoch, id, Vec::new());
+                        window.frames += 1;
+                        video_codec = "h264";
+                        window.replaced_frames += u64::from(presentation.submit(frame, events, frame_wake));
+                    }
+                }
+                Ok(Decoded::HardwareNeedsKeyframe | Decoded::NeedsKeyframe) => {
+                    presentation.damage.clear();
+                    last_recovery = now;
+                    out.send(MsgType::RequestKeyFrame, Vec::new());
+                }
+                Err(_) => {
+                    decoder.reset();
+                    presentation.damage.clear();
+                    last_h264 = None;
+                    if out.hardware_video.swap(false, Ordering::AcqRel) {
+                        out.send(MsgType::VideoCodec, vec![VIDEO_CODEC_DESKTOP]);
+                        emit(events, NetEvent::HardwareVideo { available: false });
+                    }
+                }
+                Ok(Decoded::Buffered) => {}
+            }
+            window.decode.record(now.elapsed());
         }
 
         let mut packet = prefer_video.then(|| take_video(&mut video, &mut waiting_video, video_epoch)).flatten();
@@ -1435,6 +1663,9 @@ fn receive(
         };
         if let Some(packet) = packet {
             prefer_video = false;
+            if blocked_epoch == Some(packet.epoch) {
+                continue;
+            }
             let b = &packet.begin;
             if decoder.last_packet.is_some_and(|last| {
                 let advance = b.frame_id.wrapping_sub(last);
@@ -1451,48 +1682,26 @@ fn receive(
             window.bytes += payload.len() as u64;
             let started = Instant::now();
             window.decode_wait.record(started.saturating_duration_since(packet.assembled_at));
+            last_h264 = b.is_h264().then(|| b.clone());
             let result = decoder.decode(&packet);
+            window.decode.record(started.elapsed());
             if let Ok(Decoded::Frame(canvas)) = result {
                 video_codec = if b.is_h264() { "h264" } else { "desktop" };
-                let ready_at = Instant::now();
-                window.decode.record(ready_at - started);
-                total_frames += 1;
-                let mut info = FrameInfo {
-                    width: b.width.into(),
-                    height: b.height.into(),
-                    stride: usize::from(b.width) * 4,
-                    data: canvas,
-                    monitor: b.monitor,
-                    true_color: !b.is_h264() && b.fmt == codec::FMT_BGRA,
-                    hardware_video: b.is_h264(),
-                    session,
-                    epoch: video_epoch,
-                    frame_id: b.frame_id,
-                    tiles: if b.mode == codec::FrameMode::Tiles as u8 {
-                        packet.tiles
-                    } else {
-                        Vec::new()
-                    },
-                    damage,
-                    ready_at,
-                };
-                info.record_damage(total_frames);
-                damage = info.damage;
-                if latest.lock().unwrap().replace(Arc::new(info)).is_some() {
-                    window.replaced_frames += 1;
-                } else {
-                    emit(events, NetEvent::Frame(latest.clone()));
+                if let Some(id) = decoder.output_frame_id {
+                    let frame = ready_frame(b, canvas, session, video_epoch, id, packet.tiles);
+                    window.frames += 1;
+                    window.replaced_frames += u64::from(presentation.submit(frame, events, frame_wake));
                 }
             } else if matches!(result, Ok(Decoded::HardwareNeedsKeyframe)) {
                 // The native decoder has already switched to software. Keep it
                 // alive while it waits for a keyframe to rebuild references.
-                damage.clear();
+                presentation.damage.clear();
                 last_recovery = Instant::now();
                 out.send(MsgType::RequestKeyFrame, Vec::new());
             } else if !matches!(result, Ok(Decoded::Buffered)) {
                 window.invalid += 1;
                 decoder.reset();
-                damage.clear();
+                presentation.damage.clear();
                 if matches!(result, Err(DecodeError::HardwareUnavailable)) {
                     if out.hardware_video.swap(false, Ordering::AcqRel) {
                         out.send(MsgType::VideoCodec, vec![VIDEO_CODEC_DESKTOP]);
@@ -1509,16 +1718,22 @@ fn receive(
             }
             continue;
         }
-        if video_epoch != 0 && video.take_recovery() {
+        if video_epoch != 0 && blocked_epoch != Some(video_epoch) && video.take_recovery() {
             window.gap_recoveries += 1;
             decoder.reset();
-            damage.clear();
+            presentation.damage.clear();
             last_recovery = Instant::now();
             out.send(MsgType::RequestKeyFrame, Vec::new());
         }
         let Some(f) = control else { continue };
         prefer_video = true;
         last_rx = Instant::now();
+        if f.uses_bulk_stream() {
+            if !separated {
+                bulk::dispatch(f, &out, transfers, clipboard, events, event_session);
+            }
+            continue;
+        }
         match MsgType::from_u16(f.msg_type) {
             #[cfg(windows)]
             Some(MsgType::VideoCodec) => match f.payload.as_slice() {
@@ -1540,11 +1755,10 @@ fn receive(
                 let mut r = Reader::new(&f.payload);
                 if let (Ok(w), Ok(h), Ok(_), Ok(monitor)) = (r.u16(), r.u16(), r.u8(), r.u16()) {
                     video_epoch = f.seq;
-                    *latest.lock().unwrap() = None;
-                    latest = LatestFrame::default();
+                    presentation.invalidate();
                     decoder = VideoDecoder::default();
+                    last_h264 = None;
                     video_codec = "-";
-                    damage.clear();
                     let monitors = r.u8().unwrap_or(1) as usize;
                     caret.lock().unwrap().set_viewport([w.into(), h.into()], monitors, r);
                     rcremote::info!("[client:{session:016x}] screen monitor={monitor} count={monitors} size={w}x{h}");
@@ -1567,17 +1781,7 @@ fn receive(
                     }
                 }
             }
-            Some(MsgType::Pong) => {
-                if f.seq & BULK_PING != 0 {
-                    out.bulk_pong(f.seq);
-                }
-                if let Some((seq, sent)) = ping {
-                    if seq == f.seq {
-                        rtt = Some(sent.elapsed().as_millis() as u32);
-                        ping = None;
-                    }
-                }
-            }
+            Some(MsgType::Pong) => pings.pong(f.seq, Instant::now()),
             Some(MsgType::Ping) => out.send(MsgType::Pong, util::now_ms().to_le_bytes().to_vec()),
             Some(MsgType::AudioData) => {
                 let audio = audio.lock().unwrap();
@@ -1597,53 +1801,6 @@ fn receive(
                     },
                 );
             }
-            Some(MsgType::FileList) => {
-                if let Some(files) = transfer::decode_list(&f.payload) {
-                    emit(
-                        events,
-                        NetEvent::SharedFiles {
-                            session: event_session,
-                            files,
-                        },
-                    );
-                }
-            }
-            Some(
-                kind @ (MsgType::FilePreparing
-                | MsgType::FileOffer
-                | MsgType::FileChunk
-                | MsgType::FileDone
-                | MsgType::FileResult),
-            ) if f.seq & DOWNLOAD_FLAG != 0 => {
-                let mut download = transfers.download.lock().unwrap();
-                let id = f.seq;
-                if let Some(message) = download_frame(&mut download.active, &out, kind, f) {
-                    download.publish(events, event_session, id, message);
-                }
-            }
-            Some(kind @ (MsgType::FileAccept | MsgType::FileResult)) => {
-                if let Some((id, tx)) = &*transfers.replies.lock().unwrap() {
-                    if *id == f.seq {
-                        let reply = transfer::reply(kind, &f.payload);
-                        if matches!(reply, transfer::Reply::Accepted { .. }) {
-                            // The accepted offer follows the previous chunks on the same
-                            // ordered stream, even if their credit Pong never arrived.
-                            out.file_credit.reset();
-                        }
-                        let _ = tx.send(reply);
-                    }
-                }
-            }
-            Some(MsgType::ClipboardImageCapability) => {
-                clipboard.lock().unwrap().accept_image_capability(&f.payload);
-            }
-            Some(kind @ (MsgType::ClipboardSync | MsgType::ClipboardImage)) => {
-                if f.seq & 3 <= 1 {
-                    // A new remote copy invalidates our last successful upload.
-                    out.clipboard_epoch.fetch_add(1, Ordering::AcqRel);
-                }
-                clipboard.lock().unwrap().receive_part(kind, f.seq, &f.payload);
-            }
             Some(MsgType::Stat) => {
                 if let Some(event) = parse_server_stat(&f.payload) {
                     emit(events, event);
@@ -1651,6 +1808,15 @@ fn receive(
             }
             Some(MsgType::DesktopAvailable) => {
                 if let [available @ 0..=1] = f.payload.as_slice() {
+                    if *available == 0 {
+                        blocked_epoch = Some(video_epoch);
+                        decoder = VideoDecoder::default();
+                        last_h264 = None;
+                        presentation.invalidate();
+                    } else if blocked_epoch == Some(video_epoch) {
+                        blocked_epoch = None;
+                        out.send(MsgType::RequestKeyFrame, Vec::new());
+                    }
                     emit(events, NetEvent::DesktopAvailable(*available == 1));
                 }
             }
@@ -1671,10 +1837,13 @@ fn receive(
     };
 
     transfers.cancel.store(true, Ordering::Release);
-    *transfers.download.lock().unwrap() = DownloadState::default();
-    audio.lock().unwrap().take();
     out.close();
     reader.shutdown();
+    if let Some(thread) = bulk_thread {
+        let _ = thread.join();
+    }
+    *transfers.download.lock().unwrap() = DownloadState::default();
+    audio.lock().unwrap().take();
     let write_result = write_thread.join();
     if disconnecting.load(Ordering::Acquire) {
         reason = tr!("主控端主动断开", "The controller disconnected").into();
@@ -1682,8 +1851,8 @@ fn receive(
         reason = error;
     }
     rcremote::info!(
-        "[client:{session:016x}] disconnected seconds={:.1} frames={total_frames} reason={reason}",
-        start.elapsed().as_secs_f64()
+        "[client:{session:016x}] disconnected seconds={:.1} frames={} reason={reason}",
+        start.elapsed().as_secs_f64(), presentation.frames,
     );
     reason
 }

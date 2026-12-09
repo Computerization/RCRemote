@@ -151,7 +151,8 @@ pub struct GdiCapturer {
     pub buf: Vec<u8>,
     pub origin: (i32, i32),
     pub monitor_index: usize,
-    last_geometry_check: Instant,
+    last_geometry_check: Option<Instant>,
+    frame_filter: GdiFrameFilter,
 }
 
 unsafe impl Send for GdiCapturer {}
@@ -196,7 +197,8 @@ impl GdiCapturer {
             buf: Vec::new(),
             origin: (0, 0),
             monitor_index,
-            last_geometry_check: Instant::now(),
+            last_geometry_check: None,
+            frame_filter: GdiFrameFilter::default(),
         };
         cap.reinit()?;
         Ok(cap)
@@ -258,12 +260,15 @@ impl GdiCapturer {
             let result = self.alloc(layout);
             if result.is_err() {
                 self.release();
+            } else {
+                self.last_geometry_check = Some(Instant::now());
             }
             result
         }
     }
     unsafe fn release(&mut self) {
         self.dib_pixels = None;
+        self.frame_filter.reset();
         if !self.hdc_mem.is_invalid() {
             if !self.old_bmp.is_invalid() {
                 SelectObject(self.hdc_mem, self.old_bmp);
@@ -284,13 +289,27 @@ impl GdiCapturer {
 
     /// 截一帧到内部缓冲（BGRA，上下正序）
     pub fn grab(&mut self) -> Result<&[u8], String> {
-        if self.last_geometry_check.elapsed() >= Duration::from_millis(500) {
-            self.last_geometry_check = Instant::now();
+        self.grab_changed(true)?;
+        Ok(&self.buf)
+    }
+
+    pub(crate) fn display_changed(&mut self) {
+        self.last_geometry_check = None;
+        self.frame_filter.reset();
+    }
+
+    /// Keep the comparison frame private, as the output Vec can be taken or recycled.
+    pub(crate) fn grab_changed(&mut self, force_frame: bool) -> Result<bool, String> {
+        if self
+            .last_geometry_check
+            .is_none_or(|checked| checked.elapsed() >= Duration::from_millis(500))
+        {
             if geometry(self.monitor_index)?
                 != (self.origin.0, self.origin.1, self.width, self.height)
             {
                 return Err("屏幕布局发生变化".into());
             }
+            self.last_geometry_check = Some(Instant::now());
         }
         let (pixels, len) = self
             .dib_pixels
@@ -312,12 +331,12 @@ impl GdiCapturer {
             if !GdiFlush().as_bool() {
                 return Err("GdiFlush failed".into());
             }
-            // DIB 像素会覆盖整帧，保留 Vec 的容量即可，无需先将其清零。
-            self.buf.clear();
-            self.buf
-                .extend_from_slice(std::slice::from_raw_parts(pixels.as_ptr(), len));
+            Ok(self.frame_filter.copy_frame(
+                std::slice::from_raw_parts(pixels.as_ptr(), len),
+                force_frame,
+                &mut self.buf,
+            ))
         }
-        Ok(&self.buf)
     }
 
     /// 虚拟桌面总尺寸
@@ -336,8 +355,98 @@ impl GdiCapturer {
     }
 }
 
+#[derive(Default)]
+struct GdiFrameFilter {
+    last_pixels: Vec<u8>,
+    changed_frames: u8,
+    skip_comparisons: u8,
+}
+
+impl GdiFrameFilter {
+    fn reset(&mut self) {
+        self.last_pixels.clear();
+        self.changed_frames = 0;
+        self.skip_comparisons = 0;
+    }
+
+    fn copy_frame(&mut self, pixels: &[u8], force_frame: bool, out: &mut Vec<u8>) -> bool {
+        if force_frame {
+            self.reset();
+        }
+        let mut source = pixels;
+        if self.skip_comparisons != 0 {
+            self.skip_comparisons -= 1;
+        } else if self.last_pixels == pixels {
+            self.changed_frames = 0;
+            return false;
+        } else {
+            self.changed_frames += u8::from(!self.last_pixels.is_empty());
+            if self.changed_frames == 2 {
+                // 连续变化时减少留存比较帧的成本。六轮后重新检查画面是否停止变化。
+                self.reset();
+                self.skip_comparisons = 6;
+            } else {
+                self.last_pixels.clear();
+                self.last_pixels.extend_from_slice(pixels);
+                source = &self.last_pixels;
+            }
+        }
+        out.clear();
+        out.extend_from_slice(source);
+        true
+    }
+}
+
 impl Drop for GdiCapturer {
     fn drop(&mut self) {
         unsafe { self.release() }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn gdi_dedup_keeps_first_forced_and_changed_frames() {
+    let mut filter = GdiFrameFilter::default();
+    let mut output = Vec::new();
+    let mut pixels = [0u8; 128];
+    assert!(filter.copy_frame(&pixels, false, &mut output));
+    assert_eq!(std::mem::take(&mut output), pixels);
+
+    output = vec![0xa5; pixels.len()];
+    assert!(!filter.copy_frame(&pixels, false, &mut output));
+    assert!(output.iter().all(|&byte| byte == 0xa5));
+    assert!(filter.copy_frame(&pixels, true, &mut output));
+    assert_eq!(output, pixels);
+
+    pixels[127] = 1;
+    assert!(filter.copy_frame(&pixels, false, &mut output));
+    assert_eq!(output, pixels);
+    assert!(!filter.copy_frame(&pixels, false, &mut output));
+
+    filter.reset(); // DIB reinitialization or explicit display change.
+    assert!(filter.copy_frame(&pixels, false, &mut output));
+    assert_eq!(output, pixels);
+}
+
+#[cfg(test)]
+#[test]
+fn gdi_resumes_dedup_after_motion_and_forces_a_frame_during_motion() {
+    let mut filter = GdiFrameFilter::default();
+    let mut output = Vec::new();
+    for pixel in [1, 2, 3] {
+        assert!(filter.copy_frame(&[pixel], false, &mut output));
+        assert_eq!(output, [pixel]);
+    }
+    assert_ne!(filter.skip_comparisons, 0);
+    assert!(filter.copy_frame(&[3], true, &mut output));
+    assert!(!filter.copy_frame(&[3], false, &mut output));
+
+    for pixel in [2, 1] {
+        assert!(filter.copy_frame(&[pixel], false, &mut output));
+    }
+    for _ in 0..7 {
+        assert!(filter.copy_frame(&[1], false, &mut output));
+        assert_eq!(output, [1]);
+    }
+    assert!(!filter.copy_frame(&[1], false, &mut output));
 }

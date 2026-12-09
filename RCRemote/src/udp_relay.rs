@@ -2,7 +2,6 @@
 
 use crate::peer::PeerInfo;
 use crate::proto::{Reader, Writer};
-use crate::rate::RateLimiter;
 use crate::relay::{self, RelayInspection, WaitingHost};
 use crate::transport::ConnectAttempt;
 use hmac::{Hmac, Mac};
@@ -35,6 +34,8 @@ const CLAIM_END: usize = HEADER + ROOM_BYTES + 1 + 36;
 const REQUEST: usize = CLAIM_END + 64;
 const ROOM_IDLE: Duration = Duration::from_secs(24);
 const CONTROL_RETRY: Duration = Duration::from_millis(350);
+const REVERSE_SHARE: f64 = 0.05;
+const REVERSE_BURST_BYTES: f64 = 6_000.0;
 pub const VERSION: u16 = 3;
 
 mod managed_probe;
@@ -75,7 +76,54 @@ struct Room {
     announcement: PeerInfo,
     guest: Option<Peer>,
     last: Instant,
-    limiter: Option<RateLimiter>,
+    limiter: Option<RoomLimiter>,
+}
+
+struct RoomLimiter {
+    bytes_per_second: f64,
+    capacity: f64,
+    budget: f64,
+    protected: f64,
+    last: Instant,
+}
+
+impl RoomLimiter {
+    fn new(kbps: u32, now: Instant) -> Self {
+        let bytes_per_second = f64::from(kbps) * 125.0;
+        Self {
+            bytes_per_second,
+            // Keep the same room-wide rate and burst as the previous bucket.
+            capacity: (bytes_per_second * 0.4).max(256.0 * 1024.0),
+            budget: 0.0,
+            protected: 0.0,
+            last: now,
+        }
+    }
+
+    fn take(&mut self, bytes: usize, from_host: bool, now: Instant) -> bool {
+        let refill = now.saturating_duration_since(self.last).as_secs_f64() * self.bytes_per_second;
+        self.last = now;
+        self.budget = (self.budget + refill).min(self.capacity);
+        // The protected bytes are part of the total. Once the reserve fills,
+        // unused reverse credit stays available to either direction.
+        self.protected = (self.protected + refill * REVERSE_SHARE)
+            .min(REVERSE_BURST_BYTES)
+            .min(self.budget);
+        let available = if from_host {
+            self.budget - self.protected
+        } else {
+            self.budget
+        };
+        let bytes = bytes as f64;
+        if bytes > available {
+            return false;
+        }
+        self.budget -= bytes;
+        if !from_host {
+            self.protected = (self.protected - bytes).max(0.0);
+        }
+        true
+    }
 }
 
 struct Node {
@@ -139,18 +187,21 @@ impl Node {
             return;
         };
         let Some(guest) = room.guest else { return };
-        let target = if source == room.host.addr {
+        let from_host = source == room.host.addr;
+        let now = Instant::now();
+        if room
+            .limiter
+            .as_mut()
+            .is_some_and(|limiter| !limiter.take(data.len(), from_host, now))
+        {
+            return;
+        }
+        let target = if from_host {
             guest.addr
         } else {
             room.host.addr
         };
-        if let Some(limiter) = &mut room.limiter {
-            if limiter.allowance() < data.len() {
-                return;
-            }
-            limiter.consume(data.len());
-        }
-        room.last = Instant::now();
+        room.last = now;
         let _ = socket.send_to(data, target);
     }
 
@@ -311,14 +362,15 @@ impl Node {
         }
         self.remove(id);
         self.peers.insert(peer.addr, id.into());
+        let now = Instant::now();
         self.rooms.insert(
             id.into(),
             Room {
                 host: peer,
                 announcement,
                 guest: None,
-                last: Instant::now(),
-                limiter: cap.map(RateLimiter::new),
+                last: now,
+                limiter: cap.map(|kbps| RoomLimiter::new(kbps, now)),
             },
         );
         WAITING
@@ -638,6 +690,9 @@ pub fn inspect(
     };
     Ok(RelayInspection::Detected { node, host })
 }
+
+#[cfg(test)]
+mod forwarding_tests;
 
 #[cfg(test)]
 mod tests {

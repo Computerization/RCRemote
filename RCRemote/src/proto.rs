@@ -24,6 +24,7 @@ pub const ALL_MONITORS: u8 = u8::MAX;
 /// Optional FileQuery payload tagged with the sequence of the following FileRequest.
 /// An empty FileQuery still requests the shared file list.
 pub const DOWNLOAD_PROGRESS_QUERY: &[u8] = b"download-progress-v1";
+pub const BULK_PING_FLAG: u32 = 1 << 31;
 
 pub const CLIPBOARD_IMAGE_WIRE_MAX: usize = 8 * 1024 * 1024;
 pub const CLIPBOARD_IMAGE_MAX_SIDE: u32 = 8192;
@@ -98,6 +99,8 @@ pub enum MsgType {
     VideoCodec = 53,
     /// Host to controller. [0] pauses the picture, [1] resumes it with a fresh baseline.
     DesktopAvailable = 54,
+    /// Check the clipboard revision on the bulk stream before replaying a tap.
+    PreparePaste = 55,
 }
 
 pub const VIDEO_CODEC_DESKTOP: u8 = 0;
@@ -155,6 +158,7 @@ impl MsgType {
             52 => ImeCaret,
             53 => VideoCodec,
             54 => DesktopAvailable,
+            55 => PreparePaste,
             _ => return None,
         })
     }
@@ -202,6 +206,16 @@ pub struct Frame {
 }
 
 impl Frame {
+    pub fn uses_bulk_stream(&self) -> bool {
+        use MsgType::*;
+        match MsgType::from_u16(self.msg_type) {
+            Some(Ping | Pong) => self.seq & BULK_PING_FLAG != 0,
+            Some(ClipboardSync | ClipboardRequest | ClipboardMode | ClipboardImageCapability
+                | ClipboardImage | PreparePaste | FileOffer | FileAccept | FileChunk | FileDone
+                | FileCancel | FileResult | FileQuery | FileList | FileRequest | FilePreparing) => true,
+            _ => false,
+        }
+    }
     pub fn new(msg_type: MsgType, seq: u32, payload: Vec<u8>) -> Self {
         Frame { msg_type: msg_type as u16, seq, payload }
     }
