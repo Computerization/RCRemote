@@ -9,7 +9,7 @@ use crate::tr;
 use super::{
     app::Backend,
     input::{CanvasInput, RemoteInput},
-    relay_catalog, theme,
+    relay_catalog, session_preferences::Preferences, theme,
 };
 use crate::{
     client::{ClientHandle, FrameInfo, LatestFrame, NetEvent},
@@ -80,10 +80,10 @@ impl Section {
         [
             (Self::Display, tr!("屏幕与分辨率", "Displays"), tr!("选择要查看的远端屏幕，或更改该屏幕的分辨率。", "Select a remote display or change its resolution.")),
             (Self::FrameRate, tr!("帧率", "Frame rate"), tr!("设置被控端每秒最多发送多少帧。", "Set the maximum remote frame rate.")),
-            (Self::Quality, tr!("画质", "Quality"), tr!("选择传输画面的策略，也可以切换色彩或刷新画面。", "Set video quality, switch color modes, or refresh the screen.")),
+            (Self::Quality, tr!("画质", "Quality"), tr!("选择画质策略、视频编码和桌面色深，或请求关键帧。", "Set the quality profile, video codec, and desktop color depth, or request a keyframe.")),
             (Self::Bitrate, tr!("码率", "Bitrate"), tr!("查看直连状态，或设置中继传输的码率上限。", "View direct connection status or set the relay bitrate limit.")),
-            (Self::Controls, tr!("操作", "Input"), tr!("管理剪贴板、观看权限和连接参数浮层。", "Manage clipboard sync, view-only mode, and session stats.")),
-            (Self::Advanced, tr!("高级", "Advanced"), tr!("查看实际线路，或由组织服务切换连接方式。", "View the current route or change the connection method.")),
+            (Self::Controls, tr!("操作", "Input"), tr!("管理剪贴板、仅观看模式和传输统计。", "Manage clipboard sync, view-only mode, and transmission stats.")),
+            (Self::Advanced, tr!("连接方式", "Routing"), tr!("查看当前线路，或通过组织服务切换直连与中继。", "View the current route or switch between direct and relay connections through the organization service.")),
             (Self::Files, tr!("文件", "Files"), tr!("向被控端发送文件，或从远端共享目录下载文件。", "Send files or download from the remote Shared folder.")),
         ]
     }
@@ -226,7 +226,6 @@ pub struct Session {
     hardware_video_requested: bool,
     #[cfg(windows)]
     hardware_video: HardwareVideo,
-    #[cfg(windows)]
     actual_hardware_video: bool,
     clipboard: bool,
     view_only: bool,
@@ -294,10 +293,9 @@ impl Session {
             profile: Profile::Balanced,
             true_color: false,
             actual_true_color: false,
-            hardware_video_requested: false,
+            hardware_video_requested: Preferences::default().hardware_video,
             #[cfg(windows)]
             hardware_video: HardwareVideo::Unannounced,
-            #[cfg(windows)]
             actual_hardware_video: false,
             clipboard: true,
             view_only: false,
@@ -747,10 +745,10 @@ impl Session {
         self.host_timings = HostTimings::default();
         self.quic_read_us = None;
         self.decode_us = None;
+        self.actual_hardware_video = false;
         #[cfg(windows)]
         {
             self.hardware_video = HardwareVideo::Unannounced;
-            self.actual_hardware_video = false;
         }
     }
 
@@ -843,7 +841,7 @@ impl Session {
     #[cfg(windows)]
     fn on_hardware_video(&mut self, available: bool) {
         match (self.hardware_video, available) {
-            (HardwareVideo::Unannounced, true) => {
+            (HardwareVideo::Unannounced, true) if crate::hardware_video::available() => {
                 self.hardware_video = HardwareVideo::Available;
                 if let Some(handle) = self.handle.as_ref().filter(|_| self.hardware_video_requested) {
                     handle.set_hardware_video(true);
@@ -886,10 +884,7 @@ impl Session {
         self.size = [frame.width, frame.height];
         self.monitor = frame.monitor;
         self.actual_true_color = frame.true_color;
-        #[cfg(windows)]
-        {
-            self.actual_hardware_video = frame.hardware_video;
-        }
+        self.actual_hardware_video = frame.hardware_video;
         self.texture.submit(ctx, frame);
         self.presentation.record(frame, start);
     }
@@ -1408,8 +1403,8 @@ impl Session {
         ui.separator();
         if row(
             ui,
-            if self.true_color { tr!("真彩 · 开", "True color · On") } else { tr!("真彩 · 关", "True color · Off") },
-            tr!("请求更丰富的颜色，让渐变更平滑。实际色彩受画质策略限制，可在参数浮层查看。", "Request richer color for smoother gradients. Check the actual mode in session stats."),
+            if self.true_color { tr!("24 位真彩色 · 开", "24-bit true color · On") } else { tr!("24 位真彩色 · 关", "24-bit true color · Off") },
+            tr!("桌面差分模式下请求 24 位 RGB。实际色深受画质策略和可用带宽影响。", "Request 24-bit RGB for desktop delta encoding. Actual color depth depends on the quality profile and available bandwidth."),
             self.true_color,
             true,
         ) {
@@ -1418,7 +1413,7 @@ impl Session {
         }
         #[cfg(windows)]
         self.hardware_video_control(ui);
-        if row(ui, tr!("刷新画面", "Refresh screen"), tr!("请求被控端重发一张完整画面，用于修复残影或画面缺块。", "Request a full frame to clear stale or missing pixels."), false, true)
+        if row(ui, tr!("请求关键帧", "Request keyframe"), tr!("请求被控端发送一张可独立解码的画面，用于恢复残影或画面缺块。", "Request an independently decodable frame to clear stale or missing regions."), false, true)
         {
             if let Some(handle) = &self.handle {
                 handle.request_keyframe();
@@ -1433,16 +1428,16 @@ impl Session {
             HardwareVideo::Available => {
                 let requested = self.hardware_video_requested;
                 let label = if requested {
-                    tr!("硬件视频 · 开", "Hardware video · On")
+                    tr!("使用 H.264 编码 · 开", "H.264 encoding · On")
                 } else {
-                    tr!("硬件视频 · 关", "Hardware video · Off")
+                    tr!("使用 H.264 编码 · 关", "H.264 encoding · Off")
                 };
                 if row(
                     ui,
                     label,
                     tr!(
-                        "保留原生分辨率，适合动态画面。H.264 压缩可能影响文字的细节。",
-                        "Keeps native resolution and works well for motion. H.264 compression can affect fine text detail."
+                        "使用 Windows 硬件编码器，保留所选分辨率，减少滚动和视频等动态画面的码率。细小文字和彩色边缘可能变软。关闭后使用桌面差分编码。",
+                        "Use the Windows hardware encoder at the selected resolution to reduce bitrate in motion. Fine text and colored edges may soften. Turn off to use desktop delta encoding."
                     ),
                     requested,
                     self.connected(),
@@ -1456,10 +1451,10 @@ impl Session {
             HardwareVideo::Failed => {
                 row(
                     ui,
-                    tr!("硬件视频 · 不可用", "Hardware video · Unavailable"),
+                    tr!("H.264 编码不可用", "H.264 encoding unavailable"),
                     tr!(
-                        "本次连接无法使用硬件视频，已继续使用桌面画面传输。",
-                        "Hardware video is unavailable for this connection. The desktop stream continues."
+                        "本次连接已自动切换到桌面差分编码。",
+                        "This session switched automatically to desktop delta encoding."
                     ),
                     false,
                     false,
@@ -1498,7 +1493,7 @@ impl Session {
                 RichText::new(tr!(format!("已选上限 {limit}"), format!("Selected limit {limit}")))
                     .font(theme::Face::Bold.id(14)),
             ),
-            tr!("调整后自动生效。中继额度由组织服务分配，当前实际码率可在参数浮层查看。", "Changes apply automatically. The organization service allocates relay bandwidth. View live bitrate in session stats."),
+            tr!("调整后自动生效。中继额度由组织服务分配，实际码率见传输统计。", "Changes apply automatically. The organization service allocates relay bandwidth. View live bitrate in transmission stats."),
         );
         if let Some(cap) = self.allocated_cap.filter(|&cap| cap > 0) {
             let limit = preset_label(cap);
@@ -1563,7 +1558,7 @@ impl Session {
     }
 
     fn operation_controls(&mut self, ui: &mut Ui) {
-        if row(ui, tr!("参数浮层", "Session stats"), tr!("在画面右下角显示实际帧率、码率、往返延迟和连接线路。", "Show live frame rate, bitrate, latency, and route in the lower right."), self.overlay, true)
+        if row(ui, tr!("传输统计", "Transmission stats"), tr!("在画面右下角显示帧率、码率、往返延迟（RTT）和传输线路。", "Show frame rate, bitrate, round-trip latency (RTT), and route in the lower right."), self.overlay, true)
         {
             self.overlay = !self.overlay;
         }
@@ -1687,6 +1682,7 @@ impl Session {
             monitor: self.monitor,
             monitors: self.monitors,
             true_color: self.actual_true_color,
+            h264: self.actual_hardware_video,
             view_only: self.view_only,
             clipboard: self.clipboard,
         }.rows();
@@ -1707,12 +1703,6 @@ impl Session {
                             for (label, value) in rows {
                                 ui.label(RichText::new(label).color(Color32::WHITE));
                                 ui.label(RichText::new(value).strong().color(Color32::WHITE));
-                                ui.end_row();
-                            }
-                            #[cfg(windows)]
-                            if self.actual_hardware_video {
-                                ui.label(RichText::new(tr!("视频编码", "Video codec")).color(Color32::WHITE));
-                                ui.label(RichText::new("H.264").strong().color(Color32::WHITE));
                                 ui.end_row();
                             }
                         });
@@ -2013,7 +2003,7 @@ pub(super) mod tests {
                 "Capture 12.875 · Encode 18.844 ms",
                 "Enqueue 24.122 · Keyframe wait 101.023 ms",
                 "QUIC read 45.150 · Decode 12.354 · Texture prep 8.072 ms",
-                "Round-trip latency",
+                "Round-trip latency (RTT)",
                 "Relay allocation",
                 "Effective limit",
                 "Bitrate limited",
@@ -2022,7 +2012,7 @@ pub(super) mod tests {
                 "采集 12.875 · 编码 18.844 ms",
                 "入队 24.122 · 关键帧等待 101.023 ms",
                 "QUIC 读取 45.150 · 解码 12.354 · 纹理准备 8.072 ms",
-                "往返延迟",
+                "往返延迟（RTT）",
                 "中继额度",
                 "生效上限",
                 "码率受限",

@@ -440,6 +440,14 @@ public:
         return FAILED(hr) ? configure(false) : hr;
     }
 
+    bool flush() {
+        if (!streaming || FAILED(transform->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0))
+            || FAILED(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))) return false;
+        time = 0;
+        awaitingIdr = false;
+        return true;
+    }
+
     int push(const BYTE* data, DWORD size, BYTE* dst) {
         if (!transform) return E_FAIL;
         const bool idr = isIdr(data, size);
@@ -505,4 +513,8 @@ extern "C" int rcr_mf_decoder_push(void* ctx, const uint8_t* annex_b, size_t byt
 
 extern "C" void rcr_mf_decoder_free(void* ctx) {
     delete static_cast<Decoder*>(ctx);
+}
+
+extern "C" int rcr_mf_decoder_flush(void* ctx) {
+    return ctx && static_cast<Decoder*>(ctx)->flush();
 }

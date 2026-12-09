@@ -285,20 +285,31 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             target_fps.min(stage.max_fps)
         };
         let hardware_settings = hardware_video.then_some((fps, bitrate));
+        let encoder_settings = |(fps, limit)| {
+            (fps, h264::target_bitrate(cap.width as u32, cap.height as u32, fps, limit))
+        };
         let next_encoding = (true_color, quality, stage, hardware_settings);
         let expired_video = video.needs_keyframe();
         window.network_waits += u64::from(expired_video);
-        let codec_changed = encoding.is_some_and(|(_, _, _, mode)| mode != hardware_settings);
+        let encoder_changed = encoding.and_then(|(_, _, _, mode)| mode).map(encoder_settings)
+            != hardware_settings.map(encoder_settings);
         let settings_changed = encoding != Some(next_encoding);
-        if keyframe || expired_video || settings_changed {
-            if let Some(PendingFrame { frame, .. }) = pending.take() {
+        if encoder_changed {
+            hardware = h264::HardwareStream::default();
+        }
+        if keyframe || expired_video || encoder_changed || (!hardware_video && settings_changed) {
+            // Repeated requests can share the recovery IDR already waiting for
+            // bandwidth or stream credit. A queued delta cannot repair a gap.
+            if let Some(PendingFrame { frame, .. }) = pending.take_if(|pending| {
+                let begin = &pending.frame.begin;
+                encoder_changed || !need_keyframe || !begin.is_h264() || !begin.is_keyframe()
+            }) {
                 latest_needs_encoding |= !frame.begin.is_h264();
                 recycle(&mut cap, frame.data);
             }
-            hardware = h264::HardwareStream::default();
-            encoding = Some(next_encoding);
         }
-        need_keyframe |= keyframe || expired_video || codec_changed || (settings_changed && hardware_video);
+        encoding = Some(next_encoding);
+        need_keyframe |= keyframe || expired_video || encoder_changed;
         limiter.set_kbps(bitrate);
         cap.set_target_fps(fps);
         if last_fps != fps {
@@ -323,6 +334,8 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                         pending = None;
                         previous = None;
                         latest = None;
+                        hardware = h264::HardwareStream::default();
+                        need_keyframe = true;
                         cap.display_changed();
                     }
                     Ok(None) => {
@@ -344,6 +357,8 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             pending = None;
             previous = None;
             latest = None;
+            hardware = h264::HardwareStream::default();
+            need_keyframe = true;
             cap.display_changed();
             send_error(
                 &ctx.writer,
@@ -656,7 +671,6 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         if !delivery.delivered {
             window.network_waits += 1;
             need_keyframe = true;
-            hardware = h264::HardwareStream::default();
             frame_id = frame_id.wrapping_add(1);
             latest_needs_encoding |= !begin.is_h264();
             recycle(&mut cap, offered.frame.data);

@@ -34,7 +34,7 @@ impl Default for Preferences {
             bitrate: 20_000,
             quality: 0, // Balanced
             true_color: false,
-            hardware_video: false,
+            hardware_video: true,
             monitor: 0,
             resolution: None,
             clipboard: true,
@@ -150,7 +150,10 @@ mod tests {
         assert_eq!(defaults.fps, 30);
         assert_eq!(defaults.bitrate, 20_000);
         assert!(defaults.clipboard);
-        assert!(!defaults.hardware_video);
+        assert!(defaults.hardware_video);
+
+        write_record(path.clone(), &serde_json::json!({"hardware_video": false})).unwrap();
+        assert_eq!(read_record(&path), Some(Preferences { hardware_video: false, ..defaults }));
 
         write_record(path.clone(), &serde_json::json!({"fps": 60})).unwrap();
         assert_eq!(

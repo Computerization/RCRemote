@@ -42,6 +42,7 @@ pub struct SessionStats<'a> {
     pub monitor: u8,
     pub monitors: usize,
     pub true_color: bool,
+    pub h264: bool,
     pub view_only: bool,
     pub clipboard: bool,
 }
@@ -66,10 +67,12 @@ impl SessionStats<'_> {
             let count = self.monitors.max(1);
             tr!(format!("屏幕 {index}/{count}"), format!("Display {index}/{count}"))
         };
-        let color = if self.true_color {
-            tr!("真彩", "True color")
+        let color = if self.h264 {
+            "H.264 · 4:2:0"
+        } else if self.true_color {
+            tr!("RGB 24 位", "24-bit RGB")
         } else {
-            tr!("标准色彩", "Standard color")
+            "RGB565"
         };
         let operation = if self.view_only {
             tr!("仅观看", "View only")
@@ -84,7 +87,7 @@ impl SessionStats<'_> {
             (tr!("接收帧率", "Video frame rate"), format!("{} FPS", self.fps)),
             (tr!("当前码率", "Live bitrate"), bitrate),
             (
-                tr!("往返延迟", "Round-trip latency"),
+                tr!("往返延迟（RTT）", "Round-trip latency (RTT)"),
                 self.rtt
                     .map_or_else(|| "—".into(), |rtt| format!("{rtt} ms")),
             ),
@@ -182,6 +185,7 @@ mod tests {
             monitor: 0,
             monitors: 1,
             true_color: false,
+            h264: false,
             view_only: false,
             clipboard: true,
         }
@@ -214,7 +218,7 @@ mod tests {
         stats.decode_us = Some(9);
         stats.texture_prepare_us = Some(1520);
         let rows = stats.rows();
-        assert!(rows.contains(&("往返延迟", "28 ms".into())));
+        assert!(rows.contains(&("往返延迟（RTT）", "28 ms".into())));
         assert!(rows.contains(&("被控端画面", "编码 2.875 ms".into())));
         assert!(rows.contains(&("被控端发送", "入队 0.000 ms".into())));
         assert!(rows.contains(&("主控端处理", "解码 0.009 · 纹理准备 1.520 ms".into())));

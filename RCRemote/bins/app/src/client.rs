@@ -1373,6 +1373,7 @@ fn receive(
     let mut last_recovery = start - Duration::from_secs(1);
     let mut window = ReceiveWindow::default();
     let mut total_frames = 0u64;
+    let mut video_codec = "-";
 
     let mut reason = loop {
         if util::is_shutdown() {
@@ -1391,7 +1392,7 @@ fn receive(
             let kbps = (window.bytes as f64 * 0.008 / elapsed.as_secs_f64()).round() as u32;
             let input = std::mem::take(&mut *out.sent.lock().unwrap());
             let merged = out.merged.swap(0, Ordering::Relaxed);
-            rcremote::info!("[client:{session:016x}] receive window_ms={} frames={} fps={fps} kbps={kbps} rtt_ms={} invalid={} replaced={} gap_recoveries={} receive_ms={} decode_wait_ms={} decode_ms={} inputs={} merged_moves={merged} input_queue_ms={input}",
+            rcremote::info!("[client:{session:016x}] receive window_ms={} frames={} fps={fps} kbps={kbps} rtt_ms={} codec={video_codec} invalid={} replaced={} gap_recoveries={} receive_ms={} decode_wait_ms={} decode_ms={} inputs={} merged_moves={merged} input_queue_ms={input}",
                 elapsed.as_millis(), window.decode.count(), rtt.map_or("-".into(), |ms: u32| ms.to_string()),
                 window.invalid, window.replaced_frames, window.gap_recoveries, window.quic_read, window.decode_wait, window.decode, input.count());
             rcremote::info!("[client:{session:016x}] receive_p90_p99_ms assembly={} decode_wait={} decode={} input_queue={}",
@@ -1452,6 +1453,7 @@ fn receive(
             window.decode_wait.record(started.saturating_duration_since(packet.assembled_at));
             let result = decoder.decode(&packet);
             if let Ok(Decoded::Frame(canvas)) = result {
+                video_codec = if b.is_h264() { "h264" } else { "desktop" };
                 let ready_at = Instant::now();
                 window.decode.record(ready_at - started);
                 total_frames += 1;
@@ -1541,6 +1543,7 @@ fn receive(
                     *latest.lock().unwrap() = None;
                     latest = LatestFrame::default();
                     decoder = VideoDecoder::default();
+                    video_codec = "-";
                     damage.clear();
                     let monitors = r.u8().unwrap_or(1) as usize;
                     caret.lock().unwrap().set_viewport([w.into(), h.into()], monitors, r);

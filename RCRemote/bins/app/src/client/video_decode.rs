@@ -20,7 +20,13 @@ struct H264Decoder {
     epoch: u32,
     size: [u32; 2],
     decoder: crate::hardware_video::Decoder,
-    awaiting_keyframe: bool,
+    recovery: Option<KeyframeRecovery>,
+}
+
+#[cfg(windows)]
+enum KeyframeRecovery {
+    Flush,
+    FreshDecoder,
 }
 
 #[derive(Default)]
@@ -71,12 +77,22 @@ impl VideoDecoder {
         let continuous = self
             .last_packet
             .is_some_and(|id| id.wrapping_add(1) == begin.frame_id);
-        if self.h264.as_ref().is_some_and(|h264| {
-            h264.epoch != packet.epoch
-                || h264.size != size
-                || (!continuous && !h264.awaiting_keyframe)
-        }) {
+        if self.h264.as_ref().is_some_and(|h264| h264.epoch != packet.epoch || h264.size != size) {
             self.h264 = None;
+        }
+        if let Some(h264) = &mut self.h264 {
+            if !continuous {
+                h264.recovery.get_or_insert(KeyframeRecovery::Flush);
+            }
+            if h264.recovery.is_some() && !begin.is_keyframe() {
+                self.last_packet = Some(begin.frame_id);
+                return Ok(Decoded::Buffered);
+            }
+            if matches!(h264.recovery.take(), Some(KeyframeRecovery::Flush)) && !h264.decoder.flush() {
+                // Drop the old transform before opening a replacement on drivers
+                // that limit the number of concurrent hardware decoders.
+                self.h264 = None;
+            }
         }
         if self.h264.is_none() {
             if !begin.is_keyframe() {
@@ -88,26 +104,24 @@ impl VideoDecoder {
                 epoch: packet.epoch,
                 size,
                 decoder,
-                awaiting_keyframe: false,
+                recovery: None,
             });
             // Release a potentially large desktop canvas when changing codecs.
             self.desktop = FrameAssembler::new();
         }
         let h264 = self.h264.as_mut().unwrap();
-        if h264.awaiting_keyframe && !begin.is_keyframe() {
-            self.last_packet = Some(begin.frame_id);
-            return Ok(Decoded::Buffered);
-        }
-        h264.awaiting_keyframe = false;
         use crate::hardware_video::DecodeFailure;
         let output = match h264.decoder.push(packet.payload()) {
             Ok(Some(pixels)) => Decoded::Frame(Arc::new(pixels)),
             Ok(None) => Decoded::Buffered,
             Err(DecodeFailure::NeedsKeyframe) => {
-                h264.awaiting_keyframe = true;
+                h264.recovery = Some(KeyframeRecovery::FreshDecoder);
                 Decoded::HardwareNeedsKeyframe
             }
-            Err(DecodeFailure::Failed) => return Err(DecodeError::HardwareUnavailable),
+            Err(DecodeFailure::Failed) => {
+                self.h264 = None;
+                return Err(DecodeError::HardwareUnavailable);
+            }
         };
         self.last_packet = Some(begin.frame_id);
         Ok(output)
@@ -120,14 +134,11 @@ impl VideoDecoder {
 
     pub(super) fn reset(&mut self) {
         self.desktop.need_keyframe = true;
-        // A transport gap can request another IDR while the native fallback waits.
+        // The next IDR can flush the retained transform. A freshly created
+        // software fallback already has no queued frames or references.
         #[cfg(windows)]
-        if self
-            .h264
-            .as_ref()
-            .is_some_and(|h264| !h264.awaiting_keyframe)
-        {
-            self.h264 = None;
+        if let Some(h264) = &mut self.h264 {
+            h264.recovery.get_or_insert(KeyframeRecovery::Flush);
         }
     }
 }

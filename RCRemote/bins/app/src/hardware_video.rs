@@ -24,6 +24,7 @@ extern "C" {
     ) -> i32;
     fn rcr_mf_encoder_free(encoder: *mut c_void);
     fn rcr_mf_decoder_new(width: u32, height: u32) -> *mut c_void;
+    fn rcr_mf_decoder_flush(decoder: *mut c_void) -> i32;
     fn rcr_mf_decoder_push(
         decoder: *mut c_void,
         annex_b: *const u8,
@@ -126,6 +127,10 @@ impl Decoder {
             handle: NonNull::new(unsafe { rcr_mf_decoder_new(width, height) })?,
             bytes: (width * height * 4) as usize,
         })
+    }
+
+    pub fn flush(&mut self) -> bool {
+        unsafe { rcr_mf_decoder_flush(self.handle.as_ptr()) != 0 }
     }
 
     pub fn push(&mut self, data: &[u8]) -> Result<Option<Vec<u8>>, DecodeFailure> {

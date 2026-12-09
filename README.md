@@ -33,6 +33,11 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.31
+
+- 支持的 Windows 会话默认启用 H.264。控制中心的「使用 H.264 编码」可按设备关闭，已有保存设置继续生效。 Supported Windows sessions enable H.264 by default. Use H.264 encoding in Control Center can be turned off per device, and existing choices are preserved.
+- H.264 缺帧后，主控保留解码器，被控端优先复用编码器发送关键帧。传输统计显示实际视频编码、色彩格式和往返延迟（RTT）。 After an H.264 frame gap, the controller keeps its decoder and the host tries to send a keyframe with the existing encoder. Transmission stats show the active video codec, color format, and round-trip latency (RTT).
+
 ### v1.8.30
 
 - 终末地界面的「本机选项」在完整点击后打开。拖入按钮再松手或按下后拖出都不会触发。 In the Endfield interface, Options opens on a complete click. Releasing after dragging in or out does not activate it.
@@ -205,7 +210,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 双机截图粘贴、微软拼音、Apple Silicon 真机和完整跨版本升级仍待实测。 Two-device screenshot paste, Microsoft Pinyin, Apple Silicon hardware and a full upgrade between released versions still await testing.
 
-下表对应 **v1.8.30**。 The table describes **v1.8.30**.
+下表对应 **v1.8.31**。 The table describes **v1.8.31**.
 
 **v1.6.2 传输变更 / Transport change** — 局域网直连、公网直连和中继会话统一使用 UDP + QUIC。主控、被控和使用的中继节点需一起升级。已有节点可沿用密钥和地址，云安全组、路由器或隧道需要开放同一入口的 UDP。 Remote sessions use UDP + QUIC on all routes. Upgrade both endpoints and any relay together. Keep the relay key and address, and enable UDP on the advertised port.
 
