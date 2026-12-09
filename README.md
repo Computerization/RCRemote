@@ -33,6 +33,10 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.34
+
+- 修复 Windows 桌面在恢复期间再次切换后，会话可能一直停在暂停画面的问题。被控端会重新采集并发送恢复关键帧。UAC 安全桌面上的提示需在被控设备上处理。 Fixed a stuck pause when the Windows desktop switches again during recovery. The host rebuilds capture and sends a fresh recovery keyframe. Handle UAC secure desktop prompts on the host device.
+
 ### v1.8.33
 
 - Windows、Linux 和 macOS 主控端合并高频鼠标移动，保留按键、点击、滚轮和对应的指针位置。 Windows, Linux, and macOS controllers consolidate high-frequency mouse movement while preserving keystrokes, clicks, scroll events, and their pointer positions.

@@ -1373,8 +1373,8 @@ impl Session {
         if !self.desktop_available {
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new(tr!(
-                    "Windows 桌面已暂停，请在被控设备上处理系统提示。",
-                    "Windows desktop paused. Handle the system prompt on the remote device."
+                    "远程桌面已暂停。在被控设备上完成系统确认或解锁后，会自动恢复。",
+                    "Remote desktop paused. It resumes automatically after the remote device is unlocked or the system prompt is handled there."
                 )).size(18.0).color(Color32::WHITE));
             });
             return;
@@ -3228,8 +3228,8 @@ pub(super) mod tests {
         let (mut session, mut peer, _relay) = live_relay_session();
         let ctx = Context::default();
         theme::load_fonts(&ctx);
-        let paused = "Windows 桌面已暂停，请在被控设备上处理系统提示。";
-        for available in [false, true] {
+        let paused = "远程桌面已暂停。在被控设备上完成系统确认或解锁后，会自动恢复。";
+        for available in [false, true, false, true] {
             peer.send(&Frame::new(MsgType::DesktopAvailable, 0, vec![u8::from(available)])).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             while session.desktop_available != available {

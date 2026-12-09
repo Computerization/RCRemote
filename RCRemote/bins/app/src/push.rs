@@ -310,7 +310,19 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 window.confirm.record(confirmed_in);
                 tick_times.confirm = Some(confirmed_in);
                 recovery_ack = None;
-                if desktop_waiting && desktop_active && ctx.state.lock().unwrap().resume_desktop_input() {
+                if desktop_waiting {
+                    let mut state = ctx.state.lock().unwrap();
+                    if !state.resume_desktop_input() {
+                        if let Some(request) = display_request {
+                            state.display_request.get_or_insert(request);
+                        }
+                        drop(state);
+                        // The desktop can switch again after the loop's first check.
+                        // The ACK was consumed, so rebuild and send a new recovery frame.
+                        cap.interrupt_capture();
+                        continue;
+                    }
+                    drop(state);
                     send_desktop_available(&ctx.writer, true)?;
                     rcremote::info!("[host:{:016x}] desktop_resumed", ctx.session);
                     desktop_waiting = false;
