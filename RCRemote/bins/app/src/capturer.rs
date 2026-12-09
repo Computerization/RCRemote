@@ -11,7 +11,7 @@
 #![cfg(windows)]
 
 use crate::capture::{is_input_desktop, GdiCapturer};
-use crate::dxgi::{DxgiCapturer, GrabError as DxgiGrabError};
+use crate::dxgi::{AcquisitionCounts, DxgiCapturer, GrabError as DxgiGrabError};
 use std::time::{Duration, Instant};
 
 const DXGI_RETRY: u32 = 8;
@@ -176,6 +176,13 @@ impl Capturer {
 
     pub fn desktop_unavailable(&self) -> bool {
         self.desktop_unavailable
+    }
+
+    pub(crate) fn take_dxgi_acquisitions(&mut self) -> AcquisitionCounts {
+        match &mut self.inner {
+            Backend::Dxgi(Some(dxgi)) => dxgi.take_acquisition_counts(),
+            _ => AcquisitionCounts::default(),
+        }
     }
 
     pub fn take_desktop_interruption(&mut self) -> bool {

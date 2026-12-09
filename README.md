@@ -33,6 +33,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.33
+
+- Windows、Linux 和 macOS 主控端合并高频鼠标移动，保留按键、点击、滚轮和对应的指针位置。 Windows, Linux, and macOS controllers consolidate high-frequency mouse movement while preserving keystrokes, clicks, scroll events, and their pointer positions.
+- Windows 被控端在 DXGI 仅报告光标变化时，用本轮剩余时间继续等待桌面画面。会话日志区分指针更新、采集等待和输入写入耗时。 When DXGI reports a cursor-only update, the Windows host uses the remaining capture budget to wait for desktop pixels. Session logs distinguish cursor updates, capture timeouts, and input write time.
+- QUIC 在读取恢复关键帧的确认时同步清理过期的丢帧记录，避免重复恢复。 QUIC reads recovery keyframe acknowledgements together with frame failures to avoid redundant recovery.
+
 ### v1.8.32
 
 - Windows H.264 优先在原编码器上应用码率调整，使用实际输出时间戳恢复关键帧。主控端使用异步读回。 Windows H.264 applies supported bitrate changes in place and uses output timestamps to recover keyframes. The Windows viewer reads back frames asynchronously.

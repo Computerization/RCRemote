@@ -112,6 +112,36 @@ impl SendAcks {
             self.failed = Some(id);
         }
     }
+
+    fn take_status(&mut self, epoch: u32) -> (Option<u32>, Option<u32>) {
+        if self.epoch == Some(epoch) {
+            (self.confirmed_keyframe, self.failed.take())
+        } else {
+            (None, None)
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn keyframe_confirmation_supersedes_only_failures_at_or_before_it() {
+    for confirm_first in [false, true] {
+        let mut acks = SendAcks::default();
+        let epoch = 7;
+        acks.observe_epoch(epoch);
+        if confirm_first {
+            acks.confirm_keyframe(epoch, u32::MAX);
+            acks.fail(epoch, u32::MAX - 1);
+        } else {
+            acks.fail(epoch, u32::MAX - 1);
+            acks.confirm_keyframe(epoch, u32::MAX);
+        }
+        assert_eq!(acks.take_status(epoch), (Some(u32::MAX), None));
+        acks.fail(epoch, 0);
+        assert_eq!(acks.take_status(epoch - 1), (None, None));
+        assert_eq!(acks.take_status(epoch), (Some(u32::MAX), Some(0)));
+        assert_eq!(acks.take_status(epoch), (Some(u32::MAX), None));
+    }
 }
 
 fn newer(id: u32, previous: u32) -> bool {
@@ -166,18 +196,10 @@ impl Sender {
         self.acks.lock().unwrap().failed.take().is_some()
     }
 
-    pub fn take_failed_frame(&self, epoch: u32) -> Option<u32> {
-        let mut acks = self.acks.lock().unwrap();
-        if acks.epoch == Some(epoch) {
-            acks.failed.take()
-        } else {
-            None
-        }
-    }
-
-    pub fn keyframe_confirmed(&self, epoch: u32, id: u32) -> bool {
-        let acks = self.acks.lock().unwrap();
-        acks.epoch == Some(epoch) && acks.confirmed_keyframe == Some(id)
+    /// Snapshot the latest confirmed keyframe and consume the latest failed
+    /// frame together so an old failure cannot outlive a recovery in this read.
+    pub fn take_frame_status(&self, epoch: u32) -> (Option<u32>, Option<u32>) {
+        self.acks.lock().unwrap().take_status(epoch)
     }
 
     pub fn rtt(&self) -> Duration {

@@ -4,7 +4,7 @@
 //!   会话鉴权后拆分控制与画面推送。协商批量流的会话另有文件与剪贴板线程。
 
 use crate::device::{self, Direction};
-use crate::telemetry::HostTimings;
+use crate::telemetry::{HostTimings, Timing};
 use crate::transfer::{self, Reply, DOWNLOAD_FLAG};
 use rcremote::codec;
 use rcremote::input::{HeldInput, InputInjector, KeyMsg, MouseMsg};
@@ -458,16 +458,32 @@ pub(crate) fn handle_client(
     // ---- 控制接收主循环 ----
     let mut last_rx = Instant::now();
     let mut last_stat = Instant::now();
+    let mut last_input_report = last_stat;
     let mut controls = 0;
     let mut caret = caret::Tracker::default();
     let mut audio = None;
-    let mut dispatch = crate::telemetry::Timing::default();
+    let mut dispatch = Timing::default();
+    let mut input_window = Timing::default();
+    let mut moves = 0;
+    let mut desktop_blocked = 0;
     let reason = loop {
         if util::is_shutdown() {
             break "程序退出".to_string();
         }
         if !alive.load(Ordering::Acquire) {
             break "采集结束".to_string();
+        }
+        let now = Instant::now();
+        let input_elapsed = now.duration_since(last_input_report);
+        if input_elapsed >= Duration::from_secs(2) {
+            if input_window.count() != 0 || desktop_blocked != 0 {
+                info!("[host:{session:016x}] input window_ms={} controls={} mouse_moves={moves} desktop_blocked={desktop_blocked} dispatch_ms={input_window} dispatch_p90_p99_ms={}",
+                    input_elapsed.as_millis(), input_window.count(), input_window.tails());
+                input_window = Timing::default();
+                moves = 0;
+                desktop_blocked = 0;
+            }
+            last_input_report = now;
         }
         if let Err(error) = caret.poll(&writer) {
             break error.to_string();
@@ -488,8 +504,9 @@ pub(crate) fn handle_client(
                     }
                     continue;
                 }
+                let kind = MsgType::from_u16(frame.msg_type);
                 let input = matches!(
-                    MsgType::from_u16(frame.msg_type),
+                    kind,
                     Some(
                         MsgType::MouseMove
                             | MsgType::MouseButton
@@ -497,11 +514,12 @@ pub(crate) fn handle_client(
                             | MsgType::KeyEvent
                     )
                 );
+                let started = Instant::now();
                 if input && !state.lock().unwrap().accepts_desktop_input() {
+                    desktop_blocked += 1;
                     continue;
                 }
-                let started = Instant::now();
-                match MsgType::from_u16(frame.msg_type) {
+                match kind {
                     Some(MsgType::ImeCaret) => {
                         caret.subscribe(&frame);
                         continue;
@@ -554,7 +572,10 @@ pub(crate) fn handle_client(
                 }
                 if input {
                     controls += 1;
-                    dispatch.record(started.elapsed());
+                    moves += u64::from(kind == Some(MsgType::MouseMove));
+                    let elapsed = started.elapsed();
+                    dispatch.record(elapsed);
+                    input_window.record(elapsed);
                 }
             }
             Ok(None) => {

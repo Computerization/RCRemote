@@ -12,6 +12,7 @@
 #![cfg(windows)]
 
 use std::mem::size_of;
+use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::*;
@@ -26,6 +27,62 @@ const MAX_REGION_COPIES: usize = 8;
 pub(crate) enum GrabError {
     Capture(String),
     Readback(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Update {
+    Desktop,
+    PointerOnly,
+    Timeout,
+}
+
+#[derive(Default)]
+pub(crate) struct AcquisitionCounts {
+    pub pointer_only: u64,
+    pub timeouts: u64,
+}
+
+fn acquire_desktop(
+    timeout_ms: u32,
+    mut acquire: impl FnMut(u32) -> Result<Update, GrabError>,
+) -> Result<bool, GrabError> {
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    let mut update = acquire(timeout_ms)?;
+    if update == Update::PointerOnly {
+        // A hardware cursor notification can arrive before the desktop present.
+        // Try once more within the same wait budget after releasing that frame.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        update = acquire(remaining.as_millis() as u32)?;
+    }
+    Ok(update == Update::Desktop)
+}
+
+#[cfg(test)]
+#[test]
+fn pointer_only_update_can_be_followed_by_a_desktop_present_within_one_tick() {
+    let mut timeouts = Vec::new();
+    let mut updates = [Update::PointerOnly, Update::Desktop].into_iter();
+    assert!(acquire_desktop(8, |timeout| {
+        timeouts.push(timeout);
+        Ok(updates.next().unwrap())
+    }).unwrap());
+    assert_eq!(timeouts[0], 8);
+    assert!(timeouts[1] <= 8);
+    assert_eq!(timeouts.len(), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn acquire_does_not_poll_repeatedly_without_new_pixels() {
+    for (first, expected_calls) in [(Update::Timeout, 1), (Update::PointerOnly, 2)] {
+        let mut calls = 0;
+        assert!(!acquire_desktop(0, |timeout| {
+            assert_eq!(timeout, 0);
+            calls += 1;
+            Ok(first)
+        }).unwrap());
+        assert_eq!(calls, expected_calls);
+    }
 }
 
 impl std::fmt::Display for GrabError {
@@ -56,6 +113,7 @@ pub struct DxgiCapturer {
     dirty_rects: Vec<RECT>,
     damage: Vec<[i32; 4]>,
     lost: bool,
+    acquisition: AcquisitionCounts,
     /// AcquireNextFrame 的等待上限（毫秒），由上层按目标帧率设置
     timeout_ms: u32,
 }
@@ -148,6 +206,7 @@ impl DxgiCapturer {
                 dirty_rects: Vec::new(),
                 damage: Vec::new(),
                 lost: false,
+                acquisition: AcquisitionCounts::default(),
                 timeout_ms: 30,
             })
         }
@@ -175,16 +234,23 @@ impl DxgiCapturer {
         if self.lost {
             return Err(GrabError::Capture("DXGI access lost".into()));
         }
+        acquire_desktop(self.timeout_ms, |timeout_ms| {
+            self.acquire_update(timeout_ms, collect_damage)
+        })
+    }
+
+    fn acquire_update(&mut self, timeout_ms: u32, collect_damage: bool) -> Result<Update, GrabError> {
         unsafe {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
             let hr = self
                 .dupl
-                .AcquireNextFrame(self.timeout_ms, &mut frame_info, &mut resource);
+                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource);
 
             if let Err(err) = hr {
                 if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
-                    return Ok(false);
+                    self.acquisition.timeouts += 1;
+                    return Ok(Update::Timeout);
                 }
                 self.invalidate_frame();
                 self.lost = err.code() == DXGI_ERROR_ACCESS_LOST;
@@ -194,7 +260,8 @@ impl DxgiCapturer {
             let desktop_updated = frame_info.LastPresentTime != 0;
             if self.have_frame && !desktop_updated && resource.is_some() {
                 self.release_frame()?;
-                return Ok(false);
+                self.acquisition.pointer_only += 1;
+                return Ok(Update::PointerOnly);
             }
             // DXGI 元数据以此前获取的桌面为基准。拿到新桌面后，只有成功读回
             // 才能让下一帧继续用这个基准。
@@ -209,8 +276,12 @@ impl DxgiCapturer {
             }
             self.have_frame = true;
             self.damage_base_valid = desktop_updated;
-            Ok(true)
+            Ok(Update::Desktop)
         }
+    }
+
+    pub(crate) fn take_acquisition_counts(&mut self) -> AcquisitionCounts {
+        std::mem::take(&mut self.acquisition)
     }
 
     unsafe fn read_frame(

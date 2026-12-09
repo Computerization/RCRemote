@@ -41,6 +41,8 @@ struct StreamWindow {
     send_gap: Timing,
     frames: u64,
     idle: u64,
+    dxgi_pointer_only: u64,
+    dxgi_timeouts: u64,
     unchanged: u64,
     faults: u64,
     full: u64,
@@ -83,8 +85,9 @@ impl StreamWindow {
         });
         let target_fps = ctx.state.lock().unwrap().fps;
         rcremote::info!(
-            "[host:{:016x}] stream window_ms={} backend={backend} target_fps={target_fps} effective_fps={live_fps} scheduler_ticks={} capture_ticks={} captured={} capture_fps={capture_fps:.1} idle={} unchanged={} failures={} sent={} fps={fps} kbps={kbps} full={} rate_wait_ticks={} rate_debt_ticks={} network_wait_ticks={} stream_credit_wait_ticks={} replaced={} region_scans={} capture_ms={} encode_ms={} queue_ms={} confirm_ms={}",
-            ctx.session, elapsed.as_millis(), self.ticks, self.capture.count(), self.captured_frames.count(), self.idle, self.unchanged,
+            "[host:{:016x}] stream window_ms={} backend={backend} target_fps={target_fps} effective_fps={live_fps} scheduler_ticks={} capture_ticks={} captured={} capture_fps={capture_fps:.1} idle={} dxgi_pointer_only={} dxgi_timeouts={} unchanged={} failures={} sent={} fps={fps} kbps={kbps} full={} rate_wait_ticks={} rate_debt_ticks={} network_wait_ticks={} stream_credit_wait_ticks={} replaced={} region_scans={} capture_ms={} encode_ms={} queue_ms={} confirm_ms={}",
+            ctx.session, elapsed.as_millis(), self.ticks, self.capture.count(), self.captured_frames.count(), self.idle,
+            self.dxgi_pointer_only, self.dxgi_timeouts, self.unchanged,
             self.faults, frames, self.full, self.rate_waits, self.rate_debt_ticks, self.network_waits, self.stream_credit_waits, self.replaced,
             self.region_scans, self.capture, self.encode, self.queue, self.confirm
         );
@@ -298,11 +301,11 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             (fps, h264::target_bitrate(cap.width as u32, cap.height as u32, fps, limit))
         };
         let next_encoding = (true_color, quality, stage, hardware_settings);
-        let failed_frame = video.take_failed_frame(epoch);
+        let (confirmed_keyframe, failed_frame) = video.take_frame_status(epoch);
         let expired_video = failed_frame.is_some();
         window.network_waits += u64::from(expired_video);
         if let Some((id, queued_at)) = recovery_ack {
-            if video.keyframe_confirmed(epoch, id) {
+            if confirmed_keyframe == Some(id) {
                 let confirmed_in = queued_at.elapsed();
                 window.confirm.record(confirmed_in);
                 tick_times.confirm = Some(confirmed_in);
@@ -497,6 +500,9 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             let capture_started = Instant::now();
             let grabbed = cap.grab_with_damage(damage_matches_baseline);
             let capture_time = capture_started.elapsed();
+            let acquisition = cap.take_dxgi_acquisitions();
+            window.dxgi_pointer_only += acquisition.pointer_only;
+            window.dxgi_timeouts += acquisition.timeouts;
             tick_times.capture = Some(capture_time);
             window.capture.record(capture_time);
             capture_at = start;

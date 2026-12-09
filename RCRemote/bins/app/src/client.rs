@@ -223,6 +223,18 @@ fn is_input(kind: MsgType) -> bool {
     )
 }
 
+// Keep the newest pure movement between writes. Flush it immediately when
+// another command arrives so clicks, drags, and wheel input stay in order.
+const POINTER_WRITE_INTERVAL: Duration = Duration::from_micros(8_333);
+
+fn is_only_mouse_move(queue: &VecDeque<Command>) -> bool {
+    queue.len() == 1
+        && matches!(
+            queue.front(),
+            Some(Command::Send(Outgoing { kind: MsgType::MouseMove, .. }))
+        )
+}
+
 fn queue_message(queue: &mut VecDeque<Command>, message: Outgoing) -> bool {
     if let Some(Command::Send(last)) = queue.back_mut() {
         if message.kind == MsgType::MouseMove && last.kind == MsgType::MouseMove {
@@ -235,12 +247,19 @@ fn queue_message(queue: &mut VecDeque<Command>, message: Outgoing) -> bool {
 }
 
 #[derive(Default)]
+struct InputTiming {
+    moves: u64,
+    queue: Timing,
+    write: Timing,
+}
+
+#[derive(Default)]
 struct Outbox {
     queue: Mutex<VecDeque<Command>>,
     ready: Condvar,
     closed: AtomicBool,
     merged: AtomicU64,
-    sent: Mutex<Timing>,
+    sent: Mutex<InputTiming>,
     clipboard_epoch: AtomicU64,
     cached_image_transfer: AtomicU32,
     hardware_video: AtomicBool,
@@ -577,14 +596,22 @@ impl Outbox {
         Err(())
     }
 
-    fn next_command(&self, input_bypasses: &mut usize) -> Option<Command> {
-        let queue = self.queue.lock().unwrap();
-        let mut queue = self
+    fn next_command(&self, input_bypasses: &mut usize, pointer_due: Instant) -> Option<Command> {
+        let mut queue = self.queue.lock().unwrap();
+        queue = self
             .ready
             .wait_while(queue, |q| {
                 q.is_empty() && !self.closed.load(Ordering::Acquire)
             })
             .unwrap();
+        let wait = pointer_due.saturating_duration_since(Instant::now());
+        if !wait.is_zero() && is_only_mouse_move(&queue) {
+            queue = self
+                .ready
+                .wait_timeout_while(queue, wait, |queue| is_only_mouse_move(queue))
+                .unwrap()
+                .0;
+        }
 
         // Live input can pass unsent file chunks and clipboard work. Keep
         // other commands (including file boundaries) ahead of later input.
@@ -597,7 +624,7 @@ impl Outbox {
         if let Some(index) = first_ordered.filter(|&index| {
             index > 0
                 && match &queue[index] {
-                    Command::Send(message) => is_input(message.kind),
+                    Command::Send(message) => is_input(message.kind) || message.kind == MsgType::Ping,
                     Command::RefreshForPaste(_) => true,
                     Command::Clipboard(..) => false,
                 }
@@ -694,7 +721,8 @@ impl Outbox {
         let mut file_ping = BULK_PING | FILE_PING;
         let mut file_chunks = 0;
         let mut input_bypasses = 0;
-        while let Some(command) = self.next_command(&mut input_bypasses) {
+        let mut pointer_due = Instant::now();
+        while let Some(command) = self.next_command(&mut input_bypasses, pointer_due) {
             let message = match command {
                 Command::RefreshForPaste(version) => {
                     keys.armed = Some(version);
@@ -749,8 +777,11 @@ impl Outbox {
             if message.kind == MsgType::Ping {
                 seq = u32::from_le_bytes(message.payload[..4].try_into().unwrap());
             }
-            let elapsed = message.queued.elapsed();
+            let write_started = Instant::now();
             send(Frame::new(message.kind, seq, message.payload))?;
+            if message.kind == MsgType::MouseMove {
+                pointer_due = Instant::now() + POINTER_WRITE_INTERVAL;
+            }
             if message.kind == MsgType::FileChunk {
                 file_chunks += 1;
                 if file_chunks == FILE_WINDOW_CHUNKS {
@@ -769,7 +800,11 @@ impl Outbox {
                 return Ok(true);
             }
             if is_input(message.kind) {
-                self.sent.lock().unwrap().record(elapsed);
+                let write_time = write_started.elapsed();
+                let mut sent = self.sent.lock().unwrap();
+                sent.moves += u64::from(message.kind == MsgType::MouseMove);
+                sent.queue.record(write_started.duration_since(message.queued));
+                sent.write.record(write_time);
             }
         }
         Ok(false)
@@ -1590,11 +1625,12 @@ fn receive(
             let kbps = (window.bytes as f64 * 0.008 / elapsed.as_secs_f64()).round() as u32;
             let input = std::mem::take(&mut *out.sent.lock().unwrap());
             let merged = out.merged.swap(0, Ordering::Relaxed);
-            rcremote::info!("[client:{session:016x}] receive window_ms={} frames={} fps={fps} kbps={kbps} rtt_ms={} quic_rtt_ms={} codec={video_codec} invalid={} replaced={} gap_recoveries={} receive_ms={} decode_wait_ms={} decode_ms={} inputs={} merged_moves={merged} input_queue_ms={input}",
+            rcremote::info!("[client:{session:016x}] receive window_ms={} frames={} fps={fps} kbps={kbps} rtt_ms={} quic_rtt_ms={} codec={video_codec} invalid={} replaced={} gap_recoveries={} receive_ms={} decode_wait_ms={} decode_ms={} inputs={} mouse_moves={} merged_moves={merged} input_queue_ms={} input_write_ms={}",
                 elapsed.as_millis(), window.frames, rtt.map_or("-".into(), |ms: u32| ms.to_string()), video.rtt().as_millis(),
-                window.invalid, window.replaced_frames, window.gap_recoveries, window.quic_read, window.decode_wait, window.decode, input.count());
-            rcremote::info!("[client:{session:016x}] receive_p90_p99_ms assembly={} decode_wait={} decode={} input_queue={}",
-                window.quic_read.tails(), window.decode_wait.tails(), window.decode.tails(), input.tails());
+                window.invalid, window.replaced_frames, window.gap_recoveries, window.quic_read, window.decode_wait, window.decode,
+                input.queue.count(), input.moves, input.queue, input.write);
+            rcremote::info!("[client:{session:016x}] receive_p90_p99_ms assembly={} decode_wait={} decode={} input_queue={} input_write={}",
+                window.quic_read.tails(), window.decode_wait.tails(), window.decode.tails(), input.queue.tails(), input.write.tails());
             emit(
                 events,
                 NetEvent::Stat {
@@ -2554,6 +2590,51 @@ mod tests {
 #[cfg(test)]
 mod input_tests {
     use super::*;
+
+    #[test]
+    fn paced_pointer_coalesces_a_flood_and_preserves_button_positions() {
+        let out = Outbox::default();
+        let (requests, _) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let mut sent = Vec::new();
+                assert!(out.write_commands(requests, |frame| {
+                    sent.push((MsgType::from_u16(frame.msg_type).unwrap(), frame.payload));
+                    Ok(())
+                }).unwrap());
+                sent
+            });
+            let start = Instant::now();
+            for x in 0..240i32 {
+                // Approximate the ~600 moves/s observed in relay sessions.
+                std::thread::sleep(
+                    (start + Duration::from_micros(x as u64 * 1_650))
+                        .saturating_duration_since(Instant::now()),
+                );
+                let mut position = Writer::new();
+                position.i32(x).i32(0);
+                out.send(MsgType::MouseMove, position.finish());
+                if x == 119 || x == 239 {
+                    out.send(MsgType::MouseButton, vec![0, u8::from(x == 119)]);
+                }
+            }
+            let elapsed = start.elapsed();
+            out.send(MsgType::Disconnect, vec![]);
+            let sent = writer.join().unwrap();
+            let moves = sent.iter().filter(|(kind, _)| *kind == MsgType::MouseMove).count();
+            let expected_max = elapsed.as_micros() / POINTER_WRITE_INTERVAL.as_micros() + 3;
+            assert!(moves as u128 <= expected_max, "wrote {moves} moves in {elapsed:?}");
+            println!("240 pointer samples in {elapsed:?}, sent {moves}");
+            let button_positions: Vec<_> = sent.windows(2).filter_map(|pair| match pair {
+                [(MsgType::MouseMove, position), (MsgType::MouseButton, button)] => {
+                    Some((Reader::new(position).i32().unwrap(), button[1]))
+                }
+                [_, (MsgType::MouseButton, _)] => panic!("button lost its position"),
+                _ => None,
+            }).collect();
+            assert_eq!(button_positions, [(119, 1), (239, 0)]);
+        });
+    }
 
     #[test]
     fn live_input_passes_an_unsent_upload_chunk_in_order() {
