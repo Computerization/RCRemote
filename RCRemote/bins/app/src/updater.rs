@@ -375,8 +375,6 @@ $ErrorActionPreference = 'Stop'
 $dir = $env:RCR_UPDATE_DIR
 $current = $env:RCR_UPDATE_CURRENT
 $appDir = [IO.Path]::GetDirectoryName($current)
-# Windows PowerShell 5.1 resolves both Start-Process paths as wildcard patterns.
-$literalAppDir = [Management.Automation.WildcardPattern]::Escape($appDir)
 $staged = [IO.Path]::Combine($dir, 'rcr-windows-x64-setup.exe')
 $backup = $env:RCR_UPDATE_BACKUP
 $restore = [IO.Path]::Combine($dir, 'rcr.restore')
@@ -390,9 +388,19 @@ function Test-HostListener($child) {
     if ($LASTEXITCODE -ne 0) { throw 'Could not inspect UDP listeners' }
     return [bool]($rows -match ("^\s*UDP\s+0\.0\.0\.0:90(?:0[0-9]|10)\s+\*:\*\s+" + $child.Id + "\s*$"))
 }
+function Start-UpdateProcess($path, $arguments, [bool]$hidden) {
+    # ProcessStartInfo treats installation paths containing brackets literally.
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = $path
+    $info.WorkingDirectory = $appDir
+    $info.Arguments = $arguments
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $hidden
+    if ($hidden) { $info.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden }
+    return [Diagnostics.Process]::Start($info)
+}
 function Start-Rcr($path) {
-    $literalPath = [Management.Automation.WildcardPattern]::Escape($path)
-    Start-Process -FilePath $literalPath -WorkingDirectory $literalAppDir -WindowStyle Normal -PassThru
+    Start-UpdateProcess $path '' $false
 }
 function Assert-StagedSetup {
     if ((Get-FileHash -LiteralPath $staged).Hash -ne $env:RCR_SETUP_SHA256) { throw 'Staged Setup checksum mismatch' }
@@ -400,9 +408,11 @@ function Assert-StagedSetup {
 function Start-Setup {
     $arguments = @('/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-',
         '/NOCLOSEAPPLICATIONS', ('/DIR="' + $appDir + '"'))
-    $literalPath = [Management.Automation.WildcardPattern]::Escape($staged)
-    $setup = Start-Process -FilePath $literalPath -ArgumentList $arguments -WorkingDirectory $literalAppDir -WindowStyle Hidden -Wait -PassThru
-    if ($setup.ExitCode -ne 0) { throw "Setup exited with code $($setup.ExitCode)" }
+    $setup = Start-UpdateProcess $staged ($arguments -join ' ') $true
+    try {
+        $setup.WaitForExit()
+        if ($setup.ExitCode -ne 0) { throw "Setup exited with code $($setup.ExitCode)" }
+    } finally { $setup.Dispose() }
 }
 function Test-StartupState($child) {
     $child.Refresh()
@@ -564,22 +574,20 @@ mod tests {
 $startupProbe = ${function:Wait-RcrStartup}
 $events = [Collections.Generic.List[string]]::new()
 $payload = 'new'
-function Start-Process {
-    [CmdletBinding()]
-    param($FilePath, $WorkingDirectory, [string[]]$ArgumentList, $WindowStyle, [switch]$Wait, [switch]$PassThru)
-    $setupFile = Get-Item -Path $FilePath
-    $workingDir = Get-Item -Path $WorkingDirectory
-    if ($setupFile.FullName -cne [IO.Path]::Combine($dir, 'rcr-windows-x64-setup.exe') -or $workingDir.FullName -cne $appDir -or
-        $WindowStyle -ne 'Hidden' -or !$Wait -or !$PassThru) { exit 74 }
+function Start-UpdateProcess($path, $arguments, [bool]$hidden) {
+    if ($path -cne [IO.Path]::Combine($dir, 'rcr-windows-x64-setup.exe') -or !$hidden) { exit 74 }
     $expected = '/CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOCLOSEAPPLICATIONS /DIR="' + $appDir + '"'
-    if (($ArgumentList -join ' ') -cne $expected) { exit 75 }
+    if ($arguments -cne $expected) { exit 75 }
     if ($original -and !$original.HasExited) { exit 76 }
     $events.Add('setup')
+    $setup = [pscustomobject]@{ ExitCode = [int]$setupExitCode }
+    $setup | Add-Member ScriptMethod WaitForExit {}
+    $setup | Add-Member ScriptMethod Dispose {}
     try {
         if ($removeDuringSetup) { [IO.File]::Delete($current) }
-        else { [IO.File]::WriteAllText([IO.Path]::Combine($workingDir.FullName, 'rcr.exe'), $payload) }
-    } catch { return @{ ExitCode = 4 } }
-    return @{ ExitCode = [int]$setupExitCode }
+        else { [IO.File]::WriteAllText([IO.Path]::Combine($appDir, 'rcr.exe'), $payload) }
+    } catch { $setup.ExitCode = 4 }
+    return $setup
 }
 function Start-Rcr($path) {
     $kind = if ($path -eq $backup) { 'backup' } else { [IO.File]::ReadAllText($path) }
