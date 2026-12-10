@@ -98,10 +98,21 @@ impl StreamWindow {
     }
 }
 
-fn stream_stage(stage: Stage, relayed: bool) -> Stage {
+fn stream_stage(
+    adaptive: &Adaptation,
+    policy: &Policy,
+    relayed: bool,
+    hardware_video: bool,
+) -> Stage {
+    // H.264 adapts to the relay budget through its encoder bitrate and the
+    // send limiter. Its cadence only needs the configured tier's ceiling.
+    let stage = if relayed && hardware_video {
+        adaptive.configured_stage(policy)
+    } else {
+        adaptive.stage(policy)
+    };
     Stage {
-        // Keep the selected display geometry on all routes and the selected
-        // cadence on direct routes. Relay capacity can still constrain cadence.
+        // Preserve capture geometry and keep direct routes at the requested cadence.
         max_edge: 0,
         max_fps: if relayed { stage.max_fps } else { 0 },
         min_kbps: 0,
@@ -111,15 +122,33 @@ fn stream_stage(stage: Stage, relayed: bool) -> Stage {
 
 #[cfg(test)]
 #[test]
-fn direct_stream_preserves_cadence_under_pressure_and_relay_keeps_its_limit() {
+fn relay_h264_cadence_uses_the_bandwidth_tier_during_pressure() {
     let policy = Policy::default();
     let mut adaptive = Adaptation::default();
-    adaptive.configure(&policy, Some(rcremote::rate::adaptive::Profile::Balanced), 0);
+    let profile = Some(rcremote::rate::adaptive::Profile::Balanced);
+    adaptive.configure(&policy, profile, 20_000);
+
+    // The first pressured window can put a new relay stream on the 30 FPS rung.
     adaptive.observe(&policy, policy.downgrade_percent, 30);
-    let stage = adaptive.stage(&policy);
-    assert_eq!(stream_stage(stage, false).max_fps, 0);
-    assert_eq!(stream_stage(stage, true).max_fps, 30);
-    assert_eq!(stream_stage(stage, true).max_edge, 0);
+    for _ in 0..policy.recover_windows {
+        adaptive.observe(&policy, policy.recover_percent + 1, 30);
+    }
+    let desktop = stream_stage(&adaptive, &policy, true, false);
+    assert_eq!(desktop.max_fps, 30);
+    assert_eq!(desktop.max_edge, 0);
+    assert_eq!(stream_stage(&adaptive, &policy, false, false).max_fps, 0);
+    let h264 = stream_stage(&adaptive, &policy, true, true);
+    assert_eq!(h264.max_fps, 0);
+    assert_eq!(h264.max_edge, 0);
+
+    // A ceiling on the tier selected by the relay's effective bitrate still applies.
+    adaptive.configure(&policy, profile, 4_000);
+    adaptive.observe(&policy, policy.downgrade_percent, 30);
+    assert_eq!(stream_stage(&adaptive, &policy, true, false).max_fps, 24);
+    let limited_h264 = stream_stage(&adaptive, &policy, true, true);
+    assert_eq!(limited_h264.max_fps, 30);
+    assert_eq!(limited_h264.max_edge, 0);
+    assert_eq!(stream_stage(&adaptive, &policy, false, true).max_fps, 0);
 }
 
 #[cfg(test)]
@@ -305,7 +334,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         } else {
             None
         };
-        let stage = stream_stage(adaptive.stage(&policy), ctx.relayed);
+        let stage = stream_stage(&adaptive, &policy, ctx.relayed, hardware_video);
         let fps = if stage.max_fps == 0 {
             target_fps
         } else {

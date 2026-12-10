@@ -35,13 +35,21 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.37
+
+- 组织会话切换中继时，被控端会更快收到候选线路，主控端会提前发送帧率和显示设置。候选线路收到首帧后接管。两端均需更新才能获得完整修复。 During a managed relay switch, hosts check for a replacement route sooner and controllers send the selected frame rate and display settings early. The replacement takes over after its first frame. Update both endpoints for the full fix.
+- 修复有足够中继码率的 H.264 会话可能卡在 30 FPS 的问题，保留组织分配的码率上限。 Fixed H.264 relay sessions getting stuck at 30 FPS when the allocated bitrate permits a higher frame rate. Organization bitrate limits still apply.
+
+### v1.8.36
+
+- 组织可配置统一身份签发方，已登录客户端输入组织接入码即可加入。Windows 管理员可部署登录前在线服务。 Organizations can configure a shared identity issuer so signed-in clients can join with a code. Windows administrators can enable pre-sign-in presence. [部署 / Deployment](RCRemote/bins/hub/README.md)
+- Windows 在用户登录后启动被控端。UAC 安全桌面上的提示在被控设备上处理。 Windows hosting starts after sign-in. Handle UAC secure desktop prompts on the host device.
+
 ### v1.8.35
 
 - Windows 被控端修复横向滚轮。H.264 编码器在画面静止时继续短暂输出，帮助主控端显示最后一次变化。编码失败时会给出更具体的日志。 The Windows host fixes horizontal scrolling and briefly drains H.264 output on a static screen so the controller can show the last change. Encoder failures carry more specific diagnostics.
 - H.264 解码失败时回退到桌面差分。支持 H.264 的主控端可在控制中心重试。组织会话断线重连时重新自动选路。会话内可继续手动切换线路。 H.264 decoding failures fall back to desktop delta. Controllers with H.264 support can retry from Control Center. Managed sessions select a route automatically when reconnecting and support manual switching during the session.
 - 组织服务支持设备令牌轮换。连接轮换过令牌的设备时，主控端须升级至 v1.8.35 或以上。 Hub supports device token rotation. Connecting to a device with a rotated token requires controller v1.8.35 or later.
-- 组织可配置统一身份签发方，已登录客户端输入组织接入码即可加入。Windows 管理员可部署登录前在线服务。 Organizations can configure a shared identity issuer so signed-in clients can join with a code. Windows administrators can enable pre-sign-in presence. [部署 / Deployment](RCRemote/bins/hub/README.md)
-- Windows 在用户登录后启动被控端。UAC 安全桌面上的提示在被控设备上处理。 Windows hosting starts after sign-in. Handle UAC secure desktop prompts on the host device.
 
 ### v1.8.34
 

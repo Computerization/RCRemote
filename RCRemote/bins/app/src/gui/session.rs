@@ -203,8 +203,8 @@ impl Candidate {
                 NetEvent::Connected(route, peer) => {
                     video.peer = Some((route, peer));
                     video.deadline = Some(Instant::now() + HANDOVER_FRAME_TIMEOUT);
-                    video.desired_monitor = monitor;
-                    if monitor != 0 {
+                    if video.desired_monitor != monitor {
+                        video.desired_monitor = monitor;
                         self.handle.select_monitor(monitor);
                     }
                     *progress = tr!("正在等待候选线路画面", "Waiting for a picture on the candidate route…").into();
@@ -285,6 +285,8 @@ impl CandidateVideo {
 
 struct Handover {
     switch: Switch,
+    started: Instant,
+    dial_started: Option<Instant>,
     choice: RouteChoice,
     bitrate: u32,
     refresh_reservation: bool,
@@ -719,6 +721,8 @@ impl Session {
         self.repaint = true;
         self.handover = Some(Handover {
             switch: switch.clone(),
+            started: Instant::now(),
+            dial_started: None,
             choice,
             bitrate: self.bitrate,
             refresh_reservation,
@@ -763,7 +767,22 @@ impl Session {
         if let Some(prev) = h.candidate.take() {
             prev.handle.cancel_connection();
         }
-        let candidate = Candidate::start(route, token, frame_wake);
+        let mut candidate = Candidate::start(route, token, frame_wake);
+        let bitrate = if candidate.cap.is_some() { h.bitrate } else { 0 };
+        // Queue the stream preferences before authentication completes so the
+        // candidate can produce its first frame using the selected settings.
+        // Lock-on-disconnect applies only once this route actually takes over.
+        candidate.handle.set_quality(78, self.goal, bitrate, self.true_color, false, self.profile);
+        if self.monitor != 0 {
+            candidate.handle.select_monitor(self.monitor);
+            candidate.video.desired_monitor = self.monitor;
+        }
+        let now = Instant::now();
+        h.dial_started = Some(now);
+        rcremote::info!(
+            "[handover] offer_ms={} relay={} target_fps={}",
+            now.saturating_duration_since(h.started).as_millis(), candidate.cap.is_some(), self.goal,
+        );
         h.progress = if candidate.cap.is_some() {
             tr!("正在建立中继连接", "Connecting to relay…")
         } else {
@@ -820,6 +839,12 @@ impl Session {
         let video = std::mem::take(&mut next.video);
         let (route, peer) = video.peer.unwrap();
         let handover = self.handover.take().unwrap();
+        rcremote::info!(
+            "[handover] completed_ms={} dial_to_frame_ms={} relay={}",
+            handover.started.elapsed().as_millis(),
+            handover.dial_started.unwrap_or(handover.started).elapsed().as_millis(),
+            next.cap.is_some(),
+        );
         if self.lock_after_disconnect {
             self.tune_lock(false);
         }
@@ -3161,6 +3186,24 @@ pub(super) mod tests {
         }
         assert_eq!(session.route, Some(TransportKind::Relay));
         let (mut incoming, mut outgoing) = conn.into_split();
+        let mut saw_quality = false;
+        let mut saw_monitor = false;
+        while !saw_quality || !saw_monitor {
+            let packet = incoming.recv_timeout(timeout).unwrap().unwrap();
+            if packet.msg_type == MsgType::SetQuality as u16 {
+                let mut settings = Reader::new(&packet.payload);
+                assert_eq!(settings.u32().unwrap(), 78);
+                assert_eq!(settings.u32().unwrap(), 60);
+                assert_eq!(settings.u32().unwrap(), 0);
+                assert_eq!(settings.u8().unwrap(), 1);
+                assert_eq!(settings.u8().unwrap(), 0);
+                saw_quality = true;
+            } else if packet.msg_type == MsgType::SelectMonitor as u16 {
+                assert_eq!(packet.payload, [2]);
+                saw_monitor = true;
+            }
+            assert!(Instant::now() < deadline);
+        }
         let mut screen = Writer::new();
         screen.u16(1).u16(1).u8(0).u16(2).u8(3);
         outgoing.send(&Frame::new(MsgType::ScreenInfo, 1, screen.finish())).unwrap();

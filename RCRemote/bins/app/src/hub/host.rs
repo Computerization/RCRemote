@@ -49,8 +49,13 @@ impl DirectGrants {
 
 pub(super) struct Hosting {
     host: PlatformHost,
-    running: HashMap<String, Arc<ConnectAttempt>>,
+    running: HashMap<String, HostedOffer>,
     completed: std::collections::HashSet<String>,
+}
+
+struct HostedOffer {
+    attempt: Arc<ConnectAttempt>,
+    active: bool,
 }
 
 impl Hosting {
@@ -63,10 +68,10 @@ impl Hosting {
     }
 
     pub fn reconcile(&mut self, offers: Vec<HostOffer>, sender: &Sender<Command>) {
-        self.running.retain(|id, attempt| {
+        self.running.retain(|id, hosted| {
             let keep = offers.iter().any(|offer| &offer.id == id);
             if !keep {
-                attempt.cancel();
+                hosted.attempt.cancel();
                 self.host.grants.0.lock().unwrap().remove(id);
             }
             keep
@@ -142,13 +147,28 @@ impl Hosting {
                 });
             }
         }
-        self.running.insert(id, attempt);
+        self.running.insert(id, HostedOffer { attempt, active: false });
     }
 
-    pub fn finish(&mut self, id: &str) {
-        self.host.grants.0.lock().unwrap().remove(id);
-        self.running.remove(id);
-        self.completed.insert(id.to_owned());
+    pub fn report(&mut self, report: &Report) {
+        let id = &report.offer_id;
+        match report.phase {
+            Phase::Active => {
+                if let Some(hosted) = self.running.get_mut(id) {
+                    hosted.active = true;
+                }
+            }
+            Phase::Finished | Phase::Failed => {
+                self.host.grants.0.lock().unwrap().remove(id);
+                self.running.remove(id);
+                self.completed.insert(id.clone());
+            }
+            Phase::Ready => {}
+        }
+    }
+
+    pub fn has_active_offer(&self) -> bool {
+        self.running.values().any(|hosted| hosted.active)
     }
 }
 

@@ -195,6 +195,61 @@ fn auto_route_polls_early_for_one_heartbeat_per_offer() {
     assert!(worker.next_sync < heartbeat);
 }
 
+#[cfg(windows)]
+#[test]
+fn host_polls_for_replacements_only_while_an_authenticated_offer_is_active() {
+    let (mut worker, _) = worker();
+    let offer = |id: &str| rcremote::hub::HostOffer {
+        id: id.into(),
+        path: Path::Direct { addresses: Vec::new() },
+        peer_key: SessionKey::new().public_key(),
+        bitrate_kbps: 0,
+        initial_bitrate_kbps: None,
+        registration_key: None,
+        media_policy: None,
+    };
+    let report = |id: &str, phase| Command::HostReport(Report {
+        offer_id: id.into(),
+        phase,
+        public_key: None,
+    });
+    let current = offer("current");
+    let replacement = offer("replacement");
+
+    let heartbeat = Instant::now() + HEARTBEAT;
+    worker.next_sync = heartbeat;
+    worker.set_offers(vec![current.clone()]);
+    assert_eq!(worker.next_sync, heartbeat);
+
+    worker.command(report("current", Phase::Active));
+    worker.next_sync = heartbeat;
+    worker.set_offers(vec![current.clone()]);
+    assert!(worker.next_sync <= Instant::now() + ACTIVE_HOST_POLL_INTERVAL);
+    assert!(worker.next_sync < heartbeat);
+
+    // A candidate failure leaves the original route active and keeps fast discovery.
+    worker.set_offers(vec![current.clone(), replacement.clone()]);
+    worker.command(report("replacement", Phase::Failed));
+    worker.next_sync = heartbeat;
+    worker.set_offers(vec![current.clone()]);
+    assert!(worker.next_sync < heartbeat);
+
+    worker.command(report("current", Phase::Finished));
+    worker.next_sync = heartbeat;
+    worker.set_offers(vec![current]);
+    assert_eq!(worker.next_sync, heartbeat);
+    worker.set_offers(Vec::new());
+
+    // Hub withdrawal also restores the ordinary cadence, even if a stale report arrives.
+    worker.set_offers(vec![replacement]);
+    worker.command(report("replacement", Phase::Active));
+    worker.set_offers(Vec::new());
+    worker.command(report("replacement", Phase::Active));
+    worker.next_sync = heartbeat;
+    worker.set_offers(Vec::new());
+    assert_eq!(worker.next_sync, heartbeat);
+}
+
 #[test]
 fn relay_roster_joins_loads_and_local_udp_samples_and_clears_when_the_hub_goes_offline() {
     let (mut worker, updates) = worker();

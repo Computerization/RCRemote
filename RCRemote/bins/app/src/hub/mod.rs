@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 
 const HEARTBEAT: Duration = Duration::from_secs(2);
 const ROUTE_OFFER_POLL_INTERVAL: Duration = Duration::from_millis(500);
+#[cfg(windows)]
+const ACTIVE_HOST_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const LEASE: Duration = Duration::from_secs(15);
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(48);
 const PROBE_INTERVAL: Duration = Duration::from_secs(25);
@@ -709,9 +711,7 @@ impl Worker {
             }
             #[cfg(windows)]
             Command::HostReport(report) => {
-                if matches!(report.phase, Phase::Finished | Phase::Failed) {
-                    self.hosting.finish(&report.offer_id);
-                }
+                self.hosting.report(&report);
                 self.reports.push(report);
                 self.next_sync = Instant::now();
             }
@@ -1409,7 +1409,13 @@ impl Worker {
 
     fn set_offers(&mut self, offers: Vec<rcremote::hub::HostOffer>) {
         #[cfg(windows)]
-        self.hosting.reconcile(offers, &self.sender);
+        {
+            self.hosting.reconcile(offers, &self.sender);
+            // Replacement grants arrive on the host's next sync.
+            if self.hosting.has_active_offer() {
+                self.next_sync = self.next_sync.min(Instant::now() + ACTIVE_HOST_POLL_INTERVAL);
+            }
+        }
         #[cfg(not(windows))]
         let _ = offers;
     }

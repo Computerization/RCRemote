@@ -204,9 +204,18 @@ impl Adaptation {
         }
     }
 
+    /// The stage selected by the configured bitrate before pressure adaptation.
+    pub fn configured_stage(&self, policy: &Policy) -> Stage {
+        self.stage_at(policy, self.floor)
+    }
+
     pub fn stage(&self, policy: &Policy) -> Stage {
+        self.stage_at(policy, self.rung)
+    }
+
+    fn stage_at(&self, policy: &Policy, rung: usize) -> Stage {
         self.settings
-            .and_then(|(profile, _)| policy.stages(profile).get(self.rung).copied())
+            .and_then(|(profile, _)| policy.stages(profile).get(rung).copied())
             .unwrap_or_default()
     }
 }
