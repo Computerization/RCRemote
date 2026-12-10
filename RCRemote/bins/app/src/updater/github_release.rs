@@ -75,8 +75,10 @@ mod tests {
     use serde_json::json;
 
     const TAG: &str = "v1.8.20";
-    const DIRECT: &str =
-        "https://github.com/Computerization/RCRemote/releases/download/v1.8.20/rcr-windows-x64.exe";
+    const DIRECT: &str = concat!(
+        "https://github.com/Computerization/RCRemote/releases/download/v1.8.20/",
+        "rcr-windows-x64-setup.exe"
+    );
 
     fn metadata(tag: &str, name: &str, size: usize) -> Vec<u8> {
         json!({"tag_name": tag, "draft": false, "prerelease": false,
@@ -141,7 +143,7 @@ mod tests {
 
     #[test]
     fn latest_manifest_must_match_the_api_release_tag() {
-        let old = format!("1.8.19\n{}\n", "01".repeat(32));
+        let old = format!("1.8.19\n{}\n{}\n", "01".repeat(32), "23".repeat(32));
         let error = fetch_asset(DIRECT, None, MANIFEST, 1024, |url, _, _| {
             if url == DIRECT {
                 Err("direct transfer failed".into())

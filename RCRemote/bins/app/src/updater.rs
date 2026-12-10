@@ -1,4 +1,4 @@
-//! Portable Windows x64 updates from the project's GitHub Releases.
+//! Per-user Windows x64 Setup updates from the project's GitHub Releases.
 
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -13,21 +13,26 @@ mod github_release;
 mod windows_proxy;
 
 const RELEASES: &str = "https://github.com/Computerization/RCRemote/releases";
-const MANIFEST: &str = "rcr-windows-x64.manifest";
-const ASSET: &str = "rcr-windows-x64.exe";
+const MANIFEST: &str = "rcr-windows-x64-setup.manifest";
+const ASSET: &str = "rcr-windows-x64-setup.exe";
 const MANIFEST_LIMIT: usize = 1024;
 const ASSET_LIMIT: usize = 32 * 1024 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 pub struct Release {
     pub version: String,
-    expected_sha256: String,
+    checksums: Checksums,
 }
 
 pub struct Update {
     pub version: String,
-    executable: Vec<u8>,
-    expected_sha256: String,
+    setup: Vec<u8>,
+    checksums: Checksums,
+}
+
+struct Checksums {
+    setup: String,
+    installed: String,
 }
 
 pub use crate::gui::state::UpdateStatus;
@@ -82,7 +87,7 @@ fn discover_release(
         MANIFEST_LIMIT,
     )?
     .ok_or("release manifest missing")?;
-    let (version, expected_sha256) = parse_manifest(&manifest)?;
+    let (version, checksums) = parse_manifest(&manifest)?;
     let installed = version_tuple(installed).ok_or("invalid app version")?;
     if version <= installed {
         return Ok(None);
@@ -90,7 +95,7 @@ fn discover_release(
     let [major, minor, patch] = version;
     Ok(Some(Release {
         version: format!("v{major}.{minor}.{patch}"),
-        expected_sha256,
+        checksums,
     }))
 }
 
@@ -98,21 +103,18 @@ fn download_release(
     release: Release,
     fetch: impl FnOnce(&str, usize) -> Result<Option<Vec<u8>>, String>,
 ) -> Result<Update, String> {
-    let Release {
-        version,
-        expected_sha256,
-    } = release;
+    let Release { version, checksums } = release;
     if version.strip_prefix('v').and_then(version_tuple).is_none() {
         return Err("invalid selected release version".into());
     }
     let url = format!("{RELEASES}/download/{version}/{ASSET}");
-    let executable = fetch(&url, ASSET_LIMIT)?.ok_or("release asset missing")?;
-    verify_executable(&executable, &expected_sha256)?;
+    let setup = fetch(&url, ASSET_LIMIT)?.ok_or("release asset missing")?;
+    verify_executable(&setup, &checksums.setup)?;
     rcremote::info!("[update] ready version={version}");
     Ok(Update {
         version,
-        executable,
-        expected_sha256,
+        setup,
+        checksums,
     })
 }
 
@@ -126,7 +128,7 @@ fn version_tuple(version: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(version)
 }
 
-fn parse_manifest(manifest: &[u8]) -> Result<([u32; 3], String), String> {
+fn parse_manifest(manifest: &[u8]) -> Result<([u32; 3], Checksums), String> {
     let mut lines = std::str::from_utf8(manifest)
         .map_err(|error| error.to_string())?
         .lines();
@@ -134,14 +136,18 @@ fn parse_manifest(manifest: &[u8]) -> Result<([u32; 3], String), String> {
         .next()
         .and_then(version_tuple)
         .ok_or("invalid release version")?;
-    let hash = lines
-        .next()
-        .filter(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or("invalid release checksum")?;
+    let mut next_checksum = || {
+        lines
+            .next()
+            .filter(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase)
+    };
+    let setup = next_checksum().ok_or("invalid Setup checksum")?;
+    let installed = next_checksum().ok_or("invalid installed executable checksum")?;
     if lines.next().is_some() {
         return Err("invalid release manifest".into());
     }
-    Ok((version, hash.to_ascii_lowercase()))
+    Ok((version, Checksums { setup, installed }))
 }
 
 fn verify_executable(executable: &[u8], expected_sha256: &str) -> Result<(), String> {
@@ -264,12 +270,20 @@ fn installation_target(
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with(".rcr-update-") && name.ends_with(".exe"))
     };
-    if !is_backup(running) {
-        return Ok(running.to_owned());
+    let current = if is_backup(running) {
+        recovery_target
+            .filter(|path| path.is_absolute() && path.parent() == running.parent())
+            .ok_or("无法定位正式安装文件，请从原安装位置重新打开后再更新。")?
+    } else {
+        running.to_owned()
+    };
+    if !current
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("rcr.exe"))
+    {
+        return Err("请从安装目录打开 rcr.exe 后再更新。".into());
     }
-    recovery_target
-        .filter(|path| path.is_absolute() && path.parent() == running.parent() && !is_backup(path))
-        .ok_or_else(|| "无法定位正式安装文件，请从原安装位置重新打开后再更新。".into())
+    Ok(current)
 }
 
 impl Update {
@@ -284,13 +298,13 @@ impl Update {
             .ok_or("missing app directory")?
             .join(format!(".rcr-update-{}", rcremote::crypto::gen_token()));
         fs::create_dir(&dir).map_err(|error| error.to_string())?;
-        let staged = dir.join("rcr.new");
+        let staged = dir.join(ASSET);
         let armed = dir.join("armed");
         // An emergency launch from this sibling still uses the installation's portable data.
         let backup = dir.with_extension("exe");
         let mut created_backup = false;
         let result = (|| -> Result<(), String> {
-            fs::write(&staged, self.executable).map_err(|error| error.to_string())?;
+            fs::write(&staged, self.setup).map_err(|error| error.to_string())?;
             // Handoff checks this known-running version against the install target.
             // A second update cannot arm while the first rollback is still repairing it.
             let mut old = fs::File::open(&running).map_err(|error| error.to_string())?;
@@ -304,7 +318,8 @@ impl Update {
                 .env("RCR_UPDATE_CURRENT", current)
                 .env("RCR_UPDATE_DIR", &dir)
                 .env("RCR_UPDATE_BACKUP", &backup)
-                .env("RCR_UPDATE_SHA256", self.expected_sha256)
+                .env("RCR_SETUP_SHA256", self.checksums.setup)
+                .env("RCR_INSTALLED_SHA256", self.checksums.installed)
                 .env("RCR_UPDATE_LOG", crate::paths::logs_dir().join("rcr.log"))
                 .spawn()
                 .map_err(|error| error.to_string())?;
@@ -354,14 +369,15 @@ fn wait_for_helper(helper: &mut Child, armed: &std::path::Path) -> Result<(), St
     Err(error)
 }
 
-// The functions below are also run by the Windows tests against disposable
-// files. Only the launch / health probes need doubles to avoid starting a host.
+// Windows tests run this helper with disposable files and process doubles.
 const INSTALL_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
 $dir = $env:RCR_UPDATE_DIR
 $current = $env:RCR_UPDATE_CURRENT
 $appDir = [IO.Path]::GetDirectoryName($current)
-$staged = [IO.Path]::Combine($dir, 'rcr.new')
+# Windows PowerShell 5.1 resolves both Start-Process paths as wildcard patterns.
+$literalAppDir = [Management.Automation.WildcardPattern]::Escape($appDir)
+$staged = [IO.Path]::Combine($dir, 'rcr-windows-x64-setup.exe')
 $backup = $env:RCR_UPDATE_BACKUP
 $restore = [IO.Path]::Combine($dir, 'rcr.restore')
 
@@ -375,7 +391,18 @@ function Test-HostListener($child) {
     return [bool]($rows -match ("^\s*UDP\s+0\.0\.0\.0:90(?:0[0-9]|10)\s+\*:\*\s+" + $child.Id + "\s*$"))
 }
 function Start-Rcr($path) {
-    Start-Process -FilePath $path -WorkingDirectory $appDir -WindowStyle Normal -PassThru
+    $literalPath = [Management.Automation.WildcardPattern]::Escape($path)
+    Start-Process -FilePath $literalPath -WorkingDirectory $literalAppDir -WindowStyle Normal -PassThru
+}
+function Assert-StagedSetup {
+    if ((Get-FileHash -LiteralPath $staged).Hash -ne $env:RCR_SETUP_SHA256) { throw 'Staged Setup checksum mismatch' }
+}
+function Start-Setup {
+    $arguments = @('/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-',
+        '/NOCLOSEAPPLICATIONS', ('/DIR="' + $appDir + '"'))
+    $literalPath = [Management.Automation.WildcardPattern]::Escape($staged)
+    $setup = Start-Process -FilePath $literalPath -ArgumentList $arguments -WorkingDirectory $literalAppDir -WindowStyle Hidden -Wait -PassThru
+    if ($setup.ExitCode -ne 0) { throw "Setup exited with code $($setup.ExitCode)" }
 }
 function Test-StartupState($child) {
     $child.Refresh()
@@ -409,7 +436,7 @@ function Repair-WhileServing($child) {
         try {
             if ([IO.File]::Exists($current)) {
                 $hash = (Get-FileHash -LiteralPath $current).Hash
-                if ($hash -ne $oldHash -and $hash -ne $env:RCR_UPDATE_SHA256) {
+                if ($hash -ne $oldHash -and $hash -ne $env:RCR_INSTALLED_SHA256) {
                     Write-UpdateLog 'repair_skipped installation changed externally'
                     return
                 }
@@ -469,8 +496,9 @@ function Resume-Original {
 function Install-AfterExit {
     $candidate = $null
     try {
-        if ((Get-FileHash -LiteralPath $staged).Hash -ne $env:RCR_UPDATE_SHA256) { throw 'Staged update checksum mismatch' }
-        Replace-Current $staged
+        Assert-StagedSetup
+        Start-Setup
+        if ((Get-FileHash -LiteralPath $current).Hash -ne $env:RCR_INSTALLED_SHA256) { throw 'Installed executable checksum mismatch' }
         $candidate = Start-Rcr $current
         if (!(Wait-RcrStartup $candidate)) { throw 'Replacement did not finish startup' }
     } catch {
@@ -491,6 +519,7 @@ function Invoke-Handoff {
     $oldHash = (Get-FileHash -LiteralPath $backup).Hash
     if (!$oldHash -or $oldHash -ne (Get-FileHash -LiteralPath $current).Hash) { throw 'Rollback copy does not match installed file' }
     $expectListener = Test-HostListener $original
+    Assert-StagedSetup
     [IO.File]::WriteAllText([IO.Path]::Combine($dir, 'armed'), '')
     # The captured handle identifies this instance even if its PID is later reused.
     $original.WaitForExit()
@@ -502,37 +531,62 @@ function Invoke-Handoff {
 mod tests {
     use super::*;
 
-    // Use the installed PowerShell 5.1 and real Windows file operations (including
-    // sharing violations). Test doubles stand in for the interactive GUI processes.
+    const TEST_SETUP: &str = "MZ Setup double";
+
+    fn checksum(bytes: &str) -> String {
+        format!("{:x}", Sha256::digest(bytes.as_bytes()))
+    }
+
+    // Run in PowerShell 5.1 with real Windows file operations. The Setup double
+    // checks its command line and writes the installed payload before returning.
     fn run_helper_case(
         setup: &str,
         expected_current: &str,
         expected_events: &str,
         keep_backup: bool,
+        tamper_after_arming: bool,
     ) {
         let root = std::env::temp_dir().join(format!(
-            "RCRemote updater test {}",
+            "RCRemote updater test [{}]",
             rcremote::crypto::gen_token()
         ));
         fs::create_dir(&root).unwrap();
         let dir = root.join("transaction");
-        let current = root.join("app.exe");
+        let current = root.join("rcr.exe");
         let backup = root.join(".rcr-update-test.exe");
         let log = root.join("update.log");
         fs::create_dir(&dir).unwrap();
         fs::write(&current, "old").unwrap();
         fs::write(&backup, "old").unwrap();
-        fs::write(dir.join("rcr.new"), "new").unwrap();
+        let staged = dir.join(ASSET);
+        fs::write(&staged, TEST_SETUP).unwrap();
         let doubles = r#"
 $startupProbe = ${function:Wait-RcrStartup}
-$env:RCR_UPDATE_SHA256 = (Get-FileHash -LiteralPath $staged).Hash
 $events = [Collections.Generic.List[string]]::new()
+$payload = 'new'
+function Start-Process {
+    [CmdletBinding()]
+    param($FilePath, $WorkingDirectory, [string[]]$ArgumentList, $WindowStyle, [switch]$Wait, [switch]$PassThru)
+    $setupFile = Get-Item -Path $FilePath
+    $workingDir = Get-Item -Path $WorkingDirectory
+    if ($setupFile.FullName -cne [IO.Path]::Combine($dir, 'rcr-windows-x64-setup.exe') -or $workingDir.FullName -cne $appDir -or
+        $WindowStyle -ne 'Hidden' -or !$Wait -or !$PassThru) { exit 74 }
+    $expected = '/CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOCLOSEAPPLICATIONS /DIR="' + $appDir + '"'
+    if (($ArgumentList -join ' ') -cne $expected) { exit 75 }
+    if ($original -and !$original.HasExited) { exit 76 }
+    $events.Add('setup')
+    try {
+        if ($removeDuringSetup) { [IO.File]::Delete($current) }
+        else { [IO.File]::WriteAllText([IO.Path]::Combine($workingDir.FullName, 'rcr.exe'), $payload) }
+    } catch { return @{ ExitCode = 4 } }
+    return @{ ExitCode = [int]$setupExitCode }
+}
 function Start-Rcr($path) {
     $kind = if ($path -eq $backup) { 'backup' } else { [IO.File]::ReadAllText($path) }
     if ($kind -eq 'backup' -and $env:RCR_RECOVERY_INSTALL_PATH -ne $current) { exit 73 }
     $events.Add("start-$kind")
     if ($kind -eq 'new' -and $launchError) { throw 'injected loader failure' }
-    if ($denyFirstRecovery -and $events.Count -le 3) { throw 'transient launch refusal' }
+    if ($denyFirstRecovery -and $events.Count -le 4) { throw 'transient launch refusal' }
     if ($kind -eq 'backup') {
         [IO.File]::WriteAllText([IO.Path]::Combine($appDir,'recovery-target'), $env:RCR_RECOVERY_INSTALL_PATH)
     }
@@ -550,7 +604,7 @@ function Wait-RcrStartup($child) {
     $events.Add("probe-$($child.Kind)")
     if ($child.Kind -eq 'new' -and $badStartup) {
         if ($badStartup -eq 'crash') {
-            $dying = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList '/d /c exit 17' -WindowStyle Hidden -PassThru
+            $dying = Microsoft.PowerShell.Management\Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList '/d /c exit 17' -WindowStyle Hidden -PassThru
             if (& $startupProbe $dying) { exit 72 }
             $child.HasExited = $dying.HasExited
         }
@@ -578,6 +632,8 @@ function Wait-RcrStartup($child) {
             .env("RCR_UPDATE_CURRENT", &current)
             .env("RCR_UPDATE_DIR", &dir)
             .env("RCR_UPDATE_BACKUP", &backup)
+            .env("RCR_SETUP_SHA256", checksum(TEST_SETUP))
+            .env("RCR_INSTALLED_SHA256", checksum("new"))
             .env("RCR_UPDATE_LOG", &log)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -585,6 +641,9 @@ function Wait-RcrStartup($child) {
             .unwrap();
         let handoff = wait_for_helper(&mut helper, &dir.join("armed"));
         let before_exit = fs::read_to_string(&current).unwrap();
+        if tamper_after_arming {
+            fs::write(&staged, "damaged").unwrap();
+        }
         drop(original.stdin.take());
         original.wait().unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -601,7 +660,7 @@ function Wait-RcrStartup($child) {
         let diagnostics = fs::read_to_string(&log).unwrap_or_default();
         let inherited = root.join("recovery-target");
         if expected_events.ends_with("probe-backup") {
-            // Complete another real ReplaceFile transaction using the exact target
+            // Complete another Setup transaction using the exact target
             // inherited by the fallback. The sibling represents the running EXE.
             let target = installation_target(
                 &backup,
@@ -610,17 +669,21 @@ function Wait-RcrStartup($child) {
             .unwrap();
             let second = root.join("second-update");
             fs::create_dir(&second).unwrap();
-            fs::write(second.join("rcr.new"), "next version").unwrap();
+            fs::write(second.join(ASSET), TEST_SETUP).unwrap();
             let second_backup = root.join("second-rollback.exe");
             fs::copy(&backup, &second_backup).unwrap();
-            let result = helper_command(&format!("{doubles}\nInstall-AfterExit"))
-                .unwrap()
-                .env("RCR_UPDATE_CURRENT", target)
-                .env("RCR_UPDATE_BACKUP", second_backup)
-                .env("RCR_UPDATE_DIR", second)
-                .env("RCR_UPDATE_LOG", &log)
-                .output()
-                .unwrap();
+            let result = helper_command(&format!(
+                "{doubles}\n$payload = 'next version'\nInstall-AfterExit"
+            ))
+            .unwrap()
+            .env("RCR_UPDATE_CURRENT", target)
+            .env("RCR_UPDATE_BACKUP", second_backup)
+            .env("RCR_UPDATE_DIR", second)
+            .env("RCR_SETUP_SHA256", checksum(TEST_SETUP))
+            .env("RCR_INSTALLED_SHA256", checksum("next version"))
+            .env("RCR_UPDATE_LOG", &log)
+            .output()
+            .unwrap();
             assert!(
                 result.status.success(),
                 "{}",
@@ -634,7 +697,7 @@ function Wait-RcrStartup($child) {
             backup,
             log,
             inherited,
-            dir.join("rcr.new"),
+            staged,
             dir.join("rcr.restore"),
             dir.join("armed"),
         ] {
@@ -659,35 +722,50 @@ function Wait-RcrStartup($child) {
 
     #[test]
     fn confirmed_replacement_is_the_only_process_started() {
-        run_helper_case("", "new", "start-new,probe-new", false);
+        run_helper_case("", "new", "setup,start-new,probe-new", false, false);
     }
 
     #[test]
     fn failed_preflight_does_not_authorize_the_original_to_exit() {
         let root = std::env::temp_dir().join(rcremote::crypto::gen_token());
         fs::create_dir(&root).unwrap();
-        let current = root.join("installed.exe");
+        let current = root.join("rcr.exe");
         let backup = root.join("rollback.exe");
         let armed = root.join("armed");
+        let staged = root.join(ASSET);
         fs::write(&current, "original").unwrap();
-        fs::write(&backup, "incomplete").unwrap();
-        let mut helper = helper_command("Invoke-Handoff")
-            .unwrap()
-            .env("RCR_UPDATE_PID", std::process::id().to_string())
-            .env("RCR_UPDATE_CURRENT", &current)
-            .env("RCR_UPDATE_BACKUP", &backup)
-            .env("RCR_UPDATE_DIR", &root)
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let handoff = wait_for_helper(&mut helper, &armed);
-        let _ = helper.kill();
-        helper.wait().unwrap();
-        assert!(handoff.is_err());
-        assert!(!armed.exists());
-        assert_eq!(fs::read_to_string(&current).unwrap(), "original");
+        for (old, installer, error) in [
+            (
+                "incomplete",
+                TEST_SETUP,
+                "Rollback copy does not match installed file",
+            ),
+            ("original", "damaged", "Staged Setup checksum mismatch"),
+        ] {
+            fs::write(&backup, old).unwrap();
+            fs::write(&staged, installer).unwrap();
+            let mut helper = helper_command("Invoke-Handoff")
+                .unwrap()
+                .env("RCR_UPDATE_PID", std::process::id().to_string())
+                .env("RCR_UPDATE_CURRENT", &current)
+                .env("RCR_UPDATE_BACKUP", &backup)
+                .env("RCR_UPDATE_DIR", &root)
+                .env("RCR_SETUP_SHA256", checksum(TEST_SETUP))
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let handoff = wait_for_helper(&mut helper, &armed);
+            let _ = helper.kill();
+            let output = helper.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(handoff.is_err());
+            assert!(stderr.contains(error), "{stderr}");
+            assert!(!armed.exists());
+            assert_eq!(fs::read_to_string(&current).unwrap(), "original");
+        }
         fs::remove_file(current).unwrap();
         fs::remove_file(backup).unwrap();
+        fs::remove_file(staged).unwrap();
         fs::remove_dir(root).unwrap();
     }
 
@@ -696,19 +774,22 @@ function Wait-RcrStartup($child) {
         run_helper_case(
             "$lock = [IO.File]::Open($current, 'Open', 'Read', 'Read')",
             "old",
-            "start-old,probe-old",
+            "setup,start-old,probe-old",
+            false,
             false,
         );
     }
 
     #[test]
     fn damaged_staged_file_is_not_launched() {
-        run_helper_case(
-            "[IO.File]::WriteAllText($staged, 'damaged')",
-            "old",
-            "start-old,probe-old",
-            false,
-        );
+        run_helper_case("", "old", "start-old,probe-old", false, true);
+    }
+
+    #[test]
+    fn setup_failure_or_wrong_installed_checksum_restores_the_old_executable() {
+        for injected in ["$setupExitCode = 4", "$payload = 'unexpected executable'"] {
+            run_helper_case(injected, "old", "setup,start-old,probe-old", false, false);
+        }
     }
 
     #[test]
@@ -716,13 +797,15 @@ function Wait-RcrStartup($child) {
         run_helper_case(
             "$launchError = $true",
             "old",
-            "start-new,start-old,probe-old",
+            "setup,start-new,start-old,probe-old",
+            false,
             false,
         );
         run_helper_case(
             "$badStartup = 'crash'",
             "old",
-            "start-new,probe-new,start-old,probe-old",
+            "setup,start-new,probe-new,start-old,probe-old",
+            false,
             false,
         );
     }
@@ -732,7 +815,8 @@ function Wait-RcrStartup($child) {
         run_helper_case(
             "$badStartup = 'timeout'",
             "old",
-            "start-new,probe-new,stop-new,start-old,probe-old",
+            "setup,start-new,probe-new,stop-new,start-old,probe-old",
+            false,
             false,
         );
     }
@@ -742,21 +826,27 @@ function Wait-RcrStartup($child) {
         run_helper_case(
             "$launchError = $true; $denyFirstRecovery = $true; function Start-Sleep {}",
             "old",
-            "start-new,start-old,start-backup,start-old,probe-old",
+            "setup,start-new,start-old,start-backup,start-old,probe-old",
+            false,
             false,
         );
     }
 
     #[test]
-    fn partial_replace_can_restore_a_missing_destination() {
-        run_helper_case("function Replace-Current($source) { [IO.File]::Delete($current); throw 'rename failed' }",
-            "old", "start-old,probe-old", false);
+    fn failed_setup_can_restore_a_missing_destination() {
+        run_helper_case(
+            "$removeDuringSetup = $true; $setupExitCode = 4",
+            "old",
+            "setup,start-old,probe-old",
+            false,
+            false,
+        );
     }
 
     #[test]
     fn second_update_from_emergency_process_targets_the_installed_sibling() {
         let dir = std::env::temp_dir().join("installation with spaces");
-        let installed = dir.join("portable name.exe");
+        let installed = dir.join("RCR.exe");
         let backup = dir.join(".rcr-update-12345.exe");
         assert_eq!(
             installation_target(&backup, Some(installed.clone())).unwrap(),
@@ -765,6 +855,7 @@ function Wait-RcrStartup($child) {
         assert!(installation_target(&backup, None).is_err());
         assert!(installation_target(&backup, Some(dir.join(".rcr-update-other.exe"))).is_err());
         assert!(installation_target(&backup, Some(dir.join("other").join("rcr.exe"))).is_err());
+        assert!(installation_target(&dir.join("renamed.exe"), None).is_err());
         assert_eq!(
             installation_target(&installed, Some(backup)).unwrap(),
             installed
@@ -776,8 +867,9 @@ function Wait-RcrStartup($child) {
         run_helper_case(
             "$badStartup = 'crash'; $lockAfterCrash = $true",
             "old",
-            "start-new,probe-new,start-backup,probe-backup",
+            "setup,start-new,probe-new,start-backup,probe-backup",
             true,
+            false,
         );
     }
 
@@ -786,16 +878,18 @@ function Wait-RcrStartup($child) {
         run_helper_case(
             "$lock = [IO.File]::Open($backup, 'Open', 'Read', 'Read')",
             "new",
-            "start-new,probe-new",
+            "setup,start-new,probe-new",
             true,
+            false,
         );
     }
 
     #[test]
     fn checking_only_fetches_metadata_and_download_uses_the_selected_release() {
-        let exe = b"MZ example executable";
-        let hash = format!("{:x}", Sha256::digest(exe));
-        let manifest = format!("1.10.0\n{hash}\n");
+        let setup = TEST_SETUP.as_bytes();
+        let setup_hash = checksum(TEST_SETUP);
+        let app_hash = checksum("MZ installed executable");
+        let manifest = format!("1.10.0\n{setup_hash}\n{app_hash}\n");
         let metadata = |url: &str, limit| {
             assert_eq!(url, format!("{RELEASES}/latest/download/{MANIFEST}"));
             assert_eq!(limit, MANIFEST_LIMIT);
@@ -808,11 +902,13 @@ function Wait-RcrStartup($child) {
         let update = download_release(selected, |url, limit| {
             assert_eq!(url, format!("{RELEASES}/download/v1.10.0/{ASSET}"));
             assert_eq!(limit, ASSET_LIMIT);
-            Ok(Some(exe.to_vec()))
+            Ok(Some(setup.to_vec()))
         })
         .unwrap();
         assert_eq!(update.version, "v1.10.0");
-        assert_eq!(update.executable, exe);
+        assert_eq!(update.setup, setup);
+        assert_eq!(update.checksums.setup, setup_hash);
+        assert_eq!(update.checksums.installed, app_hash);
 
         let selected = discover_release("1.9.12", metadata).unwrap().unwrap();
         assert!(
@@ -822,14 +918,23 @@ function Wait-RcrStartup($child) {
 
     #[test]
     fn release_manifest_and_integrity() {
-        let exe = b"MZ example executable";
-        let hash = format!("{:X}", Sha256::digest(exe));
-        let manifest = format!("1.10.0\r\n{hash}\r\n");
-        let (version, checksum) = parse_manifest(manifest.as_bytes()).unwrap();
+        let setup = TEST_SETUP.as_bytes();
+        let setup_hash = checksum(TEST_SETUP).to_ascii_uppercase();
+        let app_hash = checksum("MZ installed executable").to_ascii_uppercase();
+        let manifest = format!("1.10.0\r\n{setup_hash}\r\n{app_hash}\r\n");
+        let (version, checksums) = parse_manifest(manifest.as_bytes()).unwrap();
         assert!(version > version_tuple("1.9.12").unwrap());
-        assert!(verify_executable(exe, &checksum).is_ok());
-        assert!(verify_executable(b"MZ different file", &checksum).is_err());
-        assert!(parse_manifest(format!("../1.10.0\n{hash}").as_bytes()).is_err());
-        assert!(parse_manifest(b"1.10.0\nmissing").is_err());
+        assert_eq!(checksums.installed, app_hash.to_ascii_lowercase());
+        assert!(verify_executable(setup, &checksums.setup).is_ok());
+        assert!(verify_executable(b"MZ different file", &checksums.setup).is_err());
+        for malformed in [
+            format!("../1.10.0\n{setup_hash}\n{app_hash}"),
+            format!("1.10.0\n{setup_hash}"),
+            format!("1.10.0\n{setup_hash}\n{app_hash}\nextra"),
+            format!("1.10.0\nmissing\n{app_hash}"),
+            format!("1.10.0\n{setup_hash}\n缺少"),
+        ] {
+            assert!(parse_manifest(malformed.as_bytes()).is_err());
+        }
     }
 }

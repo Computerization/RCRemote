@@ -1,8 +1,8 @@
 # RCRemote
 
-RCRemote 用连接码远程控制 Windows 电脑。Windows 安装版和便携版均可作主控、被控或中继，Linux 和 macOS 提供图形主控端。
+RCRemote 用连接码远程控制 Windows 电脑。Windows 桌面版可作主控、被控或中继，Linux 和 macOS 提供图形主控端。
 
-RCRemote lets you control a Windows computer using a connection code. Both Windows editions can act as a controller, host, or relay. Graphical controllers are also available for Linux and macOS.
+RCRemote lets you control a Windows computer using a connection code. The Windows desktop app can act as a controller, host, or relay. Graphical controllers are also available for Linux and macOS.
 
 ## 亮点 / Highlights
 
@@ -17,7 +17,9 @@ RCRemote lets you control a Windows computer using a connection code. Both Windo
 
 ## 下载 / Download
 
-[Windows x64 安装版 / Setup](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64-setup.exe) · [Windows x64 便携版 / Portable](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64.exe)
+[Windows x64 桌面安装包 / Desktop Setup](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64-setup.exe)
+
+Windows 后续版本统一通过安装包发布。v1.8.35 及更早版本首次升级需手动运行一次新版 Setup，之后可在应用内更新。从便携版迁移时，关闭 RCRemote 后可将原来的 `RCRemote-Data` 复制到新安装目录。 Future Windows releases use Setup. Run the new Setup manually once to upgrade from v1.8.35 or earlier, then update from within the app. To migrate settings from a portable copy, close RCRemote and copy its `RCRemote-Data` folder to the new installation directory.
 
 图形主控端 / Graphical controller: [Linux x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-client-linux-x64.tar.gz) · [macOS Apple Silicon](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-client-macos-arm64.zip)
 

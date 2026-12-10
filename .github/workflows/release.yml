@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
-      - name: Build and prepare update assets
+      - name: Build the Windows desktop executable and Hub
         shell: pwsh
         env:
           RUSTFLAGS: '-C target-feature=+crt-static'
@@ -43,14 +43,10 @@ jobs:
           }
           cargo build --release --locked -p rcr --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE) { throw 'RCRemote build failed.' }
-          $asset = 'rcr-windows-x64.exe'
-          Copy-Item -LiteralPath target/x86_64-pc-windows-msvc/release/rcr.exe -Destination $asset
-          $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
-          @($version, $hash) | Set-Content -LiteralPath rcr-windows-x64.manifest -Encoding ascii
           cargo build --release --locked -p rcrhub --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE) { throw 'RCRemote Hub build failed.' }
           Copy-Item -LiteralPath target/x86_64-pc-windows-msvc/release/rcrhub.exe -Destination rcrhub-windows-x64.exe
-      - name: Build Windows Setup from the portable executable
+      - name: Build Windows Setup
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -64,21 +60,24 @@ jobs:
           $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-')
           $process = Start-Process -FilePath $compilerSetup -ArgumentList ($silent + '/CURRENTUSER' + ('/DIR="{0}"' -f $compilerDir)) -WindowStyle Hidden -Wait -PassThru
           if ($process.ExitCode) { throw "Inno Setup installation failed ($($process.ExitCode))." }
-          $version = Get-Content -LiteralPath rcr-windows-x64.manifest -TotalCount 1
-          $portable = (Resolve-Path -LiteralPath rcr-windows-x64.exe).Path
-          & (Join-Path $compilerDir 'ISCC.exe') "/DAppVersion=$version" "/DAppExe=$portable" "/O$($PWD.Path)" 'RCRemote/installer/windows.iss'
+          $version = $env:RELEASE_TAG.Substring(1)
+          $app = (Resolve-Path -LiteralPath target/x86_64-pc-windows-msvc/release/rcr.exe).Path
+          & (Join-Path $compilerDir 'ISCC.exe') "/DAppVersion=$version" "/DAppExe=$app" "/O$($PWD.Path)" 'RCRemote/installer/windows.iss'
           if ($LASTEXITCODE) { throw 'RCRemote Setup build failed.' }
       - name: Verify the per-user Windows installation
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $setup = (Resolve-Path -LiteralPath rcr-windows-x64-setup.exe).Path
-          $process = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-' -WindowStyle Hidden -Wait -PassThru
+          $installDir = Join-Path $env:LOCALAPPDATA 'Programs/RCRemote'
+          $installerArgs = @('/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-',
+            '/NOCLOSEAPPLICATIONS', ('/DIR="{0}"' -f $installDir))
+          $process = Start-Process -FilePath $setup -ArgumentList $installerArgs -WindowStyle Hidden -Wait -PassThru
           if ($process.ExitCode) { throw "RCRemote Setup failed ($($process.ExitCode))." }
-          $installed = Join-Path $env:LOCALAPPDATA 'Programs/RCRemote/rcr.exe'
-          $manifestHash = (Get-Content -LiteralPath rcr-windows-x64.manifest)[1]
-          if ((Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash -ne $manifestHash) {
-            throw 'Setup did not install the executable used by the updater.'
+          $installed = Join-Path $installDir 'rcr.exe'
+          $appHash = (Get-FileHash -LiteralPath target/x86_64-pc-windows-msvc/release/rcr.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash -ne $appHash) {
+            throw 'Setup did not install the desktop executable from this build.'
           }
           $launcher = Join-Path ([Environment]::GetFolderPath('Programs')) 'RCRemote/RCRemote.lnk'
           if (!(Test-Path -LiteralPath $launcher -PathType Leaf)) { throw 'Start menu shortcut is missing.' }
@@ -86,14 +85,14 @@ jobs:
           if ($shortcut.TargetPath -ne $installed) { throw 'Start menu shortcut points to a different executable.' }
           $setupHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
           "$setupHash  rcr-windows-x64-setup.exe" | Set-Content -LiteralPath rcr-windows-x64-setup.sha256 -Encoding ascii
+          @($env:RELEASE_TAG.Substring(1), $setupHash, $appHash) | Set-Content -LiteralPath rcr-windows-x64-setup.manifest -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
           name: rcr-windows
           path: |
-            rcr-windows-x64.exe
-            rcr-windows-x64.manifest
             rcr-windows-x64-setup.exe
             rcr-windows-x64-setup.sha256
+            rcr-windows-x64-setup.manifest
             rcrhub-windows-x64.exe
           if-no-files-found: error
 
@@ -353,7 +352,7 @@ jobs:
             digest=$(sha256sum "$asset" | cut -d' ' -f1)
             printf '%s %s %s\n' "$digest" "$(stat -c '%s' "$asset")" "$asset"
           done > rcrrelay-sha256.txt
-          gh release create "$RELEASE_TAG" rcr-windows-x64.exe rcr-windows-x64.manifest rcr-windows-x64-setup.exe rcr-windows-x64-setup.sha256 \
+          gh release create "$RELEASE_TAG" rcr-windows-x64-setup.exe rcr-windows-x64-setup.sha256 rcr-windows-x64-setup.manifest \
             rcrhub-windows-x64.exe rcrhub-linux-x64 \
             rcrrelay-windows-x64.exe rcrrelay-linux-armv7 rcrrelay-linux-arm64 rcrrelay-linux-x64 rcrrelay-sha256.txt \
             rcr-client-linux-x64.tar.gz rcr-client-macos-arm64.zip \

@@ -2,7 +2,7 @@
   #error "Pass the RCRemote release version with /DAppVersion."
 #endif
 #ifndef AppExe
-  #error "Pass the portable release executable's absolute path with /DAppExe."
+  #error "Pass the desktop executable's absolute path with /DAppExe."
 #endif
 
 [Setup]
