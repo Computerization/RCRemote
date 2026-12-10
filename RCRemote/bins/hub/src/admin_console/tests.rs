@@ -200,6 +200,7 @@ impl TestHub {
 fn connect_request(key: u8, method: ConnectionMethod) -> ConnectRequest {
     ConnectRequest {
         target: OTHER_DEVICE_ID.into(),
+        target_epoch: None,
         public_key: [key; 32],
         bitrate_kbps: 10_000,
         relay_only: false,

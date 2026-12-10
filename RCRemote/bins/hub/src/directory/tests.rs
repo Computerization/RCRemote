@@ -122,6 +122,7 @@ fn token(directory: &mut Directory, account: u64) -> String {
 fn request(target: String, keys: &SessionKey, bitrate_kbps: u32) -> ConnectRequest {
     ConnectRequest {
         target,
+        target_epoch: None,
         public_key: keys.public_key(),
         bitrate_kbps,
         relay_only: false,
@@ -161,6 +162,672 @@ fn enroll_host(directory: &mut Directory, account: u64, direct: bool) -> (String
         .unwrap()
         .id;
     (token, id)
+}
+
+#[test]
+fn rotating_token_removes_both_directions_and_old_notices_without_touching_other_devices() {
+    let mut dir = directory(Vec::new(), Vec::new());
+    let (a, a_id) = enroll_host(&mut dir, 42, true);
+    let (old, id) = enroll_host(&mut dir, 42, true);
+    let (_c, c_id) = enroll_host(&mut dir, 42, true);
+    let (d, d_id) = enroll_host(&mut dir, 42, true);
+    let (_e, e_id) = enroll_host(&mut dir, 42, true);
+    let identity = dir.store.user(&token_hash(&old)).unwrap().unwrap();
+    let connect = |target: &str| SyncRequest {
+        multi_session: true,
+        connect_many: vec![request(target.into(), &SessionKey::new(), 10_000)],
+        ..host(true, Vec::new())
+    };
+    sync(&mut dir, &a, connect(&id));
+    let original = sync(&mut dir, &old, host(true, Vec::new()))
+        .offers
+        .remove(0)
+        .id;
+    dir.allocate(
+        &a_id,
+        switch_slot(&original),
+        request(id.clone(), &SessionKey::new(), 10_000),
+        Vec::new(),
+        Instant::now(),
+    );
+    sync(&mut dir, &old, connect(&c_id));
+    sync(&mut dir, &d, connect(&e_id));
+    assert_eq!(dir.links.len(), 4);
+
+    let now = Instant::now();
+    dir.notice(
+        &id,
+        &c_id,
+        &request(c_id.clone(), &SessionKey::new(), 1),
+        "old",
+        now,
+    );
+    let to_old = request(id.clone(), &SessionKey::new(), 1);
+    dir.notice(&a_id, &id, &to_old, "old", now);
+    dir.notice(&a_id, &switch_slot(&original), &to_old, "old switch", now);
+    dir.notice(
+        &d_id,
+        &c_id,
+        &request(c_id.clone(), &SessionKey::new(), 1),
+        "keep",
+        now,
+    );
+    let new = random_secret();
+    assert_eq!(
+        dir.rotate_token(&old, &new, |_| true).unwrap(),
+        RotateStatus::Success
+    );
+    assert!(!dir.sessions.contains_key(&id));
+    assert_eq!(dir.links.len(), 1);
+    assert_eq!(dir.links[0].controller, d_id);
+    assert_eq!(dir.links[0].host, e_id);
+    assert!(!dir.notices.contains_key(&id));
+    assert!(!dir.notices.contains_key(&a_id));
+    assert!(dir.rotation_notices[&a_id].contains_key(&id));
+    assert!(dir.rotation_notices[&a_id].contains_key(&switch_slot(&original)));
+    assert_eq!(dir.notices[&d_id].len(), 1);
+    assert!(dir.store.user(&token_hash(&old)).unwrap().is_none());
+    let updated = dir.store.user(&token_hash(&new)).unwrap().unwrap();
+    let epoch = updated.host_epoch.clone().unwrap();
+    assert_eq!(
+        (
+            updated.id,
+            updated.account,
+            updated.name,
+            updated.expires_at
+        ),
+        (
+            identity.id,
+            identity.account,
+            identity.name,
+            identity.expires_at
+        )
+    );
+    assert!(dir
+        .sync(&old, host(true, vec![]), Instant::now(), |_| true)
+        .unwrap()
+        .is_none());
+
+    let stale_report = Report {
+        offer_id: original.clone(),
+        phase: Phase::Ready,
+        public_key: Some(SessionKey::new().public_key()),
+    };
+    assert!(sync(&mut dir, &new, host(true, vec![stale_report]))
+        .offers
+        .is_empty());
+    let stale_switch = SyncRequest {
+        multi_session: true,
+        route_switches: BTreeMap::from([(
+            original.clone(),
+            request(id.clone(), &SessionKey::new(), 10_000),
+        )]),
+        ..host(true, Vec::new())
+    };
+    sync(&mut dir, &a, stale_switch);
+    assert!(dir.links.iter().all(|link| link.offer.id != original));
+    assert!(sync(&mut dir, &new, host(true, vec![])).offers.is_empty());
+
+    let mut fresh_request = connect(&id);
+    fresh_request.connect_many[0].target_epoch = Some(epoch);
+    sync(&mut dir, &a, fresh_request);
+    let fresh = dir
+        .links
+        .iter()
+        .find(|link| link.host == id)
+        .unwrap()
+        .offer
+        .id
+        .clone();
+    assert_ne!(fresh, original);
+    dir.notice(
+        &a_id,
+        &switch_slot(&original),
+        &to_old,
+        "new notice",
+        Instant::now(),
+    );
+    let audit_count = dir.store.recent_audit().unwrap().len();
+    assert!(dir.notices[&a_id].contains_key(&switch_slot(&original)));
+    assert_eq!(
+        dir.rotate_token(&new, &new, |_| true).unwrap(),
+        RotateStatus::Success
+    );
+    assert!(dir.sessions.contains_key(&id));
+    assert!(dir.links.iter().any(|link| link.offer.id == fresh));
+    assert!(dir.notices[&a_id].contains_key(&switch_slot(&original)));
+    assert_eq!(dir.store.recent_audit().unwrap().len(), audit_count);
+    assert_eq!(sync(&mut dir, &new, host(true, vec![])).offers[0].id, fresh);
+}
+
+#[test]
+fn rejected_rotations_preserve_tokens_sessions_links_and_notices() {
+    use crate::store::accounts::AccountStatus;
+    let mut dir = directory(Vec::new(), Vec::new());
+    let (old, id) = enroll_host(&mut dir, 42, true);
+    let (other, other_id) = enroll_host(&mut dir, 42, true);
+    sync(
+        &mut dir,
+        &old,
+        SyncRequest {
+            multi_session: true,
+            connect_many: vec![request(other_id.clone(), &SessionKey::new(), 10_000)],
+            ..host(true, Vec::new())
+        },
+    );
+    let offer = dir.links[0].offer.id.clone();
+    dir.notice(
+        &id,
+        "switch:old",
+        &request(other_id, &SessionKey::new(), 1),
+        "keep",
+        Instant::now(),
+    );
+    let new = random_secret();
+    for invalid in [
+        "",
+        "abc",
+        "0123456789abcdef0123456789abcdeg",
+        "0123456789abcdef0123456789abcdeé",
+    ] {
+        assert_eq!(
+            dir.rotate_token(&old, invalid, |_| true).unwrap(),
+            RotateStatus::Invalid
+        );
+    }
+    assert_eq!(
+        dir.rotate_token(&old, &other, |_| true).unwrap(),
+        RotateStatus::Invalid
+    );
+    assert_eq!(
+        dir.rotate_token(&random_secret(), &new, |_| true).unwrap(),
+        RotateStatus::Unauthorized
+    );
+    assert_eq!(
+        dir.rotate_token(&old, &new, |_| false).unwrap(),
+        RotateStatus::Unauthorized
+    );
+    assert_eq!(
+        dir.rotate_token(&old, &old, |_| false).unwrap(),
+        RotateStatus::Unauthorized
+    );
+    dir.store
+        .update_account(42, Some(AccountStatus::Suspended), None)
+        .unwrap();
+    assert_eq!(
+        dir.rotate_token(&old, &new, |_| true).unwrap(),
+        RotateStatus::Unauthorized
+    );
+    assert_eq!(
+        dir.rotate_token(&old, &old, |_| true).unwrap(),
+        RotateStatus::Unauthorized
+    );
+    dir.store
+        .update_account(42, Some(AccountStatus::Active), None)
+        .unwrap();
+    assert!(dir.store.user(&token_hash(&old)).unwrap().is_some());
+    assert!(dir.store.user(&token_hash(&other)).unwrap().is_some());
+    assert!(dir.store.user(&token_hash(&new)).unwrap().is_none());
+    assert!(dir.sessions.contains_key(&id));
+    assert_eq!(dir.links[0].offer.id, offer);
+    assert!(dir.notices[&id].contains_key("switch:old"));
+}
+
+#[test]
+fn rotation_database_failure_keeps_online_state() {
+    let temp = std::env::temp_dir().join(format!("rcrhub-rotation-dir-{}", random_secret()));
+    std::fs::create_dir(&temp).unwrap();
+    let database = temp.join("hub.sqlite");
+    let store = Store::open(&database).unwrap();
+    let mut dir = Directory::new(
+        store,
+        Vec::new(),
+        Vec::new(),
+        true,
+        150_000,
+        RelayPolicy::default(),
+    );
+    let (old, id) = enroll_host(&mut dir, 42, true);
+    let (_, target) = enroll_host(&mut dir, 42, true);
+    sync(
+        &mut dir,
+        &old,
+        SyncRequest {
+            multi_session: true,
+            connect_many: vec![request(target, &SessionKey::new(), 10_000)],
+            ..host(true, Vec::new())
+        },
+    );
+    let offer = dir.links[0].offer.id.clone();
+    let external = rusqlite::Connection::open(&database).unwrap();
+    external
+        .execute_batch(
+            "CREATE TRIGGER fail_rotation BEFORE INSERT ON audit
+         WHEN NEW.action='device_token_rotated' BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+        )
+        .unwrap();
+    let new = random_secret();
+    assert!(dir.rotate_token(&old, &new, |_| true).is_err());
+    assert!(dir.store.user(&token_hash(&old)).unwrap().is_some());
+    assert!(dir.store.user(&token_hash(&new)).unwrap().is_none());
+    assert!(dir.sessions.contains_key(&id));
+    assert_eq!(dir.links[0].offer.id, offer);
+    drop(external);
+    drop(dir);
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn epoch_wire_fields_default_for_legacy_hubs_and_devices() {
+    use serde_json::json;
+    let device: Device = serde_json::from_value(json!({
+        "id":"device", "name":"PC", "can_host":true,
+        "account":"user", "version":"1", "protocol":1
+    }))
+    .unwrap();
+    assert!(device.host_epoch.is_none());
+    assert!(serde_json::to_value(device)
+        .unwrap()
+        .get("host_epoch")
+        .is_none());
+    let request = request("device".into(), &SessionKey::new(), 10_000);
+    let value = serde_json::to_value(&request).unwrap();
+    assert!(value.get("target_epoch").is_none());
+    assert!(serde_json::from_value::<ConnectRequest>(value)
+        .unwrap()
+        .target_epoch
+        .is_none());
+    let legacy: SyncReply = serde_json::from_value(json!({
+        "account":"user", "devices":[], "relays":[], "offers":[], "outgoing":null
+    }))
+    .unwrap();
+    assert!(!legacy.supports_host_epoch);
+}
+
+#[test]
+fn epoch_rejects_delayed_requests_across_time_restart_and_handover() {
+    let temp = std::env::temp_dir().join(format!("rcrhub-epoch-directory-{}", random_secret()));
+    std::fs::create_dir(&temp).unwrap();
+    let database = temp.join("hub.sqlite");
+    let open = || {
+        Directory::new(
+            Store::open(&database).unwrap(),
+            Vec::new(),
+            Vec::new(),
+            true,
+            150_000,
+            RelayPolicy::default(),
+        )
+    };
+    let mut dir = open();
+    let (controller, controller_id) = enroll_host(&mut dir, 42, true);
+    let (old, target_id) = enroll_host(&mut dir, 42, true);
+    let (_other, other_id) = enroll_host(&mut dir, 42, true);
+    let old_request = request(target_id.clone(), &SessionKey::new(), 10_000);
+    let other_request = request(other_id.clone(), &SessionKey::new(), 10_000);
+    let multi = |connect_many| SyncRequest {
+        multi_session: true,
+        connect_many,
+        ..host(true, Vec::new())
+    };
+    let mut preguess = old_request.clone();
+    preguess.target_epoch = Some(random_secret());
+    let rejected = sync(&mut dir, &controller, multi(vec![preguess]));
+    assert!(
+        matches!(&rejected.outgoing_many[&target_id], Outgoing::Failed { message } if message.contains("刷新"))
+    );
+    let initial = sync(
+        &mut dir,
+        &controller,
+        multi(vec![old_request.clone(), other_request.clone()]),
+    );
+    assert!(initial.supports_host_epoch);
+    assert!(matches!(
+        &initial.outgoing_many[&target_id],
+        Outgoing::Waiting
+    ));
+    assert!(matches!(
+        &initial.outgoing_many[&other_id],
+        Outgoing::Waiting
+    ));
+    let initial_id = dir
+        .links
+        .iter()
+        .find(|link| link.host == target_id)
+        .unwrap()
+        .offer
+        .id
+        .clone();
+    dir.links
+        .iter_mut()
+        .find(|link| link.host == target_id)
+        .unwrap()
+        .state = State::Active;
+    let other_offer = dir
+        .links
+        .iter()
+        .find(|link| link.host == other_id)
+        .unwrap()
+        .offer
+        .id
+        .clone();
+    dir.notice(
+        &controller_id,
+        "switch:unrelated",
+        &other_request,
+        "keep",
+        Instant::now(),
+    );
+    let new = random_secret();
+    assert_eq!(
+        dir.rotate_token(&old, &new, |_| true).unwrap(),
+        RotateStatus::Success
+    );
+    assert!(dir.links.iter().any(|link| link.offer.id == other_offer));
+    assert!(dir.notices[&controller_id].contains_key("switch:unrelated"));
+    let failure = sync(
+        &mut dir,
+        &controller,
+        SyncRequest {
+            multi_session: true,
+            ..host(true, Vec::new())
+        },
+    );
+    assert!(matches!(
+        &failure.outgoing_many[&target_id],
+        Outgoing::Failed { .. }
+    ));
+    assert!(sync(&mut dir, &new, host(true, Vec::new()))
+        .offers
+        .is_empty());
+    let listing = sync(
+        &mut dir,
+        &controller,
+        SyncRequest {
+            multi_session: true,
+            ..host(true, Vec::new())
+        },
+    );
+    let epoch = listing
+        .devices
+        .iter()
+        .find(|device| device.id == target_id)
+        .unwrap()
+        .host_epoch
+        .clone()
+        .unwrap();
+    assert!(rcremote::relay::valid_secret(&epoch));
+    for _ in 0..3 {
+        let reply = sync(&mut dir, &controller, multi(vec![old_request.clone()]));
+        assert!(
+            matches!(&reply.outgoing_many[&target_id], Outgoing::Failed { message } if message.contains("升级"))
+        );
+        assert!(sync(&mut dir, &new, host(true, Vec::new()))
+            .offers
+            .is_empty());
+    }
+
+    // Ordinary and rotation notices have expired, but the database epoch still rejects replay.
+    let later = Instant::now() + ROTATION_NOTICE_TIMEOUT + Duration::from_secs(1);
+    dir.tick(later);
+    let at = |dir: &mut Directory, token: &str, mut request: SyncRequest| {
+        request.protocol = rcremote::quic::VERSION;
+        request.version = rcremote::VERSION_STR.into();
+        dir.sync(token, request, later, |_| true).unwrap().unwrap()
+    };
+    at(&mut dir, &new, host(true, Vec::new()));
+    let reply = at(&mut dir, &controller, multi(vec![old_request.clone()]));
+    assert!(
+        matches!(&reply.outgoing_many[&target_id], Outgoing::Failed { message } if message.contains("升级"))
+    );
+    assert!(dir.rotation_notices.is_empty());
+    assert!(dir.links.iter().all(|link| link.host != target_id));
+
+    let mut fresh_request = request(target_id.clone(), &SessionKey::new(), 10_000);
+    fresh_request.target_epoch = Some(epoch.clone());
+    let reply = at(&mut dir, &controller, multi(vec![fresh_request.clone()]));
+    assert!(matches!(
+        &reply.outgoing_many[&target_id],
+        Outgoing::Waiting
+    ));
+    let fresh_id = dir
+        .links
+        .iter()
+        .find(|link| link.host == target_id)
+        .unwrap()
+        .offer
+        .id
+        .clone();
+    assert_ne!(fresh_id, initial_id);
+    let rejected = at(&mut dir, &controller, multi(vec![old_request.clone()]));
+    assert!(matches!(
+        &rejected.outgoing_many[&target_id],
+        Outgoing::Failed { .. }
+    ));
+    assert!(dir.links.iter().any(|link| link.offer.id == fresh_id));
+    dir.links
+        .iter_mut()
+        .find(|link| link.offer.id == fresh_id)
+        .unwrap()
+        .state = State::Active;
+    let mut candidate = request(target_id.clone(), &SessionKey::new(), 10_000);
+    candidate.target_epoch = Some(epoch.clone());
+    let switching = |request: ConnectRequest| SyncRequest {
+        multi_session: true,
+        route_switches: BTreeMap::from([(fresh_id.clone(), request)]),
+        ..host(true, Vec::new())
+    };
+    at(&mut dir, &controller, switching(candidate.clone()));
+    let switch_slot = switch_slot(&fresh_id);
+    let candidate_id = dir
+        .links
+        .iter()
+        .find(|link| link.slot == switch_slot)
+        .unwrap()
+        .offer
+        .id
+        .clone();
+    let blocked = at(&mut dir, &controller, switching(old_request.clone()));
+    assert!(
+        matches!(&blocked.outgoing_many[&switch_slot], Outgoing::Failed { message } if message.contains("升级"))
+    );
+    assert!(dir.links.iter().any(|link| link.offer.id == candidate_id));
+    drop(dir);
+
+    let mut dir = open();
+    sync(&mut dir, &new, host(true, Vec::new()));
+    let reply = sync(&mut dir, &controller, multi(vec![old_request.clone()]));
+    assert!(
+        matches!(&reply.outgoing_many[&target_id], Outgoing::Failed { message } if message.contains("升级"))
+    );
+    assert!(sync(&mut dir, &new, host(true, Vec::new()))
+        .offers
+        .is_empty());
+    let legacy_reply = sync(
+        &mut dir,
+        &controller,
+        SyncRequest {
+            connect_to: Some(old_request.clone()),
+            ..host(true, Vec::new())
+        },
+    );
+    assert!(
+        matches!(legacy_reply.outgoing, Some(Outgoing::Failed { message }) if message.contains("升级"))
+    );
+    dir.allocate(
+        &controller_id,
+        target_id.clone(),
+        old_request.clone(),
+        Vec::new(),
+        Instant::now(),
+    );
+    assert!(dir.links.iter().all(|link| link.host != target_id));
+    let current = dir
+        .store
+        .user(&token_hash(&new))
+        .unwrap()
+        .unwrap()
+        .host_epoch
+        .unwrap();
+    assert_eq!(current, epoch);
+    let mut after_restart = request(target_id.clone(), &SessionKey::new(), 10_000);
+    after_restart.target_epoch = Some(epoch.clone());
+    let connected = sync(&mut dir, &controller, multi(vec![after_restart]));
+    assert!(matches!(
+        &connected.outgoing_many[&target_id],
+        Outgoing::Waiting
+    ));
+    let active_offer = sync(&mut dir, &new, host(true, Vec::new()))
+        .offers
+        .remove(0)
+        .id;
+    assert_eq!(
+        dir.rotate_token(&new, &new, |_| true).unwrap(),
+        RotateStatus::Success
+    );
+    assert_eq!(
+        dir.store
+            .user(&token_hash(&new))
+            .unwrap()
+            .unwrap()
+            .host_epoch
+            .as_deref(),
+        Some(epoch.as_str())
+    );
+    assert!(dir.links.iter().any(|link| link.offer.id == active_offer));
+    let newest = random_secret();
+    assert_eq!(
+        dir.rotate_token(&new, &newest, |_| true).unwrap(),
+        RotateStatus::Success
+    );
+    sync(&mut dir, &newest, host(true, Vec::new()));
+    let outdated = sync(&mut dir, &controller, multi(vec![fresh_request]));
+    assert!(
+        matches!(&outdated.outgoing_many[&target_id], Outgoing::Failed { message } if message.contains("刷新"))
+    );
+    assert!(sync(&mut dir, &newest, host(true, Vec::new()))
+        .offers
+        .is_empty());
+    drop(dir);
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[tokio::test]
+async fn rotate_token_http_validates_requests_and_authenticates_sync() {
+    use crate::{router, App};
+    use axum::http::StatusCode;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let mut dir = directory(Vec::new(), Vec::new());
+    let old = token(&mut dir, 42);
+    let other = token(&mut dir, 42);
+    let denied = token(&mut dir, 99);
+    let new = random_secret();
+    let directory = Arc::new(Mutex::new(dir));
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let app = App {
+        directory: Arc::clone(&directory),
+        pending: Arc::default(),
+        oauth_requests: Arc::new(tokio::sync::Semaphore::new(1)),
+        http: http.clone(),
+        relay_catalog: crate::relay_updates::catalog::client().unwrap(),
+        github_client_id: "test".into(),
+        github_users: Arc::new([42].into_iter().collect()),
+        allow_any_github_user: false,
+        admin_hash: None,
+        join_hash: None,
+        geoip: None,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router(app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let url = format!("{base}/device/rotate-token");
+    for (credential, payload, expected) in [
+        (None, json!({"new_token": new}), StatusCode::UNAUTHORIZED),
+        (
+            Some(&denied),
+            json!({"new_token": denied}),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            Some(&old),
+            json!({"new_token": "bad"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(&old),
+            json!({"new_token": other}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (Some(&old), json!({}), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            Some(&old),
+            json!({"new_token": 42}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            Some(&old),
+            json!({"new_token": new, "extra": true}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let mut request = http.post(&url).json(&payload);
+        if let Some(credential) = credential {
+            request = request.bearer_auth(credential);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), expected);
+        let body = response.text().await.unwrap();
+        assert!(!body.contains(&old) && !body.contains(&other) && !body.contains(&new));
+    }
+    let response = http
+        .post(&url)
+        .bearer_auth(&old)
+        .json(&json!({"new_token": new}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(response.bytes().await.unwrap().is_empty());
+    for (credential, expected) in [(&old, StatusCode::UNAUTHORIZED), (&new, StatusCode::OK)] {
+        let response = http
+            .post(format!("{base}/sync"))
+            .bearer_auth(credential)
+            .json(&SyncRequest::default())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    let response = http
+        .post(&url)
+        .bearer_auth(&new)
+        .json(&json!({"new_token": new}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let response = http
+        .post(&url)
+        .bearer_auth(&old)
+        .json(&json!({"new_token": new}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    server.abort();
 }
 
 #[test]

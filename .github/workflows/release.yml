@@ -84,6 +84,8 @@ jobs:
           if (!(Test-Path -LiteralPath $launcher -PathType Leaf)) { throw 'Start menu shortcut is missing.' }
           $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($launcher)
           if ($shortcut.TargetPath -ne $installed) { throw 'Start menu shortcut points to a different executable.' }
+          $setupHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$setupHash  rcr-windows-x64-setup.exe" | Set-Content -LiteralPath rcr-windows-x64-setup.sha256 -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
           name: rcr-windows
@@ -91,6 +93,7 @@ jobs:
             rcr-windows-x64.exe
             rcr-windows-x64.manifest
             rcr-windows-x64-setup.exe
+            rcr-windows-x64-setup.sha256
             rcrhub-windows-x64.exe
           if-no-files-found: error
 
@@ -350,7 +353,7 @@ jobs:
             digest=$(sha256sum "$asset" | cut -d' ' -f1)
             printf '%s %s %s\n' "$digest" "$(stat -c '%s' "$asset")" "$asset"
           done > rcrrelay-sha256.txt
-          gh release create "$RELEASE_TAG" rcr-windows-x64.exe rcr-windows-x64.manifest rcr-windows-x64-setup.exe \
+          gh release create "$RELEASE_TAG" rcr-windows-x64.exe rcr-windows-x64.manifest rcr-windows-x64-setup.exe rcr-windows-x64-setup.sha256 \
             rcrhub-windows-x64.exe rcrhub-linux-x64 \
             rcrrelay-windows-x64.exe rcrrelay-linux-armv7 rcrrelay-linux-arm64 rcrrelay-linux-x64 rcrrelay-sha256.txt \
             rcr-client-linux-x64.tar.gz rcr-client-macos-arm64.zip \

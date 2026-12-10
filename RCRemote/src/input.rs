@@ -109,9 +109,12 @@ impl InputInjector {
                             mi: MOUSEINPUT {
                                 dx: 0,
                                 dy: 0,
-                                mouseData: (delta as i32 as u32)
-                                    | if horizontal { 0x8000_0000 } else { 0 },
-                                dwFlags: MOUSEEVENTF_WHEEL,
+                                mouseData: i32::from(delta) as u32,
+                                dwFlags: if horizontal {
+                                    MOUSEEVENTF_HWHEEL
+                                } else {
+                                    MOUSEEVENTF_WHEEL
+                                },
                                 time: 0,
                                 dwExtraInfo: 0,
                             },

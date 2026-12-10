@@ -731,6 +731,7 @@ mod tests {
         let mut hub = Agent::isolated();
         hub.state.online = true;
         let device = Device {
+            host_epoch: None,
             id: "desk".into(),
             name: "上海设计教室 · 三楼主机 · 长设备名称".into(),
             account: "long-organization-account-name".into(),

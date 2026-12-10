@@ -28,6 +28,7 @@ mod tests {
             state.online = true;
             state.status = "已接入组织服务".into();
             state.devices.push(rcremote::hub::Device {
+                host_epoch: None,
                 id: "desk".into(), name: "上海设计教室 · 三楼主机 · ".repeat(8),
                 account: "qa-member".into(), version: "1.8.1".into(),
                 protocol: rcremote::quic::VERSION, can_host: true,

@@ -762,8 +762,16 @@ impl Worker {
         } else {
             None
         };
+        // Keep the epoch from job creation when retrying the same request.
+        let target_epoch = self
+            .state
+            .devices
+            .iter()
+            .find(|device| device.id == target)
+            .and_then(|device| device.host_epoch.clone());
         let request = ConnectRequest {
             target: target.clone(),
+            target_epoch,
             bitrate_kbps: kbps,
             relay_only,
             public_key: key.public_key(),

@@ -274,6 +274,7 @@ mod tests {
         let reserve = |directory: &mut Directory, host: &str, bitrate_kbps| {
             let request = ConnectRequest {
                 target: host.into(),
+                target_epoch: None,
                 public_key: [1; 32],
                 bitrate_kbps,
                 relay_only: true,

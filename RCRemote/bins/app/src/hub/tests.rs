@@ -50,6 +50,97 @@ fn direct(id: &str) -> Outgoing {
     }
 }
 
+fn device(host_epoch: Option<&str>) -> Device {
+    Device {
+        id: "pc".into(),
+        host_epoch: host_epoch.map(str::to_owned),
+        name: "Test PC".into(),
+        can_host: true,
+        account: "test".into(),
+        version: rcremote::VERSION_STR.into(),
+        protocol: rcremote::quic::VERSION,
+    }
+}
+
+#[test]
+fn controller_pins_the_directory_epoch_for_each_connection_request() {
+    let (mut worker, _) = worker();
+    worker.state.multi_session = true;
+    worker.state.devices = vec![device(Some("epoch-a"))];
+
+    connect(&mut worker, "pc");
+    let initial = worker.sync_request();
+    assert_eq!(initial.connect_many[0].target_epoch.as_deref(), Some("epoch-a"));
+
+    worker.state.devices[0].host_epoch = Some("epoch-b".into());
+    let retry = worker.sync_request();
+    assert_eq!(retry.connect_many[0].target_epoch.as_deref(), Some("epoch-a"));
+    assert_eq!(retry.connect_many[0].public_key, initial.connect_many[0].public_key);
+
+    let route_id = "direct-route";
+    worker.sync_routes(
+        retry,
+        true,
+        None,
+        BTreeMap::from([("pc".into(), direct(route_id))]),
+    );
+    worker.sync_routes(
+        worker.sync_request(),
+        true,
+        None,
+        BTreeMap::from([("pc".into(), Outgoing::Active { id: route_id.into() })]),
+    );
+    worker.command(Command::Select {
+        target: "pc".into(),
+        kbps: 20_000,
+        method: ConnectionMethod::Relay,
+        relay_only: true,
+        relay_node: None,
+        purpose: JobPurpose::Switch(Switch {
+            current_id: route_id.into(),
+            generation: 1,
+        }),
+    });
+    let switch = worker.sync_request();
+    assert_eq!(switch.route_switches[route_id].target_epoch.as_deref(), Some("epoch-b"));
+
+    worker.state.devices[0].host_epoch = Some("epoch-c".into());
+    let switch_retry = worker.sync_request();
+    assert_eq!(
+        switch_retry.route_switches[route_id].target_epoch.as_deref(),
+        Some("epoch-b"),
+    );
+
+    worker.command(Command::Cancel("pc".into()));
+    worker.command(Command::Select {
+        target: "pc".into(),
+        kbps: 20_000,
+        method: ConnectionMethod::Auto,
+        relay_only: false,
+        relay_node: None,
+        purpose: JobPurpose::Reconnect,
+    });
+    let reconnect = worker.sync_request();
+    assert_eq!(reconnect.connect_many[0].target_epoch.as_deref(), Some("epoch-c"));
+}
+
+#[test]
+fn controller_omits_the_epoch_for_legacy_devices() {
+    let (mut worker, _) = worker();
+    worker.state.multi_session = false;
+    worker.state.devices = vec![device(None)];
+    connect(&mut worker, "pc");
+
+    let request = serde_json::to_value(worker.sync_request()).unwrap();
+    assert!(request["connect_to"].is_object());
+    assert!(request["connect_to"].get("target_epoch").is_none());
+
+    worker.state.multi_session = true;
+    let request = serde_json::to_value(worker.sync_request()).unwrap();
+    assert!(request["connect_many"][0].is_object());
+    assert!(request["connect_many"][0].get("target_epoch").is_none());
+}
+
 #[test]
 fn auto_route_polls_early_for_one_heartbeat_per_offer() {
     let (mut worker, _) = worker();

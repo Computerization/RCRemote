@@ -7,6 +7,8 @@ pub(super) use remember::code_key;
 #[path = "session/video_texture.rs"]
 mod video_texture;
 
+#[cfg(windows)]
+use crate::client::VideoCodecSelection;
 use crate::tr;
 use super::{
     input::{CanvasInput, RemoteInput},
@@ -119,14 +121,6 @@ enum ReservationRefresh {
     Handover { can_reduce: bool },
 }
 
-#[cfg(windows)]
-#[derive(Clone, Copy)]
-enum HardwareVideo {
-    Unannounced,
-    Available,
-    Failed,
-}
-
 struct Candidate {
     id: String,
     relay_node: Option<RelayNode>,
@@ -222,7 +216,7 @@ impl Candidate {
                     video.latest = None;
                 }
                 NetEvent::DisplayModes(modes) => video.modes = Some(modes),
-                NetEvent::HardwareVideo { available } => video.codec = Some(available),
+                NetEvent::HardwareVideoAvailable => video.hardware_video_available = true,
                 NetEvent::DesktopAvailable(available) => {
                     video.paused = !available;
                     if video.paused {
@@ -269,7 +263,7 @@ struct CandidateVideo {
     desired_monitor: u8,
     screen: Option<ScreenInfo>,
     modes: Option<DisplayModes>,
-    codec: Option<bool>,
+    hardware_video_available: bool,
     paused: bool,
     latest: Option<LatestFrame>,
 }
@@ -339,7 +333,6 @@ pub struct Session {
     relay_nodes: Option<Arc<[RelayStatus]>>,
     device_region: String,
     can_retry: bool,
-    last_route: Option<TransportKind>,
     peer: Option<PeerInfo>,
     status: String,
     texture: VideoTexture,
@@ -370,7 +363,7 @@ pub struct Session {
     actual_true_color: bool,
     hardware_video_requested: bool,
     #[cfg(windows)]
-    hardware_video: HardwareVideo,
+    hardware_video_available: bool,
     actual_hardware_video: bool,
     clipboard: bool,
     view_only: bool,
@@ -484,7 +477,6 @@ impl Session {
             relay_nodes: None,
             device_region: String::new(),
             can_retry: true,
-            last_route: None,
             peer: None,
             status: String::new(),
             texture: VideoTexture::default(),
@@ -515,7 +507,7 @@ impl Session {
             actual_true_color: false,
             hardware_video_requested: Preferences::default().hardware_video,
             #[cfg(windows)]
-            hardware_video: HardwareVideo::Unannounced,
+            hardware_video_available: false,
             actual_hardware_video: false,
             clipboard: true,
             view_only: false,
@@ -848,8 +840,8 @@ impl Session {
         self.pending_frame = video.latest;
         self.handover_frame = Some(frame);
         #[cfg(windows)]
-        if let Some(available) = video.codec {
-            self.on_hardware_video(available);
+        if video.hardware_video_available {
+            self.on_hardware_video_available();
         }
         self.switch_result = match self.allocated_cap.filter(|_| handover.refresh_reservation) {
             Some(cap) => {
@@ -873,15 +865,11 @@ impl Session {
         self.handover.as_ref()?.candidate.as_ref()?.video.deadline
     }
 
-    pub fn reconnect(&self, agent: &Agent, target: &str) {
-        let prefer_relay = matches!(self.last_route, Some(TransportKind::Direct | TransportKind::UdpPunch));
-        agent.reconnect_via(
-            target,
-            self.bitrate,
-            self.method(),
-            prefer_relay,
-            self.choice.relay_node.clone(),
-        );
+    pub fn reconnect(&mut self, agent: &Agent, target: &str) {
+        self.choice = RouteChoice::default();
+        self.switch_result.clear();
+        self.repaint = true;
+        agent.reconnect_via(target, self.bitrate, ConnectionMethod::Auto, false, None);
     }
 
     pub fn update_reallocation(&mut self, agent: &Agent, target: &str) {
@@ -1032,7 +1020,7 @@ impl Session {
         self.actual_hardware_video = false;
         #[cfg(windows)]
         {
-            self.hardware_video = HardwareVideo::Unannounced;
+            self.hardware_video_available = false;
         }
     }
 
@@ -1084,12 +1072,12 @@ impl Session {
                         }
                     }
                 }
-                NetEvent::HardwareVideo { available } => {
+                NetEvent::HardwareVideoAvailable => {
                     #[cfg(windows)]
-                    self.on_hardware_video(available);
-                    #[cfg(not(windows))]
-                    let _ = available;
+                    self.on_hardware_video_available();
                 }
+                // A repaint reads the current codec selection from the handle.
+                NetEvent::HardwareVideoFallback => {}
                 NetEvent::Stat { fps, kbps, rtt, quic_read_us, decode_us } => {
                     self.fps = fps;
                     self.kbps = kbps;
@@ -1124,16 +1112,13 @@ impl Session {
     }
 
     #[cfg(windows)]
-    fn on_hardware_video(&mut self, available: bool) {
-        match (self.hardware_video, available) {
-            (HardwareVideo::Unannounced, true) if crate::hardware_video::available() => {
-                self.hardware_video = HardwareVideo::Available;
-                if let Some(handle) = self.handle.as_ref().filter(|_| self.hardware_video_requested) {
-                    handle.set_hardware_video(true);
-                }
-            }
-            (HardwareVideo::Available, false) => self.hardware_video = HardwareVideo::Failed,
-            _ => {}
+    fn on_hardware_video_available(&mut self) {
+        if self.hardware_video_available || !crate::hardware_video::available() {
+            return;
+        }
+        self.hardware_video_available = true;
+        if let Some(handle) = self.handle.as_ref().filter(|_| self.hardware_video_requested) {
+            handle.set_hardware_video(true);
         }
     }
 
@@ -1143,7 +1128,6 @@ impl Session {
             self.focus();
         }
         self.route = Some(route);
-        self.last_route = Some(route);
         self.peer = Some(peer);
         self.status.clear();
         let device = self.pending_device.take();
@@ -1191,7 +1175,14 @@ impl Session {
             frame
         };
         if let Some(frame) = frame {
-            self.present(ctx, &frame);
+            #[cfg(windows)]
+            let current = !frame.hardware_video
+                || self.handle.as_ref().is_some_and(|handle| handle.accepts_h264_frame(frame.ready_at));
+            #[cfg(not(windows))]
+            let current = true;
+            if current {
+                self.present(ctx, &frame);
+            }
         }
         self.restore_display();
     }
@@ -1729,43 +1720,32 @@ impl Session {
 
     #[cfg(windows)]
     fn hardware_video_control(&mut self, ui: &mut Ui) {
-        match self.hardware_video {
-            HardwareVideo::Unannounced => {}
-            HardwareVideo::Available => {
-                let requested = self.hardware_video_requested;
-                let label = if requested {
-                    tr!("使用 H.264 编码 · 开", "H.264 encoding · On")
-                } else {
-                    tr!("使用 H.264 编码 · 关", "H.264 encoding · Off")
-                };
-                if row(
-                    ui,
-                    label,
-                    tr!(
-                        "使用 Windows 硬件编码器，保留所选分辨率，减少滚动和视频等动态画面的码率。细小文字和彩色边缘可能变软。关闭后使用桌面差分编码。",
-                        "Use the Windows hardware encoder at the selected resolution to reduce bitrate in motion. Fine text and colored edges may soften. Turn off to use desktop delta encoding."
-                    ),
-                    requested,
-                    self.connected(),
-                ) {
-                    if let Some(handle) = &self.handle {
-                        self.hardware_video_requested = !requested;
-                        handle.set_hardware_video(!requested);
-                    }
-                }
-            }
-            HardwareVideo::Failed => {
-                row(
-                    ui,
-                    tr!("H.264 编码不可用", "H.264 encoding unavailable"),
-                    tr!(
-                        "本次连接已自动切换到桌面差分编码。",
-                        "This session switched automatically to desktop delta encoding."
-                    ),
-                    false,
-                    false,
-                );
-            }
+        let Some(handle) = self.handle.as_ref().filter(|_| self.hardware_video_available) else { return };
+        let switching_hint = tr!(
+            "使用 Windows 硬件编码器，保留所选分辨率，减少滚动和视频等动态画面的码率。细小文字和彩色边缘可能变软。关闭后使用桌面差分编码。",
+            "Use the Windows hardware encoder at the selected resolution to reduce bitrate in motion. Fine text and colored edges may soften. Turn off to use desktop delta encoding."
+        );
+        let (label, hint, selected, enable) = match handle.video_codec_selection() {
+            VideoCodecSelection::Desktop => (
+                tr!("使用 H.264 编码 · 关", "H.264 encoding · Off"), switching_hint, false, true,
+            ),
+            VideoCodecSelection::H264(_) => (
+                tr!("使用 H.264 编码 · 开", "H.264 encoding · On"), switching_hint, true, false,
+            ),
+            VideoCodecSelection::Starting(_) => (
+                tr!("正在尝试 H.264 · 取消", "Trying H.264 · Cancel"),
+                tr!("正在等待 H.264 画面。点击切回桌面差分编码。", "Waiting for an H.264 frame. Click to switch to desktop delta encoding."),
+                false, false,
+            ),
+            VideoCodecSelection::Fallback => (
+                tr!("重试 H.264 编码", "Retry H.264 encoding"),
+                tr!("连接已回退到桌面差分编码。点击重新尝试 H.264。", "The connection fell back to desktop delta encoding. Click to retry H.264."),
+                false, true,
+            ),
+        };
+        if row(ui, label, hint, selected, self.connected()) {
+            self.hardware_video_requested = enable;
+            handle.set_hardware_video(enable);
         }
     }
 

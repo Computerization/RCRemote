@@ -22,7 +22,7 @@ mod relay_removals;
 mod relay_updates;
 mod store;
 
-use directory::{AccessRule, Directory, Node, NodeConfig, RelayPolicy};
+use directory::{AccessRule, Directory, Node, NodeConfig, RelayPolicy, RotateStatus};
 use relay_updates::catalog::Catalog;
 
 const USAGE: &str = "rcrhub --config hub.json [--check | --join-code URL | --devices | \
@@ -259,6 +259,7 @@ fn router(app: App) -> Router {
         .route("/login", post(oauth::begin))
         .route("/login/poll", post(oauth::poll))
         .route("/sync", post(sync))
+        .route("/device/rotate-token", post(rotate_token))
         .route("/logout", post(logout))
         .route("/admin/relays", get(relay_status))
         .route("/admin/relay-versions", get(relay_updates::versions))
@@ -401,6 +402,32 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<StatusCode
         .logout(bearer(&headers)?)
         .map_err(database_error)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RotateTokenRequest {
+    new_token: String,
+}
+
+async fn rotate_token(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(request): Json<RotateTokenRequest>,
+) -> Result<StatusCode, StatusCode> {
+    let status = app
+        .directory
+        .lock()
+        .unwrap()
+        .rotate_token(bearer(&headers)?, &request.new_token, |account| {
+            app.admits(account)
+        })
+        .map_err(database_error)?;
+    match status {
+        RotateStatus::Success => Ok(StatusCode::NO_CONTENT),
+        RotateStatus::Unauthorized => Err(StatusCode::UNAUTHORIZED),
+        RotateStatus::Invalid => Err(StatusCode::BAD_REQUEST),
+    }
 }
 
 fn database_error(error: rusqlite::Error) -> StatusCode {

@@ -229,15 +229,14 @@ impl VideoDecoder {
         self.output_frame_id = None;
         let begin = &packet.begin;
         let payload = packet.payload();
+        if !begin.is_h264() {
+            self.discard_h264();
+        }
         if !codec::verify_frame(payload, begin.crc) {
             return Err(DecodeError::BadFrame("CRC mismatch".into()));
         }
         if begin.is_h264() {
             return self.decode_h264(packet);
-        }
-        #[cfg(windows)]
-        if self.h264.take().is_some() {
-            self.desktop.need_keyframe = true;
         }
         match self.desktop.assemble(begin, &packet.tiles, payload) {
             Ok(Some(canvas)) => {
@@ -325,6 +324,13 @@ impl VideoDecoder {
     #[cfg(not(windows))]
     fn decode_h264(&mut self, _: &Packet) -> Result<Decoded, DecodeError> {
         Err(DecodeError::HardwareUnavailable)
+    }
+
+    pub(super) fn discard_h264(&mut self) {
+        #[cfg(windows)]
+        if self.h264.take().is_some() {
+            self.desktop.need_keyframe = true;
+        }
     }
 
     pub(super) fn reset(&mut self) {

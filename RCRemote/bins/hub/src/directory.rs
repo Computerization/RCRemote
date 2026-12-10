@@ -1,5 +1,5 @@
 use crate::relay_probes::{self, ProbeHistory, ProbeState, ProbeStatus, ProbeTime};
-use crate::store::{token_hash, unix_time, Store};
+use crate::store::{token_hash, unix_time, Store, TokenRotation};
 use rcremote::hub::{
     switch_slot, ConnectRequest, ConnectionMethod, Device, Dial, HostOffer, Outgoing, Path, Phase,
     RelayLoad, RelayNode, Report, SyncReply, SyncRequest, MAX_OUTGOING_SESSIONS, MAX_SYNC_REPORTS,
@@ -35,6 +35,10 @@ const OFFLINE_AFTER: Duration = Duration::from_secs(16);
 const ACTIVITY_SAVE_INTERVAL_SECONDS: u64 = 15;
 const OFFER_TIMEOUT: Duration = Duration::from_secs(10);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(18);
+const ROTATION_NOTICE_TIMEOUT: Duration = Duration::from_secs(60);
+const ROTATED_MESSAGE: &str = "设备凭据已轮换，请重新连接";
+const EPOCH_MISSING_MESSAGE: &str = "目标设备已启用凭据保护，请升级主控后重新连接";
+const EPOCH_MISMATCH_MESSAGE: &str = "目标设备凭据已变化，请刷新设备列表并重新连接";
 
 #[derive(Clone, Deserialize)]
 pub struct NodeConfig {
@@ -165,13 +169,14 @@ impl Notice {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct RequestKey {
     public_key: [u8; 32],
     target: [u8; 32],
     bitrate_kbps: u32,
     method: ConnectionMethod,
     relay_node: Option<[u8; 32]>,
+    target_epoch: Option<[u8; 32]>,
 }
 
 impl From<&ConnectRequest> for RequestKey {
@@ -183,7 +188,19 @@ impl From<&ConnectRequest> for RequestKey {
             bitrate_kbps: request.bitrate_kbps,
             method: request.connection_method,
             relay_node: request.relay_node.as_deref().map(token_hash),
+            target_epoch: request.target_epoch.as_deref().map(token_hash),
         }
+    }
+}
+
+struct RotationNotice {
+    key: RequestKey,
+    expires: Instant,
+}
+
+fn rotated_outgoing() -> Outgoing {
+    Outgoing::Failed {
+        message: ROTATED_MESSAGE.into(),
     }
 }
 
@@ -312,6 +329,8 @@ pub struct Directory {
     sessions: HashMap<String, Session>,
     links: Vec<Link>,
     notices: HashMap<String, BTreeMap<String, Notice>>,
+    // Terminal notices are temporary; the persisted target epoch enforces isolation.
+    rotation_notices: HashMap<String, BTreeMap<String, Vec<RotationNotice>>>,
     admin_disconnects: HashMap<String, HashMap<String, Instant>>,
     rules: Vec<AccessRule>,
     same_account: bool,
@@ -319,6 +338,13 @@ pub struct Directory {
     relay_policy: RelayPolicy,
     removals: RelayRemovals,
     relay_probes: HashMap<String, ProbeHistory>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RotateStatus {
+    Success,
+    Unauthorized,
+    Invalid,
 }
 
 #[derive(Serialize)]
@@ -355,6 +381,7 @@ impl Directory {
             sessions: HashMap::new(),
             links: Vec::new(),
             notices: HashMap::new(),
+            rotation_notices: HashMap::new(),
             admin_disconnects: HashMap::new(),
         }
     }
@@ -388,9 +415,79 @@ impl Directory {
         if let Some(user) = self.store.logout_identity(&token_hash(token))? {
             self.store.revoke(&user.id, "device_logged_out")?;
             self.sessions.remove(&user.id);
+            self.rotation_notices.remove(&user.id);
             self.tick(Instant::now());
         }
         Ok(())
+    }
+
+    pub(crate) fn rotate_token(
+        &mut self,
+        current: &str,
+        replacement: &str,
+        allow: impl FnOnce(u64) -> bool,
+    ) -> rusqlite::Result<RotateStatus> {
+        // Entropy depends on how the caller generates the token; only its format is observable.
+        if !rcremote::relay::valid_secret(replacement) {
+            return Ok(RotateStatus::Invalid);
+        }
+        match self
+            .store
+            .rotate_token(&token_hash(current), &token_hash(replacement), allow)?
+        {
+            TokenRotation::Unauthorized => Ok(RotateStatus::Unauthorized),
+            TokenRotation::Conflict => Ok(RotateStatus::Invalid),
+            TokenRotation::Unchanged => Ok(RotateStatus::Success),
+            TokenRotation::Rotated(id) => {
+                self.sessions.remove(&id);
+                self.notices.remove(&id);
+                self.rotation_notices.remove(&id);
+                let mut terminated = Vec::new();
+                while let Some(index) = self
+                    .links
+                    .iter()
+                    .position(|link| link.controller == id || link.host == id)
+                {
+                    let link = self.remove_link(index, "connection_token_rotated");
+                    if link.host == id && link.controller != id {
+                        terminated.push((
+                            link.controller,
+                            link.slot,
+                            RequestKey::from(&link.request),
+                        ));
+                    }
+                }
+                let target = token_hash(&id);
+                self.notices.retain(|controller, notices| {
+                    notices.retain(|slot, notice| {
+                        if notice.request_key.target == target {
+                            terminated.push((
+                                controller.clone(),
+                                slot.clone(),
+                                notice.request_key.clone(),
+                            ));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    !notices.is_empty()
+                });
+                let expires = Instant::now() + ROTATION_NOTICE_TIMEOUT;
+                for (controller, slot, key) in terminated {
+                    let keys = self
+                        .rotation_notices
+                        .entry(controller)
+                        .or_default()
+                        .entry(slot)
+                        .or_default();
+                    if !keys.iter().any(|notice| notice.key == key) {
+                        keys.push(RotationNotice { key, expires });
+                    }
+                }
+                Ok(RotateStatus::Success)
+            }
+        }
     }
 
     pub fn sync(
@@ -442,6 +539,7 @@ impl Directory {
                 owner: user.account,
                 device: Device {
                     id: id.clone(),
+                    host_epoch: user.host_epoch,
                     name,
                     can_host,
                     account: user.login.clone(),
@@ -476,6 +574,7 @@ impl Directory {
         );
 
         self.tick(now);
+        let mut terminated_slots = HashMap::new();
         if request.multi_session {
             for target in request.cancel_targets.iter().take(MAX_OUTGOING_SESSIONS) {
                 let replacement = request
@@ -483,6 +582,11 @@ impl Directory {
                     .iter()
                     .take(MAX_OUTGOING_SESSIONS)
                     .find(|connect| &connect.target == target);
+                if replacement
+                    .is_some_and(|connect| self.request_rejection(&id, connect).is_some())
+                {
+                    continue;
+                }
                 if replacement
                     .is_none_or(|connect| !self.has_request(&id, &connect.target, connect))
                 {
@@ -502,8 +606,12 @@ impl Directory {
             self.confirm_direct(&id, offer, reachable, now);
         }
         if request.multi_session {
-            self.reconcile_switches(&id, &request.route_switches, now);
+            self.reconcile_switches(&id, &request.route_switches, now, &mut terminated_slots);
             for connect in request.connect_many.into_iter().take(MAX_OUTGOING_SESSIONS) {
+                if let Some(message) = self.request_rejection(&id, &connect) {
+                    terminated_slots.insert(connect.target.clone(), message);
+                    continue;
+                }
                 if self.has_request(&id, &connect.target, &connect) {
                     continue;
                 }
@@ -511,7 +619,9 @@ impl Directory {
                 self.allocate(&id, connect.target.clone(), connect, Vec::new(), now);
             }
         } else if let Some(connect) = request.connect_to {
-            if !self.links.iter().any(|link| link.controller == id) {
+            if let Some(message) = self.request_rejection(&id, &connect) {
+                terminated_slots.insert(connect.target.clone(), message);
+            } else if !self.links.iter().any(|link| link.controller == id) {
                 self.notices.remove(&id);
                 self.allocate(&id, connect.target.clone(), connect, Vec::new(), now);
             }
@@ -537,21 +647,43 @@ impl Directory {
             .iter_mut()
             .filter(|link| link.controller == id && link.state != State::Retiring);
         let notices = self.notices.get(&id).into_iter().flatten();
+        let rotation_notices = self.rotation_notices.get(&id).into_iter().flatten();
         let outgoing = if request.multi_session {
             outgoing_many
                 .extend(notices.map(|(target, notice)| (target.clone(), notice.outgoing())));
+            for (slot, _) in rotation_notices {
+                outgoing_many
+                    .entry(slot.clone())
+                    .or_insert_with(rotated_outgoing);
+            }
             for link in links {
                 if let Some(outgoing) = link.outgoing() {
                     outgoing_many.insert(link.slot.clone(), outgoing);
                 }
             }
+            for (slot, message) in &terminated_slots {
+                outgoing_many.insert(
+                    slot.clone(),
+                    Outgoing::Failed {
+                        message: (*message).into(),
+                    },
+                );
+            }
             None
-        } else {
-            links.next().and_then(Link::outgoing).or_else(|| {
-                notices
-                    .max_by_key(|(_, notice)| notice.expires)
-                    .map(|(_, notice)| notice.outgoing())
+        } else if !terminated_slots.is_empty() {
+            Some(Outgoing::Failed {
+                message: (*terminated_slots.values().next().unwrap()).into(),
             })
+        } else {
+            links
+                .next()
+                .and_then(Link::outgoing)
+                .or_else(|| {
+                    notices
+                        .max_by_key(|(_, notice)| notice.expires)
+                        .map(|(_, notice)| notice.outgoing())
+                })
+                .or_else(|| rotation_notices.into_iter().next().map(|_| rotated_outgoing()))
         };
         let (relays, relay_loads) = self
             .nodes
@@ -575,6 +707,7 @@ impl Directory {
             outgoing,
             supports_multi_session: true,
             supports_route_switch: true,
+            supports_host_epoch: true,
             outgoing_many,
             relay_loads: Some(relay_loads),
             relay_presets: Some(
@@ -618,6 +751,7 @@ impl Directory {
         controller: &str,
         desired: &BTreeMap<String, ConnectRequest>,
         now: Instant,
+        terminated_slots: &mut HashMap<String, &'static str>,
     ) {
         let wanted: BTreeMap<_, _> = desired
             .iter()
@@ -625,9 +759,17 @@ impl Directory {
             .filter(|(id, _)| rcremote::relay::valid_secret(id))
             .map(|(id, req)| (switch_slot(id), (id, req, RequestKey::from(req))))
             .collect();
+        let rejected: HashMap<_, _> = wanted
+            .iter()
+            .filter_map(|(slot, (_, req, _))| {
+                self.request_rejection(controller, req)
+                    .map(|message| (slot.clone(), message))
+            })
+            .collect();
         self.links.retain(|link| {
             link.controller != controller
                 || link.slot == link.host
+                || rejected.contains_key(&link.slot)
                 || wanted
                     .get(&link.slot)
                     .is_some_and(|(_, _, key)| *key == RequestKey::from(&link.request))
@@ -635,12 +777,17 @@ impl Directory {
         if let Some(notices) = self.notices.get_mut(controller) {
             notices.retain(|slot, notice| {
                 !slot.starts_with("switch:")
+                    || rejected.contains_key(slot)
                     || wanted
                         .get(slot)
                         .is_some_and(|(_, _, key)| *key == notice.request_key)
             });
         }
         for (slot, (id, req, _)) in wanted {
+            if let Some(message) = rejected.get(&slot) {
+                terminated_slots.insert(slot, *message);
+                continue;
+            }
             if self.has_request(controller, &slot, req) {
                 continue;
             }
@@ -767,6 +914,13 @@ impl Directory {
             notices.retain(|_, notice| now < notice.expires);
             self.sessions.contains_key(id) && !notices.is_empty()
         });
+        self.rotation_notices.retain(|_, slots| {
+            slots.retain(|_, notices| {
+                notices.retain(|notice| now < notice.expires);
+                !notices.is_empty()
+            });
+            !slots.is_empty()
+        });
         self.admin_disconnects.retain(|_, targets| {
             targets.retain(|_, expires| now < *expires);
             !targets.is_empty()
@@ -845,6 +999,40 @@ impl Directory {
             .get(controller)
             .and_then(|notices| notices.get(slot))
             .is_some_and(|notice| notice.request_key == key)
+            || self.rotation_blocked(controller, request)
+    }
+
+    fn rotation_blocked(&self, controller: &str, request: &ConnectRequest) -> bool {
+        let key = RequestKey::from(request);
+        self.rotation_notices
+            .get(controller)
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, keys)| keys)
+            .any(|notice| {
+                notice.key.target == key.target && notice.key.public_key == key.public_key
+            })
+    }
+
+    fn request_rejection(
+        &self,
+        controller: &str,
+        request: &ConnectRequest,
+    ) -> Option<&'static str> {
+        if let Some((_, host)) = self.authorized_pair(controller, &request.target) {
+            match (
+                host.device.host_epoch.as_deref(),
+                request.target_epoch.as_deref(),
+            ) {
+                (Some(_), None) => return Some(EPOCH_MISSING_MESSAGE),
+                (expected, supplied) if expected != supplied => {
+                    return Some(EPOCH_MISMATCH_MESSAGE)
+                }
+                _ => {}
+            }
+        }
+        self.rotation_blocked(controller, request)
+            .then_some(ROTATED_MESSAGE)
     }
 
     fn notice(
@@ -1105,6 +1293,10 @@ impl Directory {
         mut tried: Vec<String>,
         now: Instant,
     ) {
+        if let Some(message) = self.request_rejection(controller, &request) {
+            self.notice(controller, &slot, &request, message, now);
+            return;
+        }
         if self
             .admin_disconnects
             .get(controller)

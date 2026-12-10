@@ -590,7 +590,8 @@ private:
     Packet delivered_;
 };
 
-std::unique_ptr<Transform> try_encoders(const Format& f, const LUID* luid, IDXGIAdapter1* adapter) {
+std::unique_ptr<Transform> try_encoders(const Format& f, const LUID* luid, IDXGIAdapter1* adapter,
+                                        HRESULT& failure) {
     const MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_NV12};
     const MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, MFVideoFormat_H264};
     constexpr UINT32 flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
@@ -599,25 +600,28 @@ std::unique_ptr<Transform> try_encoders(const Format& f, const LUID* luid, IDXGI
         ComPtr<IMFAttributes> attrs;
         check(MFCreateAttributes(&attrs, 1));
         check(attrs->SetBlob(MFT_ENUM_ADAPTER_LUID, reinterpret_cast<const BYTE*>(luid), sizeof(*luid)));
-        if (FAILED(MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER, flags, &input, &output, attrs.Get(),
-                            &matches.entries, &matches.count))) return {};
-    } else if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, &input, &output,
-                                &matches.entries, &matches.count))) {
-        return {};
+        HRESULT hr = MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER, flags, &input, &output, attrs.Get(),
+                              &matches.entries, &matches.count);
+        if (FAILED(hr)) { failure = hr; return {}; }
+    } else {
+        HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, &input, &output,
+                               &matches.entries, &matches.count);
+        if (FAILED(hr)) { failure = hr; return {}; }
     }
     for (UINT32 i = 0; i < matches.count; ++i) {
         try {
             auto encoder = std::make_unique<Transform>(f);
             encoder->open(matches.entries[i], adapter);
             return encoder;
-        } catch (HRESULT) {
+        } catch (HRESULT hr) {
             // An adapter can expose multiple MFTs with different format support.
+            failure = hr;
         }
     }
     return {};
 }
 
-std::unique_ptr<Transform> open_encoder(const Format& f) {
+std::unique_ptr<Transform> open_encoder(const Format& f, HRESULT& failure) {
     ComPtr<IDXGIFactory1> factory;
     if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
         for (UINT i = 0;; ++i) {
@@ -625,10 +629,10 @@ std::unique_ptr<Transform> open_encoder(const Format& f) {
             if (FAILED(factory->EnumAdapters1(i, &adapter))) break;
             DXGI_ADAPTER_DESC1 desc{};
             if (FAILED(adapter->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) continue;
-            if (auto encoder = try_encoders(f, &desc.AdapterLuid, adapter.Get())) return encoder;
+            if (auto encoder = try_encoders(f, &desc.AdapterLuid, adapter.Get(), failure)) return encoder;
         }
     }
-    return try_encoders(f, nullptr, nullptr);
+    return try_encoders(f, nullptr, nullptr, failure);
 }
 
 struct ComRuntime {
@@ -665,10 +669,10 @@ public:
         worker_.join();
     }
 
-    bool ready() {
+    HRESULT startup_status() {
         std::unique_lock<std::mutex> lock(mutex_);
         cv_.wait(lock, [this] { return started_; });
-        return ready_;
+        return startup_status_;
     }
 
     bool valid_input(size_t length, UINT32 stride) const {
@@ -688,9 +692,10 @@ public:
     }
 
 private:
-    void signal_started(bool ready) {
+    void signal_started(HRESULT status) {
         std::lock_guard<std::mutex> lock(mutex_);
-        ready_ = ready;
+        startup_status_ = status;
+        ready_ = SUCCEEDED(status);
         started_ = true;
         cv_.notify_one();
     }
@@ -699,8 +704,9 @@ private:
         try {
             ComRuntime com;
             MfRuntime mf;
-            auto encoder = open_encoder(format_);
-            signal_started(encoder != nullptr);
+            HRESULT failure_status = HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+            auto encoder = open_encoder(format_, failure_status);
+            signal_started(encoder ? S_OK : failure_status);
             if (!encoder) return;
 
             int failure = 0;
@@ -732,29 +738,40 @@ private:
                 request_ = nullptr;
                 cv_.notify_one();
             }
+        } catch (HRESULT hr) {
+            fail_startup(hr);
+        } catch (const std::bad_alloc&) {
+            fail_startup(E_OUTOFMEMORY);
         } catch (...) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            ready_ = false;
-            started_ = true;
-            if (request_) {
-                request_->status = E_FAIL;
-                request_ = nullptr;
-            }
-            cv_.notify_one();
+            fail_startup(E_FAIL);
         }
+    }
+
+    void fail_startup(HRESULT status) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ready_ = false;
+        startup_status_ = status;
+        started_ = true;
+        if (request_) {
+            request_->status = status;
+            request_ = nullptr;
+        }
+        cv_.notify_one();
     }
 
     Format format_;
     std::mutex mutex_;
     std::condition_variable cv_;
     Request* request_ = nullptr;
+    HRESULT startup_status_ = E_FAIL;
     bool started_ = false, ready_ = false, stop_ = false;
     std::thread worker_;
 };
 }  // namespace
 
-extern "C" void* rcr_mf_encoder_new(uint32_t width, uint32_t height, uint32_t fps,
-                                    uint32_t bitrate_kbps) noexcept {
+extern "C" void* rcr_mf_encoder_new_v2(uint32_t width, uint32_t height, uint32_t fps,
+                                    uint32_t bitrate_kbps, int32_t* status) noexcept {
+    if (status) *status = E_INVALIDARG;
     const uint64_t pixels = uint64_t{width} * height;
     if (!width || !height || ((width | height) & 1) || !fps || fps > 10'000'000 ||
         !bitrate_kbps || bitrate_kbps > UINT32_MAX / 1000 || width > UINT32_MAX / 4 ||
@@ -762,10 +779,15 @@ extern "C" void* rcr_mf_encoder_new(uint32_t width, uint32_t height, uint32_t fp
     try {
         auto encoder = std::make_unique<Encoder>(Format{width, height, fps, bitrate_kbps * 1000,
                                                         static_cast<UINT32>(pixels * 3 / 2)});
-        return encoder->ready() ? encoder.release() : nullptr;
+        HRESULT hr = encoder->startup_status();
+        if (status) *status = hr;
+        return SUCCEEDED(hr) ? encoder.release() : nullptr;
+    } catch (const std::bad_alloc&) {
+        if (status) *status = E_OUTOFMEMORY;
     } catch (...) {
-        return nullptr;
+        if (status) *status = E_FAIL;
     }
+    return nullptr;
 }
 
 // Serialize calls for each handle, including free. Status 1 applies the CBR

@@ -11,7 +11,9 @@ use windows::core::w;
 use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
 extern "C" {
-    fn rcr_mf_encoder_new(width: u32, height: u32, fps: u32, kbps: u32) -> *mut c_void;
+    // Version the symbol whenever the C ABI changes, so an old native object
+    // fails to link instead of silently ignoring the status argument.
+    fn rcr_mf_encoder_new_v2(width: u32, height: u32, fps: u32, kbps: u32, status: *mut i32) -> *mut c_void;
     fn rcr_mf_encoder_set_bitrate(encoder: *mut c_void, kbps: u32) -> i32;
     fn rcr_mf_encoder_push(
         encoder: *mut c_void,
@@ -53,13 +55,42 @@ pub(crate) struct AccessUnit {
 
 pub(crate) struct Encoder(NonNull<c_void>);
 
+#[derive(Debug)]
+pub(crate) enum EncoderError {
+    UnsupportedSize,
+    MediaFoundationUnavailable,
+    InitializationFailed(i32),
+    NativeFailure(i32),
+    InvalidOutput { status: i32, input_pts: i64, output_pts: i64, len: usize },
+}
+
+impl std::fmt::Display for EncoderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedSize => f.write_str("unsupported_size"),
+            Self::MediaFoundationUnavailable => f.write_str("media_foundation_unavailable"),
+            Self::InitializationFailed(status) => write!(f, "initialization_failed(0x{:08x})", *status as u32),
+            Self::NativeFailure(status) => write!(f, "native_failure(0x{:08x})", *status as u32),
+            Self::InvalidOutput { status, input_pts, output_pts, len } => write!(
+                f, "invalid_output(status={status},input_pts={input_pts},output_pts={output_pts},len={len})"
+            ),
+        }
+    }
+}
+
 impl Encoder {
-    pub fn new(width: u32, height: u32, fps: u32, kbps: u32) -> Option<Self> {
-        if !supports_size(width, height) || !available() {
-            return None;
+    pub fn new(width: u32, height: u32, fps: u32, kbps: u32) -> Result<Self, EncoderError> {
+        if !supports_size(width, height) {
+            return Err(EncoderError::UnsupportedSize);
+        }
+        if !available() {
+            return Err(EncoderError::MediaFoundationUnavailable);
         }
         // The owning capture thread creates, uses and destroys the COM object.
-        NonNull::new(unsafe { rcr_mf_encoder_new(width, height, fps, kbps) }).map(Self)
+        let mut status = 0i32;
+        NonNull::new(unsafe { rcr_mf_encoder_new_v2(width, height, fps, kbps, &mut status) })
+            .map(Self)
+            .ok_or(EncoderError::InitializationFailed(status))
     }
 
     pub fn set_bitrate(&mut self, kbps: u32) -> bool {
@@ -73,7 +104,7 @@ impl Encoder {
         bgra: &[u8],
         stride: u32,
         force_idr: bool,
-    ) -> Result<(i64, Option<AccessUnit>), ()> {
+    ) -> Result<(i64, Option<AccessUnit>), EncoderError> {
         let mut bytes = ptr::null();
         let mut len = 0;
         let mut idr = 0;
@@ -109,7 +140,8 @@ impl Encoder {
                     }),
                 ))
             }
-            _ => Err(()),
+            status if status < 0 => Err(EncoderError::NativeFailure(status)),
+            _ => Err(EncoderError::InvalidOutput { status, input_pts, output_pts, len }),
         }
     }
 }
@@ -117,5 +149,18 @@ impl Encoder {
 impl Drop for Encoder {
     fn drop(&mut self) {
         unsafe { rcr_mf_encoder_free(self.0.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_encoder_reports_invalid_configuration() {
+        let mut status = 0;
+        let encoder = unsafe { rcr_mf_encoder_new_v2(0, 1080, 60, 10_000, &mut status) };
+        assert!(encoder.is_null());
+        assert_eq!(status as u32, 0x8007_0057); // E_INVALIDARG
     }
 }

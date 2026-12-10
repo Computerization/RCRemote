@@ -425,6 +425,7 @@ fn devices_explain_incompatibility_and_keep_long_names_inside_the_pane() {
     state.online = true;
     let name = "实验室设备".repeat(24);
     state.devices = vec![rcremote::hub::Device {
+        host_epoch: None,
         id: "desk".into(),
         name: name.clone(),
         can_host: true,

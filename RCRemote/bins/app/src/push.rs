@@ -627,12 +627,12 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 let frame = if let Some(settings) = hardware_settings {
                     match hardware.prepare(picture, data, settings, frame_id, cap.monitor_index as u8, full, fresh_capture) {
                         Ok(frame) => frame,
-                        Err(()) => {
+                        Err(error) => {
                             ctx.state.lock().unwrap().hardware_video = false;
                             ctx.writer.lock().unwrap().send(&Frame::new(
                                 MsgType::VideoCodec, 0, vec![VIDEO_CODEC_DESKTOP],
                             )).map_err(|error| error.to_string())?;
-                            rcremote::warn2!("[host:{:016x}] h264_encoder_unavailable size={}x{} fps={fps}", ctx.session, width, height);
+                            rcremote::warn2!("[host:{:016x}] h264_encoder_unavailable size={}x{} fps={fps} reason={error}", ctx.session, width, height);
                             hardware = h264::HardwareStream::default();
                             need_keyframe = true;
                             continue;

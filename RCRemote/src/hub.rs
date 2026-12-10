@@ -182,6 +182,9 @@ pub struct RelayLoad {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Device {
     pub id: String,
+    /// Hub-issued epoch of the target credential; absent on legacy devices and hubs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_epoch: Option<String>,
     pub name: String,
     pub can_host: bool,
     pub account: String,
@@ -250,6 +253,9 @@ pub fn switch_slot(current_id: &str) -> String {
 #[derive(Clone, Deserialize, Serialize)]
 pub struct ConnectRequest {
     pub target: String,
+    /// Copied from the selected Device, including for handovers and retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_epoch: Option<String>,
     pub public_key: [u8; 32],
     pub bitrate_kbps: u32,
     #[serde(default)]
@@ -277,6 +283,9 @@ pub struct SyncReply {
     pub supports_multi_session: bool,
     #[serde(default)]
     pub supports_route_switch: bool,
+    /// False when absent, so protected hosting can fail closed on old hubs.
+    #[serde(default)]
+    pub supports_host_epoch: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub outgoing_many: BTreeMap<String, Outgoing>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

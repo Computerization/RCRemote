@@ -1,5 +1,5 @@
 use super::{Picture, PreparedFrame};
-use crate::hardware_video::{AccessUnit, Encoder};
+use crate::hardware_video::{AccessUnit, Encoder, EncoderError};
 use rcremote::{
     codec::{self, FrameBegin, FrameMode},
     util,
@@ -7,6 +7,69 @@ use rcremote::{
 use std::sync::Arc;
 
 const MAX_BUFFERED_INPUTS: u8 = 4;
+// Bounded subsequent access units help decoders output a static-screen frame.
+// Accepted inputs without output do not advance the decoder.
+const DECODER_DRAIN_OUTPUTS: u8 = 4;
+
+#[derive(Default)]
+struct DecoderDrain(u8);
+
+impl DecoderDrain {
+    fn produced(&mut self) {
+        self.0 = self.0.saturating_sub(1);
+    }
+
+    fn refresh(&mut self) {
+        self.0 = DECODER_DRAIN_OUTPUTS;
+    }
+
+    fn needs_input(&self) -> bool {
+        self.0 != 0
+    }
+}
+
+#[derive(Default)]
+struct CaptureOutput {
+    pending: Option<(i64, u8)>,
+}
+
+impl CaptureOutput {
+    fn track(&mut self, pts: i64) {
+        // An encoder may emit older samples as well as empty outputs.
+        self.pending = Some((pts, 2 * MAX_BUFFERED_INPUTS + 1));
+    }
+
+    fn accept(&mut self, output: Option<i64>) -> Result<bool, RecoveryError> {
+        let Some((pts, left)) = &mut self.pending else { return Ok(false) };
+        if output.is_some_and(|output| output >= *pts) {
+            self.pending = None;
+            return Ok(true);
+        }
+        *left -= 1;
+        if *left == 0 { Err(RecoveryError::BufferedTooLong) } else { Ok(false) }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RecoveryError {
+    BufferedTooLong,
+    TimedOut,
+}
+
+#[derive(Debug)]
+pub(super) enum EncodeError {
+    Encoder(EncoderError),
+    Recovery(RecoveryError),
+}
+
+impl std::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Encoder(error) => write!(f, "encoder_{error}"),
+            Self::Recovery(error) => write!(f, "recovery_{error:?}"),
+        }
+    }
+}
 
 struct Recovery {
     requested_pts: Option<i64>,
@@ -40,7 +103,7 @@ impl EncodeProgress {
         true
     }
 
-    fn accept_output(&mut self, input_pts: i64, output: Option<(i64, bool)>) -> Result<bool, ()> {
+    fn accept_output(&mut self, input_pts: i64, output: Option<(i64, bool)>) -> Result<bool, RecoveryError> {
         if output.is_some() {
             self.buffered = 0;
         } else {
@@ -52,25 +115,23 @@ impl EncodeProgress {
                 Ok(output
                     .is_some_and(|(pts, _)| self.recovered_at.is_none_or(|floor| pts >= floor)))
             } else {
-                Err(())
+                Err(RecoveryError::BufferedTooLong)
             };
         };
         let requested_pts = *recovery.requested_pts.get_or_insert(input_pts);
         if let Some((pts, idr)) = output {
-            if pts == requested_pts && idr {
+            if pts >= requested_pts && idr {
                 self.recovered_at = Some(pts);
                 self.recovery = None;
                 return Ok(true);
             }
-            // A delta for the requested input or an output ahead of it leaves
-            // no safe reference chain to resume from on this encoder.
-            if pts >= requested_pts {
-                return Err(());
-            }
+            // Discard deltas until an IDR arrives. Some transforms do not
+            // honor the force request on the exact input, but a later IDR can
+            // still safely start the new prediction chain.
         }
         recovery.inputs_left -= 1;
         if recovery.inputs_left == 0 {
-            Err(())
+            Err(RecoveryError::TimedOut)
         } else {
             Ok(false)
         }
@@ -88,16 +149,16 @@ struct ActiveEncoder {
 pub(super) struct HardwareStream {
     encoder: Option<ActiveEncoder>,
     progress: EncodeProgress,
-    capture_pts: Option<i64>,
-    trailing: u8,
+    capture: CaptureOutput,
+    trailing: DecoderDrain,
 }
 
 impl HardwareStream {
     pub(super) fn needs_input(&self) -> bool {
         self.progress.buffered != 0
             || self.progress.recovery.is_some()
-            || self.capture_pts.is_some()
-            || self.trailing != 0
+            || self.capture.pending.is_some()
+            || self.trailing.needs_input()
             || self
                 .encoder
                 .as_ref()
@@ -112,7 +173,7 @@ impl HardwareStream {
         target: u32,
         keyframe: bool,
         fresh_capture: bool,
-    ) -> Result<Option<AccessUnit>, ()> {
+    ) -> Result<Option<AccessUnit>, EncodeError> {
         let format = (picture.width as u32, picture.height as u32, fps);
         let mut retuned = false;
         if let Some(active) = &mut self.encoder {
@@ -132,7 +193,7 @@ impl HardwareStream {
             let active = match &mut self.encoder {
                 Some(active) => active,
                 slot @ None => slot.insert(ActiveEncoder {
-                    encoder: Encoder::new(format.0, format.1, fps, target).ok_or(())?,
+                    encoder: Encoder::new(format.0, format.1, fps, target).map_err(EncodeError::Encoder)?,
                     format,
                     bitrate: target,
                     bitrate_change_pts: None,
@@ -152,9 +213,9 @@ impl HardwareStream {
                         .recovery
                         .as_ref()
                         .is_some_and(|r| r.reused_encoder));
-            let output = active
-                .encoder
-                .push(data, picture.stride() as u32, force_idr);
+            let output = active.encoder
+                .push(data, picture.stride() as u32, force_idr)
+                .map_err(EncodeError::Encoder);
             match output.and_then(|(input_pts, unit)| {
                 // A transform can accept SetValue and fail later when it
                 // produces the first sample submitted at the new rate.
@@ -169,23 +230,29 @@ impl HardwareStream {
                     active.bitrate_change_pts = None;
                 }
                 if fresh_capture || starting_recovery {
-                    self.capture_pts = Some(input_pts);
+                    self.capture.track(input_pts);
                 }
                 let send = self
                     .progress
-                    .accept_output(input_pts, unit.as_ref().map(|unit| (unit.pts, unit.idr)))?;
+                    .accept_output(input_pts, unit.as_ref().map(|unit| (unit.pts, unit.idr)))
+                    .map_err(EncodeError::Recovery)?;
                 let unit = unit.filter(|_| send);
-                if let (Some(unit), Some(capture_pts)) = (&unit, self.capture_pts) {
-                    if unit.pts >= capture_pts {
-                        self.capture_pts = None;
-                        self.trailing = 2;
-                    }
+                if unit.is_some() {
+                    self.trailing.produced();
+                }
+                if self.capture.accept(unit.as_ref().map(|unit| unit.pts))
+                    .map_err(EncodeError::Recovery)?
+                {
+                    self.trailing.refresh();
                 }
                 Ok(unit)
             }) {
                 // Retry on a fresh encoder once, including when the reused
                 // transform rejected the control call or ignored the force.
-                Err(()) if retry_with_new_encoder => *self = Self::default(),
+                Err(error) if retry_with_new_encoder => {
+                    rcremote::warn2!("h264_encoder_retry reason={error}");
+                    *self = Self::default();
+                }
                 result => return result,
             }
         }
@@ -200,23 +267,16 @@ impl HardwareStream {
         monitor: u8,
         keyframe: bool,
         fresh_capture: bool,
-    ) -> Result<Option<PreparedFrame>, ()> {
+    ) -> Result<Option<PreparedFrame>, EncodeError> {
         let width = picture.width as u32;
         let height = picture.height as u32;
         let (fps, limit) = settings;
         let target = target_bitrate(width, height, fps, limit);
-        // Some low-latency decoders still hold the last sample. Send two
-        // duplicates after the screen stops changing so the last change is visible.
-        self.trailing = if fresh_capture {
-            2
-        } else {
-            self.trailing.saturating_sub(1)
-        };
         let Some(unit) = self.encode(picture, &data, fps, target, keyframe, fresh_capture)? else {
             return Ok(None);
         };
         if keyframe {
-            self.trailing = 2;
+            self.trailing.refresh();
         }
         let begin = FrameBegin {
             frame_id,
@@ -256,13 +316,99 @@ pub(super) fn target_bitrate(width: u32, height: u32, fps: u32, relay_limit: u32
     if relay_limit == 0 {
         motion_rate
     } else {
-        motion_rate.min((u64::from(relay_limit) * 85 / 100) as u32)
+        // A positive relay limit must never become the native encoder's
+        // invalid zero bitrate after integer rounding.
+        motion_rate.min((u64::from(relay_limit) * 85 / 100).max(1) as u32)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_screen_feeds_delayed_decoder_a_bounded_number_of_outputs() {
+        let mut drain = DecoderDrain::default();
+        drain.refresh();
+        let mut later_outputs = 0;
+        let mut idr_visible = false;
+        while drain.needs_input() {
+            drain.produced();
+            later_outputs += 1;
+            // The fake decoder buffers the IDR until the third later AU.
+            idr_visible |= later_outputs == 3;
+        }
+        assert!(idr_visible);
+        assert_eq!(later_outputs, usize::from(DECODER_DRAIN_OUTPUTS));
+        assert!(!drain.needs_input());
+
+        // Emitting a fresh capture restarts the finite allowance.
+        drain.refresh();
+        drain.produced();
+        drain.refresh();
+        for _ in 0..DECODER_DRAIN_OUTPUTS { drain.produced(); }
+        assert!(!drain.needs_input());
+    }
+
+    #[test]
+    fn delayed_trailing_outputs_reach_static_decoder_and_stop() {
+        let mut drain = DecoderDrain::default();
+        let mut progress = EncodeProgress::default();
+        drain.refresh(); // The final captured frame has just been emitted.
+        let mut inputs = 0;
+        let mut outputs = 0;
+        while drain.needs_input() || progress.buffered != 0 {
+            inputs += 1;
+            // Three empty pushes are valid; subsequent pushes return a sample.
+            let unit = (inputs >= 4).then_some((inputs - 3, false));
+            if progress.accept_output(inputs, unit).unwrap() {
+                drain.produced();
+                outputs += 1;
+            }
+            assert!(inputs <= 16, "static-screen draining must stop");
+        }
+        assert_eq!(outputs, DECODER_DRAIN_OUTPUTS);
+        assert_eq!(inputs, i64::from(DECODER_DRAIN_OUTPUTS) + 3);
+    }
+
+    #[test]
+    fn draining_without_encoder_output_still_times_out() {
+        let mut drain = DecoderDrain::default();
+        let mut progress = EncodeProgress::default();
+        drain.refresh();
+        for input in 0..i64::from(MAX_BUFFERED_INPUTS) {
+            assert_eq!(progress.accept_output(input, None), Ok(false));
+            assert!(drain.needs_input());
+        }
+        assert_eq!(
+            progress.accept_output(i64::from(MAX_BUFFERED_INPUTS), None),
+            Err(RecoveryError::BufferedTooLong),
+        );
+    }
+
+    #[test]
+    fn static_capture_wait_is_bounded_even_if_encoder_returns_only_old_samples() {
+        let mut capture = CaptureOutput::default();
+        capture.track(100);
+        for _ in 0..2 * MAX_BUFFERED_INPUTS {
+            assert_eq!(capture.accept(Some(99)), Ok(false));
+        }
+        assert_eq!(capture.accept(Some(99)), Err(RecoveryError::BufferedTooLong));
+
+        capture.track(200);
+        assert_eq!(capture.accept(None), Ok(false));
+        assert_eq!(capture.accept(Some(199)), Ok(false));
+        assert_eq!(capture.accept(Some(200)), Ok(true));
+        assert!(capture.pending.is_none());
+    }
+
+    #[test]
+    fn relay_budget_rounding_keeps_a_valid_encoder_bitrate() {
+        assert_eq!(target_bitrate(1920, 1080, 60, 1), 1);
+        assert_eq!(target_bitrate(1920, 1080, 60, 2), 1);
+        assert_eq!(target_bitrate(1920, 1080, 60, 5_000), 4_250);
+        assert_eq!(target_bitrate(1920, 1080, 60, 0), 6_221);
+    }
 
     #[test]
     fn recovery_skips_older_output_even_if_it_is_an_idr() {
@@ -276,15 +422,23 @@ mod tests {
     }
 
     #[test]
-    fn recovery_rejects_a_delta_for_the_forced_sample_or_a_later_idr() {
+    fn recovery_discards_requested_and_later_deltas_until_an_idr() {
         let mut progress = EncodeProgress::default();
         assert!(progress.start_recovery(true));
-        assert_eq!(progress.accept_output(20, Some((20, false))), Err(()));
+        assert_eq!(progress.accept_output(20, Some((20, false))), Ok(false));
+        assert_eq!(progress.accept_output(30, Some((30, false))), Ok(false));
+        assert_eq!(progress.accept_output(40, Some((40, true))), Ok(true));
+        assert_eq!(progress.accept_output(50, Some((50, false))), Ok(true));
+    }
 
+    #[test]
+    fn recovery_accepts_a_later_idr_and_discards_older_output() {
         let mut progress = EncodeProgress::default();
         assert!(progress.start_recovery(true));
         assert_eq!(progress.accept_output(20, None), Ok(false));
-        assert_eq!(progress.accept_output(30, Some((30, true))), Err(()));
+        assert_eq!(progress.accept_output(30, Some((30, true))), Ok(true));
+        assert_eq!(progress.accept_output(40, Some((20, false))), Ok(false));
+        assert_eq!(progress.accept_output(50, Some((40, false))), Ok(true));
     }
 
     #[test]
@@ -305,7 +459,17 @@ mod tests {
         for input in 0..i64::from(2 * MAX_BUFFERED_INPUTS) {
             assert_eq!(progress.accept_output(input, None), Ok(false));
         }
-        assert_eq!(progress.accept_output(8, None), Err(()));
+        assert_eq!(progress.accept_output(8, None), Err(RecoveryError::TimedOut));
+    }
+
+    #[test]
+    fn reused_encoder_that_only_returns_deltas_still_times_out() {
+        let mut progress = EncodeProgress::default();
+        assert!(progress.start_recovery(true));
+        for input in 0..i64::from(2 * MAX_BUFFERED_INPUTS) {
+            assert_eq!(progress.accept_output(input, Some((input, false))), Ok(false));
+        }
+        assert_eq!(progress.accept_output(8, Some((8, false))), Err(RecoveryError::TimedOut));
     }
 
     #[test]
@@ -317,5 +481,123 @@ mod tests {
             assert!(!progress.start_recovery(false));
         }
         assert_eq!(progress.accept_output(4, Some((0, true))), Ok(true));
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware H.264 encoder"]
+    fn native_static_bitrate_changes_drain_to_idle() {
+        let picture = Picture { width: 640, height: 360, format: codec::FMT_BGRA };
+        let data = Arc::new(vec![128; picture.stride() * picture.height]);
+        let mut stream = HardwareStream::default();
+        let mut frame_id = 0;
+        for limit in [0, 1_000, 500, 0] {
+            let mut inputs = 0;
+            let mut outputs = 0;
+            loop {
+                let fresh = frame_id == 0;
+                if stream.prepare(picture, data.clone(), (60, limit), frame_id, 0, fresh, fresh)
+                    .unwrap_or_else(|error| panic!("static bitrate change to {limit}: {error}"))
+                    .is_some()
+                {
+                    outputs += 1;
+                }
+                inputs += 1;
+                frame_id += 1;
+                if !stream.needs_input() { break; }
+                assert!(inputs < 48, "static bitrate change to {limit} never became idle");
+            }
+            assert!(outputs > 0, "no output after bitrate change to {limit}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware H.264 encoder"]
+    fn native_full_hd_fps_changes_and_keyframe_retry() {
+        let picture = Picture { width: 1920, height: 1080, format: codec::FMT_BGRA };
+        let data = Arc::new(vec![128; picture.stride() * picture.height]);
+        let mut stream = HardwareStream::default();
+        let mut frame_id = 0;
+        for fps in [60, 120, 60] {
+            let mut frames = 0;
+            for _ in 0..40 {
+                let frame = stream.prepare(picture, data.clone(), (fps, 0), frame_id, 0, frames == 0, true)
+                    .unwrap_or_else(|error| panic!("encoder at {fps} fps: {error}"));
+                let Some(frame) = frame else { continue };
+                if frames == 0 {
+                    assert!(frame.begin.is_keyframe(), "new encoder must start with an IDR");
+                }
+                frame_id += 1;
+                frames += 1;
+                if frames >= 4 { break; }
+            }
+            assert!(frames >= 4, "insufficient output at {fps} fps");
+            let mut recovered = false;
+            for _ in 0..12 {
+                if let Some(frame) = stream.prepare(picture, data.clone(), (fps, 0), frame_id, 0, true, true)
+                    .unwrap_or_else(|error| panic!("keyframe recovery at {fps} fps: {error}"))
+                {
+                    assert!(frame.begin.is_keyframe(), "recovery must return an IDR");
+                    frame_id += 1;
+                    recovered = true;
+                    break;
+                }
+            }
+            assert!(recovered, "no recovery IDR at {fps} fps");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware H.264 encoder"]
+    fn native_encoder_fps_change_starts_a_decodable_new_chain() {
+        use std::ffi::c_void;
+
+        extern "C" {
+            fn rcr_mf_decoder_new(width: u32, height: u32) -> *mut c_void;
+            fn rcr_mf_decoder_push(
+                decoder: *mut c_void,
+                data: *const u8,
+                bytes: usize,
+                bgra: *mut u8,
+                bgra_len: usize,
+            ) -> i32;
+            fn rcr_mf_decoder_free(decoder: *mut c_void);
+        }
+
+        struct Decoder(*mut c_void);
+        impl Drop for Decoder {
+            fn drop(&mut self) {
+                unsafe { rcr_mf_decoder_free(self.0) };
+            }
+        }
+
+        let picture = Picture { width: 640, height: 360, format: codec::FMT_BGRA };
+        let data = Arc::new(vec![128; picture.stride() * picture.height]);
+        let mut stream = HardwareStream::default();
+        let mut frame_id = 0;
+        for fps in [120, 60] {
+            let decoder = Decoder(unsafe { rcr_mf_decoder_new(picture.width as u32, picture.height as u32) });
+            assert!(!decoder.0.is_null(), "cannot create decoder");
+            let mut decoded = vec![0; data.len()];
+            let mut frames = 0;
+            let mut decoded_frames = 0;
+            for _ in 0..40 {
+                let frame = stream.prepare(picture, data.clone(), (fps, 0), frame_id, 0, frames == 0, true)
+                    .unwrap_or_else(|error| panic!("encoder at {fps} fps: {error}"));
+                let Some(frame) = frame else { continue };
+                if frames == 0 {
+                    assert!(frame.begin.is_keyframe(), "new encoder must start with an IDR");
+                }
+                let status = unsafe {
+                    rcr_mf_decoder_push(decoder.0, frame.payload.as_ptr(), frame.payload.len(),
+                        decoded.as_mut_ptr(), decoded.len())
+                };
+                assert!(status >= 0 && status != 2, "decoder failed: {status:#x}");
+                decoded_frames += usize::from(status == 1);
+                frame_id += 1;
+                frames += 1;
+                if frames >= 6 && decoded_frames > 0 { break; }
+            }
+            assert!(frames >= 6 && decoded_frames > 0, "no decodable output at {fps} fps");
+        }
     }
 }

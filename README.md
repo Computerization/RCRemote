@@ -33,6 +33,13 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.35
+
+- Windows 被控端修复横向滚轮。H.264 编码器在画面静止时继续短暂输出，帮助主控端显示最后一次变化。编码失败时会给出更具体的日志。 The Windows host fixes horizontal scrolling and briefly drains H.264 output on a static screen so the controller can show the last change. Encoder failures carry more specific diagnostics.
+- H.264 解码失败时回退到桌面差分。支持 H.264 的主控端可在控制中心重试。组织会话断线重连时重新自动选路。会话内可继续手动切换线路。 H.264 decoding failures fall back to desktop delta. Controllers with H.264 support can retry from Control Center. Managed sessions select a route automatically when reconnecting and support manual switching during the session.
+- 组织服务支持设备令牌轮换。连接轮换过令牌的设备时，主控端须升级至 v1.8.35 或以上。 Hub supports device token rotation. Connecting to a device with a rotated token requires controller v1.8.35 or later.
+- Windows 在用户登录后启动被控端。UAC 安全桌面上的提示在被控设备上处理。 Windows hosting starts after sign-in. Handle UAC secure desktop prompts on the host device.
+
 ### v1.8.34
 
 - 修复 Windows 桌面在恢复期间再次切换后，会话可能一直停在暂停画面的问题。被控端会重新采集并发送恢复关键帧。UAC 安全桌面上的提示需在被控设备上处理。 Fixed a stuck pause when the Windows desktop switches again during recovery. The host rebuilds capture and sends a fresh recovery keyframe. Handle UAC secure desktop prompts on the host device.
