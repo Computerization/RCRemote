@@ -66,7 +66,7 @@ impl Controller {
         state: &crate::hub::State,
         sessions: &std::collections::BTreeMap<Target, crate::gui::session::Session>,
     ) -> Option<String> {
-        let devices = super::super::listed_devices(&state.devices, sessions);
+        let devices = super::super::listed_devices(&state.devices, &state.boot_devices, sessions);
         let mut open = None;
         group(ui, tr!("设备列表", "Devices"), |ui| {
             if devices.is_empty() {
@@ -378,7 +378,7 @@ mod tests {
             std::collections::BTreeMap::from([(Target::Organization("desk".into()), session)]);
         let hub = crate::hub::Agent::isolated();
         assert!(hub.state.devices.is_empty());
-        let rows = super::super::super::listed_devices(&hub.state.devices, &sessions);
+        let rows = super::super::super::listed_devices(&hub.state.devices, &hub.state.boot_devices, &sessions);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].session, organization::DeviceSession::Recovering);
 
@@ -460,6 +460,7 @@ mod tests {
                     ("实验室", DeviceSession::Recovering, false),
                 ] {
                     let row = ListedDevice {
+                        waiting_for_login: false,
                         id: name,
                         name,
                         device: None,

@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod admin_console;
+mod boot_presence;
 mod directory;
+mod identity;
 mod location;
 mod oauth;
 mod relay_probes;
@@ -44,6 +46,9 @@ struct Config {
     allow_any_github_user: bool,
     #[serde(default)]
     access_rules: Vec<AccessRule>,
+    #[serde(default)]
+    boot_presence: boot_presence::Registrations,
+    identity: Option<identity::Config>,
     max_session_mbps: u32,
     #[serde(default)]
     relay_policy: RelayPolicy,
@@ -91,6 +96,7 @@ async fn main() -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|error| format!("无法读取服务端配置 / {error}"))?;
     let config: Config =
         serde_json::from_slice(&bytes).map_err(|error| format!("服务端配置格式无效 / {error}"))?;
+    let identity = identity::Settings::new(config.identity.as_ref())?;
     let root = path.parent().unwrap_or_else(|| Path::new("."));
     let command = (args.next(), args.next(), args.next());
     if args.next().is_some() {
@@ -217,6 +223,7 @@ async fn main() -> Result<(), String> {
         config.max_session_mbps * 1000,
         config.relay_policy,
     );
+    directory.boot_registrations = config.boot_presence;
     directory.load_relay_overrides()?;
     directory.load_relay_removals().map_err(|error| error.to_string())?;
     directory.load_policy_override()?;
@@ -238,6 +245,7 @@ async fn main() -> Result<(), String> {
         join_hash,
         geoip,
     };
+    let identity_routes = identity.routes(&database)?;
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(|error| error.to_string())?;
@@ -248,17 +256,27 @@ async fn main() -> Result<(), String> {
         rcremote::VERSION_STR,
         listener.local_addr().map_err(|error| error.to_string())?
     );
-    axum::serve(listener, router(app).into_make_service_with_connect_info::<SocketAddr>())
-        .await
-        .map_err(|error| error.to_string())
+    axum::serve(
+        listener,
+        router_with_identity(app, identity_routes)
+            .into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
+#[cfg(test)]
 fn router(app: App) -> Router {
+    router_with_identity(app, Router::new())
+}
+
+fn router_with_identity(app: App, identity: Router<App>) -> Router {
     let api = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/login", post(oauth::begin))
         .route("/login/poll", post(oauth::poll))
         .route("/sync", post(sync))
+        .route("/device/boot-heartbeat", post(boot_presence::heartbeat))
         .route("/device/rotate-token", post(rotate_token))
         .route("/logout", post(logout))
         .route("/admin/relays", get(relay_status))
@@ -271,6 +289,7 @@ fn router(app: App) -> Router {
             post(relay_updates::queue).delete(relay_updates::cancel),
         )
         .nest("/admin", admin_console::routes())
+        .merge(identity)
         .layer(DefaultBodyLimit::max(16 * 1024));
     Router::new().nest(API, api).with_state(app)
 }
@@ -456,12 +475,16 @@ fn require_admin(app: &App, headers: &HeaderMap) -> Result<(), StatusCode> {
 }
 
 fn bearer(headers: &HeaderMap) -> Result<&str, StatusCode> {
+    bearer_value(headers)
+        .filter(|token| relay::valid_secret(token))
+        .ok_or(StatusCode::UNAUTHORIZED)
+}
+
+fn bearer_value(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .filter(|token| relay::valid_secret(token))
-        .ok_or(StatusCode::UNAUTHORIZED)
 }
 
 async fn refresh_authorizations(app: App) {

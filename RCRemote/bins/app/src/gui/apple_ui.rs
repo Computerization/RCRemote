@@ -290,7 +290,7 @@ impl Controller {
             // The OAuth challenge and any prefilled invitation belong to
             // the shared login form, including across a style switch.
             let action = if page == Page::Organization {
-                self.organization_page.draw(ui, &mut self.organization)
+                self.organization_page.draw(ui, &mut self.organization, &mut self.account)
             } else {
                 self.organization_page.draw_login(ui, &mut self.account)
             };

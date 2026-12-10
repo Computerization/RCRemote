@@ -1,6 +1,11 @@
 {
   "listen": "127.0.0.1:9800",
   "github_client_id": "YOURGITHUBOAUTHAPPCLIENTID",
+  "identity": {
+    "origin": "https://hub.example.org",
+    "github_client_id": null,
+    "issuer": null
+  },
   "github_users": [12345678],
   "allow_any_github_user": false,
   "database": "state/hub.sqlite3",

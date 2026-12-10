@@ -1,3 +1,4 @@
+use crate::account::{PersonalSession, TicketError};
 use crate::tr;
 #[cfg(windows)]
 mod host;
@@ -18,7 +19,7 @@ pub type PlatformHost = ();
 
 use profile::{normalize_url, Profile};
 use rcremote::hub::{
-    switch_slot, ConnectRequest, ConnectionMethod, Device, Dial, EgressLocation, LoginChallenge,
+    switch_slot, BootDevice, ConnectRequest, ConnectionMethod, Device, Dial, EgressLocation, LoginChallenge,
     LoginPoll, LoginReply, Outgoing, Path, Phase, RelayLoad, RelayNode, RelayPresets, Report,
     SessionKey, SyncReply, SyncRequest, API, MAX_OUTGOING_SESSIONS, MAX_SYNC_REPORTS,
 };
@@ -69,7 +70,9 @@ pub(crate) struct State {
     pub busy: bool,
     pub connecting: bool,
     pub challenge: Option<LoginChallenge>,
+    pub legacy_login: bool,
     pub devices: Vec<Device>,
+    pub boot_devices: Vec<BootDevice>,
     pub relay_presets: Option<RelayPresets>,
     pub multi_session: bool,
     pub status: String,
@@ -88,7 +91,9 @@ impl State {
             busy: false,
             connecting: false,
             challenge: None,
+            legacy_login: false,
             devices: Vec::new(),
+            boot_devices: Vec::new(),
             relay_presets: None,
             multi_session: false,
             status,
@@ -98,7 +103,7 @@ impl State {
 
 enum Command {
     Apply(Settings),
-    Login(Option<(String, Option<String>)>),
+    Login(Option<(String, Option<String>)>, Option<(PersonalSession, u64)>),
     CancelLogin,
     Logout,
     Connect {
@@ -153,6 +158,7 @@ pub(crate) enum Event {
     Dial(String, Dial, String),
     Stop(String, String),
     LogoutFinished(bool),
+    PersonalSessionExpired,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,7 +285,7 @@ impl Agent {
         self.send(Command::Apply(settings));
     }
 
-    pub fn login(&mut self, code: &str) {
+    pub fn login(&mut self, code: &str, session: Option<(PersonalSession, u64)>) {
         let code = if code.trim().is_empty() {
             None
         } else {
@@ -292,8 +298,9 @@ impl Agent {
             }
         };
         self.state.busy = true;
+        self.state.legacy_login = false;
         self.state.status = tr!("正在连接组织服务", "Connecting to the organization service…").into();
-        self.send(Command::Login(code));
+        self.send(Command::Login(code, session));
     }
 
     pub fn cancel_login(&mut self) {
@@ -567,8 +574,9 @@ impl Worker {
                     Err(error) => error,
                 };
             }
-            Command::Login(code) => {
-                if let Err(error) = self.begin_login(code) {
+            Command::Login(code, session) => {
+                self.state.legacy_login = false;
+                if let Err(error) = self.begin_login(code, session) {
                     self.state.status = error;
                 }
             }
@@ -849,7 +857,11 @@ impl Worker {
         Ok(())
     }
 
-    fn begin_login(&mut self, code: Option<(String, Option<String>)>) -> Result<(), String> {
+    fn begin_login(
+        &mut self,
+        code: Option<(String, Option<String>)>,
+        personal: Option<(PersonalSession, u64)>,
+    ) -> Result<(), String> {
         if self.login_at.is_some() {
             return Ok(());
         }
@@ -860,6 +872,9 @@ impl Worker {
             code.unwrap_or_else(|| (self.profile.url.clone(), self.profile.join_secret.clone()));
         if url.is_empty() {
             return Err(tr!("请输入管理员提供的组织接入码", "Enter your administrator's organization code").into());
+        }
+        if let Some((session, github_id)) = personal.filter(|_| url.starts_with("https://")) {
+            return self.join_with_account(url, join_secret, &session, github_id);
         }
         let mut request = self.http.post(format!("{url}{API}/login"));
         if let Some(key) = &join_secret {
@@ -887,6 +902,69 @@ impl Worker {
         Ok(())
     }
 
+    fn join_with_account(
+        &mut self,
+        url: String,
+        join_secret: Option<String>,
+        session: &PersonalSession,
+        github_id: u64,
+    ) -> Result<(), String> {
+        let ticket = match session.ticket(&url) {
+            Ok(ticket) => ticket,
+            Err(TicketError::Expired) => {
+                self.emit(Event::PersonalSessionExpired);
+                return Err(tr!("GitHub 登录已过期，请重新验证后接入。", "GitHub sign-in has expired. Sign in again to join.").into());
+            }
+            Err(_) => return Err(tr!("暂时无法验证 GitHub 账号，请稍后重试。", "Could not verify your GitHub account. Try again shortly.").into()),
+        };
+        let mut request = self.http.post(format!("{url}{API}/login/ticket"))
+            .json(&serde_json::json!({"ticket": ticket, "issuer": session.issuer()}));
+        if let Some(key) = &join_secret {
+            request = request.header(rcremote::hub::JOIN_HEADER, key);
+        }
+        let response = request.send().map_err(|_| tr!("无法连接组织服务，请稍后重试。", "Could not reach the organization. Try again shortly."))?;
+        match response.status() {
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED => {
+                self.state.legacy_login = true;
+                return Err(tr!("此组织服务需要单独授权，请联系管理员升级。", "This organization requires separate authorization until its administrator updates it.").into());
+            }
+            reqwest::StatusCode::FORBIDDEN => {
+                return Err(tr!("组织未接受此账号、身份签发方或接入码，请联系组织管理员。", "The organization did not accept this account, identity issuer or join code. Contact your administrator.").into());
+            }
+            _ => {}
+        }
+        let reply: LoginReply = response_json(response)?;
+        if !matches!(&reply, LoginReply::Authorized { github_id: id, .. } if *id == github_id) {
+            return Err(tr!("组织服务返回了不匹配的账号，请联系组织管理员。", "The organization returned a different account. Contact your administrator.").into());
+        }
+        self.profile.url = url;
+        self.profile.join_secret = join_secret;
+        self.complete_login(reply)
+    }
+
+    fn complete_login(&mut self, reply: LoginReply) -> Result<(), String> {
+        let LoginReply::Authorized { token, account, display_name, github_id } = reply else {
+            return Err(tr!("登录已失效，请重新登录", "Your sign-in expired. Sign in again.").into());
+        };
+        if !rcremote::relay::valid_secret(&token) {
+            return Err(tr!("组织服务返回了无效的登录凭据", "The organization returned an invalid session credential").into());
+        }
+        self.profile.token = Some(token);
+        self.profile.can_host = cfg!(windows);
+        self.profile.account = account;
+        self.profile.display_name = display_name;
+        self.profile.github_id = github_id;
+        if let Err(error) = self.profile.save() {
+            let _ = self.request("/logout").send();
+            self.profile.token = None;
+            return Err(tr!(format!("无法保存登录凭据 / {error}"), format!("Could not save sign-in credentials / {error}")));
+        }
+        self.update_identity();
+        self.state.status = tr!("已登录，正在同步设备", "Signed in. Syncing devices…").into();
+        self.next_sync = Instant::now();
+        Ok(())
+    }
+
     fn poll_login(&mut self) {
         let (Some((_, expires)), Some(challenge)) = (self.login_at, &self.state.challenge) else {
             return;
@@ -907,31 +985,11 @@ impl Worker {
                 ));
                 return;
             }
-            Ok(LoginReply::Authorized {
-                token,
-                account,
-                display_name,
-                github_id,
-            }) if rcremote::relay::valid_secret(&token) => {
-                self.profile.token = Some(token);
-                self.profile.can_host = cfg!(windows);
-                self.profile.account = account;
-                self.profile.display_name = display_name;
-                self.profile.github_id = github_id;
-                match self.profile.save() {
-                    Ok(()) => {
-                        self.update_identity();
-                        self.state.status = tr!("已登录，正在同步设备", "Signed in. Syncing devices…").into();
-                        self.next_sync = Instant::now();
-                    }
-                    Err(error) => {
-                        let _ = self.request("/logout").send();
-                        self.profile.token = None;
-                        self.state.status = tr!(format!("无法保存登录凭据 / {error}"), format!("Could not save sign-in credentials / {error}"));
-                    }
+            Ok(reply) => {
+                if let Err(error) = self.complete_login(reply) {
+                    self.state.status = error;
                 }
             }
-            Ok(_) => self.state.status = tr!("登录已失效，请重新登录", "Your sign-in expired. Sign in again.").into(),
             Err(error) => self.state.status = error,
         }
         self.login_at = None;
@@ -964,6 +1022,7 @@ impl Worker {
         self.update_identity();
         self.state.service_version.clear();
         self.state.devices.clear();
+        self.state.boot_devices.clear();
         self.state.online = false;
         self.state.relay_presets = None;
         self.state.multi_session = false;
@@ -1115,6 +1174,7 @@ impl Worker {
         let Some(reply) = reply else {
             self.state.online = false;
             self.state.devices.clear();
+            self.state.boot_devices.clear();
             let _ = self.output.send(Update::RelayNodes(None));
             let _ = self.output.send(Update::EgressLocation(None));
             self.state.status = tr!("组织服务暂不可达，正在重试", "Organization service unreachable. Retrying…").into();
@@ -1161,6 +1221,7 @@ impl Worker {
         }
         self.state.service_version = reply.version;
         self.state.devices = reply.devices;
+        self.state.boot_devices = reply.boot_devices;
         self.state.relay_presets = reply.relay_presets;
         let _ = self.output.send(Update::EgressLocation(reply.egress_location));
         self.reports.drain(..request.reports.len());

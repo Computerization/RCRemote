@@ -192,6 +192,13 @@ pub struct Device {
     pub protocol: u16,
 }
 
+/// Presence reported by a boot service while desktop sync is unavailable.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct BootDevice {
+    pub id: String,
+    pub name: String,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 pub struct SyncRequest {
     pub name: String,
@@ -274,6 +281,8 @@ pub struct SyncReply {
     #[serde(default)]
     pub version: String,
     pub devices: Vec<Device>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boot_devices: Vec<BootDevice>,
     pub relays: Vec<RelayNode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_loads: Option<BTreeMap<String, RelayLoad>>,

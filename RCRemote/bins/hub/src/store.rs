@@ -166,6 +166,17 @@ impl Store {
         records.collect()
     }
 
+    pub(crate) fn boot_device(&self, id: &str) -> rusqlite::Result<Option<Identity>> {
+        self.0
+            .prepare_cached(
+                "SELECT d.id,d.account,a.login,d.name,d.expires_at,NULL
+                 FROM devices d JOIN accounts a USING (account)
+                 WHERE d.id=? AND d.expires_at>? AND a.suspended=0",
+            )?
+            .query_row(params![id, unix_time()], Self::identity)
+            .optional()
+    }
+
     pub(crate) fn device_exists(&self, id: &str) -> rusqlite::Result<bool> {
         self.0.query_row(
             "SELECT EXISTS(SELECT 1 FROM devices WHERE id=? AND expires_at>?)",

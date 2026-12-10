@@ -24,9 +24,16 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod console;
+#[cfg(windows)]
+mod boot_service;
 use rcr::{gui, paths, server};
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--boot-presence-service")) {
+        std::process::exit(boot_service::dispatch());
+    }
+
     // 先接上父控制台再干别的：--version / --help 这类"只打印就退出"的用法
     // 如果不先接控制台，输出会全部丢掉（windows 子系统下没有自己的 stdout）。
     let argc = std::env::args().count();

@@ -206,6 +206,8 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut bitrate_refresh = false;
     let mut hardware = h264::HardwareStream::default();
     let mut desktop_waiting = false;
+    let mut uac_hint = false;
+    let mut next_prompt_probe = Instant::now();
 
     loop {
         let desktop_active = cap.poll_desktop();
@@ -256,12 +258,25 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             hardware = h264::HardwareStream::default();
             need_keyframe = true;
             send_desktop_available(&ctx.writer, false)?;
+            uac_hint = false;
+            next_prompt_probe = Instant::now();
             if !desktop_waiting {
                 rcremote::info!("[host:{:016x}] desktop_paused", ctx.session);
             }
             desktop_waiting = true;
         }
         if !desktop_active {
+            let now = Instant::now();
+            if desktop_waiting && now >= next_prompt_probe {
+                next_prompt_probe = now + Duration::from_millis(750);
+                let hint = crate::capture::uac_prompt_may_be_active();
+                if hint != uac_hint {
+                    ctx.writer.lock().unwrap().send(&Frame::new(
+                        MsgType::DesktopPauseHint, 0, vec![u8::from(hint)],
+                    )).map_err(|error| error.to_string())?;
+                    uac_hint = hint;
+                }
+            }
             last_tick = None;
             path_observer.reset();
             path = PathObservation::InsufficientData;

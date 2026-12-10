@@ -326,6 +326,7 @@ pub struct Session {
     pending_frame: Option<LatestFrame>,
     handover_frame: Option<Arc<FrameInfo>>,
     desktop_available: bool,
+    uac_pause_hint: bool,
     route: Option<TransportKind>,
     route_id: Option<String>,
     current_relay: Option<RelayNode>,
@@ -470,6 +471,7 @@ impl Session {
             pending_frame: None,
             handover_frame: None,
             desktop_available: true,
+            uac_pause_hint: false,
             route: None,
             route_id: None,
             current_relay: None,
@@ -1011,6 +1013,7 @@ impl Session {
         self.pending_frame = None;
         self.handover_frame = None;
         self.desktop_available = true;
+        self.uac_pause_hint = false;
         self.texture = VideoTexture::default();
         self.input = RemoteInput::default();
         self.presentation = PresentationStats::default();
@@ -1062,6 +1065,7 @@ impl Session {
                 NetEvent::Frame(latest) => self.pending_frame = Some(latest),
                 NetEvent::DesktopAvailable(available) => {
                     self.desktop_available = available;
+                    self.uac_pause_hint = false;
                     if !available {
                         self.handover_frame = None;
                         self.pending_frame = None;
@@ -1070,6 +1074,11 @@ impl Session {
                         if let Some(handle) = &self.handle {
                             self.input.release(handle);
                         }
+                    }
+                }
+                NetEvent::DesktopPauseHint(uac) => {
+                    if !self.desktop_available {
+                        self.uac_pause_hint = uac;
                     }
                 }
                 NetEvent::HardwareVideoAvailable => {
@@ -1363,10 +1372,18 @@ impl Session {
     fn picture(&mut self, ui: &mut Ui, input: CanvasInput) {
         if !self.desktop_available {
             ui.centered_and_justified(|ui| {
-                ui.label(RichText::new(tr!(
-                    "远程桌面已暂停。在被控设备上完成系统确认或解锁后，会自动恢复。",
-                    "Remote desktop paused. It resumes automatically after the remote device is unlocked or the system prompt is handled there."
-                )).size(18.0).color(Color32::WHITE));
+                let notice = if self.uac_pause_hint {
+                    tr!(
+                        "被控设备可能正在等待 UAC 确认。确认后会自动恢复远程画面。",
+                        "The remote device may be waiting for a UAC response. The remote picture will resume automatically once it is handled."
+                    )
+                } else {
+                    tr!(
+                        "远程桌面已暂停。在被控设备上完成系统确认或解锁后，会自动恢复。",
+                        "Remote desktop paused. It resumes automatically after the remote device is unlocked or the system prompt is handled there."
+                    )
+                };
+                ui.label(RichText::new(notice).size(18.0).color(Color32::WHITE));
             });
             return;
         }
@@ -3221,6 +3238,38 @@ pub(super) mod tests {
                 assert!(!session.draw(ctx, None));
             });
             assert_eq!(visible_text(&out, paused).is_some(), !available);
+            assert!(session.connected());
+        }
+    }
+
+    #[test]
+    fn uac_hint_is_only_shown_during_a_desktop_pause() {
+        use rcremote::proto::{Frame, MsgType};
+
+        let (mut session, mut peer, _relay) = live_relay_session();
+        let ctx = Context::default();
+        theme::load_fonts(&ctx);
+        let uac_notice = "被控设备可能正在等待 UAC 确认。确认后会自动恢复远程画面。";
+        for (messages, available, show_hint) in [
+            (vec![(MsgType::DesktopPauseHint, vec![1]), (MsgType::DesktopAvailable, vec![0])], false, false),
+            (vec![(MsgType::DesktopPauseHint, vec![1])], false, true),
+            (vec![(MsgType::DesktopPauseHint, vec![0])], false, false),
+            (vec![(MsgType::DesktopPauseHint, vec![1])], false, true),
+            (vec![(MsgType::DesktopAvailable, vec![1])], true, false),
+        ] {
+            for (kind, payload) in messages {
+                peer.send(&Frame::new(kind, 0, payload)).unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while session.desktop_available != available || session.uac_pause_hint != show_hint {
+                session.poll();
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let output = ctx.run(RawInput::default(), |ctx| {
+                assert!(!session.draw(ctx, None));
+            });
+            assert_eq!(visible_text(&output, uac_notice).is_some(), show_hint);
             assert!(session.connected());
         }
     }

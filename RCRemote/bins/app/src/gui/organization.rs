@@ -43,6 +43,7 @@ pub enum SignOut {
 #[derive(Default)]
 pub struct Page {
     code: String,
+    pending_account_join: bool,
     avatar_id: u64,
     avatar_result: Option<mpsc::Receiver<Option<egui::ColorImage>>>,
     avatar: Option<egui::TextureHandle>,
@@ -257,7 +258,22 @@ impl Page {
         self.sign_out.is_some()
     }
 
-    pub fn draw(&mut self, ui: &mut Ui, agent: &mut Agent) -> Option<Action> {
+    pub fn poll_account_join(&mut self, agent: &mut Agent, account: &Account) {
+        if self.pending_account_join && !account.busy() {
+            self.pending_account_join = false;
+            if let Some(session) = account.session().zip(account.identity.as_ref().map(|id| id.id)) {
+                agent.login(&self.code, Some(session));
+            }
+        }
+    }
+
+    pub fn cancel_account_join(&mut self, account: &mut Account) {
+        if std::mem::take(&mut self.pending_account_join) {
+            account.cancel();
+        }
+    }
+
+    pub fn draw(&mut self, ui: &mut Ui, agent: &mut Agent, account: &mut Account) -> Option<Action> {
         configure(ui);
         let mut action = None;
         egui::ScrollArea::vertical().id_salt("organization-join").show(ui, |ui| {
@@ -291,6 +307,15 @@ impl Page {
                 if device_code(ui, &challenge.user_code) {
                     agent.cancel_login();
                 }
+            } else if self.pending_account_join {
+                status(ui, &account.status, false);
+                if let Some(code) = account.code.as_deref() {
+                    if device_code(ui, code) {
+                        self.cancel_account_join(account);
+                    }
+                } else if button(ui, tr!("取消", "Cancel"), 92.0, false, true) {
+                    self.cancel_account_join(account);
+                }
             } else {
                 ui.horizontal(|ui| {
                     ui.label(text(tr!("组织接入码", "Organization Join Code"), 16, true));
@@ -299,10 +324,31 @@ impl Page {
                 let width = ui.available_width().min(520.0);
                 let field = paste_field(ui, "join-code", &mut self.code, tr!("粘贴组织接入码", "Paste the organization join code"), width, !agent.state.busy);
                 let ready = !agent.state.busy && (!self.code.is_empty() || !agent.state.settings.url.is_empty());
+                if !account.status.is_empty() && !account.busy() {
+                    status(ui, &account.status, true);
+                }
                 if button(ui, tr!("接入组织服务", "Join Organization"), 190.0, true, ready)
                     || ready && submitted(ui, &field)
                 {
-                    agent.login(&self.code);
+                    let session = account.session().zip(account.identity.as_ref().map(|id| id.id));
+                    let origin = if self.code.trim().is_empty() {
+                        Some(agent.state.settings.url.clone())
+                    } else {
+                        rcremote::hub::parse_join_code(&self.code).ok().map(|(origin, _)| origin)
+                    };
+                    if session.is_none() && account.can_renew()
+                        && origin.is_some_and(|origin| origin.starts_with("https://"))
+                    {
+                        account.start(ui.ctx());
+                        self.pending_account_join = account.busy();
+                    } else {
+                        agent.login(&self.code, session);
+                    }
+                }
+                if agent.state.legacy_login && ready
+                    && button(ui, tr!("为旧版组织单独授权", "Authorize Legacy Organization"), 216.0, false, true)
+                {
+                    agent.login(&self.code, None);
                 }
             }
         });
@@ -504,12 +550,14 @@ pub struct ListedDevice<'a> {
     pub id: &'a str,
     pub name: &'a str,
     pub device: Option<&'a Device>,
+    pub waiting_for_login: bool,
     pub session: DeviceSession,
 }
 
 impl ListedDevice<'_> {
     pub fn availability(&self, online: bool) -> (&'static str, bool) {
         match self.device {
+            None if self.waiting_for_login && online => (tr!("系统在线，等待 Windows 登录", "System online, waiting for Windows sign-in"), false),
             None => (tr!("等待设备同步", "Waiting for device sync"), false),
             Some(device) if device.protocol != rcremote::quic::VERSION => (tr!("协议不兼容", "Incompatible protocol"), false),
             Some(device) if !device.can_host => (tr!("仅主控", "Control only"), false),
@@ -741,6 +789,7 @@ mod tests {
         };
         let row = ListedDevice {
             id: &device.id, name: &device.name, device: Some(&device), session: DeviceSession::Idle,
+            waiting_for_login: false,
         };
         let screen = theme::rc(0, 0, 560, 400);
         let snapshot = Snapshot::default();
@@ -903,7 +952,9 @@ mod tests {
             busy: false,
             connecting: false,
             challenge: None,
+            legacy_login: false,
             devices: Vec::new(),
+            boot_devices: Vec::new(),
             relay_presets: None,
             multi_session: false,
             status: String::new(),

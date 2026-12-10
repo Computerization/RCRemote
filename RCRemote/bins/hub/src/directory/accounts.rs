@@ -1,4 +1,4 @@
-use super::{Directory, Session, OFFLINE_AFTER};
+use super::{Directory, OFFLINE_AFTER};
 use crate::directory::PolicyPatch;
 use crate::store::accounts::{
     AccountRecord, AccountRole, AccountStatus, AccountsView, DeviceRecord, DeviceStatus,
@@ -16,17 +16,21 @@ pub(crate) enum AccountPatchError {
 }
 
 impl Directory {
-    pub(super) fn session_ids(&self, include: impl Fn(&Session) -> bool) -> String {
-        let ids: Vec<_> = self
+    fn online_ids(&self, now: Instant) -> String {
+        let unix_now = unix_time();
+        let ids: HashSet<_> = self
             .sessions
             .iter()
-            .filter_map(|(id, session)| include(session).then_some(id))
+            .filter(|(_, session)| now.saturating_duration_since(session.updated) < OFFLINE_AFTER)
+            .map(|(id, _)| id)
+            .chain(
+                self.boot_leases
+                    .iter()
+                    .filter(|(_, lease)| lease.live(now, unix_now))
+                    .map(|(id, _)| id),
+            )
             .collect();
         serde_json::to_string(&ids).expect("device IDs serialize as strings")
-    }
-
-    fn online_ids(&self, now: Instant) -> String {
-        self.session_ids(|session| now.saturating_duration_since(session.updated) < OFFLINE_AFTER)
     }
 
     fn accounts_view<'a>(&self, online_ids: &'a str, vip_ids: &'a str) -> AccountsView<'a> {
@@ -58,13 +62,24 @@ impl Directory {
         let vips = self.vip_ids();
         let view = self.accounts_view(&online, &vips);
         let mut page = self.store.device_page(&view, filters, github_id, status)?;
-        for device in &mut page.items {
-            if device.online {
-                let session = &self.sessions[&device.id];
+        let unix_now = unix_time();
+        for device in page.items.iter_mut().filter(|device| device.online) {
+            if let Some(session) = self
+                .sessions
+                .get(&device.id)
+                .filter(|session| now.saturating_duration_since(session.updated) < OFFLINE_AFTER)
+            {
                 device.last_seen_at = device.last_seen_at.max(Some(session.seen_at));
                 device.version = Some(session.device.version.clone());
                 device.protocol = Some(session.device.protocol);
                 device.can_host = Some(session.device.can_host);
+            } else if let Some(lease) = self
+                .boot_leases
+                .get(&device.id)
+                .filter(|lease| lease.live(now, unix_now))
+            {
+                device.boot_only = true;
+                device.last_seen_at = device.last_seen_at.max(Some(lease.seen_at));
             }
         }
         Ok(page)
@@ -141,6 +156,7 @@ impl Directory {
                 devices.contains(&link.controller) || devices.contains(&link.host)
             });
             self.sessions.retain(|id, _| !devices.contains(id));
+            self.boot_leases.retain(|_, lease| lease.device.account != account);
             self.tick(now);
         }
         Ok(())

@@ -101,6 +101,7 @@ enum Target {
 
 fn listed_devices<'a>(
     directory: &'a [rcremote::hub::Device],
+    boot_devices: &'a [rcremote::hub::BootDevice],
     sessions: &'a BTreeMap<Target, Session>,
 ) -> Vec<organization::ListedDevice<'a>> {
     use organization::{DeviceSession, ListedDevice};
@@ -108,14 +109,25 @@ fn listed_devices<'a>(
         id: &device.id,
         name: &device.name,
         device: Some(device),
+        waiting_for_login: false,
         session: DeviceSession::from_session(sessions.get(&Target::Organization(device.id.clone()))),
     }).collect();
+    rows.extend(boot_devices.iter()
+        .filter(|boot| !directory.iter().any(|device| device.id == boot.id))
+        .map(|boot| ListedDevice {
+            id: &boot.id,
+            name: &boot.name,
+            device: None,
+            waiting_for_login: true,
+            session: DeviceSession::from_session(sessions.get(&Target::Organization(boot.id.clone()))),
+        }));
     // A directory refresh can briefly remove a device while its window is still open.
     for (target, session) in sessions {
         let Target::Organization(id) = target else { continue };
-        if session.opened() && !directory.iter().any(|device| &device.id == id) {
+        if session.opened() && !rows.iter().any(|row| row.id == id) {
             rows.push(ListedDevice {
                 id, name: session.title(), device: None,
+                waiting_for_login: false,
                 session: DeviceSession::from_session(Some(session)),
             });
         }
@@ -377,6 +389,7 @@ impl Controller {
                         window.lock().switch_failed(&switch, reason);
                     }
                 }
+                hub::Event::PersonalSessionExpired => self.account.invalidate_session(),
                 hub::Event::Stop(id, message) => {
                     if let Some(window) = self.sessions.remove(&Target::Organization(id)) {
                         let session = window.lock();
@@ -400,6 +413,9 @@ impl Controller {
         }
         if !was_signed_in && self.account.identity.is_some() && self.page == Page::Account {
             self.set_page(self.account_from);
+        }
+        if self.page == Page::Organization {
+            self.organization_page.poll_account_join(&mut self.organization, &self.account);
         }
     }
 
@@ -484,10 +500,13 @@ impl Controller {
             if self.page == Page::Account {
                 self.account.cancel();
             }
-            if self.page == Page::Organization && !self.organization.state.signed_in
-                && (self.organization.state.busy || self.organization.state.challenge.is_some())
-            {
-                self.organization.cancel_login();
+            if self.page == Page::Organization {
+                self.organization_page.cancel_account_join(&mut self.account);
+                if !self.organization.state.signed_in
+                    && (self.organization.state.busy || self.organization.state.challenge.is_some())
+                {
+                    self.organization.cancel_login();
+                }
             }
             self.page = page;
             self.motion.enter();
@@ -882,7 +901,7 @@ impl Controller {
                         let action = if layout.page == Page::Account {
                             self.organization_page.draw_login(ui, &mut self.account)
                         } else {
-                            self.organization_page.draw(ui, &mut self.organization)
+                            self.organization_page.draw(ui, &mut self.organization, &mut self.account)
                         };
                         if let Some(action) = action {
                             self.organization_action(ctx, action);
@@ -899,7 +918,11 @@ impl Controller {
                             &snapshot,
                             &self.organization.state,
                             &mut self.fields[FIELD_CODE],
-                            &listed_devices(&self.organization.state.devices, &self.sessions),
+                            &listed_devices(
+                                &self.organization.state.devices,
+                                &self.organization.state.boot_devices,
+                                &self.sessions,
+                            ),
                         );
                         if old_code != self.fields[FIELD_CODE] {
                             self.status.clear();

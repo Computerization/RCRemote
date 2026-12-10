@@ -34,6 +34,7 @@ jobs:
         shell: pwsh
         env:
           RUSTFLAGS: '-C target-feature=+crt-static'
+          RCR_ACCOUNT_ISSUER: ${{ vars.RCR_ACCOUNT_ISSUER }}
         run: |
           $ErrorActionPreference = 'Stop'
           $version = (Select-String -LiteralPath RCRemote/Cargo.toml -Pattern '^version = "(\d+\.\d+\.\d+)"$').Matches.Groups[1].Value
@@ -210,6 +211,7 @@ jobs:
       TARGET: ${{ matrix.target }}
       ASSET: ${{ matrix.asset }}
       MACOSX_DEPLOYMENT_TARGET: "12.0"
+      RCR_ACCOUNT_ISSUER: ${{ vars.RCR_ACCOUNT_ISSUER }}
     steps:
       - uses: actions/checkout@v4
         with:

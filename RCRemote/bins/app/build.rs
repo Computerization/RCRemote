@@ -49,6 +49,7 @@ fn slash(p: &std::path::Path) -> String {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=RCR_GITHUB_CLIENT_ID");
+    println!("cargo:rerun-if-env-changed=RCR_ACCOUNT_ISSUER");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

@@ -76,6 +76,7 @@ pub enum NetEvent {
     HardwareVideoAvailable,
     HardwareVideoFallback,
     DesktopAvailable(bool),
+    DesktopPauseHint(bool),
     ConnectionFailed(String),
     ScreenInfo {
         w: u32,
@@ -1980,6 +1981,13 @@ fn receive(
                         out.send(MsgType::RequestKeyFrame, Vec::new());
                     }
                     emit(events, NetEvent::DesktopAvailable(*available == 1));
+                }
+            }
+            Some(MsgType::DesktopPauseHint) => {
+                if blocked_epoch.is_some() {
+                    if let [uac @ 0..=1] = f.payload.as_slice() {
+                        emit(events, NetEvent::DesktopPauseHint(*uac == 1));
+                    }
                 }
             }
             Some(MsgType::Error) => {

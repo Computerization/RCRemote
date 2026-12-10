@@ -712,8 +712,88 @@ fn epoch_rejects_delayed_requests_across_time_restart_and_handover() {
     std::fs::remove_dir_all(temp).unwrap();
 }
 
+fn boot_digest(credential: &str) -> String {
+    token_hash(credential)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[test]
+fn boot_presence_is_separate_from_routes_and_desktop_leases() {
+    let mut dir = directory(Vec::new(), Vec::new());
+    let controller = token(&mut dir, 42);
+    let desktop = token(&mut dir, 42);
+    let outsider = token(&mut dir, 99);
+    let id = dir.store.user(&token_hash(&desktop)).unwrap().unwrap().id;
+    let boot = format!("rcr-boot-{}", random_secret());
+    dir.boot_registrations =
+        serde_json::from_value(serde_json::json!({(boot_digest(&boot)): id})).unwrap();
+    let now = Instant::now();
+    assert!(dir.boot_heartbeat(&boot, now, |_| true).unwrap());
+    assert!(dir.sessions.is_empty());
+    assert!(dir.store.user(&token_hash(&boot)).unwrap().is_none());
+
+    let page = dir
+        .admin_device_page(
+            &crate::store::accounts::PageFilter {
+                page: 1,
+                page_size: 10,
+                offset: 0,
+                search: String::new(),
+                role: None,
+            },
+            None,
+            Some(crate::store::accounts::DeviceStatus::Online),
+            now,
+        )
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, id);
+    assert!(page.items[0].boot_only && page.items[0].online);
+    assert!(page.items[0].can_host.is_none());
+
+    let request = request(id.clone(), &SessionKey::new(), 20_000);
+    let reply = sync(&mut dir, &controller, SyncRequest {
+        connect_to: Some(request.clone()),
+        ..Default::default()
+    });
+    assert_eq!(reply.boot_devices[0].id, id);
+    assert!(reply.devices.is_empty());
+    assert!(dir.links.is_empty());
+    let outsider_reply = sync(&mut dir, &outsider, SyncRequest::default());
+    assert!(outsider_reply.boot_devices.is_empty());
+    dir.same_account = false;
+    assert!(sync(&mut dir, &controller, SyncRequest::default()).boot_devices.is_empty());
+    dir.same_account = true;
+
+    sync(&mut dir, &desktop, host(true, Vec::new()));
+    let desktop_sync_time = dir.sessions[&id].updated;
+    let refreshed = desktop_sync_time + Duration::from_secs(1);
+    assert!(dir.boot_heartbeat(&boot, refreshed, |_| true).unwrap());
+    assert_eq!(dir.sessions[&id].updated, desktop_sync_time);
+    let reply = sync(&mut dir, &controller, SyncRequest {
+        connect_to: Some(request),
+        ..Default::default()
+    });
+    assert!(reply.boot_devices.is_empty());
+    assert!(reply.devices.iter().any(|device| device.id == id && device.can_host));
+    assert!(matches!(reply.outgoing, Some(Outgoing::Waiting)));
+
+    dir.tick(desktop_sync_time + OFFLINE_AFTER);
+    assert!(!dir.sessions.contains_key(&id));
+    assert!(dir.links.is_empty());
+    assert_eq!(dir.boot_leases.len(), 1);
+    dir.tick(refreshed + BOOT_OFFLINE_AFTER);
+    assert!(dir.boot_leases.is_empty());
+    assert!(dir.boot_heartbeat(&boot, refreshed, |_| true).unwrap());
+    assert!(dir.revoke_device(&id, refreshed).unwrap());
+    assert!(dir.boot_leases.is_empty());
+    assert!(!dir.boot_heartbeat(&boot, refreshed, |_| true).unwrap());
+}
+
 #[tokio::test]
-async fn rotate_token_http_validates_requests_and_authenticates_sync() {
+async fn device_endpoints_enforce_credential_scope_and_validate_rotation() {
     use crate::{router, App};
     use axum::http::StatusCode;
     use serde_json::json;
@@ -724,6 +804,16 @@ async fn rotate_token_http_validates_requests_and_authenticates_sync() {
     let other = token(&mut dir, 42);
     let denied = token(&mut dir, 99);
     let new = random_secret();
+    let boot = format!("rcr-boot-{}", random_secret());
+    let denied_boot = format!("rcr-boot-{}", random_secret());
+    let unregistered_boot = format!("rcr-boot-{}", random_secret());
+    let boot_id = dir.store.user(&token_hash(&old)).unwrap().unwrap().id;
+    let denied_id = dir.store.user(&token_hash(&denied)).unwrap().unwrap().id;
+    dir.boot_registrations = serde_json::from_value(json!({
+        (boot_digest(&boot)): boot_id,
+        (boot_digest(&denied_boot)): denied_id,
+    }))
+    .unwrap();
     let directory = Arc::new(Mutex::new(dir));
     let http = reqwest::Client::builder()
         .no_proxy()
@@ -753,9 +843,39 @@ async fn rotate_token_http_validates_requests_and_authenticates_sync() {
         .await
         .unwrap();
     });
+    let heartbeat_url = format!("{base}/device/boot-heartbeat");
+    for (credential, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(old.as_str()), StatusCode::UNAUTHORIZED),
+        (Some(unregistered_boot.as_str()), StatusCode::UNAUTHORIZED),
+        (Some(denied_boot.as_str()), StatusCode::UNAUTHORIZED),
+        (Some(boot.as_str()), StatusCode::NO_CONTENT),
+    ] {
+        let mut request = http.post(&heartbeat_url);
+        if let Some(credential) = credential {
+            request = request.bearer_auth(credential);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), expected);
+        assert!(response.bytes().await.unwrap().is_empty());
+    }
+    let boot_sync = http
+        .post(format!("{base}/sync"))
+        .bearer_auth(&other)
+        .json(&SyncRequest::default())
+        .send()
+        .await
+        .unwrap()
+        .json::<SyncReply>()
+        .await
+        .unwrap();
+    assert_eq!(boot_sync.boot_devices[0].id, boot_id);
+    assert!(boot_sync.devices.is_empty());
+
     let url = format!("{base}/device/rotate-token");
     for (credential, payload, expected) in [
         (None, json!({"new_token": new}), StatusCode::UNAUTHORIZED),
+        (Some(&boot), json!({"new_token": new}), StatusCode::UNAUTHORIZED),
         (
             Some(&denied),
             json!({"new_token": denied}),
@@ -801,7 +921,11 @@ async fn rotate_token_http_validates_requests_and_authenticates_sync() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     assert!(response.bytes().await.unwrap().is_empty());
-    for (credential, expected) in [(&old, StatusCode::UNAUTHORIZED), (&new, StatusCode::OK)] {
+    for (credential, expected) in [
+        (&old, StatusCode::UNAUTHORIZED),
+        (&boot, StatusCode::UNAUTHORIZED),
+        (&new, StatusCode::OK),
+    ] {
         let response = http
             .post(format!("{base}/sync"))
             .bearer_auth(credential)

@@ -205,7 +205,8 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
       text(fields["detail-extra"], roles[item.role] || item.role);
       fields["detail-extra"].hidden = false;
       const expired = item.status === "expired";
-      badge(fields.online, expired ? "授权已过期" : item.online ? "在线" : "离线", expired ? "warning" : item.online ? "ok" : "");
+      const presence = item.boot_only ? "等待 Windows 登录" : "在线";
+      badge(fields.online, expired ? "授权已过期" : item.online ? presence : "离线", expired || item.boot_only ? "warning" : item.online ? "ok" : "");
       const sessions = sessionCounts.get(item.id) || 0;
       fields["status-extra"].hidden = !sessions;
       text(fields["status-extra"], `${count(sessions)} 个会话`);

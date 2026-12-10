@@ -1,8 +1,10 @@
+use crate::boot_presence::Registrations;
 use crate::relay_probes::{self, ProbeHistory, ProbeState, ProbeStatus, ProbeTime};
-use crate::store::{token_hash, unix_time, Store, TokenRotation};
+use crate::store::{token_hash, unix_time, Identity, Store, TokenRotation};
 use rcremote::hub::{
-    switch_slot, ConnectRequest, ConnectionMethod, Device, Dial, HostOffer, Outgoing, Path, Phase,
-    RelayLoad, RelayNode, Report, SyncReply, SyncRequest, MAX_OUTGOING_SESSIONS, MAX_SYNC_REPORTS,
+    switch_slot, BootDevice, ConnectRequest, ConnectionMethod, Device, Dial, HostOffer, Outgoing,
+    Path, Phase, RelayLoad, RelayNode, Report, SyncReply, SyncRequest, MAX_OUTGOING_SESSIONS,
+    MAX_SYNC_REPORTS,
 };
 use rcremote::quic::relay::ManagedProbe;
 use rcremote::relay::{random_secret, reserve_room, ManagedHealth};
@@ -32,6 +34,7 @@ use relay_removals::RelayRemovals;
 mod tests;
 
 const OFFLINE_AFTER: Duration = Duration::from_secs(16);
+const BOOT_OFFLINE_AFTER: Duration = Duration::from_secs(65);
 const ACTIVITY_SAVE_INTERVAL_SECONDS: u64 = 15;
 const OFFER_TIMEOUT: Duration = Duration::from_secs(10);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(18);
@@ -92,6 +95,19 @@ struct Session {
     latency: BTreeMap<String, Option<u32>>,
     allow_cross_account: bool,
     direct_addresses: Vec<SocketAddrV4>,
+}
+
+struct BootLease {
+    device: Identity,
+    updated: Instant,
+    seen_at: u64,
+}
+
+impl BootLease {
+    fn live(&self, now: Instant, unix_now: u64) -> bool {
+        now.saturating_duration_since(self.updated) < BOOT_OFFLINE_AFTER
+            && unix_now < self.device.expires_at
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -327,6 +343,8 @@ pub struct Directory {
     pub nodes: Vec<Node>,
     pub store: Store,
     sessions: HashMap<String, Session>,
+    pub(crate) boot_registrations: Registrations,
+    boot_leases: HashMap<String, BootLease>,
     links: Vec<Link>,
     notices: HashMap<String, BTreeMap<String, Notice>>,
     // Terminal notices are temporary; the persisted target epoch enforces isolation.
@@ -355,6 +373,7 @@ pub struct AdminDevice {
     name: String,
     expires_at: u64,
     online: bool,
+    boot_only: bool,
     version: Option<String>,
     protocol: Option<u16>,
     can_host: Option<bool>,
@@ -379,6 +398,8 @@ impl Directory {
             removals: RelayRemovals::default(),
             relay_probes: HashMap::new(),
             sessions: HashMap::new(),
+            boot_registrations: Registrations::default(),
+            boot_leases: HashMap::new(),
             links: Vec::new(),
             notices: HashMap::new(),
             rotation_notices: HashMap::new(),
@@ -411,10 +432,61 @@ impl Directory {
         Ok(enrolled.then_some(token))
     }
 
+    pub(crate) fn boot_heartbeat(
+        &mut self,
+        token: &str,
+        now: Instant,
+        allow: impl FnOnce(u64) -> bool,
+    ) -> rusqlite::Result<bool> {
+        let Some(id) = self.boot_registrations.device(token) else {
+            return Ok(false);
+        };
+        let Some(device) = self.store.boot_device(id)?.filter(|device| allow(device.account))
+        else {
+            self.boot_leases.remove(id);
+            return Ok(false);
+        };
+        self.boot_leases.insert(
+            device.id.clone(),
+            BootLease {
+                device,
+                updated: now,
+                seen_at: unix_time(),
+            },
+        );
+        Ok(true)
+    }
+
+    fn boot_devices(&self, from: &str, account: u64, now: Instant) -> Vec<BootDevice> {
+        if !self.same_account {
+            return Vec::new();
+        }
+        let unix_now = unix_time();
+        let mut devices: Vec<_> = self
+            .boot_leases
+            .values()
+            .filter(|lease| {
+                let device = &lease.device;
+                // Cross-account hosting requires consent from a live desktop sync.
+                device.account == account
+                    && device.id != from
+                    && !self.sessions.contains_key(&device.id)
+                    && lease.live(now, unix_now)
+            })
+            .map(|lease| BootDevice {
+                id: lease.device.id.clone(),
+                name: lease.device.name.clone(),
+            })
+            .collect();
+        devices.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        devices
+    }
+
     pub fn logout(&mut self, token: &str) -> rusqlite::Result<()> {
         if let Some(user) = self.store.logout_identity(&token_hash(token))? {
             self.store.revoke(&user.id, "device_logged_out")?;
             self.sessions.remove(&user.id);
+            self.boot_leases.remove(&user.id);
             self.rotation_notices.remove(&user.id);
             self.tick(Instant::now());
         }
@@ -685,6 +757,7 @@ impl Directory {
                 })
                 .or_else(|| rotation_notices.into_iter().next().map(|_| rotated_outgoing()))
         };
+        let boot_devices = self.boot_devices(&id, user.account, now);
         let (relays, relay_loads) = self
             .nodes
             .iter()
@@ -702,6 +775,7 @@ impl Directory {
             github_id: user.account,
             version: rcremote::VERSION_STR.into(),
             devices,
+            boot_devices,
             relays,
             offers,
             outgoing,
@@ -882,7 +956,8 @@ impl Directory {
     }
 
     pub fn refresh_authorizations(&mut self, now: Instant, allow: impl Fn(u64) -> bool) {
-        let ids = self.session_ids(|_| true);
+        let ids: Vec<_> = self.sessions.keys().chain(self.boot_leases.keys()).collect();
+        let ids = serde_json::to_string(&ids).expect("device IDs serialize as strings");
         match self.store.active_devices(&ids) {
             Ok(devices) => {
                 let allowed: HashSet<_> = devices
@@ -891,6 +966,7 @@ impl Directory {
                     .map(|(id, _)| id)
                     .collect();
                 self.sessions.retain(|id, _| allowed.contains(id));
+                self.boot_leases.retain(|id, _| allowed.contains(id));
             }
             Err(error) => {
                 eprintln!("无法读取设备授权 / {error}");
@@ -910,6 +986,9 @@ impl Directory {
             }
             false
         });
+        let unix_now = unix_time();
+        self.boot_leases
+            .retain(|_, lease| lease.live(now, unix_now));
         self.notices.retain(|id, notices| {
             notices.retain(|_, notice| now < notice.expires);
             self.sessions.contains_key(id) && !notices.is_empty()
@@ -1174,6 +1253,8 @@ impl Directory {
     }
 
     pub(crate) fn admin_devices(&self) -> rusqlite::Result<Vec<AdminDevice>> {
+        let now = Instant::now();
+        let unix_now = unix_time();
         Ok(self
             .store
             .devices()?
@@ -1182,9 +1263,15 @@ impl Directory {
                 let live = self
                     .sessions
                     .get(&device.id)
-                    .filter(|session| session.updated.elapsed() < OFFLINE_AFTER);
+                    .filter(|session| now.saturating_duration_since(session.updated) < OFFLINE_AFTER);
+                let boot_only = live.is_none()
+                    && self
+                        .boot_leases
+                        .get(&device.id)
+                        .is_some_and(|lease| lease.live(now, unix_now));
                 AdminDevice {
-                    online: live.is_some(),
+                    online: live.is_some() || boot_only,
+                    boot_only,
                     version: live.map(|session| session.device.version.clone()),
                     protocol: live.map(|session| session.device.protocol),
                     can_host: live.map(|session| session.device.can_host),

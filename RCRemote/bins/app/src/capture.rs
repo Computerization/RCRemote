@@ -49,6 +49,45 @@ pub(crate) fn is_input_desktop() -> windows::core::Result<bool> {
     }
 }
 
+/// An advisory signal from ordinary process metadata. A matching process is
+/// possible during other desktop transitions, so it never affects input gates.
+pub(crate) fn uac_prompt_may_be_active() -> bool {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+
+    let mut current_session = 0;
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut current_session) }.is_err() {
+        return false;
+    }
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return false;
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut listed = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    let mut found = false;
+    while listed {
+        let name = entry.szExeFile.split(|&unit| unit == 0).next().unwrap_or_default();
+        if String::from_utf16_lossy(name).eq_ignore_ascii_case("consent.exe") {
+            let mut session = 0;
+            if unsafe { ProcessIdToSessionId(entry.th32ProcessID, &mut session) }.is_ok()
+                && session == current_session
+            {
+                found = true;
+                break;
+            }
+        }
+        listed = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    let _ = unsafe { CloseHandle(snapshot) };
+    found
+}
+
 pub struct MonitorInfo {
     pub name: String,
     pub x: i32,

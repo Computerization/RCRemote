@@ -1,6 +1,6 @@
 # RCRemote 组织自部署
 
-组织部署独立的 rcrhub，并按网络覆盖和带宽需求部署托管中继。主控和被控端用同一个组织接入码完成 GitHub 授权。已接入的 Windows 设备随客户端保持在线，获准的主控可从首页设备列表直接连接。组织服务负责登录、授权、在线目录和线路调度。画面、输入、声音和文件沿端到端连接，通过直连或者组织中继传输。
+组织部署独立的 rcrhub，并按网络覆盖和带宽需求部署托管中继。配置身份签发方后，主控和被控端可用已有的 GitHub 登录和组织接入码加入。已接入的 Windows 设备随客户端保持在线，获准的主控可从首页设备列表直接连接。组织服务负责授权、在线目录和线路调度。画面、输入、声音和文件沿端到端连接，通过直连或者组织中继传输。
 
 ## 部署组织服务
 
@@ -22,7 +22,34 @@
    ```
 
 5. 执行 `rcrhub --config hub.json --check` 校验配置，再执行 `rcrhub --config hub.json` 启动。用 systemd 或 Windows 服务管理工具托管进程。访问 HTTPS 地址的 `GET /api/v1/health`，返回 `ok` 时代理已连到组织服务。
-6. 执行 `rcrhub --config hub.json --join-code https://remote.example.org` 生成一串接入码，发给组织成员。成员在客户端右上角打开「登录 → 接入组织服务」，粘贴接入码并完成 GitHub 授权。登录后在首页选择在线设备。使用设备连接码的个人用户可以保持匿名。
+6. 执行 `rcrhub --config hub.json --join-code https://remote.example.org` 生成一串接入码，发给组织成员。成员在客户端右上角打开「接入组织服务」并粘贴接入码。登录后在首页选择在线设备。使用设备连接码的个人用户可以保持匿名。
+
+### 复用 GitHub 登录
+
+Hub 可以同时作为身份签发方和组织服务。以下配置以同机部署为例。拆分部署时，组织侧将 `identity.origin` 写成自己的 HTTPS 地址，将 `identity.issuer` 写成可信的签发方地址。两侧的反向代理需保留外部 Host，地址与接入码中的 HTTPS 源一致。
+
+```json
+"identity": {
+  "origin": "https://remote.example.org",
+  "github_client_id": "YOURGITHUBOAUTHAPPCLIENTID",
+  "issuer": "https://remote.example.org"
+}
+```
+
+将受管理客户端的 `RCR_ACCOUNT_ISSUER` 环境变量设为签发方的 HTTPS 源后重新打开客户端。自行构建时也可通过同名构建变量预设。成员第一次在 GitHub 确认后，客户端保存个人登录。加入组织时，客户端向签发方取得限时、单次使用且与目标组织地址绑定的票据。组织仍独立验证接入码、账号准入和停用状态，再签发组织会话。已有组织会话继续使用。早期版本只保存了资料，本机首次迁移到新流程时需重新完成一次授权。未配置身份签发方的部署可沿用旧流程。
+
+### Windows 登录前在线状态
+
+可选服务 `RCRemoteBootPresence` 由 Windows 服务控制管理器在登录前启动。它通过组织 Hub 报告在线，同账号设备列表显示「系统在线，等待 Windows 登录」。用户签入后，桌面客户端负责正常的桌面会话。管理员需要先在 Windows 客户端接入组织一次，随后从管理面板获取该设备 ID。
+
+1. 为该设备单独生成 128 位随机值，编码为 32 位十六进制，前缀加上 `rcr-boot-`。将完整字符串的 SHA-256（64 位十六进制）作为键，将设备 ID 作为值，填入 Hub 配置的 `boot_presence` 对象。重载 Hub 后生效。
+2. 获取 [服务部署脚本](../../installer/boot-presence.ps1) 和可信版本的桌面安装包。在管理员 PowerShell 中运行，使用发布清单第三行的桌面程序 SHA-256。按提示输入步骤 1 的完整在线凭证。
+
+   ```powershell
+   .\boot-presence.ps1 -ExePath $installedExe -Sha256 $verifiedExecutableHash -HubUrl https://remote.example.org
+   ```
+
+3. 升级服务使用 `-Action Upgrade` 并提供新版桌面程序及摘要。移除服务使用 `-Action Uninstall`，同时从 Hub 配置移除该设备的在线凭证。普通桌面客户端通过独立的安装更新流程维护。
 
 ### 在托管节点上同时开放独立中继
 

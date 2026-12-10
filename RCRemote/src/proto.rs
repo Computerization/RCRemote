@@ -101,6 +101,9 @@ pub enum MsgType {
     DesktopAvailable = 54,
     /// Check the clipboard revision on the bulk stream before replaying a tap.
     PreparePaste = 55,
+    /// Advisory hint during a desktop pause. [1] means a UAC prompt may be present.
+    /// [0] clears the hint. This does not grant input access.
+    DesktopPauseHint = 56,
 }
 
 pub const VIDEO_CODEC_DESKTOP: u8 = 0;
@@ -159,6 +162,7 @@ impl MsgType {
             53 => VideoCodec,
             54 => DesktopAvailable,
             55 => PreparePaste,
+            56 => DesktopPauseHint,
             _ => return None,
         })
     }
