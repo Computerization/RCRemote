@@ -19,7 +19,8 @@ import { createDirectory } from "./directory.js";
 
   const updateStates = new Map([
     ["queued", ["已排队", "warning"]],
-    ["waiting_for_idle", ["等待节点空闲", "warning"]],
+    ["waiting_for_idle", ["正在下载或等待节点空闲", "warning"]],
+    ["downloading", ["正在下载更新包", "warning"]],
     ["completed", ["已完成", "ok"]],
     ["cancelled", ["已取消", ""]],
     ["failed", ["更新失败", "error"]],
@@ -86,7 +87,7 @@ import { createDirectory } from "./directory.js";
     ? `${value > 0 && value < 0.1 ? "<0.1" : count(Math.round(value * 10) / 10)} ms` : missing;
   const timestamp = (seconds) => Number.isFinite(seconds) && seconds > 0
     ? dateTime.format(seconds * 1000) : missing;
-  const queued = (update) => update?.state === "queued" || update?.state === "waiting_for_idle";
+  const queued = (update) => ["queued", "waiting_for_idle", "downloading"].includes(update?.state);
   const relayUpdatePath = (id) => `./relay-updates/${encodeURIComponent(id)}`;
   const relayPath = (id) => `./relays/${encodeURIComponent(id)}`;
   const relayRemovalPath = (id) => `${relayPath(id)}/removal`;
@@ -245,8 +246,11 @@ import { createDirectory } from "./directory.js";
     text(fields.sessions, count(node.reserved_sessions));
 
     const update = updates?.get(node.id);
+    const phaseDetail = update?.state === "waiting_for_idle"
+      && ["正在下载更新包", "等待节点空闲"].includes(update.detail);
     if (update) {
-      badge(fields["update-state"], ...(updateStates.get(update.state) || [update.state]));
+      const status = phaseDetail ? [update.detail, "warning"] : updateStates.get(update.state) ?? [update.state];
+      badge(fields["update-state"], ...status);
     } else if (!node.allow_updates) {
       badge(fields["update-state"], "远程更新未启用");
     } else if (!updates) badge(fields["update-state"], "更新状态未知", "warning");
@@ -256,9 +260,9 @@ import { createDirectory } from "./directory.js";
     text(fields.versions, `已安装 ${installed}${target}`);
     fields["update-at"].hidden = !update?.updated_at;
     text(fields["update-at"], `任务更新于 ${timestamp(update?.updated_at)}`);
-    fields["update-detail"].hidden = !update?.detail;
+    fields["update-detail"].hidden = phaseDetail || !update?.detail;
     text(fields["update-detail"], update?.detail);
-    fields["update-details"].hidden = !update?.updated_at && !update?.detail;
+    fields["update-details"].hidden = !update?.updated_at && fields["update-detail"].hidden;
     fields.queue.hidden = !node.allow_updates;
     fields.cancel.hidden = !queued(update);
     for (const name of ["edit", "toggle", "queue", "cancel"]) fields[name].disabled = retiring;
@@ -1001,7 +1005,8 @@ import { createDirectory } from "./directory.js";
     cancelAction.disabled = true;
     text(button, "正在提交…");
     feedback("action-error");
-    const successStatus = next.successStatus ?? "operation-status";
+    const successStatus = next.successStatus
+      ?? (next.refreshDirectory ? "directory-operation-status" : "operation-status");
     feedback(successStatus);
     try {
       const result = await request(current, next.path, {
@@ -1031,6 +1036,7 @@ import { createDirectory } from "./directory.js";
     } finally {
       if (current === session) {
         current.mutating = false;
+        if (next.refreshDirectory) void directory.refresh(current, true);
         void refresh(current);
       }
     }
@@ -1076,6 +1082,7 @@ import { createDirectory } from "./directory.js";
   byId("refresh").addEventListener("click", () => {
     if (session && !session.refreshing && !session.mutating) {
       badge(byId("sync-state"), "正在刷新");
+      void directory.refresh(session, true);
       if (session.overview) void refreshTelemetry(session, true);
       void refresh(session);
     }

@@ -219,10 +219,25 @@ impl Candidate {
                 }
                 NetEvent::DisplayModes(modes) => video.modes = Some(modes),
                 NetEvent::HardwareVideoAvailable => video.hardware_video_available = true,
+                NetEvent::Stat { rtt, .. } => {
+                    let now = Instant::now();
+                    if let Some(rtt) = rtt.filter(|_| !video.paused) {
+                        let latest = video.rtt_samples[1];
+                        if latest.is_none_or(|(at, _)| now.saturating_duration_since(at) >= Duration::from_secs(1)) {
+                            video.rtt_samples[0] = latest;
+                        }
+                        // Keep the most recent value even if several queued stats
+                        // arrived in one pass and can only count as one window.
+                        video.rtt_samples[1] = Some((now, rtt));
+                    } else {
+                        video.rtt_samples = [None; 2];
+                    }
+                }
                 NetEvent::DesktopAvailable(available) => {
                     video.paused = !available;
                     if video.paused {
                         video.latest = None;
+                        video.rtt_samples = [None; 2];
                     }
                 }
                 NetEvent::Frame(latest) => video.latest = Some(latest),
@@ -267,6 +282,7 @@ struct CandidateVideo {
     modes: Option<DisplayModes>,
     hardware_video_available: bool,
     paused: bool,
+    rtt_samples: [Option<(Instant, u32)>; 2],
     latest: Option<LatestFrame>,
 }
 
@@ -292,7 +308,7 @@ struct Handover {
     choice: RouteChoice,
     bitrate: u32,
     refresh_reservation: bool,
-    automatic: Option<auto_relay::Target>,
+    automatic: Option<auto_relay::CandidateRoute>,
     pending_dial: Option<(Dial, String)>,
     progress: String,
     dial_error: Option<String>,
@@ -314,6 +330,9 @@ pub struct Session {
     handover: Option<Handover>,
     auto_relay: auto_relay::Selection,
     rtt_observed: Option<Instant>,
+    route_started: Option<Instant>,
+    route_stat_at: Option<Instant>,
+    direct_degraded_since: Option<Instant>,
     switch_requested: Option<RouteChoice>,
     cancel_requested: bool,
     switch_result: String,
@@ -461,6 +480,9 @@ impl Session {
             handover: None,
             auto_relay: auto_relay::Selection::default(),
             rtt_observed: None,
+            route_started: None,
+            route_stat_at: None,
+            direct_degraded_since: None,
             switch_requested: None,
             cancel_requested: false,
             switch_result: String::new(),
@@ -675,25 +697,35 @@ impl Session {
             .map_or_else(|| method.into(), |name| format!("{method} · {name}"))
     }
 
+    fn automatic_route_allowed(&self, agent: &Agent) -> bool {
+        !self.closed && self.method() == ConnectionMethod::Auto && self.route_id.is_some()
+            && self.desktop_available && self.texture.handle.is_some()
+            && (self.view_only || !self.input.awaiting_rearm())
+            && self.bitrate_edit.is_none() && !self.reallocate && self.switch_requested.is_none()
+            && self.pick_files_requested.is_none() && agent.state.online && agent.supports_route_switch
+            && self.handle.as_ref().is_some_and(|handle| !handle.transferring())
+    }
+
+    fn direct_is_degraded(&self, now: Instant) -> bool {
+        matches!(self.route, Some(TransportKind::Direct | TransportKind::UdpPunch))
+            && self.route_stat_at.is_some_and(|at| now.saturating_duration_since(at) <= auto_relay::LIVE_SAMPLE_MAX_AGE)
+            && self.direct_degraded_since.is_some_and(|at| now.saturating_duration_since(at) >= auto_relay::DIRECT_DEGRADED_FOR)
+    }
+
+    fn fresh_route_rtt(&self, now: Instant) -> Option<u32> {
+        self.rtt_observed.filter(|at| now.saturating_duration_since(*at) <= auto_relay::LIVE_SAMPLE_MAX_AGE)?;
+        self.rtt
+    }
+
     fn automatic_relay_evidence<'a, 'b>(&'a self, agent: &'b Agent, now: Instant)
         -> Option<(&'b [RelayStatus], &'a RelayNode, u32)>
     {
-        if self.closed || self.method() != ConnectionMethod::Auto
-            || self.route != Some(TransportKind::Relay) || self.route_id.is_none()
-            || self.allocated_cap.is_none() || self.bitrate_edit.is_some()
-            || !self.desktop_available || self.texture.handle.is_none()
-            || (!self.view_only && self.input.awaiting_rearm())
-            || self.reallocate || self.switch_requested.is_some() || self.pick_files_requested.is_some()
-            || !agent.state.online || !agent.supports_route_switch
-            || self.handle.as_ref()?.transferring()
+        if !self.automatic_route_allowed(agent)
+            || self.route != Some(TransportKind::Relay) || self.allocated_cap.is_none()
         {
             return None;
         }
-        let observed = self.rtt_observed?;
-        if now.saturating_duration_since(observed) > Duration::from_secs(5) {
-            return None;
-        }
-        Some((agent.relay_nodes.as_deref()?, self.current_relay.as_ref()?, self.rtt?))
+        Some((agent.relay_nodes.as_deref()?, self.current_relay.as_ref()?, self.fresh_route_rtt(now)?))
     }
 
     pub(super) fn automatic_switch_pending(&self) -> bool {
@@ -702,21 +734,52 @@ impl Session {
 
     pub(super) fn update_automatic_relay(&mut self, agent: &Agent, target: &str) {
         let now = Instant::now();
-        if self.handover.is_some() || self.cancel_requested {
+        if self.handover.is_some() || self.cancel_requested || !self.automatic_route_allowed(agent) {
             self.auto_relay.reset();
             return;
         }
-        let Some((nodes, current, rtt)) = self.automatic_relay_evidence(agent, now) else {
-            self.auto_relay.reset();
+        if !self.auto_relay.can_attempt(now) {
+            return;
+        }
+
+        use auto_relay::CandidateRoute;
+        let preferred = if self.route == Some(TransportKind::Relay) {
+            let better_relay = if let Some((nodes, current, rtt)) = self.automatic_relay_evidence(agent, now) {
+                let current = current.clone();
+                self.auto_relay.observe(now, nodes, &current, rtt)
+            } else {
+                self.auto_relay.reset();
+                None
+            };
+            if let Some(relay) = better_relay {
+                CandidateRoute::BetterRelay(relay)
+            } else if !self.auto_relay.has_evidence() && self.fresh_route_rtt(now).is_some()
+                && self.route_started.is_some_and(|at| now.saturating_duration_since(at) >= auto_relay::RETURN_TO_DIRECT_AFTER)
+            {
+                // The Hub authorizes and checks direct candidates for this active offer.
+                CandidateRoute::ReturnDirect
+            } else {
+                return;
+            }
+        } else if self.direct_is_degraded(now) {
+            let Some(relay) = agent.relay_nodes.as_deref().and_then(|nodes| {
+                auto_relay::Selection::fallback(now, nodes, self.fresh_route_rtt(now))
+            }) else { return };
+            CandidateRoute::DirectFallback(relay)
+        } else {
             return;
         };
-        let current = current.clone();
-        let Some(preferred) = self.auto_relay.observe(now, nodes, &current, rtt) else { return };
-        let relay_node = Some(preferred.id.clone());
-        let choice = RouteChoice { method: ConnectionMethod::Relay, relay_node: relay_node.clone() };
-        if let Some(switch) = self.start_handover(choice, false) {
+
+        let choice = match &preferred {
+            CandidateRoute::BetterRelay(relay) | CandidateRoute::DirectFallback(relay) => {
+                RouteChoice { method: ConnectionMethod::Relay, relay_node: Some(relay.id.clone()) }
+            }
+            CandidateRoute::ReturnDirect => ConnectionMethod::Direct.into(),
+        };
+        if let Some(switch) = self.start_handover(choice.clone(), false) {
+            self.auto_relay.record_attempt(now);
             self.handover.as_mut().unwrap().automatic = Some(preferred);
-            agent.switch_route_via(switch, target, self.bitrate, ConnectionMethod::Relay, relay_node);
+            agent.switch_route_via(switch, target, self.bitrate, choice.method, choice.relay_node);
         }
     }
 
@@ -868,28 +931,36 @@ impl Session {
         let Some(h) = self.handover.as_ref() else { return };
         let Some(preferred) = &h.automatic else { return };
         let now = Instant::now();
-        let valid = self.automatic_relay_evidence(agent, now).is_some_and(|(nodes, current, rtt)| {
-            nodes.iter().find(|node| preferred.matches(&node.node)).is_some_and(|node| {
-                auto_relay::eligible(now, nodes, current, rtt, node).is_some()
-            })
-        });
+        use auto_relay::CandidateRoute;
+        let valid = self.automatic_route_allowed(agent) && match preferred {
+            CandidateRoute::BetterRelay(relay) => self.automatic_relay_evidence(agent, now)
+                .is_some_and(|(nodes, current, rtt)| nodes.iter().any(|node| {
+                    relay.matches(&node.node) && auto_relay::eligible(now, nodes, current, rtt, node).is_some()
+                })),
+            CandidateRoute::DirectFallback(relay) => self.direct_is_degraded(now)
+                && agent.relay_nodes.as_deref().is_some_and(|nodes| nodes.iter().any(|node| {
+                    relay.matches(&node.node) && auto_relay::fallback_rtt(now, self.fresh_route_rtt(now), node).is_some()
+                })),
+            CandidateRoute::ReturnDirect => self.route == Some(TransportKind::Relay)
+                && self.fresh_route_rtt(now).is_some(),
+        };
         if !valid {
             self.cancel_switch(agent);
             return;
         }
 
         let switch = h.switch.clone();
-        if now.saturating_duration_since(h.started) >= auto_relay::SWITCH_TIMEOUT {
+        if now.saturating_duration_since(h.started) >= preferred.timeout() {
             self.switch_failed(&switch, tr!("自动切换等待超时", "Automatic route change timed out").into());
             agent.cancel_switch(switch);
             return;
         }
         let Some((route, _)) = &h.pending_dial else { return };
-        let matches = matches!(&route.path, Path::Relay { relay, .. } if preferred.matches(relay));
-        let preserves_cap = self.allocated_cap.is_some_and(|cap| {
-            route.bitrate_kbps == 0 || (cap != 0 && route.bitrate_kbps >= cap)
-        });
-        if !matches || !preserves_cap {
+        let preserves_cap = !matches!(preferred, CandidateRoute::BetterRelay(_))
+            || self.allocated_cap.is_some_and(|cap| {
+                route.bitrate_kbps == 0 || (cap != 0 && route.bitrate_kbps >= cap)
+            });
+        if !preferred.matches_offer(&route.path) || !preserves_cap {
             self.switch_failed(&switch, tr!("候选线路未满足自动切换条件", "The proposed route did not meet the automatic switch requirements").into());
             agent.cancel_switch(switch);
             return;
@@ -915,6 +986,8 @@ impl Session {
                 }
             }
         }
+        let now = Instant::now();
+        let current_rtt = self.fresh_route_rtt(now);
         let Some(h) = &mut self.handover else { return false };
         let Some(candidate) = &mut h.candidate else { return false };
         let ready = candidate.poll_video(&mut h.progress, &mut self.repaint, self.monitor);
@@ -941,13 +1014,28 @@ impl Session {
                 return false;
             }
         };
-        if h.automatic.is_some()
-            && !candidate.video.peer.as_ref().is_some_and(|(route, _)| *route == TransportKind::Relay)
-        {
-            let switch = h.switch.clone();
-            self.switch_failed(&switch, tr!("候选连接不是中继线路", "The candidate connection is not a relay route").into());
-            agent.cancel_switch(switch);
-            return false;
+        if let Some(preferred) = &h.automatic {
+            let transport_matches = candidate.video.peer.as_ref()
+                .is_some_and(|(route, _)| preferred.matches_transport(*route));
+            let rtt_confirmed = matches!(preferred, auto_relay::CandidateRoute::BetterRelay(_))
+                || candidate.video.rtt_samples.iter().all(|sample| sample.is_some_and(|(at, rtt)| {
+                    now.saturating_duration_since(at) <= auto_relay::LIVE_SAMPLE_MAX_AGE
+                        && preferred.accepts_live_rtt(rtt, current_rtt)
+                }));
+            if transport_matches && !rtt_confirmed {
+                let progress = tr!("正在验证候选线路延迟", "Checking candidate route latency…");
+                self.repaint |= h.progress != progress;
+                h.progress = progress.into();
+                if candidate.video.deadline.is_none_or(|deadline| now < deadline) {
+                    return false;
+                }
+            }
+            if !transport_matches || !rtt_confirmed {
+                let switch = h.switch.clone();
+                self.switch_failed(&switch, tr!("候选线路未通过线路类型或延迟验证", "The candidate did not pass route or latency validation").into());
+                agent.cancel_switch(switch);
+                return false;
+            }
         }
         let mut next = h.candidate.take().unwrap();
         let video = std::mem::take(&mut next.video);
@@ -975,7 +1063,7 @@ impl Session {
             self.choice = handover.choice.clone();
         }
         self.pending_device = video.device;
-        self.on_connected(route, peer);
+        self.activate_route(route, peer, Some(self.goal));
         self.screen_size = screen.size;
         self.monitor = screen.monitor;
         self.monitors = screen.monitors;
@@ -1009,8 +1097,8 @@ impl Session {
     pub(super) fn handover_deadline(&self) -> Option<Instant> {
         let handover = self.handover.as_ref()?;
         let frame_deadline = handover.candidate.as_ref().and_then(|c| c.video.deadline);
-        if handover.automatic.is_some() {
-            let deadline = handover.started + auto_relay::SWITCH_TIMEOUT;
+        if let Some(preferred) = &handover.automatic {
+            let deadline = handover.started + preferred.timeout();
             Some(frame_deadline.map_or(deadline, |frame| frame.min(deadline)))
         } else {
             frame_deadline
@@ -1165,6 +1253,9 @@ impl Session {
         self.desktop_available = true;
         self.auto_relay.reset();
         self.rtt_observed = None;
+        self.route_started = None;
+        self.route_stat_at = None;
+        self.direct_degraded_since = None;
         self.uac_pause_hint = false;
         self.texture = VideoTexture::default();
         self.input = RemoteInput::default();
@@ -1226,6 +1317,8 @@ impl Session {
                         self.input.suspend(self.handle.as_ref());
                         self.auto_relay.reset();
                         self.rtt_observed = None;
+                        self.route_stat_at = None;
+                        self.direct_degraded_since = None;
                         if self.automatic_switch_pending() {
                             self.cancel_requested = true;
                         }
@@ -1248,8 +1341,23 @@ impl Session {
                 } => {
                     self.fps = fps;
                     self.kbps = kbps;
+                    let now = Instant::now();
                     self.rtt = rtt;
-                    self.rtt_observed = rtt.map(|_| Instant::now());
+                    self.rtt_observed = rtt.filter(|_| self.desktop_available).map(|_| now);
+                    if self.desktop_available {
+                        let fresh_previous = self.route_stat_at
+                            .is_some_and(|at| now.saturating_duration_since(at) <= auto_relay::LIVE_SAMPLE_MAX_AGE);
+                        self.route_stat_at = Some(now);
+                        if matches!(self.route, Some(TransportKind::Direct | TransportKind::UdpPunch))
+                            && rtt.is_none_or(|value| value >= auto_relay::DIRECT_DEGRADED_RTT_MS)
+                        {
+                            if !fresh_previous || self.direct_degraded_since.is_none() {
+                                self.direct_degraded_since = Some(now);
+                            }
+                        } else {
+                            self.direct_degraded_since = None;
+                        }
+                    }
                     self.quic_read_us = quic_read_us;
                     self.decode_us = decode_us;
                     if !self.closed {
@@ -1308,15 +1416,23 @@ impl Session {
     }
 
     fn on_connected(&mut self, route: TransportKind, peer: PeerInfo) {
+        self.activate_route(route, peer, None);
+    }
+
+    fn activate_route(&mut self, route: TransportKind, peer: PeerInfo, handover_goal: Option<u32>) {
         if !self.opened {
             self.opened = true;
             self.focus();
         }
         self.route = Some(route);
+        self.route_started = Some(Instant::now());
         self.peer = Some(peer);
         self.status.clear();
         let device = self.pending_device.take();
         self.restore_preferences(device);
+        if let Some(goal) = handover_goal {
+            self.goal = goal;
+        }
         self.tune();
         if let Some(handle) = &self.handle {
             if self.remembered.is_none() && self.monitor != 0 {
@@ -1656,8 +1772,11 @@ impl Session {
         if let Some(h) = &self.handover {
             let target = self.connection_label(&h.choice);
             ui.label(tr!(format!("目标方式 · {target}"), format!("Target method · {target}")));
+            let automatic = h.automatic.is_some();
             self.handover_controls(ui);
-            return;
+            if !automatic {
+                return;
+            }
         }
         let target = self.connection_label(&self.choice);
         ui.label(tr!(format!("目标方式 · {target}"), format!("Target method · {target}")));

@@ -1,5 +1,5 @@
 //! Diagnostics have no separate anonymous ingestion endpoint: samples are part
-//! of device sync, and admin access uses the same guard as the rest of the panel.
+//! of device sync, and aggregate reads accept scoped management credentials.
 use super::*;
 type Response = Result<
     (
@@ -27,15 +27,7 @@ pub async fn overview(
     headers: HeaderMap,
     axum::extract::Query(period): axum::extract::Query<Period>,
 ) -> Response {
-    // A prefixed monitor token is never accepted by management or device routes.
-    if let Some(reader) = bearer_value(&headers).and_then(|v| v.strip_prefix("rcr-metrics-")) {
-        let expected = app.diagnostics_reader.ok_or(StatusCode::UNAUTHORIZED)?;
-        if !rcremote::crypto::ct_eq(&expected, &store::token_hash(reader)) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-    } else {
-        require_admin(&app, &headers)?;
-    }
+    management_reader(&app, &headers)?;
     let hours = period.hours.unwrap_or(24);
     if !(1..=168).contains(&hours) {
         return Err(StatusCode::BAD_REQUEST);

@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 
 pub const RELEASES: &str = "https://github.com/Computerization/RCRemote/releases";
 pub const MAX_ASSET_BYTES: u64 = 32 * 1024 * 1024;
+// Keep both phases on the WaitingForIdle wire state for older Hubs.
+pub const DOWNLOADING_DETAIL: &str = "正在下载更新包";
+pub const WAITING_FOR_IDLE_DETAIL: &str = "等待节点空闲";
 
 pub fn release_redirect(url: &url::Url) -> bool {
     url.scheme() == "https"
@@ -52,6 +55,13 @@ pub struct RelayUpdateReport {
     pub id: String,
     pub state: RelayUpdateState,
     pub detail: Option<String>,
+}
+
+impl RelayUpdateReport {
+    pub fn is_downloading(&self) -> bool {
+        self.state == RelayUpdateState::WaitingForIdle
+            && self.detail.as_deref() == Some(DOWNLOADING_DETAIL)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

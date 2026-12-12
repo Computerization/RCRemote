@@ -560,7 +560,19 @@ fn draw_settings(
         // clear of the switch when the pointer moves between the two controls.
         Some((setting, help.rect))
     }) {
-        draw_tooltip(dc, anchor, labels[setting as usize], setting_note(setting, state), pal, layout);
+        let help = setting_note(setting, state);
+        #[cfg(windows)]
+        if windows && setting == SettingRow::Update {
+            use super::hardware_encoder_settings;
+            let details = format!(
+                "{help}\n\n{}\n{}",
+                hardware_encoder_settings::title(),
+                hardware_encoder_settings::details(),
+            );
+            draw_tooltip(dc, anchor, labels[setting as usize], &details, pal, layout);
+            return;
+        }
+        draw_tooltip(dc, anchor, labels[setting as usize], help, pal, layout);
     }
 }
 

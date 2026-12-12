@@ -54,6 +54,13 @@ impl Controller {
                 format!("当前版本  {version}"),
                 format!("Current Version  {version}")
             ));
+            #[cfg(windows)]
+            if windows {
+                use crate::gui::hardware_encoder_settings;
+                ui.collapsing(hardware_encoder_settings::title(), |ui| {
+                    ui.label(hardware_encoder_settings::details());
+                });
+            }
             let status = &self.snapshot.update_status;
             let check = tr!("检查更新", "Check for Updates");
             let (message, action, label) = match status {

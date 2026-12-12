@@ -14,6 +14,8 @@ pub mod view;
 mod diagnostic_settings;
 #[cfg(windows)]
 mod file_picker;
+#[cfg(windows)]
+mod hardware_encoder_settings;
 mod input;
 mod organization;
 mod relay_catalog;

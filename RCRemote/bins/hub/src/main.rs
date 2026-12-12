@@ -39,6 +39,7 @@ struct Config {
     database: PathBuf,
     admin_key_file: Option<PathBuf>,
     diagnostics_reader_key_file: Option<PathBuf>,
+    operations_reader_key_file: Option<PathBuf>,
     join_key_file: Option<PathBuf>,
     #[serde(default = "directory::enabled")]
     same_account_connections: bool,
@@ -70,6 +71,7 @@ struct App {
     allow_any_github_user: bool,
     admin_hash: Option<[u8; 32]>,
     diagnostics_reader: Option<[u8; 32]>,
+    operations_reader: Option<[u8; 32]>,
     join_hash: Option<[u8; 32]>,
     geoip: Option<Arc<location::GeoIp>>,
 }
@@ -111,6 +113,8 @@ async fn main() -> Result<(), String> {
         .map(|path| read_key(&root.join(path))).transpose()?;
     let reader = config.diagnostics_reader_key_file.as_ref()
         .map(|path| read_key(&root.join(path))).transpose()?;
+    let operations_reader = config.operations_reader_key_file.as_ref()
+        .map(|path| read_key(&root.join(path))).transpose()?;
     if let Some(key) = &reader {
         if admin_key.is_none() || [admin_key.as_ref(), join_key.as_ref()].into_iter().flatten()
             .any(|other| other.eq_ignore_ascii_case(key)) {
@@ -119,6 +123,21 @@ async fn main() -> Result<(), String> {
         for relay in &config.relays {
             if read_key(&root.join(&relay.key_file))?.eq_ignore_ascii_case(key) {
                 return Err("诊断密钥不能与中继密钥相同".into());
+            }
+        }
+    }
+    if let Some(key) = &operations_reader {
+        if admin_key.is_none()
+            || [admin_key.as_ref(), join_key.as_ref(), reader.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|other| other.eq_ignore_ascii_case(key))
+        {
+            return Err("只读运维需要启用管理员接口，且密钥须与管理、组织接入和诊断密钥分开".into());
+        }
+        for relay in &config.relays {
+            if read_key(&root.join(&relay.key_file))?.eq_ignore_ascii_case(key) {
+                return Err("运维密钥不能与中继密钥相同".into());
             }
         }
     }
@@ -259,6 +278,7 @@ async fn main() -> Result<(), String> {
         allow_any_github_user: config.allow_any_github_user,
         admin_hash,
         diagnostics_reader: reader.as_deref().map(store::token_hash),
+        operations_reader: operations_reader.as_deref().map(store::token_hash),
         join_hash,
         geoip,
     };
@@ -294,6 +314,7 @@ fn router_with_identity(app: App, identity: Router<App>) -> Router {
         .route("/login", post(oauth::begin))
         .route("/login/poll", post(oauth::poll))
         .route("/sync", post(sync))
+        .route("/direct-candidate", post(directory::exchange_direct_candidate))
         .route("/device/boot-heartbeat", post(boot_presence::heartbeat))
         .route("/device/rotate-token", post(rotate_token))
         .route("/logout", post(logout))
@@ -429,6 +450,7 @@ async fn sync(
         })
         .map_err(database_error)?
         .ok_or(StatusCode::UNAUTHORIZED)?;
+    reply.supports_direct_candidates = location::observed_public_ipv4(peer, &headers, app.geoip.is_some()).is_some();
     reply.egress_location = egress;
     Ok(Json(reply))
 }
@@ -476,12 +498,45 @@ fn database_error(error: rusqlite::Error) -> StatusCode {
 async fn relay_status(
     State(app): State<App>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    require_admin(&app, &headers)?;
-    Ok(Json(serde_json::json!({
-        "version": rcremote::VERSION_STR,
-        "relays": app.directory.lock().unwrap().node_status()
-    })))
+) -> Result<([(header::HeaderName, &'static str); 1], Json<serde_json::Value>), StatusCode> {
+    let operations = match management_reader(&app, &headers)? {
+        ManagementReader::Admin => false,
+        ManagementReader::Operations => true,
+        ManagementReader::Diagnostics => return Err(StatusCode::UNAUTHORIZED),
+    };
+    let directory = app.directory.lock().unwrap();
+    let relays = if operations {
+        serde_json::json!(directory.relay_health())
+    } else {
+        serde_json::json!(directory.node_status())
+    };
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({"version": rcremote::VERSION_STR, "relays": relays})),
+    ))
+}
+
+enum ManagementReader {
+    Admin,
+    Operations,
+    Diagnostics,
+}
+
+fn management_reader(app: &App, headers: &HeaderMap) -> Result<ManagementReader, StatusCode> {
+    let token = bearer_value(headers).unwrap_or_default();
+    let (role, key, expected) = if let Some(key) = token.strip_prefix("rcr-ops-") {
+        (ManagementReader::Operations, key, app.operations_reader)
+    } else if let Some(key) = token.strip_prefix("rcr-metrics-") {
+        (ManagementReader::Diagnostics, key, app.diagnostics_reader)
+    } else {
+        require_admin(app, headers)?;
+        return Ok(ManagementReader::Admin);
+    };
+    let expected = expected.ok_or(StatusCode::UNAUTHORIZED)?;
+    if !relay::valid_secret(key) || !rcremote::crypto::ct_eq(&expected, &store::token_hash(key)) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(role)
 }
 
 fn require_admin(app: &App, headers: &HeaderMap) -> Result<(), StatusCode> {

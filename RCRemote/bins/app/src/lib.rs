@@ -13,6 +13,10 @@ pub mod display;
 pub mod frontend;
 pub mod gui;
 mod hub;
+#[cfg(target_os = "linux")]
+pub mod linux_x11_host;
+#[cfg(target_os = "linux")]
+mod linux_x11_share;
 mod locale;
 pub(crate) use locale::tr;
 pub mod paths;
@@ -29,6 +33,8 @@ mod dxgi;
 mod hostsvc;
 #[cfg(windows)]
 mod hardware_video;
+#[cfg(windows)]
+pub mod hardware_video_capabilities;
 #[cfg(windows)]
 mod preferences;
 #[cfg(windows)]

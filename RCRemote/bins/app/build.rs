@@ -59,7 +59,11 @@ fn main() {
         .std("c++17")
         .flag_if_supported("/utf-8")
         .flag_if_supported("/EHsc")
-        .files(["native/mf_encoder.cpp", "native/mf_decoder.cpp"])
+        .files([
+            "native/mf_encoder.cpp",
+            "native/mf_decoder.cpp",
+            "native/mf_encoder_capabilities.cpp",
+        ])
         .compile("rcr_mf_video");
     for library in [
         "mf", "mfplat", "mfuuid", "d3d11", "dxgi", "dxguid", "ole32", "oleaut32",

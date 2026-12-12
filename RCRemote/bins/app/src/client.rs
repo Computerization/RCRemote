@@ -1392,6 +1392,12 @@ pub(crate) fn start_organization_with_frame_wake(
                     }
                 }
             }
+            if let Some(transport) = crate::hub::punch::dial(&route.id, &token, pending) {
+                let conn = Conn::new(Box::new(transport) as Box<dyn Transport>).map_err(|e| e.to_string())?;
+                let authenticated = authenticate(conn, &token, true)?;
+                rcremote::info!("[client] authenticated managed direct UDP rendezvous");
+                return Ok(authenticated);
+            }
             Err(tr!(format!("直连失败 · {error}"), format!("Direct connection failed · {error}")))
         }
     })

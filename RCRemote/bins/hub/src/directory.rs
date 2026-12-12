@@ -15,6 +15,8 @@ use std::net::SocketAddrV4;
 use std::time::{Duration, Instant};
 
 mod accounts;
+mod direct_candidate;
+pub(crate) use direct_candidate::exchange_direct_candidate;
 mod usage;
 mod admin;
 mod policy;
@@ -123,6 +125,7 @@ enum State {
 
 struct Link {
     sampled: [Option<Instant>; 2],
+    direct_candidates: [Option<SocketAddrV4>; 2],
     // A handover temporarily owns a second offer for the same device pair.
     // Only the controller can promote it after end-to-end authentication.
     slot: String,
@@ -792,6 +795,7 @@ impl Directory {
             supports_multi_session: true,
             supports_route_switch: true,
             supports_host_epoch: true,
+            supports_direct_candidates: false, // Set by the HTTP layer only for verified public peers.
             outgoing_many,
             relay_loads: Some(relay_loads),
             relay_presets: Some(
@@ -818,10 +822,17 @@ impl Directory {
         }) else {
             return;
         };
+        let link = &self.links[i];
+        let allow_nat_attempt = reachable.is_empty()
+            && link.direct_candidates[1].is_some()
+            && self.authorized_pair(&link.controller, &link.host).is_some_and(|(controller, host)| {
+                direct_candidate::supports_nat_attempt(&controller.device.version)
+                    && direct_candidate::supports_nat_attempt(&host.device.version)
+            });
         let link = &mut self.links[i];
         if let Path::Direct { addresses } = &mut link.offer.path {
             addresses.retain(|a| reachable.iter().take(4).any(|r| r == a));
-            if addresses.is_empty() {
+            if addresses.is_empty() && !allow_nat_attempt {
                 self.fail_link(i, now);
             } else {
                 link.direct_checked = true;
@@ -903,6 +914,7 @@ impl Directory {
         {
             let old_slot = std::mem::replace(&mut link.slot, link.host.clone());
             link.state = State::Active;
+            link.direct_candidates = [None; 2];
             let started = *link.active_since.get_or_insert(now);
             if let Some(i) = self.links.iter().position(|previous| {
                 previous.controller == id && switch_slot(&previous.offer.id) == old_slot
@@ -911,6 +923,7 @@ impl Directory {
                 // Let the controller flush key releases, the lock flag, and its
                 // graceful disconnect before the host revokes the old grant.
                 self.links[i].state = State::Retiring;
+                self.links[i].direct_candidates = [None; 2];
                 self.links[i].deadline = now + OFFER_TIMEOUT;
                 self.store.audit(
                     "connection_route_replaced",
@@ -933,6 +946,7 @@ impl Directory {
             }
             Phase::Active if link.host == id && link.state == State::Dialing => {
                 link.state = State::Active;
+                link.direct_candidates = [None; 2];
                 link.active_since = Some(now);
                 self.store.audit(
                     "connection_started",
@@ -1219,6 +1233,28 @@ impl Directory {
 
     pub fn node_status(&self) -> Vec<NodeStatus<'_>> {
         self.node_status_at(Instant::now())
+    }
+
+    pub(crate) fn relay_health(&self) -> Vec<serde_json::Value> {
+        self.node_status()
+            .into_iter()
+            .map(|node| {
+                serde_json::json!({
+                    "id": node.relay.id,
+                    "enabled": node.enabled,
+                    "healthy": node.healthy,
+                    "version": node.version,
+                    "percent": node.admission.load.percent,
+                    "online": node.admission.load.online,
+                    "accepting": node.admission.load.accepting,
+                    "effective_room_capacity": node.admission.effective_room_capacity,
+                    "occupied_rooms": node.admission.occupied_rooms,
+                    "reserved_sessions": node.admission.reserved_sessions,
+                    "reserved_kbps": node.admission.reserved_kbps,
+                    "probe_state": node.probe.state,
+                })
+            })
+            .collect()
     }
 
     fn node_status_at(&self, now: Instant) -> Vec<NodeStatus<'_>> {
@@ -1659,6 +1695,7 @@ impl Directory {
             .map_or_else(random_secret, |link| link.admin_id.clone());
         self.links.push(Link {
             sampled: [None; 2],
+            direct_candidates: [None; 2],
             slot,
             admin_id,
             active_since: None,

@@ -2,7 +2,7 @@ use super::{unix_time, Store};
 use crate::relay_updates::catalog::Catalog;
 use rcremote::relay::random_secret;
 use rcremote::relay_update::{
-    stable_version, RelayUpdateCommand, RelayUpdateRequest, RelayUpdateState,
+    stable_version, RelayUpdateCommand, RelayUpdateRequest, RelayUpdateState, DOWNLOADING_DETAIL,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::Serialize;
@@ -45,6 +45,15 @@ impl RelayUpdate {
 
     fn pending(&self) -> bool {
         matches!(self.state.as_str(), "queued" | "waiting_for_idle")
+    }
+
+    fn for_display(mut self) -> Self {
+        // Keep the persisted state readable and cancellable by older Hubs.
+        if self.state == "waiting_for_idle" && self.detail.as_deref() == Some(DOWNLOADING_DETAIL) {
+            self.state = "downloading".into();
+            self.detail = None;
+        }
+        self
     }
 
     fn reported_state(
@@ -110,7 +119,9 @@ impl Store {
         let mut statement = self
             .0
             .prepare(&format!("{SELECT_UPDATE} ORDER BY relay_updates.node"))?;
-        let updates = statement.query_map([], RelayUpdate::from_row)?;
+        let updates = statement.query_map([], |row| {
+            RelayUpdate::from_row(row).map(RelayUpdate::for_display)
+        })?;
         updates.collect()
     }
 
@@ -145,7 +156,7 @@ impl Store {
                 && update.command.sha256 == metadata.sha256
                 && update.command.size == metadata.size
             {
-                return Ok(update);
+                return Ok(update.for_display());
             }
         }
         let now = unix_time();

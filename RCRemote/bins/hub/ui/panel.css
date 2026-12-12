@@ -126,7 +126,7 @@ nav a:hover { background: var(--inset); color: var(--ink); }
 .login .primary { width: 100%; }
 .field { display: grid; gap: 4px; margin-bottom: 16px; }
 .field label { font-weight: 600; }
-.field input, .directory-filter input, .directory-filter select, .pager-controls input, .pager-controls select, .editor-fields input {
+.field input, .directory-filter input, .directory-filter select, .pager-controls input, .directory-meta select, .editor-fields input {
   min-width: 0;
   width: 100%;
   min-height: 44px;
@@ -264,7 +264,10 @@ progress::-moz-progress-bar { background: var(--meter); border-radius: 8px; }
 .directory-tabs [aria-selected="true"] { border-color: var(--accent); color: var(--accent); }
 .directory-filter, .directory-scope { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 16px 20px; }
 .directory-filter input { flex: 1 1 240px; }
-.directory-filter select, .pager-controls select { width: auto; }
+.directory-filter select, .directory-meta select { width: auto; }
+.directory-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 0 20px 12px; }
+.directory-meta span { flex: 1 1 auto; font-size: 14px; }
+.directory-operation-status { margin-inline: 20px; margin-bottom: 12px; }
 .directory-scope { justify-content: space-between; margin: 16px 20px 0; padding: 8px 12px; border-radius: var(--small-radius); background: var(--accent-tint); font-weight: 600; }
 .directory-list { margin: 0; padding: 0; list-style: none; }
 .directory-grid {
@@ -411,7 +414,7 @@ dialog h2 { margin-bottom: 8px; }
   .directory-row-main { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); padding-inline: 16px; }
   .directory-row-actions { justify-content: end; }
   .directory-row-more { margin-inline: 16px; }
-  .directory-tabs, .directory-filter, .directory-pager { padding-inline: 16px; }
+  .directory-tabs, .directory-filter, .directory-meta, .directory-pager { padding-inline: 16px; }
 }
 
 @media (max-width: 400px) {

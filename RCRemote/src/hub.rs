@@ -316,6 +316,8 @@ pub struct SyncReply {
     /// False when absent, so protected hosting can fail closed on old hubs.
     #[serde(default)]
     pub supports_host_epoch: bool,
+    #[serde(default)]
+    pub supports_direct_candidates: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub outgoing_many: BTreeMap<String, Outgoing>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

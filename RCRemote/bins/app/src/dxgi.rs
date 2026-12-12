@@ -105,6 +105,7 @@ pub struct DxgiCapturer {
     pub origin: (i32, i32),
     pub monitor_index: usize,
     have_frame: bool,
+    owns_duplication_frame: bool,
     // 上次桌面已完整存入 staging，且可作为 DXGI 更新元数据的基准。
     damage_base_valid: bool,
     // 仅在局部复制时使用。对外移交的 Vec 可以被改写或延后回收。
@@ -200,6 +201,7 @@ impl DxgiCapturer {
                 origin: (desc.DesktopCoordinates.left, desc.DesktopCoordinates.top),
                 monitor_index,
                 have_frame: false,
+                owns_duplication_frame: false,
                 damage_base_valid: false,
                 cpu_baseline: Vec::new(),
                 move_rects: Vec::new(),
@@ -241,6 +243,9 @@ impl DxgiCapturer {
 
     fn acquire_update(&mut self, timeout_ms: u32, collect_damage: bool) -> Result<Update, GrabError> {
         unsafe {
+            // While the client owns the frame, DXGI can track dirty regions
+            // without copying every intervening desktop update to its surface.
+            self.release_frame()?;
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
             let hr = self
@@ -257,18 +262,17 @@ impl DxgiCapturer {
                 return Err(GrabError::Capture(format!("AcquireNextFrame: {err}")));
             }
 
+            self.owns_duplication_frame = true;
             let desktop_updated = frame_info.LastPresentTime != 0;
             if self.have_frame && !desktop_updated && resource.is_some() {
-                self.release_frame()?;
                 self.acquisition.pointer_only += 1;
                 return Ok(Update::PointerOnly);
             }
             // DXGI 元数据以此前获取的桌面为基准。拿到新桌面后，只有成功读回
             // 才能让下一帧继续用这个基准。
-            let read = self.read_frame(resource, &frame_info, desktop_updated);
-            let released = self.release_frame();
-            if let Err(error) = released.and(read) {
+            if let Err(error) = self.read_frame(resource, &frame_info, desktop_updated) {
                 self.invalidate_frame();
+                self.release_frame()?;
                 return Err(error);
             }
             if !collect_damage {
@@ -326,6 +330,9 @@ impl DxgiCapturer {
     }
 
     unsafe fn release_frame(&mut self) -> Result<(), GrabError> {
+        if !std::mem::take(&mut self.owns_duplication_frame) {
+            return Ok(());
+        }
         self.dupl.ReleaseFrame().map_err(|error| {
             self.invalidate_frame();
             self.lost = error.code() == DXGI_ERROR_ACCESS_LOST;
@@ -420,6 +427,14 @@ impl DxgiCapturer {
 
     pub fn has_frame(&self) -> bool {
         self.have_frame
+    }
+}
+
+impl Drop for DxgiCapturer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.release_frame();
+        }
     }
 }
 

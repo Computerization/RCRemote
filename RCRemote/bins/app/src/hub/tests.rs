@@ -19,6 +19,7 @@ fn worker() -> (Worker, Receiver<Update>) {
         login_at: None,
         next_sync: now,
         last_sync: None,
+        direct_candidates: false,
         next_probe: now,
         probes: None,
         relay_samples: BTreeMap::new(),

@@ -3,8 +3,8 @@ use rcremote::hub::API;
 use rcremote::relay::{random_secret, valid_secret};
 use rcremote::relay_update::{
     release_redirect, stable_version, valid_sha256, RelayPlatform, RelayUpdateCommand,
-    RelayUpdateReply, RelayUpdateReport, RelayUpdateRequest, RelayUpdateState, MAX_ASSET_BYTES,
-    RELEASES,
+    RelayUpdateReply, RelayUpdateReport, RelayUpdateRequest, RelayUpdateState, DOWNLOADING_DETAIL,
+    MAX_ASSET_BYTES, RELEASES, WAITING_FOR_IDLE_DETAIL,
 };
 use rcremote::udp_relay::{Service, UpdatePause};
 use rcremote::VERSION_STR;
@@ -82,6 +82,7 @@ impl Updater {
         key: &str,
     ) -> Option<Restart> {
         let mut report = None;
+        let mut reported_command = None;
         let mut prepared: Option<Prepared> = None;
         let mut draining = None;
         let mut poll_error = None;
@@ -146,24 +147,43 @@ impl Updater {
                     {
                         prepared = None;
                     }
-                    report = command.as_ref().map(|command| {
-                        request
-                            .report
-                            .filter(|entry| entry.id == command.id)
-                            .unwrap_or_else(|| RelayUpdateReport {
-                                id: command.id.clone(),
-                                state: RelayUpdateState::WaitingForIdle,
-                                detail: None,
-                            })
-                    });
-                    if let (Some(command), Some(report)) = (command, report.as_mut()) {
-                        if report.state != RelayUpdateState::Failed {
-                            match self.advance(command, &mut prepared, node, personal) {
+                    if command.as_ref() != reported_command.as_ref() {
+                        let first_report = request.report.is_none();
+                        report = command.as_ref().map(|command| RelayUpdateReport {
+                            id: command.id.clone(),
+                            state: RelayUpdateState::WaitingForIdle,
+                            detail: Some(WAITING_FOR_IDLE_DETAIL.into()),
+                        });
+                        reported_command = command;
+                        // Acknowledge a newly received job immediately. Only proceed if
+                        // Hub returns the same command after receiving the report.
+                        if first_report && report.is_some() {
+                            continue;
+                        }
+                    } else if let (Some(command), Some(mut previous_report)) =
+                        (command, request.report)
+                    {
+                        if previous_report.state != RelayUpdateState::Failed {
+                            let downloading = previous_report.is_downloading();
+                            match self.advance(
+                                command,
+                                &mut prepared,
+                                &mut previous_report,
+                                node,
+                                personal,
+                            ) {
                                 Ok(Some(restart)) => return Some(restart),
                                 Ok(None) => {}
-                                Err(error) => failed(report, error),
+                                Err(error) => failed(&mut previous_report, error),
+                            }
+                            if downloading != previous_report.is_downloading()
+                                || previous_report.state == RelayUpdateState::Failed
+                            {
+                                report = Some(previous_report);
+                                continue;
                             }
                         }
+                        report = Some(previous_report);
                     }
                 }
                 Err(error) => {
@@ -183,10 +203,12 @@ impl Updater {
         &self,
         command: RelayUpdateCommand,
         prepared: &mut Option<Prepared>,
+        report: &mut RelayUpdateReport,
         node: &Service,
         personal: Option<&Service>,
     ) -> Result<Option<Restart>, String> {
         let Some(guards) = pause(node, personal, Service::try_pause_for_update) else {
+            report.detail = Some(WAITING_FOR_IDLE_DETAIL.into());
             return Ok(None);
         };
         if let Some(entry) = prepared.take() {
@@ -201,7 +223,14 @@ impl Updater {
         // Download with admission open. Check the command and both listeners
         // again before attempting to replace the running binary.
         drop(guards);
+        if !report.is_downloading() {
+            // The next poll must report this phase and return the same job
+            // before the download can begin.
+            report.detail = Some(DOWNLOADING_DETAIL.into());
+            return Ok(None);
+        }
         *prepared = Some(self.prepare(command)?);
+        report.detail = Some(WAITING_FOR_IDLE_DETAIL.into());
         Ok(None)
     }
 

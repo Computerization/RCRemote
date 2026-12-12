@@ -1,4 +1,5 @@
 const roles = { owner: "所有者", vip: "VIP", member: "普通成员" };
+const refreshInterval = 15_000;
 
 export function createDirectory({ getSession, request, openAction, onUnauthorized, makeView, text, badge, count, timestamp, errorMessage }) {
   const el = (id) => document.getElementById(id);
@@ -12,13 +13,22 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
   const pageInput = el("directory-page");
   const prev = el("directory-prev");
   const next = el("directory-next");
+  const first = el("directory-first");
+  const last = el("directory-last");
+  const reload = el("directory-refresh");
+  const sync = el("directory-sync");
+  const filterInputs = [search, status, role, access];
   const rows = new Map();
   let kind = "users";
   let page = 1;
   let pages = 1;
   let scope = null;
-  let pending;
+  let applied;
   let inFlight;
+  let queued = false;
+  let lastRequestAt = -Infinity;
+  let sessionsSnapshot;
+  let sessionCounts = new Map();
   let revision = 0;
 
   function updateControls() {
@@ -39,7 +49,10 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
     access.hidden = !users;
     el("directory-scope").hidden = users || !scope;
     el("directory-scope-label").textContent = scope ? `所属用户 ${scope.name}` : "";
-    el("directory-reset").hidden = !search.value && !status.value && !role.value && !access.value;
+    el("directory-reset").hidden = !filterInputs.some((input) => input.value)
+      && !Object.values(applied ?? {}).some(Boolean);
+    const draft = readFilters();
+    el("directory-apply").disabled = Object.keys(draft).every((key) => draft[key] === applied[key]);
   }
 
   function showMessage(message) {
@@ -55,17 +68,31 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
     if (resetPager) el("directory-pager").hidden = true;
   }
 
-  function changeQuery(debounce = false, resetPage = true) {
-    clearTimeout(pending);
-    const currentRevision = ++revision;
-    if (resetPage) page = 1;
+  function readFilters() {
+    return { q: search.value.trim(), status: status.value, role: role.value, access: access.value };
+  }
+
+  function changeQuery({ resetPage = true } = {}) {
+    revision++;
+    if (resetPage) {
+      page = pages = 1;
+      pageInput.value = "1";
+    }
     updateControls();
     clearRows(resetPage);
+    first.disabled = prev.disabled = next.disabled = last.disabled = true;
+    pageInput.disabled = true;
     el("directory-error").hidden = true;
+    sync.textContent = "";
     showMessage("正在加载…");
-    const run = () => void refresh(getSession(), currentRevision);
-    if (debounce) pending = setTimeout(run, 250);
-    else run();
+    void refresh(getSession(), true);
+  }
+
+  function applyFilters() {
+    const filters = readFilters();
+    if (Object.keys(filters).every((key) => filters[key] === applied[key])) return;
+    applied = filters;
+    changeQuery();
   }
 
   function select(name, account = null, selectedRole = "") {
@@ -74,6 +101,7 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
     scope = account;
     search.value = status.value = access.value = "";
     role.value = selectedRole;
+    applied = readFilters();
     changeQuery();
   }
 
@@ -127,6 +155,7 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
       danger: true,
       method: "DELETE",
       path,
+      refreshDirectory: true,
       success: `已撤销「${name}」的设备授权。`,
     } : {
       title: `断开 ${name} 的会话`,
@@ -135,6 +164,7 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
       danger: true,
       method: "POST",
       path: `${path}/disconnect`,
+      refreshDirectory: true,
       success: `已断开 ${name} 的会话。`,
     });
   }
@@ -149,6 +179,7 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
       method: "PATCH",
       path: `./users/${encodeURIComponent(user.github_id)}`,
       body: { role: isVip ? "member" : "vip" },
+      refreshDirectory: true,
       success: `已将 ${userName(user)} ${label}。`,
     });
   }
@@ -166,6 +197,7 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
       method: "PATCH",
       path: `./users/${encodeURIComponent(user.github_id)}`,
       body: { status: suspended ? "suspended" : "active" },
+      refreshDirectory: true,
       success: suspended ? `已停用 ${userName(user)}。` : `已恢复 ${userName(user)} 的访问。`,
     });
   }
@@ -178,7 +210,35 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
     while (container.children.length > values.length) container.lastElementChild.remove();
   }
 
-  function paintRow(view, item, sessionCounts) {
+  function paintDeviceSessions(view) {
+    const sessions = sessionCounts.get(view.item.id);
+    const active = sessions?.active ?? 0;
+    const connecting = sessions?.connecting ?? 0;
+    const labels = [];
+    if (active) labels.push(`${count(active)} 已连接`);
+    if (connecting) labels.push(`${count(connecting)} 正在建立`);
+    view.fields["status-extra"].hidden = !labels.length;
+    text(view.fields["status-extra"], labels.join(" · "));
+    view.disconnect.hidden = !labels.length;
+  }
+
+  function updateSessions(current) {
+    const sessions = current?.overview?.sessions;
+    if (kind !== "devices" || sessions === sessionsSnapshot) return;
+    sessionsSnapshot = sessions;
+    sessionCounts = new Map();
+    for (const connection of sessions ?? []) {
+      const state = connection.state === "active" ? "active" : "connecting";
+      for (const id of new Set([connection.controller_id, connection.host_id])) {
+        const totals = sessionCounts.get(id) ?? { active: 0, connecting: 0 };
+        totals[state]++;
+        sessionCounts.set(id, totals);
+      }
+    }
+    for (const view of rows.values()) paintDeviceSessions(view);
+  }
+
+  function paintRow(view, item) {
     view.item = item;
     const { fields } = view;
     if (kind === "users") {
@@ -207,29 +267,19 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
       const expired = item.status === "expired";
       const presence = item.boot_only ? "等待 Windows 登录" : "在线";
       badge(fields.online, expired ? "授权已过期" : item.online ? presence : "离线", expired || item.boot_only ? "warning" : item.online ? "ok" : "");
-      const sessions = sessionCounts.get(item.id) || 0;
-      fields["status-extra"].hidden = !sessions;
-      text(fields["status-extra"], `${count(sessions)} 个会话`);
+      paintDeviceSessions(view);
       facts(fields.facts, [
         `设备 ID ${item.id}`,
         `授权到期 ${timestamp(item.expires_at)}`,
         ...(item.last_seen_at ? [`最后在线 ${timestamp(item.last_seen_at)}`] : []),
         ...(item.version ? [`v${item.version} · 协议 ${item.protocol} · ${item.can_host ? "可被控" : "仅主控"}`] : []),
       ]);
-      view.disconnect.hidden = !sessions;
     }
   }
 
   function paintPage(data) {
     const idOf = (item) => kind === "users" ? item.github_id : item.id;
     const retained = new Set(data.items.map(idOf));
-    const sessionCounts = new Map();
-    if (kind === "devices") {
-      for (const { controller_id: controller, host_id: host } of getSession().overview.sessions) {
-        sessionCounts.set(controller, (sessionCounts.get(controller) || 0) + 1);
-        if (host !== controller) sessionCounts.set(host, (sessionCounts.get(host) || 0) + 1);
-      }
-    }
     const focused = list.contains(document.activeElement) ? document.activeElement : null;
     for (const [id, view] of rows) {
       if (!retained.has(id)) {
@@ -245,7 +295,7 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
         rows.set(id, view);
       }
       if (list.children[index] !== view.root) list.insertBefore(view.root, list.children[index] || null);
-      paintRow(view, item, sessionCounts);
+      paintRow(view, item);
     }
     if (focused?.isConnected && focused !== document.activeElement) focused.focus({ preventScroll: true });
     const size = Number(limit.value);
@@ -255,59 +305,80 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
     el("directory-pager").hidden = !haveRows && !data.total;
     if (document.activeElement !== pageInput) pageInput.value = String(page);
     pageInput.max = String(pages);
-    prev.disabled = page <= 1;
-    next.disabled = page >= pages;
+    first.disabled = prev.disabled = page <= 1;
+    last.disabled = next.disabled = page >= pages;
+    pageInput.disabled = false;
+    text(el("directory-page-total"), `/ ${count(pages)} 页`);
     const start = (page - 1) * size;
     text(el("directory-range"), haveRows ? `${count(start + 1)}–${count(start + data.items.length)} 条 · 共 ${count(data.total)} 条` : "");
     showMessage(haveRows ? "" : kind === "users" ? "没有符合条件的用户。" : "没有符合条件的设备。");
   }
 
-  async function refresh(current, expectedRevision) {
+  async function refresh(current, force = false) {
     if (!current?.overview || current !== getSession()) return;
-    // A filter change invalidates all previous responses, including a background refresh.
-    if (expectedRevision !== undefined && expectedRevision !== revision) return;
-    if (expectedRevision === undefined && (pending || inFlight === revision)) return;
-    pending = undefined;
-    const ticket = ++revision;
+    updateSessions(current);
+    if (inFlight || current.mutating) {
+      queued ||= force;
+      return;
+    }
+    const now = performance.now();
+    if (!force && !queued && now - lastRequestAt < refreshInterval) return;
+    queued = false;
+    lastRequestAt = now;
+    const ticket = {};
     inFlight = ticket;
+    reload.disabled = true;
+    list.setAttribute("aria-busy", "true");
+    const queryRevision = revision;
+    const adminRevision = current.revision;
+    const isCurrent = () => queryRevision === revision && current === getSession()
+      && adminRevision === current.revision;
     const params = new URLSearchParams({ page, page_size: limit.value });
-    if (search.value.trim()) params.set("q", search.value.trim());
-    if (role.value) params.set("role", role.value);
+    if (applied.q) params.set("q", applied.q);
+    if (applied.role) params.set("role", applied.role);
     if (kind === "users") {
-      if (status.value) params.set("presence", status.value);
-      if (access.value) params.set("status", access.value);
+      if (applied.status) params.set("presence", applied.status);
+      if (applied.access) params.set("status", applied.access);
     } else {
-      if (status.value) params.set("status", status.value);
+      if (applied.status) params.set("status", applied.status);
       if (scope) params.set("github_id", scope.id);
     }
 
     try {
       const data = await request(current, `./${kind}?${params}`);
-      if (ticket !== revision || current !== getSession()) return;
+      if (!isCurrent()) return;
       if (!Array.isArray(data?.items) || !Number.isSafeInteger(data.total) || data.total < 0) {
         throw new Error("Hub 返回的目录格式无效。");
       }
       const last = Math.max(1, Math.ceil(data.total / Number(limit.value)));
       if (page > last) {
         page = last;
-        changeQuery(false, false);
+        changeQuery({ resetPage: false });
         return;
       }
       el("directory-error").hidden = true;
       paintPage(data);
+      const time = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+      text(sync, `更新于 ${time} · 约每 15 秒自动刷新`);
     } catch (error) {
-      if (ticket !== revision || current !== getSession()) return;
+      if (!isCurrent()) return;
       if (error.status === 401 || error.status === 403) {
         onUnauthorized();
         return;
       }
       showMessage("");
+      text(sync, rows.size ? "刷新失败 · 显示上次结果" : "列表读取失败");
       el("directory-error").hidden = false;
       text(el("directory-error-message"), rows.size
         ? `目录刷新失败，正在显示上次取得的结果。 ${errorMessage(error)}`
         : errorMessage(error));
     } finally {
-      if (inFlight === ticket) inFlight = undefined;
+      if (inFlight === ticket) {
+        inFlight = undefined;
+        reload.disabled = false;
+        list.setAttribute("aria-busy", "false");
+        if (queued) void refresh(getSession());
+      }
     }
   }
 
@@ -318,7 +389,7 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
       return;
     }
     page = nextPage;
-    changeQuery(false, false);
+    changeQuery({ resetPage: false });
   }
 
   for (const [name, tab] of Object.entries(tabs)) {
@@ -332,31 +403,33 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
       tabs[target].focus();
     });
   }
-  search.addEventListener("input", (event) => {
-    if (!event.isComposing) changeQuery(true);
-  });
-  search.addEventListener("compositionend", () => changeQuery(true));
+  search.addEventListener("input", updateControls);
   el("directory-filters").addEventListener("submit", (event) => {
     event.preventDefault();
-    changeQuery();
+    applyFilters();
   });
-  for (const input of [status, role, access, limit]) input.addEventListener("change", () => changeQuery());
+  for (const input of [status, role, access]) input.addEventListener("change", updateControls);
+  limit.addEventListener("change", () => changeQuery());
   el("directory-reset").addEventListener("click", () => {
     search.value = status.value = role.value = access.value = "";
-    changeQuery();
+    applyFilters();
+    updateControls();
     search.focus();
   });
   el("directory-clear-scope").addEventListener("click", () => {
     select("devices");
     search.focus();
   });
-  el("directory-retry").addEventListener("click", () => changeQuery(false, false));
+  el("directory-retry").addEventListener("click", () => void refresh(getSession(), true));
+  reload.addEventListener("click", () => void refresh(getSession(), true));
   el("view-vips").addEventListener("click", () => {
     select("users", null, "vip");
     tabs.users.focus();
   });
   prev.addEventListener("click", () => goTo(page - 1));
   next.addEventListener("click", () => goTo(page + 1));
+  first.addEventListener("click", () => goTo(1));
+  last.addEventListener("click", () => goTo(pages));
   el("directory-jump").addEventListener("submit", (event) => {
     event.preventDefault();
     if (Number.isSafeInteger(pageInput.valueAsNumber)) goTo(pageInput.valueAsNumber);
@@ -364,19 +437,27 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
   pageInput.addEventListener("blur", () => { pageInput.value = String(page); });
 
   function reset() {
-    clearTimeout(pending);
-    pending = undefined;
     inFlight = undefined;
+    queued = false;
+    lastRequestAt = -Infinity;
+    sessionsSnapshot = undefined;
+    sessionCounts = new Map();
     revision++;
     kind = "users";
     page = pages = 1;
     scope = null;
     search.value = status.value = role.value = access.value = "";
+    applied = readFilters();
+    sync.textContent = "";
+    reload.disabled = false;
+    list.setAttribute("aria-busy", "false");
     limit.value = "25";
     pageInput.value = "1";
     el("directory-error").hidden = true;
     el("directory-error-message").textContent = "";
     el("directory-range").textContent = "";
+    el("directory-operation-status").textContent = "";
+    el("directory-operation-status").hidden = true;
     clearRows();
     updateControls();
     showMessage("正在加载…");

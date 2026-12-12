@@ -67,7 +67,12 @@ impl Hosting {
         }
     }
 
-    pub fn reconcile(&mut self, offers: Vec<HostOffer>, sender: &Sender<Command>) {
+    pub fn reconcile(
+        &mut self,
+        offers: Vec<HostOffer>,
+        sender: &Sender<Command>,
+        candidate: Option<&reqwest::blocking::RequestBuilder>,
+    ) {
         self.running.retain(|id, hosted| {
             let keep = offers.iter().any(|offer| &offer.id == id);
             if !keep {
@@ -80,12 +85,17 @@ impl Hosting {
             .retain(|id| offers.iter().any(|offer| &offer.id == id));
         for offer in offers {
             if !self.running.contains_key(&offer.id) && !self.completed.contains(&offer.id) {
-                self.start(offer, sender.clone());
+                self.start(offer, sender.clone(), candidate);
             }
         }
     }
 
-    fn start(&mut self, offer: HostOffer, sender: Sender<Command>) {
+    fn start(
+        &mut self,
+        offer: HostOffer,
+        sender: Sender<Command>,
+        candidate: Option<&reqwest::blocking::RequestBuilder>,
+    ) {
         let keys = SessionKey::new();
         let Ok(token) = keys.derive(offer.peer_key, &offer.id) else {
             send(&sender, &offer.id, Phase::Failed, None);
@@ -122,6 +132,10 @@ impl Hosting {
                     .unwrap()
                     .insert(id.clone(), grant.clone());
                 send(&grant.sender, &id, Phase::Ready, public_key);
+                if let Some(request) = candidate.and_then(|r| r.try_clone()) {
+                    let grants = self.host.grants.clone();
+                    std::thread::spawn(move || accept_candidate(grant, grants, request));
+                }
             }
             Path::Relay { relay, room } => {
                 std::thread::spawn(move || {
@@ -147,7 +161,13 @@ impl Hosting {
                 });
             }
         }
-        self.running.insert(id, HostedOffer { attempt, active: false });
+        self.running.insert(
+            id,
+            HostedOffer {
+                attempt,
+                active: false,
+            },
+        );
     }
 
     pub fn report(&mut self, report: &Report) {
@@ -169,6 +189,44 @@ impl Hosting {
 
     pub fn has_active_offer(&self) -> bool {
         self.running.values().any(|hosted| hosted.active)
+    }
+}
+
+fn accept_candidate(
+    grant: Grant,
+    grants: Arc<DirectGrants>,
+    request: reqwest::blocking::RequestBuilder,
+) {
+    use rcremote::{nat::UdpProbeRole, transport::TransportKind};
+    let done = || grant.attempt.is_cancelled() || grant.claimed.load(Ordering::Acquire);
+    // Give a normal LAN handshake the first opportunity to claim this grant.
+    std::thread::sleep(Duration::from_millis(650));
+    let token = grant.config.token.lock().unwrap().clone();
+    let Some((socket, peer)) = super::punch::rendezvous(
+        request,
+        &grant.offer.id,
+        &token,
+        UdpProbeRole::Responder,
+        done,
+    ) else {
+        return;
+    };
+    let Ok(listener) = quic::Listener::from_socket(socket) else {
+        return;
+    };
+    let Some(incoming) = listener.accept(Duration::from_secs(3)) else {
+        return;
+    };
+    if done() || incoming.remote_address() != peer {
+        incoming.refuse();
+        return;
+    }
+    if let Ok((transport, quic::Admission::Organization { id, proof })) =
+        incoming.establish(TransportKind::Direct)
+    {
+        if !done() && id == grant.offer.id {
+            let _ = grants.serve_direct(transport, &id, &proof);
+        }
     }
 }
 
@@ -233,6 +291,7 @@ mod tests {
                 registration_key: None,
             }],
             &sender,
+            None,
         );
         let Command::HostReport(Report {
             phase: Phase::Ready,

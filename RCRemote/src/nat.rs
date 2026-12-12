@@ -8,6 +8,10 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
+mod udp_probe;
+
+pub use udp_probe::{probe_udp_peer, UdpProbeRole, UdpProbeSession};
+
 const MAGIC_COOKIE: u32 = 0x2112_A442;
 
 // ───────────────────────────── STUN ─────────────────────────────

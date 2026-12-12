@@ -3,6 +3,7 @@ use crate::tr;
 #[cfg(windows)]
 mod host;
 pub(crate) mod profile;
+pub(crate) mod punch;
 #[cfg(test)]
 mod tests;
 
@@ -468,6 +469,7 @@ struct Job {
     relay_node: Option<String>,
     switch: Option<Switch>,
     check: Option<DirectCheck>,
+    punch: Option<punch::Permit>,
     offer_poll_until: Option<Instant>,
     request: Option<ConnectRequest>,
     key: SessionKey,
@@ -496,6 +498,7 @@ struct Worker {
     login_at: Option<(Instant, Instant)>,
     next_sync: Instant,
     last_sync: Option<Instant>,
+    direct_candidates: bool,
     next_probe: Instant,
     probes: Option<Receiver<BTreeMap<String, RelaySample>>>,
     relay_samples: BTreeMap<String, RelaySample>,
@@ -528,6 +531,7 @@ impl Worker {
             login_at: None,
             next_sync: Instant::now(),
             last_sync: None,
+            direct_candidates: false,
             next_probe: Instant::now(),
             probes: None,
             relay_samples: BTreeMap::new(),
@@ -798,6 +802,7 @@ impl Worker {
                 relay_node,
                 switch,
                 check: None,
+                punch: None,
                 offer_poll_until: None,
                 request: Some(request),
                 key,
@@ -1232,6 +1237,7 @@ impl Worker {
                 self.failed(&slot, tr!("当前组织服务版本不支持切换连接方式", "This organization service version cannot change connection methods").into());
             }
         }
+        self.direct_candidates = reply.supports_direct_candidates;
         self.state.service_version = reply.version;
         self.state.devices = reply.devices;
         self.state.boot_devices = reply.boot_devices;
@@ -1326,6 +1332,8 @@ impl Worker {
     }
 
     fn handle_route(&mut self, target: &str, outgoing: Option<Outgoing>) {
+        let candidate = (self.direct_candidates && matches!(&outgoing, Some(Outgoing::Ready { route }) if matches!(route.path, Path::Direct { .. })))
+            .then(|| self.request("/direct-candidate"));
         let Some(job) = self.jobs.get_mut(target) else {
             return;
         };
@@ -1369,6 +1377,7 @@ impl Worker {
                 }
                 match job.key.derive(route.peer_key, &route.id) {
                     Ok(token) => {
+                        job.punch = candidate.map(|request| punch::Permit::new(&token, request));
                         job.id = Some(route.id.clone());
                         if matches!(route.path, Path::Direct { .. }) {
                             route.bitrate_kbps = 0;
@@ -1423,7 +1432,8 @@ impl Worker {
     fn set_offers(&mut self, offers: Vec<rcremote::hub::HostOffer>) {
         #[cfg(windows)]
         {
-            self.hosting.reconcile(offers, &self.sender);
+            let candidate = self.direct_candidates.then(|| self.request("/direct-candidate"));
+            self.hosting.reconcile(offers, &self.sender, candidate.as_ref());
             // Replacement grants arrive on the host's next sync.
             if self.hosting.has_active_offer() {
                 self.next_sync = self.next_sync.min(Instant::now() + ACTIVE_HOST_POLL_INTERVAL);

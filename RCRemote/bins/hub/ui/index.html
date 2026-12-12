@@ -116,15 +116,23 @@
                 <option value="active">可访问</option>
                 <option value="suspended">已停用</option>
               </select>
+              <button id="directory-apply" type="submit" class="primary">应用筛选</button>
               <button id="directory-reset" type="button" hidden>清除筛选</button>
             </form>
+            <div class="directory-meta">
+              <label>每页 <select id="directory-limit" aria-label="每页条数"><option>25</option><option>50</option><option>100</option><option>200</option></select></label>
+              <span id="directory-sync" class="muted"></span>
+              <button id="directory-refresh" type="button">刷新列表</button>
+            </div>
+            <p id="directory-operation-status" class="feedback directory-operation-status" role="status" hidden></p>
             <div id="directory-pager" class="directory-pager" aria-label="目录分页" hidden>
               <p id="directory-range" role="status"></p>
               <div class="pager-controls">
-                <label>每页 <select id="directory-limit" aria-label="每页条数"><option>25</option><option>50</option><option>100</option></select></label>
+                <button id="directory-first" type="button">首页</button>
                 <button id="directory-prev" type="button">上一页</button>
-                <form id="directory-jump"><label>第 <input id="directory-page" type="number" aria-label="页码，按回车跳转" min="1" step="1" value="1"> 页</label></form>
+                <form id="directory-jump"><label>第 <input id="directory-page" type="number" aria-label="页码，按回车跳转" min="1" step="1" value="1"></label><span id="directory-page-total"></span></form>
                 <button id="directory-next" type="button">下一页</button>
+                <button id="directory-last" type="button">末页</button>
               </div>
             </div>
             <div id="directory-header" class="directory-grid directory-header" aria-hidden="true" hidden>

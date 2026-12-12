@@ -188,7 +188,7 @@ impl Listener {
         Self::from_socket(UdpSocket::bind(address)?)
     }
 
-    pub(crate) fn from_socket(socket: UdpSocket) -> io::Result<Self> {
+    pub fn from_socket(socket: UdpSocket) -> io::Result<Self> {
         Ok(Self(endpoint(socket, true)?))
     }
 
@@ -225,7 +225,7 @@ pub struct Incoming {
 }
 
 impl Incoming {
-    pub(crate) fn remote_address(&self) -> SocketAddr {
+    pub fn remote_address(&self) -> SocketAddr {
         self.incoming.remote_address()
     }
 
@@ -347,11 +347,23 @@ impl QuicTransport {
         token: &str,
         attempt: &ConnectAttempt,
     ) -> io::Result<Self> {
+        Self::connect_organization_on(client_socket(peer)?, peer, id, token, attempt)
+    }
+
+    /// Retain the NAT mapping established by the authenticated UDP exchange.
+    #[cfg(feature = "hub")]
+    pub fn connect_organization_on(
+        socket: UdpSocket,
+        peer: SocketAddr,
+        id: &str,
+        token: &str,
+        attempt: &ConnectAttempt,
+    ) -> io::Result<Self> {
         if !crate::relay::valid_secret(id) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         Self::dial(
-            client_socket(peer)?,
+            socket,
             peer,
             TransportKind::Direct,
             Duration::from_millis(900),

@@ -4,7 +4,7 @@ use axum::http::HeaderMap;
 use maxminddb::{path, Reader};
 use rcremote::hub::EgressLocation;
 use serde::Deserialize;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 const CLIENT_IP_HEADER: &str = "x-rcremote-client-ip";
@@ -52,6 +52,28 @@ impl GeoIp {
             .ok()
             .flatten();
         EgressLocation::from_iso_codes(country, subdivision)
+    }
+}
+
+/// Observe the TCP peer directly, or use the dedicated header from an opted-in
+/// loopback proxy. Public peers cannot override their address with a header.
+pub(crate) fn observed_public_ipv4(
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    trust_loopback_proxy: bool,
+) -> Option<Ipv4Addr> {
+    let ip = peer.ip().to_canonical();
+    let observed = if ip.is_loopback() {
+        if !trust_loopback_proxy {
+            return None;
+        }
+        trusted_client_ip(peer, headers)?
+    } else {
+        ip
+    };
+    match observed {
+        IpAddr::V4(ip) if is_public(observed) => Some(ip),
+        _ => None,
     }
 }
 
