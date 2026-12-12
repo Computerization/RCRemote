@@ -36,7 +36,8 @@ jobs:
           persist-credentials: false
       - name: Verify Windows updater, restart, rollback and remote requests
         shell: pwsh
-        run: cargo test --locked -p rcr --lib -- updater:: gui::windows::remote_updates:: gui::windows::update_checks:: --test-threads=1
+        run: |
+          cargo test --locked -p rcr --lib -- updater:: gui::windows::remote_updates:: gui::windows::update_checks:: --test-threads=1
 
   windows-x64:
     runs-on: windows-latest
