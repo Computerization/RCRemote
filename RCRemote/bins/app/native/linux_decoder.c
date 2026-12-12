@@ -1,3 +1,7 @@
+// Older glibc headers expose RTLD_DEFAULT only with GNU extensions.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 // Optional Linux decoder: libavcodec, libavutil and libswscale only.
 // One serialized handle per stream, one Annex B access unit or low-overhead AV1 temporal unit per call.
 #include <dlfcn.h>

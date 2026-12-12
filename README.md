@@ -19,7 +19,7 @@ RCRemote lets you control a Windows computer or a Mac that has enabled sharing u
 
 [Windows x64 系统级安装包 / Machine-wide Setup](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64-machine-setup.exe)
 
-**Windows 新安装与迁移 / New Windows installs and migration.** 新安装请运行上方系统级安装包，并批准本次安装的 Windows 管理员提示。已有按用户安装的 v1.8.52 或更早版本可通过支持的应用内更新先升级到按用户安装的 v1.8.53。v1.8.53 随后会提示迁移到同版本的系统级安装。迁移需要管理员确认，现有配置默认保留。 Windows 后续执行系统级更新时仍可能要求管理员确认。 For a new installation, run the machine-wide Setup above and approve the Windows administrator prompt for that installation. Existing per-user installations of v1.8.52 or earlier can use the in-app updater where available to reach the per-user v1.8.53 bridge. v1.8.53 then offers migration to a machine-wide installation of the same version. Migration requires administrator approval and keeps your existing settings by default. Windows may prompt for administrator approval again when applying future machine-wide updates.
+**Windows 新安装与迁移 / New Windows installs and migration.** 新安装请运行上方系统级安装包，并批准本次安装的 Windows 管理员提示。已有按用户安装的 v1.8.52 或更早版本可通过支持的应用内更新先升级到按用户安装的 v1.8.54。v1.8.54 随后会提示迁移到同版本的系统级安装。迁移需要管理员确认，现有配置默认保留。 Windows 后续执行系统级更新时仍可能要求管理员确认。 For a new installation, run the machine-wide Setup above and approve the Windows administrator prompt for that installation. Existing per-user installations of v1.8.52 or earlier can use the in-app updater where available to reach the per-user v1.8.54 bridge. v1.8.54 then offers migration to a machine-wide installation of the same version. Migration requires administrator approval and keeps your existing settings by default. Windows may prompt for administrator approval again when applying future machine-wide updates.
 
 发布页中的 `rcr-windows-x64-setup.exe` 是供旧版应用内更新器使用的按用户安装桥接包。新版应用内更新使用 `rcr-windows-x64-machine.manifest` 和系统级安装包。 The `rcr-windows-x64-setup.exe` release asset is a per-user bridge for older in-app updaters. The current updater uses `rcr-windows-x64-machine.manifest` with the machine-wide Setup.
 
@@ -37,7 +37,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-### v1.8.53 当前支持 / Current support
+### v1.8.54 当前支持 / Current support
 
 - **Windows UAC 安全桌面 / Windows UAC secure desktop.** 系统级安装包会自动安装并配置 UAC 安全桌面桥接服务。可在「本机选项」查看当前 Windows 账户的桥接登记和服务状态。 Machine-wide Setup automatically installs and configures the UAC secure-desktop bridge service. Local Options shows the bridge enrollment and service status for the current Windows account.
 - **视频编码 / Video codecs.** 自动模式优先 HEVC，再尝试双方支持的 AV1、H.264，最后回退到桌面差分。无损差分和直连原始像素可保留完整 RGB。 Automatic mode prefers HEVC, then tries AV1 and H.264 when supported by both endpoints, and falls back to desktop deltas. Lossless deltas and direct raw pixels can preserve full RGB.

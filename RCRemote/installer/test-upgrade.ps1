@@ -131,6 +131,17 @@ function Uninstall-Fixture {
         $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`"")
         $process = Start-Process -FilePath $uninstaller.FullName -ArgumentList $arguments -WindowStyle Hidden -PassThru
         Wait-TestProcess ([pscustomobject]@{ Process = $process; Log = $log; Scenario = 'uninstall' }) $true
+        # Inno's temporary child can still own the log after the launcher exits.
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        while (Test-Path -LiteralPath $log -PathType Leaf) {
+            try {
+                [IO.File]::Open($log, 'Open', 'Read', 'None').Dispose()
+                break
+            } catch [IO.IOException] {
+                if ([DateTime]::UtcNow -ge $deadline) { throw }
+                Start-Sleep -Milliseconds 200
+            }
+        }
     }
 }
 
