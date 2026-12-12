@@ -302,11 +302,11 @@ impl Backend for WindowsBackend {
     fn snapshot(&mut self, out: &mut Snapshot) {
         self.poll_updates();
         let (code, status, notice, address, public_status, public_address, controllers) = {
-            let host = self.host.lock().unwrap();
+            let mut host = self.host.lock().unwrap();
             (
                 host.host_code.clone(),
                 host.host_status.clone(),
-                host.host_notice,
+                host.host_notice.take(),
                 host.address(),
                 host.public_status.clone(),
                 host.public_route

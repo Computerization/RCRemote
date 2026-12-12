@@ -8,15 +8,11 @@ const SCENE_MS: u64 = 540;
 const HOVER_MS: u64 = 105;
 const PRESS_MS: u64 = 180;
 const STATUS_MS: u64 = 320;
-const NOTICE_MS: u64 = 360;
-const NOTICE_HOLD_MS: u64 = 2600;
 
 pub struct Motion {
     enabled: bool,
     scene: Instant,
     status: Option<Instant>,
-    /// When the notice for this panel last changed, and what it said.
-    notice: Option<(Instant, String)>,
     /// Which block the pointer is on: its action and, for a control with
     /// several parts, which part.
     hover: Option<((Action, u8), Instant)>,
@@ -28,9 +24,6 @@ pub struct MotionFrame {
     pub animated: bool,
     pub scene_ms: u64,
     pub status_ms: u64,
-    /// Milliseconds since the panel notice changed, or `None` when there is
-    /// none.
-    pub notice_ms: Option<u64>,
     hover: Option<((Action, u8), u64)>,
     press: Option<(Action, u64)>,
 }
@@ -41,7 +34,6 @@ impl Motion {
             enabled,
             scene: Instant::now(),
             status: None,
-            notice: None,
             hover: None,
             press: None,
         }
@@ -55,16 +47,6 @@ impl Motion {
 
     pub fn status(&mut self) {
         self.status = Some(Instant::now());
-    }
-
-    /// Records that the panel notice changed, so it can wipe in and then hold
-    /// before fading. Returns true when the text is new.
-    pub fn notice(&mut self, text: &str) -> bool {
-        let fresh = self.notice.as_ref().is_none_or(|(_, last)| last != text);
-        if fresh {
-            self.notice = Some((Instant::now(), text.to_string()));
-        }
-        fresh
     }
 
     pub fn hover(&mut self, target: Option<(Action, u8)>) {
@@ -86,9 +68,6 @@ impl Motion {
                 || self
                     .status
                     .is_some_and(|at| at.elapsed() < Duration::from_millis(STATUS_MS))
-                || self.notice.as_ref().is_some_and(|(at, _)| {
-                    at.elapsed() < Duration::from_millis(NOTICE_MS + NOTICE_HOLD_MS)
-                })
                 || self
                     .hover
                     .is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(HOVER_MS))
@@ -104,7 +83,6 @@ impl Motion {
                 animated: false,
                 scene_ms: SCENE_MS,
                 status_ms: STATUS_MS,
-                notice_ms: None,
                 hover: None,
                 press: None,
             };
@@ -113,7 +91,6 @@ impl Motion {
             animated: true,
             scene_ms: elapsed(self.scene),
             status_ms: self.status.map_or(STATUS_MS, elapsed),
-            notice_ms: self.notice.as_ref().map(|(at, _)| elapsed(*at)),
             hover: self.hover.map(|(target, at)| (target, elapsed(at))),
             press: self.press.map(|(action, at)| (action, elapsed(at))),
         }
@@ -133,16 +110,6 @@ impl MotionFrame {
             Some((target, ms)) if target == (action, group) => progress(ms, 0, HOVER_MS),
             _ => 0.0,
         }
-    }
-
-    /// How far the panel notice has wiped in, and whether it is still visible.
-    /// After the hold it disappears, so a stale message never lingers.
-    pub fn notice_fill(self) -> Option<f32> {
-        let ms = self.notice_ms?;
-        if ms >= NOTICE_MS + NOTICE_HOLD_MS {
-            return None;
-        }
-        Some(progress(ms, 0, NOTICE_MS))
     }
 
     pub fn press_band(self, action: Action) -> Option<f32> {
@@ -169,6 +136,5 @@ mod tests {
         assert!(!motion.active(true));
         assert!(motion.input_ready());
         assert!(motion.sample().press_band(Action::Connect).is_none());
-        assert!(motion.sample().notice_fill().is_none());
     }
 }

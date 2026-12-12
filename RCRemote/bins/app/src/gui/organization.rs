@@ -1,4 +1,6 @@
-use super::state::{PublicStatus, Snapshot};
+use super::state::Snapshot;
+#[path = "copy_route.rs"]
+pub(super) mod copy_route;
 use super::theme::{self, Face};
 use crate::account::{Account, Identity, VERIFY_URL};
 use crate::hub::{Agent, Settings, State};
@@ -31,8 +33,8 @@ pub enum Action {
     OpenDevice(String),
     UpdateDevice(String),
     CopyHost,
-    RelayAccess,
-    RelayNode,
+    CopyStandalone,
+    CopyOrganization,
     #[cfg(target_os = "macos")]
     MacHost,
 }
@@ -488,6 +490,7 @@ pub(super) fn localize_status(message: &str) -> Cow<'_, str> {
         "已退出组织服务" => "Left the organization",
         "已取消连接" => "Connection canceled",
         "已接入组织服务" => "Joined the organization",
+        "设备离线或访问权限已撤销" => "Device offline or access revoked",
         "已断开远程会话" => "Remote session disconnected",
         "组织服务尚未连接" => "The organization service is disconnected.",
         "原连接已结束" => "The previous connection has ended.",
@@ -635,50 +638,16 @@ pub fn dashboard(
         control_banner(ui, snapshot);
         let width = ui.available_width();
         if cfg!(windows) {
-            let can_copy = !snapshot.host_code.is_empty()
-                || matches!(snapshot.public_status, PublicStatus::Open)
-                || snapshot
-                    .relay_registration
-                    .as_ref()
-                    .is_some_and(|relay| relay.code.is_some());
-            let short = width < 380.0;
-            let copy_label = if short {
-                tr!("复制码", "Copy Code")
-            } else {
-                tr!("复制本机连接码", "Copy Device Code")
-            };
-            let relay_label = match (short, snapshot.relay_registration.is_some()) {
-                (false, true) => tr!("管理中继接入", "Relay Access"),
-                (false, false) => tr!("接入独立中继", "Join Relay"),
-                (true, true) => tr!("已接入", "Relay Joined"),
-                (true, false) => tr!("接入中继", "Join Relay"),
-            };
-            let node_label = match (short, snapshot.relay_node_running) {
-                (false, true) => tr!("管理中继节点", "Relay Node"),
-                (false, false) => tr!("运行中继节点", "Run Relay"),
-                (true, _) => tr!("中继节点", "Relay Node"),
-            };
-            let width = (width - 2.0 * ui.spacing().item_spacing.x) / 3.0;
-            ui.horizontal(|ui| {
-                if button(ui, copy_label, width, can_copy, can_copy) {
-                    action = Some(Action::CopyHost);
-                }
-                if button(ui, relay_label, width, false, true) {
-                    action = Some(Action::RelayAccess);
-                }
-                if button(ui, node_label, width, false, true) {
-                    action = Some(Action::RelayNode);
-                }
-            });
+            let response = control(ui, tr!("复制连接码", "Copy Code"), width, true, true, false, None);
+            if let Some(next) = copy_route::picker(ui, response, snapshot, state) {
+                action = Some(next);
+            }
         } else {
             ui.label(text(&snapshot.host_status, 15, false));
             #[cfg(target_os = "macos")]
             if snapshot.macos_host && button(ui, tr!("共享 Mac", "Share Mac"), width.min(150.0), false, true) {
                 action = Some(Action::MacHost);
             }
-        }
-        if let Some(message) = snapshot.host_notice {
-            status(ui, message, false);
         }
         ui.add_space(12.0);
         ui.separator();
@@ -715,9 +684,6 @@ pub fn dashboard(
             if button(ui, label, 92.0, true, ready) || ready && submitted(ui, &field) {
                 action = Some(Action::Connect);
             }
-        }
-        if !snapshot.status.is_empty() {
-            status(ui, &snapshot.status, true);
         }
     });
     action
@@ -947,6 +913,7 @@ mod tests {
             display_name: "Organization User".into(),
             github_id: 0,
             service_version: String::new(),
+            local_device_id: None,
             online: false,
             busy: false,
             connecting: false,

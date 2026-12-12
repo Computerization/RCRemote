@@ -315,6 +315,9 @@ pub struct ConnectRequest {
 
 #[derive(Deserialize, Serialize)]
 pub struct SyncReply {
+    /// Public directory device ID for this hosting-capable session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_device_id: Option<String>,
     /// Whether this authenticated organization session has management access.
     #[serde(default)]
     pub administrator: bool,

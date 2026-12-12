@@ -810,6 +810,7 @@ impl Directory {
             })
             .unzip();
         Ok(Some(SyncReply {
+            local_device_id: can_host.then_some(id),
             administrator: false,
             controlled_devices,
             update_devices: updates.devices,
@@ -1782,4 +1783,48 @@ fn valid_direct(address: &SocketAddrV4) -> bool {
         && !ip.is_multicast()
         && !ip.is_broadcast()
         && !ip.is_link_local()
+}
+
+#[cfg(test)]
+#[test]
+fn sync_returns_local_device_id_only_for_authenticated_hosts() {
+    let mut directory = Directory::new(
+        Store::open(std::path::Path::new(":memory:")).unwrap(),
+        Vec::new(),
+        Vec::new(),
+        true,
+        150_000,
+        RelayPolicy::default(),
+    );
+    let token = directory.authorize(42, "host").unwrap().unwrap();
+    let request = |can_host, protocol| SyncRequest {
+        can_host,
+        protocol,
+        ..Default::default()
+    };
+    let current_protocol = rcremote::quic::VERSION;
+    let now = Instant::now();
+    assert!(directory
+        .sync("invalid", request(true, current_protocol), now, |_| true)
+        .unwrap()
+        .is_none());
+
+    for (can_host, protocol) in [(false, current_protocol), (true, 0)] {
+        let reply = directory
+            .sync(&token, request(can_host, protocol), now, |_| true)
+            .unwrap()
+            .unwrap();
+        assert!(reply.local_device_id.is_none());
+        assert!(serde_json::to_value(reply).unwrap().get("local_device_id").is_none());
+    }
+
+    let reply = directory
+        .sync(&token, request(true, current_protocol), now, |_| true)
+        .unwrap()
+        .unwrap();
+    let id = reply.local_device_id.as_deref().unwrap();
+    assert_eq!(id, directory.sessions.values().next().unwrap().device.id);
+    assert_ne!(id, token);
+    assert!(reply.devices.iter().all(|device| device.id != id));
+    assert_eq!(serde_json::to_value(&reply).unwrap()["local_device_id"], id);
 }

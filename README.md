@@ -19,7 +19,7 @@ RCRemote lets you control a Windows computer or a Mac that has enabled sharing u
 
 [Windows x64 系统级安装包 / Machine-wide Setup](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64-machine-setup.exe)
 
-**Windows 新安装与迁移 / New Windows installs and migration.** 新安装请运行上方系统级安装包，并批准本次安装的 Windows 管理员提示。已有按用户安装的 v1.8.52 或更早版本可通过支持的应用内更新先升级到按用户安装的 v1.8.55。v1.8.55 随后会提示迁移到同版本的系统级安装。迁移需要管理员确认，现有配置默认保留。 Windows 后续执行系统级更新时仍可能要求管理员确认。 For a new installation, run the machine-wide Setup above and approve the Windows administrator prompt for that installation. Existing per-user installations of v1.8.52 or earlier can use the in-app updater where available to reach the per-user v1.8.55 bridge. v1.8.55 then offers migration to a machine-wide installation of the same version. Migration requires administrator approval and keeps your existing settings by default. Windows may prompt for administrator approval again when applying future machine-wide updates.
+**Windows 新安装与迁移 / New Windows installs and migration.** 新安装请运行上方系统级安装包，并批准本次安装的 Windows 管理员提示。已有按用户安装的 v1.8.52 或更早版本可通过支持的应用内更新先升级到按用户安装的 v1.8.56。v1.8.56 随后会提示迁移到同版本的系统级安装。迁移需要管理员确认，现有配置默认保留。 Windows 后续执行系统级更新时仍可能要求管理员确认。 For a new installation, run the machine-wide Setup above and approve the Windows administrator prompt for that installation. Existing per-user installations of v1.8.52 or earlier can use the in-app updater where available to reach the per-user v1.8.56 bridge. v1.8.56 then offers migration to a machine-wide installation of the same version. Migration requires administrator approval and keeps your existing settings by default. Windows may prompt for administrator approval again when applying future machine-wide updates.
 
 发布页中的 `rcr-windows-x64-setup.exe` 是供旧版应用内更新器使用的按用户安装桥接包。新版应用内更新使用 `rcr-windows-x64-machine.manifest` 和系统级安装包。 The `rcr-windows-x64-setup.exe` release asset is a per-user bridge for older in-app updaters. The current updater uses `rcr-windows-x64-machine.manifest` with the machine-wide Setup.
 
@@ -37,7 +37,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-### v1.8.55 当前支持 / Current support
+### v1.8.56 当前支持 / Current support
 
 - **Windows UAC 安全桌面 / Windows UAC secure desktop.** 系统级安装包自动配置服务，设置页只读显示服务和连接状态。服务运行不代表客户端已连接；未连接时需在被控设备上处理 UAC 提示。 Machine-wide Setup configures the service. Settings shows its status and connection separately. A running service does not mean the client is connected. While disconnected, respond to UAC prompts on the host.
 - **桌面差分与管理面板 / Desktop updates and administration.** 重复的纯色块可在同批次内复用编码结果。设备列表仅重绘会话计数变化的状态栏；历史统计按时间从新到旧读取，最多显示 500 组。 Repeated solid tiles can reuse encoded data within a batch. The device list refreshes session indicators only when counts change. History loads the newest groups first, up to 500.
@@ -399,9 +399,9 @@ Open Settings to configure startup, window closing or update checks. By default,
 
 Windows 首次点 × 时可选择缩到托盘或退出，之后可在「设置 → 关闭窗口时」更改。缩到托盘后仍可接收连接。
 
-跨网络连接时，从 Windows 被控端首页的「本机远程访问」进入「接入中继」。被控端接入后，把中继连接码发给主控端，主控端在首页使用同一个连接框。[Windows 独立中继](RCRemote/README.md#windows-独立中继) · [Linux 与树莓派中继](RCRemote/README.md#linux-与树莓派中继)
+Windows 在「设置 → 中继」中选择「中继接入」或「运行中继」。首页点「复制连接码」，选择「局域网」或「独立中继」；已接入组织时，第二项改为「组织服务」。组织设备码仅定位当前账号可访问的在线设备，不授予新权限。复制组织设备码需 Hub 和客户端均为 v1.8.56 或更高版本。[Windows 独立中继](RCRemote/README.md#windows-独立中继) · [Linux 与树莓派中继](RCRemote/README.md#linux-与树莓派中继)
 
-For internet connections, open relay access from the Windows host’s home page. Paste the node invitation and share the resulting code with the controller. The controller accepts direct and relay codes in the same field. [Windows relay setup](RCRemote/README.md#windows-独立中继) · [Linux and Raspberry Pi setup](RCRemote/README.md#linux-与树莓派中继)
+On Windows, open Settings → Relay to join or run a relay. On Home, choose Copy Code → LAN or Standalone Relay. When signed in to a Hub, Organization replaces Standalone Relay. Organization codes only identify online devices already visible to the account and grant no additional access. Copying these codes requires Hub and client v1.8.56 or later. [Windows relay setup](RCRemote/README.md#windows-独立中继) · [Linux and Raspberry Pi setup](RCRemote/README.md#linux-与树莓派中继)
 
 Linux 和 macOS 主控端在首页使用被控端生成的直连或中继连接码。Linux x64 解压后运行 `./rcr-client`，需要桌面环境和 OpenGL。macOS 12 或更新版本解压后打开 `RCRemote.app`。macOS 包使用临时签名，尚未经过 Apple 公证。[跨平台使用说明](RCRemote/README.md#linux-和-macos-主控端)
 

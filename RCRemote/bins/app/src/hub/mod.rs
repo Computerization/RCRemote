@@ -72,6 +72,7 @@ pub(crate) struct State {
     pub display_name: String,
     pub github_id: u64,
     pub service_version: String,
+    pub local_device_id: Option<String>,
     pub online: bool,
     pub busy: bool,
     pub connecting: bool,
@@ -97,6 +98,7 @@ impl State {
             display_name: profile.display_name.clone(),
             github_id: profile.github_id,
             service_version: String::new(),
+            local_device_id: None,
             online: false,
             busy: false,
             connecting: false,
@@ -927,6 +929,7 @@ impl Worker {
             .map_err(|error| tr!(format!("无法保存组织设置 / {error}"), format!("Could not save organization settings / {error}")))?;
         self.profile = profile;
         if !host {
+            self.state.local_device_id = None;
             self.set_offers(Vec::new());
         }
         self.next_sync = Instant::now();
@@ -1107,6 +1110,7 @@ impl Worker {
         self.update_reports.clear();
         self.seen_update_requests.clear();
         self.state.online = false;
+        self.state.local_device_id = None;
         self.state.relay_presets = None;
         self.state.multi_session = false;
         let _ = self.output.send(Update::RelayNodes(None));
@@ -1272,6 +1276,7 @@ impl Worker {
         let Some(mut reply) = reply else {
             self.state.administrator = false;
             self.state.online = false;
+            self.state.local_device_id = None;
             self.state.devices.clear();
             self.state.boot_devices.clear();
             self.state.clear_device_update_state();
@@ -1322,6 +1327,7 @@ impl Worker {
         }
         self.direct_candidates = reply.supports_direct_candidates && punch::enabled();
         self.state.service_version = reply.version;
+        self.state.local_device_id = if request.can_host { reply.local_device_id } else { None };
         self.state.administrator = reply.administrator;
         self.state.devices = reply.devices;
         self.state.boot_devices = reply.boot_devices;

@@ -6,7 +6,6 @@ use super::{
 };
 use crate::tr;
 use eframe::egui::{self, vec2, Align, Context, Frame, RichText, Ui};
-use std::time::Instant;
 
 #[path = "apple_ui/profile.rs"]
 mod profile;
@@ -185,24 +184,6 @@ impl Controller {
         if self.preview.pending() {
             ctx.request_repaint_after(POLL_INTERVAL);
         }
-        if let Some(duration) = self
-            .toast_until
-            .and_then(|until| until.checked_duration_since(Instant::now()))
-        {
-            egui::Area::new("apple-disconnect-notice".into())
-                .order(egui::Order::Tooltip)
-                .anchor(
-                    egui::Align2::CENTER_BOTTOM,
-                    vec2(0.0, if split { -16.0 } else { -72.0 }),
-                )
-                .interactable(false)
-                .show(ctx, |ui| {
-                    notice(ui, tr!("已断开连接", "Disconnected"));
-                });
-            ctx.request_repaint_after(duration);
-        } else {
-            self.toast_until = None;
-        }
     }
 
     fn apple_toolbar(&mut self, ctx: &Context, locked: bool) -> bool {
@@ -310,7 +291,6 @@ impl Controller {
             };
             ui.heading(RichText::new(title).size(28.0).strong());
             organization::control_banner(ui, &self.snapshot);
-            notice(ui, &organization::localize_status(&self.snapshot.status));
             match page {
                 Page::Home => match home {
                     Home::Devices => self.apple_devices(ui),

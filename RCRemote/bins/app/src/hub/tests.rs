@@ -570,3 +570,16 @@ fn each_target_dials_and_reports_its_current_route_only() {
     assert_eq!(request.reports[0].offer_id, "a-direct");
     assert!(request.reports[0].phase == Phase::Active);
 }
+
+#[test]
+fn local_device_id_is_optional_in_sync_replies() {
+    let legacy = update_reply(None);
+    assert!(legacy.local_device_id.is_none());
+    let mut wire = serde_json::to_value(legacy).unwrap();
+    assert!(wire.get("local_device_id").is_none());
+    let id = "0123456789abcdef0123456789abcdef";
+    wire["local_device_id"] = serde_json::json!(id);
+    let reply: SyncReply = serde_json::from_value(wire).unwrap();
+    assert_eq!(reply.local_device_id.as_deref(), Some(id));
+    assert!(worker().0.state.local_device_id.is_none());
+}

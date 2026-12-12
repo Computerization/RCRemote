@@ -141,8 +141,6 @@ pub struct Layout {
     pub relay_inputs: [Option<RECT>; 3],
     /// Relay pages: where the explanation appears.
     pub relay_note: RECT,
-    /// Home: where a message for the whole screen appears.
-    pub notice: RECT,
     pub footer: RECT,
 }
 
@@ -252,7 +250,6 @@ impl Layout {
         let mut relay_panel = RECT::default();
         let mut relay_inputs = [None; 3];
         let mut relay_note = RECT::default();
-        let mut notice = RECT::default();
         let mut crumb = tr!("首页", "Home");
         let mut crumb_width = p(56);
 
@@ -349,9 +346,24 @@ impl Layout {
                         };
                         control(action, update_w, label, kind, enabled, false)
                     }
-                    SettingRow::Relay => control(
-                        RelayNodePage, update_w, tr!("管理中继节点", "Manage Relay Nodes"), Kind::Quiet, true, false,
-                    ),
+                    SettingRow::Relay => {
+                        let width = p(112).max(100);
+                        for (action, label, right) in [
+                            (RelayHostPage, tr!("中继接入", "Relay Access"), control_right - width - gap),
+                            (RelayNodePage, tr!("运行中继", "Run Relay"), control_right),
+                        ] {
+                            buttons.push(Button {
+                                action,
+                                rect: control_right_rect(right, width, top, button_h),
+                                label,
+                                kind: Kind::Quiet,
+                                enabled: true,
+                                on: false,
+                                group: 0,
+                            });
+                        }
+                        width * 2 + gap
+                    }
                     SettingRow::Appearance => {
                         use super::theme::Appearance as ColorMode;
                         let choices = [ColorMode::System, ColorMode::Light, ColorMode::Dark]
@@ -507,17 +519,11 @@ impl Layout {
             let button_h = button_h.max(TOUCH);
             let row_step = home_row_step(dpi);
             let card_h = p(116) + 4 * row_step + 6;
-            let top = bar_h + 6 + ((h - bar_h - 6 - card_h - p(126)) / 2).max(0);
+            let footer = if matches!(state.public_status, PublicStatus::Unavailable(_)) { p(78) } else { 0 };
+            let top = bar_h + 6 + ((h - bar_h - 6 - card_h - footer) / 2).max(0);
             let bottom = top + card_h;
             panels[0] = rc(left, top, split, bottom);
             panels[1] = rc(split + gap, top, right, bottom);
-            let notice_top = bottom
-                + if matches!(state.public_status, PublicStatus::Unavailable(_)) {
-                    p(78)
-                } else {
-                    p(18)
-                };
-            notice = rc(left, notice_top, right, notice_top + p(42));
             let connecting = state.connecting;
             let x = panels[0].left + p(28);
             let end = panels[0].right - p(28);
@@ -545,40 +551,21 @@ impl Layout {
             let hright = panels[1].right - p(28);
             let row_top = top + p(116);
             let route_w = if apple { p(124).max(116) } else { p(124) };
-            let lan_button = (Copy, tr!("复制连接码", "Copy Code"), !state.host_code.is_empty());
+            let lan_button = (Copy, tr!("复制连接码", "Copy Code"), !state.host_code.is_empty() || state.relay_registration.as_ref().is_some_and(|r| r.code.is_some()));
             #[cfg(target_os = "macos")]
             let lan_button = if state.macos_host {
                 (MacHost, tr!("共享 Mac", "Share Mac"), true)
             } else {
                 lan_button
             };
-            add(
-                lan_button.0,
-                rc(hright - route_w, row_top, hright, row_top + button_h),
-                lan_button.1,
-                Kind::Quiet,
-                lan_button.2,
-                false,
-            );
-            add(
-                RelayHostPage,
-                rc(
-                    hright - route_w,
-                    row_top + row_step,
-                    hright,
-                    row_top + row_step + button_h,
-                ),
-                if state.relay_registration.is_some() {
-                    tr!("管理中继接入", "Manage Relay")
-                } else {
-                    tr!("接入中继", "Join Relay")
-                },
-                Kind::Quiet,
-                true,
-                false,
-            );
-            // Third route: public direct, opened on the router. Its buttons
-            // sit on the row, above the bottom action row.
+            let lan_rect = if lan_button.0 == Copy {
+                let copy_top = row_top + row_step;
+                rc(panels[1].left + p(28), copy_top, hright, copy_top + button_h)
+            } else {
+                rc(hright - route_w, row_top, hright, row_top + button_h)
+            };
+            add(lan_button.0, lan_rect, lan_button.1, Kind::Quiet, lan_button.2, false);
+            // Keep public direct below the LAN controls.
             let public_top = row_top + 2 * row_step;
             match (state.settings_platform, &state.public_status) {
                 (SettingsPlatform::Linux | SettingsPlatform::MacOS, _) => {}
@@ -676,7 +663,6 @@ impl Layout {
             relay_inputs,
             relay_note,
             input,
-            notice,
             buttons,
             footer,
             dpi,
@@ -869,7 +855,11 @@ mod tests {
                     let layout = Layout::for_style(window, 96, &state, ThemeStyle::Endfield);
                     let field = layout.input.rect();
                     assert!(field.height() >= TOUCH as f32 && window.rect().contains_rect(field));
-                    assert!(window.rect().contains_rect(layout.notice.rect()));
+                    assert!(window.rect().contains_rect(layout.panels[1].rect()));
+                    assert!(layout.buttons.iter().all(|b| b.action != Action::RelayHostPage));
+                    let copy = layout.buttons.iter().find(|b| b.action == Action::Copy).unwrap();
+                    assert_eq!(copy.rect.left - layout.panels[1].left, scale(28, layout.dpi));
+                    assert_eq!(layout.panels[1].right - copy.rect.right, scale(28, layout.dpi));
                     assert_eq!(layout.centre_of(Action::CopyPublicCode, 0).is_some(), open);
                     assert_eq!(layout.centre_of(Action::PublicRoute, 0).is_some(), !working);
                     for (i, button) in layout.buttons.iter().enumerate() {
@@ -954,7 +944,7 @@ mod tests {
                     }
                 }
                 if l.home() {
-                    assert!(window.rect().contains_rect(l.notice.rect()));
+                    assert!(window.rect().contains_rect(l.panels[1].rect()));
                 }
             }
         }
@@ -1086,8 +1076,9 @@ mod tests {
             ..Snapshot::default()
         };
         let home = Layout::new(window, 96, &state);
-        assert!(home.notice.top >= home.panels[1].bottom + scale(68, home.dpi));
-        assert!(home.notice.bottom <= window.bottom);
+        assert!(home.panels[1].bottom + scale(68, home.dpi) <= window.bottom);
+        state.status = "Device offline".into();
+        assert_eq!(home.panels[1].rect(), Layout::new(window, 96, &state).panels[1].rect());
         let connect = home
             .buttons
             .iter()

@@ -300,13 +300,7 @@ fn draw_home(
             _ => state.host_status.clone(),
         };
         route(row_top, tr!("局域网直连", "LAN Direct"), &lan_status, lan_live);
-        let (label, live) = match &state.relay_registration {
-            Some(registration) if registration.code.is_some() => (tr!("跨网已上线", "Online"), true),
-            Some(_) => (tr!("正在接入", "Connecting…"), false),
-            None => (tr!("未接入", "Offline"), false),
-        };
         let row_step = super::layout::home_row_step(layout.dpi);
-        route(row_top + row_step, tr!("跨网连接", "Relay Access"), label, live);
         let (public_label, public_live) = match (state.settings_platform, &state.public_status) {
             #[cfg(target_os = "macos")]
             (SettingsPlatform::MacOS, _) if state.macos_host => (tr!("可使用自建中继跨网连接", "Use a relay across networks").to_owned(), false),
@@ -328,25 +322,6 @@ fn draw_home(
         };
         route(row_top + 2 * row_step, tr!("公网直连", "Public Direct"), &public_label, public_live);
 
-        if let (Some(text), Some(fill_amount)) = (state.host_notice, motion.notice_fill()) {
-            let menu = layout.buttons.iter().find(|b| b.action == Action::LocalOptions).unwrap().rect;
-            let strip = rc(x, menu.top, menu.left - 6, menu.bottom);
-            dc.reveal(strip, fill_amount, p(18), |dc| {
-                dc.fill(strip, pal.ink);
-                dc.fill(
-                    rc(strip.left, strip.top, strip.left + p(6), strip.bottom),
-                    pal.accent,
-                );
-                dc.type_line(
-                    rc(strip.left + p(18), strip.top, strip.right - p(12), strip.bottom),
-                    text,
-                    on_ink(pal),
-                    p(15),
-                    Face::Bold,
-                    Align::Left,
-                );
-            });
-        }
     });
     for b in &layout.buttons {
         if b.rect.left >= host.left && b.rect.top > host.top {
@@ -386,25 +361,6 @@ fn draw_home(
         );
     }
 
-    // A message for the whole screen: ink strip with an accent edge.
-    if !state.status.is_empty() {
-        let strip = layout.notice;
-        dc.reveal(strip, progress(motion.status_ms, 0, 280), p(20), |dc| {
-            dc.fill(strip, pal.ink);
-            dc.fill(
-                rc(strip.left, strip.top, strip.left + p(6), strip.bottom),
-                pal.accent,
-            );
-            dc.type_line(
-                rc(strip.left + p(18), strip.top, strip.right - p(12), strip.bottom),
-                &state.status,
-                on_ink(pal),
-                p(15),
-                Face::Bold,
-                Align::Left,
-            );
-        });
-    }
 }
 
 /// Text that sits on an ink fill: the bar's light ink in both themes.
@@ -451,7 +407,7 @@ fn draw_settings(
         tr!("开机自启", "Start at Login"),
         tr!("自动检查更新", "Auto-check Updates"),
         &version,
-        tr!("中继接入与节点", "Relay Access and Nodes"),
+        tr!("中继", "Relay"),
         tr!("外观", "Appearance"),
         tr!("关闭窗口时", "On Window Close"),
         tr!("语言", "Language"),
@@ -548,14 +504,6 @@ fn draw_settings(
         }
     }
 
-    if !state.status.is_empty() {
-        let row = layout.settings_rows.last().unwrap();
-        let top = row.bottom + p(12);
-        draw_status_line(dc, rc(row.left, top, row.right, top + p(36)), &state.status, pal, p(14));
-    }
-
-    // The explanation appears as a floating panel while the pointer is on a
-    // row's help button. No click is needed.
     let note = match hover.or(focus) {
         Some((Action::ToggleDiagnosticOptOut, _)) => Some(SettingRow::Diagnostics as u8),
         Some((Action::ToggleNote, index)) => Some(index),
@@ -677,8 +625,8 @@ fn setting_note(setting: SettingRow, state: &Snapshot) -> &'static str {
             "Review the new release and confirm the download. When the download finishes, choose Install & Restart.",
         ),
         Relay => tr!(
-            "首页「本机远程访问」里的「接入中继」，可以把中继节点给出的接入信息粘贴进来，生成跨网连接码。中继节点可以在本机运行，也可以在另一台有公网地址的机器上运行。",
-            "Under Remote Access on the home screen, choose Join Relay and paste a relay invitation to get a connection code. Run a node here or on a device with a reachable public address.",
+            "在「中继接入」中粘贴节点提供的接入信息以获取跨网连接码，或选择「运行中继」在本机启动节点。",
+            "Choose Relay Access to paste an invitation and get a connection code, or choose Run Relay to start a node on this device.",
         ),
         Appearance => tr!(
             "跟随系统时，外观随 Windows 的深浅色设置变化。也可以固定为浅色或深色。",
@@ -778,8 +726,6 @@ fn draw_relay(
 
     let status = if node_page {
         state.relay_node_status.clone()
-    } else if !state.relay_registration_notice.is_empty() {
-        state.relay_registration_notice.clone()
     } else if state.relay_registration.is_some() {
         state.relay_registration_status.clone()
     } else {
@@ -1143,32 +1089,6 @@ fn draw_apple_button(dc: &Canvas, b: &Button, hover: bool, focus: bool, pressed:
     }
 }
 
-/// Where the "disconnected" toast appears: centred under the command bar.
-pub fn disconnect_toast_bounds(layout: &Layout) -> RECT {
-    let p = |n| scale(n, layout.dpi);
-    let x = layout.window.right / 2;
-    let y = layout.header.bottom + p(STRIP_H + 20);
-    rc(x - p(72), y, x + p(72), y + p(38))
-}
-
-pub fn disconnect_toast(dc: &Canvas, layout: &Layout) {
-    let pal = palette();
-    let rect = disconnect_toast_bounds(layout);
-    dc.fill(rect, pal.ink);
-    dc.fill(
-        rc(rect.left, rect.top, rect.left + scale(6, layout.dpi), rect.bottom),
-        pal.accent,
-    );
-    dc.type_line(
-        rect,
-        tr!("已断开", "Disconnected"),
-        on_ink(pal),
-        scale(15, layout.dpi),
-        Face::Bold,
-        Align::Center,
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::state::Startup;
@@ -1224,6 +1144,34 @@ mod tests {
     }
 
     #[test]
+    fn relay_settings_controls_fit_and_route_at_minimum_width() {
+        let screen = rc(0, 0, 560, 400);
+        let state = Snapshot { page: Page::Settings, ..Default::default() };
+        for (language, labels) in [
+            (Language::Chinese, ["中继接入", "运行中继"]),
+            (Language::English, ["Relay Access", "Run Relay"]),
+        ] {
+            with_language(language, || {
+                for style in [ThemeStyle::Endfield, ThemeStyle::Apple] {
+                    let layout = Layout::for_style(screen, 96, &state, style);
+                    let (_, row) = layout.settings_entries().find(|(setting, _)| *setting == SettingRow::Relay).unwrap();
+                    let help = layout.buttons.iter().find(|b| b.kind == Kind::Help && b.group == SettingRow::Relay as u8).unwrap();
+                    let mut previous_right = help.rect.right;
+                    for (action, label) in [Action::RelayHostPage, Action::RelayNodePage].into_iter().zip(labels) {
+                        let button = layout.buttons.iter().find(|b| b.action == action).unwrap();
+                        assert_eq!(button.label, label);
+                        assert!(row.rect().contains_rect(button.rect.rect()));
+                        assert!(button.rect.left > previous_right);
+                        let point = layout.centre_of(action, 0).expect("enabled relay control");
+                        assert_eq!(layout.hit(point), Some(action));
+                        previous_right = button.rect.right;
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
     fn english_endfield_canvas_fits_minimum_window() {
         with_language(Language::English, || {
             let ctx = egui::Context::default();
@@ -1258,6 +1206,7 @@ mod tests {
                 });
                 let mut saw_title = false;
                 let mut saw_diagnostics_help = false;
+                let mut relay_labels = [false; 2];
                 for shape in &output.shapes {
                     if let egui::Shape::Text(text) = &shape.shape {
                         let label_text = text.galley.text();
@@ -1266,6 +1215,8 @@ mod tests {
                         }
                         assert!(!matches!(label_text, "Interface Style" | "Endfield" | "Apple"));
                         saw_title |= label_text == label;
+                        relay_labels[0] |= label_text == "Relay Access";
+                        relay_labels[1] |= label_text == "Run Relay";
                         saw_diagnostics_help |= label_text.contains("retains them for 7 days");
                         let bounds = text.visual_bounding_rect();
                         let visible = shape.clip_rect.intersect(screen.rect()).expand(1.5);
@@ -1276,6 +1227,7 @@ mod tests {
                 assert!(saw_title, "{page:?} must render {label}");
                 if page == Page::Settings {
                     assert!(saw_diagnostics_help);
+                    assert_eq!(relay_labels, [true; 2]);
                 }
             }
         });

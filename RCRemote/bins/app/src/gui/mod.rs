@@ -9,6 +9,7 @@ pub mod layout;
 pub mod motion;
 pub mod state;
 pub mod theme;
+mod toast;
 pub mod view;
 
 mod diagnostic_settings;

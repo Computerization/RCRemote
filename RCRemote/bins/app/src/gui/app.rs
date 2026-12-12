@@ -7,6 +7,7 @@
 use super::layout::{scale, Action, Layout, Page};
 use super::motion::Motion;
 use super::organization;
+use super::organization::copy_route;
 use super::session::{self, Lifecycle, Session};
 use super::state::Snapshot;
 use super::theme::{self, Canvas, RECT};
@@ -21,7 +22,7 @@ use eframe::egui::{self, Context};
 use rcremote::transport::Endpoint;
 use std::collections::BTreeMap;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[path = "apple_ui.rs"]
 mod apple_ui;
@@ -149,7 +150,7 @@ pub struct Controller {
     hover: Option<(Action, u8)>,
     menu: Option<RECT>,
     local_options_pressed: bool,
-    toast_until: Option<Instant>,
+    toast: super::toast::Toast,
     page: Page,
     note_row: Option<u8>,
     status: String,
@@ -158,6 +159,7 @@ pub struct Controller {
     organization: hub::Agent,
     organization_page: organization::Page,
     organization_from: Page,
+    relay_from: Page,
     native_styles: theme::NativeStyles,
     pending_update: Option<organization::UpdateConfirmation>,
     logout_account_after_organization: bool,
@@ -182,7 +184,7 @@ impl Controller {
             hover: None,
             menu: None,
             local_options_pressed: false,
-            toast_until: None,
+            toast: Default::default(),
             page: Page::Home,
             note_row: None,
             status: String::new(),
@@ -191,6 +193,7 @@ impl Controller {
             organization,
             organization_page,
             organization_from: Page::Home,
+            relay_from: Page::Home,
             native_styles: theme::NativeStyles::default(),
             pending_update: None,
             logout_account_after_organization: false,
@@ -212,6 +215,7 @@ impl Controller {
     fn refresh(&mut self) {
         let mut snapshot = Snapshot::default();
         self.backend.snapshot(&mut snapshot);
+        if let Some(message) = snapshot.host_notice.take() { self.toast.push(message); }
         snapshot.page = self.page;
         snapshot.organization_home = self.organization.state.signed_in && self.page == Page::Home;
         snapshot.appearance = theme::appearance();
@@ -242,6 +246,16 @@ impl Controller {
 
     fn connect(&mut self) {
         let code = self.fields[FIELD_CODE].trim().to_owned();
+        if code.starts_with(copy_route::PREFIX) {
+            match copy_route::resolve(&self.organization.state, &code) {
+                Ok(device) => {
+                    self.status.clear();
+                    self.connect_organization(device.id.clone());
+                }
+                Err(error) => self.status = error.into(),
+            }
+            return;
+        }
         if code.starts_with(rcremote::hub::JOIN_PREFIX) {
             match rcremote::hub::parse_join_code(&code) {
                 Ok(_) if self.organization.state.signed_in => {
@@ -273,6 +287,7 @@ impl Controller {
                         self.status = tr!("当前已接入中继。请先在中继页解除旧接入，再粘贴新接入码", "Disconnect the current relay on the Relay page before adding another.").into();
                         return;
                     }
+                    self.relay_from = Page::Home;
                     self.set_page(Page::RelayHost);
                     self.status.clear();
                 }
@@ -421,7 +436,8 @@ impl Controller {
                         if session.opened() {
                             self.start_disconnect_notice();
                         } else {
-                            self.status = message;
+                            self.status.clear();
+                            self.toast.push(&organization::localize_status(&message));
                             self.motion.status();
                         }
                     }
@@ -477,28 +493,28 @@ impl Controller {
             }
             Org::OpenDevice(id) => self.connect_organization(id),
             Org::CopyHost => {
-                let copy = if self.snapshot.relay_registration.as_ref().is_some_and(|host| host.code.is_some()) {
-                    Action::CopyRelayCode
-                } else if matches!(self.snapshot.public_status, super::state::PublicStatus::Open) {
-                    Action::CopyPublicCode
-                } else {
-                    Action::Copy
-                };
-                self.backend.action(ctx, copy, 0, &mut self.fields);
-                self.status = if copy == Action::CopyRelayCode {
-                    self.refresh();
-                    match self.snapshot.relay_registration.as_ref().and_then(|host| host.copy_result) {
-                        Some(true) => tr!("已复制中继连接码", "Relay connection code copied").into(),
-                        _ => tr!("无法复制中继连接码", "Could not copy the relay connection code").into(),
-                    }
-                } else {
-                    String::new()
-                };
+                self.status.clear();
+                self.backend.action(ctx, Action::Copy, 0, &mut self.fields);
             }
-            Org::RelayAccess => self.run(ctx, Action::RelayHostPage, None),
+            Org::CopyStandalone => {
+                self.backend.action(ctx, Action::CopyRelayCode, 0, &mut self.fields);
+                self.refresh();
+                self.status.clear();
+                let message: &str = match self.snapshot.relay_registration.as_ref().and_then(|host| host.copy_result) {
+                    Some(true) => tr!("已复制独立中继连接码", "Standalone relay code copied"),
+                    _ => tr!("无法复制中继连接码", "Could not copy the relay connection code"),
+                };
+                self.toast.push(message);
+            }
+            Org::CopyOrganization => {
+                if let Some(code) = copy_route::local_code(&self.organization.state) {
+                    ctx.copy_text(code);
+                    self.status.clear();
+                    self.toast.push(tr!("已复制组织服务连接码", "Organization device code copied"));
+                }
+            }
             #[cfg(target_os = "macos")]
             Org::MacHost => self.run(ctx, Action::MacHost, None),
-            Org::RelayNode => self.run(ctx, Action::RelayNodePage, None),
         }
     }
 
@@ -512,6 +528,15 @@ impl Controller {
     }
 
     fn update_code_preview(&mut self) {
+        let code = self.fields[FIELD_CODE].trim();
+        if self.page == Page::Home && code.starts_with(copy_route::PREFIX) {
+            self.preview.set_target(None);
+            self.snapshot.preview = vec![match copy_route::resolve(&self.organization.state, code) {
+                Ok(d) => format!("{} · {} · v{}", tr!("组织服务", "Organization"), d.name, d.version),
+                Err(reason) => reason.into(),
+            }];
+            return;
+        }
         let mut target = if self.page == Page::Home && !self.code_pending() {
             PreviewTarget::from_input(&self.fields[FIELD_CODE])
         } else {
@@ -548,7 +573,7 @@ impl Controller {
     }
 
     fn start_disconnect_notice(&mut self) {
-        self.toast_until = Some(Instant::now() + Duration::from_secs(3));
+        self.toast.push(tr!("已断开连接", "Disconnected"));
     }
 
     fn update_sessions(&mut self, ctx: &Context) {
@@ -699,6 +724,7 @@ impl Controller {
                     Page::Organization => self.organization_from,
                     Page::Account => self.account_from,
                     Page::RelayNode => Page::Settings,
+                    Page::RelayHost => self.relay_from,
                     _ => Page::Home,
                 };
                 self.set_page(page);
@@ -721,6 +747,7 @@ impl Controller {
                     ctx.request_repaint();
                     return;
                 }
+                self.relay_from = self.page;
                 self.backend.field_changed(FIELD_INVITATION, &self.fields[FIELD_INVITATION], ctx);
                 self.set_page(Page::RelayHost);
                 return;
@@ -890,9 +917,14 @@ impl Controller {
             ctx.input_mut(|i| i.events.clear());
         }
         self.update_code_preview();
+        let message = if self.page == Page::RelayHost && !self.snapshot.relay_registration_notice.is_empty() {
+            &self.snapshot.relay_registration_notice
+        } else { &self.snapshot.status };
+        self.toast.observe(&organization::localize_status(message));
         if style == theme::ThemeStyle::Apple {
             self.local_options_pressed = false;
             self.apple_frame(ctx, close_modal);
+            self.toast.draw(ctx);
             return;
         }
         let (width, height) = Self::surface(ctx);
@@ -901,6 +933,8 @@ impl Controller {
         let motion = self.motion.sample();
         // Hover is sampled before painting, so the block under the pointer
         // lights up in the same frame the pointer reaches it.
+        let copy_was_open = copy_route::open(ctx);
+        if !layout.home() || close_modal { copy_route::close(ctx); }
         let mut account_input = organization::Page::menu_open(ctx);
         let hover = ctx
             .input(|input| input.pointer.latest_pos())
@@ -1014,6 +1048,12 @@ impl Controller {
                 }
                 // Editors share the page layer. Only their individual rectangles take input.
                 if layout.home() && !snapshot.organization_home && self.motion.input_ready() {
+                    if let Some(button) = layout.buttons.iter().find(|b| b.action == Action::Copy && b.enabled && self.menu.is_none()) {
+                        let response = ui.interact(button.rect.rect(), egui::Id::new("standalone-copy-code"), egui::Sense::click());
+                        if let Some(action) = copy_route::picker(ui, response, &snapshot, &self.organization.state) {
+                            self.organization_action(ctx, action);
+                        }
+                    }
                     self.field(ui, &layout, FIELD_CODE, true, tr!("粘贴到这里", "Paste here"));
                 }
                 for index in [FIELD_NODE_PORT, FIELD_NODE_ADDRESS, FIELD_INVITATION] {
@@ -1048,7 +1088,7 @@ impl Controller {
             }
         }
         self.layout = layout;
-        if !account_input && !modal_active && !confirming_logout {
+        if !account_input && !modal_active && !confirming_logout && !copy_was_open && !copy_route::open(ctx) {
             let local_options_click = self.local_options_click(ctx);
             let menu_was_open = self.local_menu(ctx);
             // Draw an existing popup before applying a new click so the
@@ -1069,27 +1109,7 @@ impl Controller {
         if self.motion.active(snapshot.connecting) {
             ctx.request_repaint();
         }
-        if let Some(remaining) = self
-            .toast_until
-            .and_then(|until| until.checked_duration_since(Instant::now()))
-        {
-            self.draw_toast(ctx, width, height);
-            ctx.request_repaint_after(remaining);
-        } else {
-            self.toast_until = None;
-        }
-    }
-
-    fn draw_toast(&self, ctx: &Context, width: i32, height: i32) {
-        let layout = Layout::new(theme::rc(0, 0, width, height), self.layout.dpi, &self.snapshot);
-        egui::Area::new(egui::Id::new("disconnect-toast"))
-            .fixed_pos(egui::pos2(0.0, 0.0))
-            .interactable(false)
-            .show(ctx, |ui| {
-                let painter = ui.painter().clone();
-                let canvas = Canvas::new(painter, ctx, width);
-                view::disconnect_toast(&canvas, &layout);
-            });
+        self.toast.draw(ctx);
     }
 }
 
@@ -1203,7 +1223,7 @@ impl Controller {
     fn input(&mut self, ctx: &Context, primary_press: Option<egui::Pos2>) {
         let point = primary_press.map(|pos| Self::point(ctx, pos));
         if let Some((point, action)) = point.and_then(|point| self.layout.hit(point).map(|action| (point, action))) {
-            if action != Action::LocalOptions {
+            if !matches!(action, Action::LocalOptions | Action::Copy) {
                 self.run(ctx, action, Some(point));
             }
             return;
@@ -1309,6 +1329,7 @@ mod tests {
         impl Backend for RecordingBackend {
             fn root_hidden(&self) -> bool { self.1.get() }
             fn snapshot(&mut self, out: &mut Snapshot) {
+                out.host_code = "test-lan".into();
                 // These input-layer regressions need an actionable startup switch.
                 out.settings_platform = crate::gui::state::SettingsPlatform::Windows;
             }
@@ -1405,21 +1426,70 @@ mod tests {
         }
 
         #[test]
-        fn local_options_consumes_outside_click_before_home_navigation() {
+        fn local_options_consumes_outside_click_before_copy_picker() {
             let mut w = Window::new(Page::Home, ThemeStyle::Endfield);
+            w.app.motion = Motion::new(false);
+            w.frame(vec![]);
             let opener = w.button(Action::LocalOptions).center();
-            let relay = w.button(Action::RelayHostPage).center();
+            let copy = w.button(Action::Copy).center();
             w.pointer(opener, true);
             w.pointer(opener, false);
             w.frame(vec![]);
             assert!(w.app.menu.is_some());
-            w.pointer(relay, true);
-            w.pointer(relay, false);
+            w.pointer(copy, true);
+            w.pointer(copy, false);
             assert!(w.app.menu.is_none());
-            assert_eq!(w.app.page, Page::Home);
-            w.pointer(relay, true);
-            w.pointer(relay, false);
-            assert_eq!(w.app.page, Page::RelayHost);
+            assert!(!copy_route::open(&w.ctx));
+            w.frame(vec![]);
+            w.pointer(copy, true);
+            w.pointer(copy, false);
+            assert!(copy_route::open(&w.ctx));
+            assert!(!w.backend.0.borrow().contains(&Action::Copy));
+            w.frame(vec![]);
+            let output = w.frame(vec![]);
+            let lan = label_rect(&output, tr!("局域网", "LAN")).center();
+            label_rect(&output, tr!("独立中继", "Standalone Relay"));
+            w.pointer(lan, true);
+            w.pointer(lan, false);
+            assert!(!copy_route::open(&w.ctx));
+            assert_eq!(w.backend.0.borrow().as_slice(), &[Action::Copy]);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn organization_picker_only_copies_after_selecting_a_route() {
+            let mut w = Window::new(Page::Home, ThemeStyle::Endfield);
+            w.app.organization.state.signed_in = true;
+            w.app.organization.state.online = true;
+            w.app.organization.state.local_device_id = Some("device1".into());
+            w.frame(vec![]);
+            let open = label_rect(&w.frame(vec![]), tr!("复制连接码", "Copy Code")).center();
+            w.pointer(open, true);
+            w.pointer(open, false);
+            assert!(copy_route::open(&w.ctx));
+            w.frame(vec![]);
+            let output = w.frame(vec![]);
+            label_rect(&output, tr!("局域网", "LAN"));
+            let org = label_rect(&output, tr!("组织服务", "Organization")).center();
+            assert!(!output.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text() == tr!("独立中继", "Standalone Relay"))));
+            w.pointer(org, true);
+            let selection = w.frame(vec![primary(org, false)]);
+            assert!(selection.platform_output.commands.iter().any(|cmd| matches!(cmd,
+                egui::OutputCommand::CopyText(code) if code == "RCR-DEV-device1")));
+            assert!(!copy_route::open(&w.ctx));
+            assert!(w.backend.0.borrow().is_empty());
+        }
+
+        #[test]
+        fn relay_settings_return_to_settings() {
+            let mut w = Window::new(Page::Settings, ThemeStyle::Endfield);
+            for action in [Action::RelayHostPage, Action::RelayNodePage] {
+                w.app.run(&w.ctx, action, None);
+                assert!(matches!(w.app.page, Page::RelayHost | Page::RelayNode));
+                w.app.run(&w.ctx, Action::Back, None);
+                assert_eq!(w.app.page, Page::Settings);
+            }
         }
 
         #[cfg(target_os = "macos")]

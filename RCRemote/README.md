@@ -53,7 +53,7 @@ GitHub account administration is independent of relay bandwidth tiers. The conso
 
 ## 局域网直连
 
-1. 被控端运行 `rcr-windows-x64.exe`，在首页「本机远程访问 → 局域网直连」复制连接码。
+1. 被控端打开 RCRemote，在首页选择「复制连接码 → 局域网」。
 2. 主控端在首页「连接远端设备」粘贴并连接。手工输入使用 `地址:端口 令牌`，只有地址无法鉴权。
 3. 本机 IP 和监听端口相同时，重启会沿用原来的局域网连接码。需要撤销旧码时，点「局域网直连」旁的「换码」。已连接的会话可以继续使用。
 4. 若 Windows 弹出防火墙提示，只允许你信任的专用网络。新版不自动提升权限、不替你新增或删除防火墙规则；旧版规则也不会被新版改动。
@@ -71,10 +71,10 @@ GitHub account administration is independent of relay bandwidth tiers. The conso
 
 ## 图形界面中继
 
-中继不需要单独开启，首页「本机远程访问」里直接有「接入中继」。已经拿到对方中继连接码的主控端，可在首页粘贴并连接。
+中继不需要单独开启，在「设置 → 中继」中可直接选择「中继接入」。已经拿到对方中继连接码的主控端，可在首页粘贴并连接。
 
-1. **中继节点**在「设置 → 管理中继节点」填写监听端口和公网地址，启动后复制节点接入信息。旧版 Windows 或 Linux 可运行独立中继。
-2. **被控端**从首页「本机远程访问」进入「接入中继」，粘贴节点接入信息，再点「接入中继」。上线后复制中继连接码发给主控端。需要撤销旧码时可以点「更换中继连接码」。
+1. **中继节点**在「设置 → 中继 → 运行中继」填写监听端口和公网地址，启动后复制节点接入信息。旧版 Windows 或 Linux 可运行独立中继。
+2. **被控端**进入「设置 → 中继 → 中继接入」，粘贴节点接入信息，再点「接入中继」。上线后复制中继连接码发给主控端。需要撤销旧码时可以点「更换中继连接码」。
 3. **主控端**在首页「连接远端设备」粘贴中继连接码。连接时可以取消。连接后打开「菜单 → 参数浮层」，在右下角查看线路和 RTT。
 
 Windows 图形版重新打开时自动恢复已启用的中继节点和接入状态，并继续使用原连接码。管理员可以点「停止节点」，被控端可在中继接入页点「解除中继接入」。
@@ -103,7 +103,7 @@ Windows 图形版重新打开时自动恢复已启用的中继节点和接入状
 .\rcrrelay-windows-x64.exe --port 9100 --public-address relay.example.net:9100
 ```
 
-在云安全组和 Windows 防火墙放行入站 UDP 9100。把终端输出的整行 `RCR-NODE …` 粘贴到被控端的「本机远程访问 → 接入中继」，再点「接入中继」，再把生成的连接码交给主控端。保留当前目录的 `rcrrelay.key`，重启后可以沿用节点接入信息。
+在云安全组和 Windows 防火墙放行入站 UDP 9100。把终端输出的整行 `RCR-NODE …` 粘贴到被控端的「设置 → 中继 → 中继接入」，再点「接入中继」，再把生成的连接码交给主控端。保留当前目录的 `rcrrelay.key`，重启后可以沿用节点接入信息。
 
 If the desktop app reports a missing DPI entry point on an older Windows Server, use the standalone Windows relay. Run the command above with the server's public host and port, allow inbound UDP on the listening port, and paste the printed `RCR-NODE` invitation into the relay access screen on the controlled host.
 
@@ -127,7 +127,7 @@ If the desktop app reports a missing DPI entry point on an older Windows Server,
    ./rcrrelay-linux-armv7 --port 9100 --public-address relay.example.net:31000
    ```
 
-3. 把终端输出的整行 `RCR-NODE …` 粘贴到 Windows 被控端的「本机远程访问 → 接入中继」，再点「接入中继」，再把生成的连接码交给主控端。
+3. 把终端输出的整行 `RCR-NODE …` 粘贴到 Windows 被控端的「设置 → 中继 → 中继接入」，再点「接入中继」，再把生成的连接码交给主控端。
 
 程序默认在当前目录生成 `rcrrelay.key`，也可用 `--key-file` 指定路径。保留该文件并使用同一公网入口，重启后可以继续使用原来的节点接入信息。请仅把接入信息发给你授权的被控端。
 
