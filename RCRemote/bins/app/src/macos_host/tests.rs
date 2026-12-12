@@ -1,6 +1,7 @@
 use super::control::decode_input;
 use super::*;
 use crate::client::{self, NetEvent};
+use crate::display::Resolution;
 use rcremote::proto::Reader;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -252,6 +253,154 @@ fn mac_host_streams_real_primary_display() {
             frame.data.len() == frame.stride * frame.height as usize
                 && frame.data.chunks_exact(4).any(|pixel| pixel[3] != 0)
         }))
+    });
+    host.stop();
+}
+
+#[test]
+fn mac_host_changes_display_mode_without_reconnecting() {
+    const INITIAL: Resolution = Resolution(WIDTH, HEIGHT);
+    const RESIZED: Resolution = Resolution(128, 96);
+    const UNSUPPORTED: Resolution = Resolution(144, 112);
+
+    struct ResizableDesktop {
+        mode: Resolution,
+        inputs: Sender<Input>,
+        mark_frame: Arc<AtomicBool>,
+    }
+
+    impl Desktop for ResizableDesktop {
+        type Input = Sender<Input>;
+
+        fn dimensions(&self) -> (u16, u16) {
+            (self.mode.0, self.mode.1)
+        }
+
+        fn modes(&self) -> Vec<Resolution> {
+            vec![INITIAL, RESIZED]
+        }
+
+        fn resize(&mut self, mode: Resolution) -> Result<(), String> {
+            if !self.modes().contains(&mode) {
+                return Err("unsupported synthetic display mode".into());
+            }
+            self.mode = mode;
+            Ok(())
+        }
+
+        fn input(&self) -> Self::Input {
+            self.inputs.clone()
+        }
+
+        fn read(&mut self, pixels: &mut [u8]) -> Result<bool, String> {
+            thread::sleep(Duration::from_millis(15));
+            assert_eq!(
+                pixels.len(),
+                usize::from(self.mode.0) * usize::from(self.mode.1) * 4
+            );
+            let color = if self.mark_frame.load(Ordering::Acquire) {
+                [0, 255, 0, 255]
+            } else if self.mode == INITIAL {
+                [0, 0, 255, 255]
+            } else {
+                [255, 0, 0, 255]
+            };
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&color);
+            }
+            Ok(true)
+        }
+    }
+
+    let listener = Listener::bind(("127.0.0.1", 0)).unwrap();
+    let (inputs, received) = mpsc::channel();
+    let marker = Arc::new(AtomicBool::new(false));
+    let marker_for_host = Arc::clone(&marker);
+    let host = Host::listen(
+        listener,
+        move || {
+            Ok(ResizableDesktop {
+                mode: INITIAL,
+                inputs: inputs.clone(),
+                mark_frame: Arc::clone(&marker_for_host),
+            })
+        },
+        || true,
+    )
+    .unwrap();
+    let (address, token) = client::parse_target(&host.status().code.unwrap()).unwrap();
+    let (tx, events) = mpsc::channel();
+    let controller = client::start(address, token, true, tx);
+    event(&events, |event| {
+        matches!(event, NetEvent::Connected(TransportKind::Direct, _))
+    });
+
+    let first_frame = |mode: Resolution, color: [u8; 4]| {
+        let mut screen_seen = false;
+        let mut modes_seen = false;
+        let mut picture = None;
+        event(&events, |event| {
+            match event {
+                NetEvent::ScreenInfo {
+                    w,
+                    h,
+                    monitor: 0,
+                    monitors: 1,
+                } => {
+                    screen_seen |= (w, h) == (u32::from(mode.0), u32::from(mode.1));
+                }
+                NetEvent::DisplayModes(modes) if modes.monitor == 0 => {
+                    assert!(modes.modes.contains(&INITIAL));
+                    assert!(modes.modes.contains(&RESIZED));
+                    assert!(!modes.modes.contains(&UNSUPPORTED));
+                    modes_seen = true;
+                }
+                NetEvent::Frame(slot) if picture.is_none() => {
+                    if let Some(frame) = slot.lock().unwrap().take() {
+                        if (frame.width, frame.height) == (u32::from(mode.0), u32::from(mode.1)) {
+                            assert_eq!(frame.monitor, 0);
+                            assert!(
+                                frame.tiles.is_empty(),
+                                "a new display epoch must start with a full frame"
+                            );
+                            assert_eq!(frame.data.len(), frame.stride * frame.height as usize);
+                            assert_eq!(&frame.data[..4], &color);
+                            picture = Some(frame);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            screen_seen && modes_seen && picture.is_some()
+        });
+        picture.unwrap()
+    };
+
+    let initial = first_frame(INITIAL, [0, 0, 255, 255]);
+    controller.set_display_mode(0, RESIZED);
+    let resized = first_frame(RESIZED, [255, 0, 0, 255]);
+    assert_eq!(resized.session, initial.session);
+    assert_ne!(resized.epoch, initial.epoch);
+
+    controller.set_display_mode(0, UNSUPPORTED);
+    controller.send_mouse_move(3, 4);
+    assert_eq!(received.recv_timeout(TIMEOUT).unwrap(), Input::Move(3, 4));
+    marker.store(true, Ordering::Release);
+    controller.request_keyframe();
+    event(&events, |event| match event {
+        NetEvent::ScreenInfo { w, h, .. } => {
+            assert_eq!((w, h), (u32::from(RESIZED.0), u32::from(RESIZED.1)));
+            false
+        }
+        NetEvent::Frame(slot) => slot.lock().unwrap().take().is_some_and(|frame| {
+            assert_eq!(
+                (frame.width, frame.height),
+                (u32::from(RESIZED.0), u32::from(RESIZED.1))
+            );
+            assert_eq!(frame.epoch, resized.epoch);
+            frame.frame_id != resized.frame_id && frame.data[..4] == [0, 255, 0, 255]
+        }),
+        _ => false,
     });
     host.stop();
 }

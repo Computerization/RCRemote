@@ -35,6 +35,11 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.47
+
+- Mac 被控：连接后，在主控的「控制中心 → 屏幕与分辨率」直接切换共享画面分辨率，不再需要共享前选择。按 Mac 实际屏幕比例和像素列出可用尺寸，最高长边 3840 像素。不更改 Mac 本机显示设置。
+- For Mac hosts, select the stream resolution during the session in **Control Center → Displays**. Available modes follow the display’s aspect ratio and backing pixels, up to a 3840 px long edge. The Mac’s local desktop is unchanged.
+
 ### v1.8.46
 
 - Windows：安装版内置独立 Rust 更新助手，负责校验、等待退出、安装、重启和失败回滚。从本版升级到下一版时启用。

@@ -1,5 +1,5 @@
 use super::{Desktop, Input, InputSink};
-use crate::tr;
+use crate::{display::Resolution, tr};
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -15,9 +15,22 @@ struct Display {
     height: f64,
     pixels_wide: u16,
     pixels_high: u16,
+    backing_width: u32,
+    backing_height: u32,
 }
 
 impl Display {
+    fn scaled_mode(self, long_edge: u32) -> Resolution {
+        let backing_edge = self.backing_width.max(self.backing_height);
+        let edge = u64::from(long_edge.min(backing_edge));
+        let axis = |pixels| ((u64::from(pixels) * edge / u64::from(backing_edge)) & !1).max(2) as u16;
+        Resolution(axis(self.backing_width), axis(self.backing_height))
+    }
+
+    fn set_mode(&mut self, mode: Resolution) {
+        (self.pixels_wide, self.pixels_high) = (mode.0, mode.1);
+    }
+
     fn point(self, x: i32, y: i32) -> (f64, f64) {
         let map = |position: i32, pixels: u16, size: f64| {
             let pixel = position.clamp(0, i32::from(pixels) - 1);
@@ -34,6 +47,7 @@ extern "C" {
     fn rcr_macos_host_permissions(request: bool) -> i32;
     fn rcr_macos_privacy_settings(input: bool);
     fn rcr_macos_capture_start(display: *mut Display, long_edge: u32, fps: u32) -> *mut c_void;
+    fn rcr_macos_capture_resize(handle: *mut c_void, width: u16, height: u16) -> bool;
     fn rcr_macos_capture_read(
         handle: *mut c_void,
         pixels: *mut u8,
@@ -153,6 +167,26 @@ impl Desktop for Capture {
 
     fn dimensions(&self) -> (u16, u16) {
         (self.display.pixels_wide, self.display.pixels_high)
+    }
+
+    fn modes(&self) -> Vec<Resolution> {
+        let mut modes: Vec<_> = [1280, 1600, 1920, 2560, 3200, 3840]
+            .into_iter()
+            .map(|edge| self.display.scaled_mode(edge))
+            .collect();
+        modes.dedup();
+        modes
+    }
+
+    fn resize(&mut self, mode: Resolution) -> Result<(), String> {
+        if !self.modes().contains(&mode) {
+            return Err(tr!("不支持该 Mac 采集分辨率。", "Unsupported Mac capture resolution.").into());
+        }
+        if !unsafe { rcr_macos_capture_resize(self.handle.0.as_ptr(), mode.0, mode.1) } {
+            return Err(tr!("无法更新 Mac 采集分辨率。", "Could not update the Mac capture resolution.").into());
+        }
+        self.display.set_mode(mode);
+        Ok(())
     }
 
     fn input(&self) -> Self::Input {
@@ -336,6 +370,12 @@ impl QuartzInput {
 }
 
 impl InputSink for QuartzInput {
+    fn resize(&mut self, mode: Resolution) {
+        if mode.0 != 0 && mode.1 != 0 {
+            self.display.set_mode(mode);
+        }
+    }
+
     fn send(&mut self, input: Input) {
         let handle = Arc::clone(&self.handle);
         let Some(_guard) = InputGuard::begin(&handle) else {
@@ -462,10 +502,33 @@ mod tests {
             height: 100.0,
             pixels_wide: 400,
             pixels_high: 200,
+            backing_width: 400,
+            backing_height: 200,
         };
         assert_eq!(display.point(0, 0), (-99.75, 40.25));
         assert_eq!(display.point(200, 100), (0.25, 90.25));
         assert_eq!(display.point(i32::MAX, i32::MIN), (99.0, 40.25));
+    }
+
+    #[test]
+    fn scaled_modes_cap_at_retina_backing_and_keep_orientation() {
+        let mut display = Display {
+            width: 1512.0,
+            height: 982.0,
+            backing_width: 3024,
+            backing_height: 1964,
+            ..Display::default()
+        };
+        let mode = display.scaled_mode(2560);
+        assert_eq!((mode.0, mode.1), (2560, 1662));
+        let mode = display.scaled_mode(3840);
+        assert_eq!((mode.0, mode.1), (3024, 1964));
+        display.set_mode(mode);
+        assert_eq!(display.point(0, 0), (0.25, 0.25));
+
+        (display.backing_width, display.backing_height) = (1965, 3025);
+        let mode = display.scaled_mode(3840);
+        assert_eq!((mode.0, mode.1), (1964, 3024));
     }
 
     #[test]

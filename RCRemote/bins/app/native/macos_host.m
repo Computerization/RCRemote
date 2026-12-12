@@ -12,6 +12,7 @@
 typedef struct {
     double x, y, width, height;
     uint16_t pixels_wide, pixels_high;
+    uint32_t backing_width, backing_height;
 } RCRDisplay;
 
 API_AVAILABLE(macos(12.3))
@@ -23,6 +24,8 @@ API_AVAILABLE(macos(12.3))
     NSString *statusKey;
     CGDirectDisplayID displayID;
     CGRect bounds;
+    uint32_t backingWidth, backingHeight, fps;
+    uint16_t outputWidth, outputHeight;
     BOOL stopped;
 }
 @end
@@ -51,7 +54,8 @@ API_AVAILABLE(macos(12.3))
     if (!buffer || CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_32BGRA) return;
 
     [condition lock];
-    if (!stopped) {
+    if (!stopped && CVPixelBufferGetWidth(buffer) == outputWidth &&
+        CVPixelBufferGetHeight(buffer) == outputHeight) {
         if (latest) CVPixelBufferRelease(latest);
         latest = CVPixelBufferRetain(buffer);
         [condition signal];
@@ -83,6 +87,25 @@ void rcr_macos_privacy_settings(bool input) {
         NSString *url = [@"x-apple.systempreferences:com.apple.preference.security?" stringByAppendingString:pane];
         [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]];
     });
+}
+
+// A stream mode is a scaled view of the selected display's backing pixels.
+static uint16_t scaled_axis(uint32_t axis, uint32_t backingEdge, uint32_t requestedEdge) {
+    uint32_t edge = MIN(backingEdge, requestedEdge);
+    return (uint16_t)MAX(2u, ((uint64_t)axis * edge / backingEdge) & ~UINT64_C(1));
+}
+
+API_AVAILABLE(macos(12.3))
+static SCStreamConfiguration *stream_configuration(uint16_t width, uint16_t height, uint32_t fps) {
+    Class configClass = NSClassFromString(@"SCStreamConfiguration");
+    SCStreamConfiguration *config = [configClass new];
+    config.width = width;
+    config.height = height;
+    config.pixelFormat = kCVPixelFormatType_32BGRA;
+    config.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
+    config.queueDepth = 3;
+    config.showsCursor = YES;
+    return config;
 }
 
 void *rcr_macos_capture_start(RCRDisplay *display, uint32_t longEdge, uint32_t fps) {
@@ -125,36 +148,34 @@ void *rcr_macos_capture_start(RCRDisplay *display, uint32_t longEdge, uint32_t f
             if (CGRectIsEmpty(bounds) || mainDisplay.width < 2 || mainDisplay.height < 2) return NULL;
             // CGDisplayBounds is in points. Capture Retina backing pixels, but
             // keep mouse mapping in points and never upscale the source.
-            double sourceWidth = mainDisplay.width, sourceHeight = mainDisplay.height;
+            uint32_t sourceWidth = (uint32_t)mainDisplay.width, sourceHeight = (uint32_t)mainDisplay.height;
             CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displayID);
             if (mode) {
-                double pw = CGDisplayModeGetPixelWidth(mode), ph = CGDisplayModeGetPixelHeight(mode);
+                size_t pw = CGDisplayModeGetPixelWidth(mode), ph = CGDisplayModeGetPixelHeight(mode);
                 CGDisplayModeRelease(mode);
-                if (pw >= 2 && ph >= 2) {
+                if (pw >= 2 && ph >= 2 && pw <= UINT32_MAX && ph <= UINT32_MAX) {
                     BOOL rotated = (bounds.size.width > bounds.size.height) != (pw > ph);
-                    sourceWidth = rotated ? ph : pw;
-                    sourceHeight = rotated ? pw : ph;
+                    sourceWidth = (uint32_t)(rotated ? ph : pw);
+                    sourceHeight = (uint32_t)(rotated ? pw : ph);
                 }
             }
-            double scale = fmin(1.0, longEdge / fmax(sourceWidth, sourceHeight));
-            uint16_t width = MAX(2, (uint16_t)lround(sourceWidth * scale) & ~1u);
-            uint16_t height = MAX(2, (uint16_t)lround(sourceHeight * scale) & ~1u);
+            uint32_t backingEdge = MAX(sourceWidth, sourceHeight);
+            uint16_t width = scaled_axis(sourceWidth, backingEdge, longEdge);
+            uint16_t height = scaled_axis(sourceHeight, backingEdge, longEdge);
 
             RCRCapture *capture = [RCRCapture new];
             capture->condition = [NSCondition new];
             capture->displayID = displayID;
             capture->bounds = bounds;
             capture->statusKey = *key;
+            capture->backingWidth = sourceWidth;
+            capture->backingHeight = sourceHeight;
+            capture->outputWidth = width;
+            capture->outputHeight = height;
+            capture->fps = fps;
             Class filterClass = NSClassFromString(@"SCContentFilter");
             SCContentFilter *filter = [[filterClass alloc] initWithDisplay:mainDisplay excludingWindows:@[]];
-            Class configClass = NSClassFromString(@"SCStreamConfiguration");
-            SCStreamConfiguration *config = [configClass new];
-            config.width = width;
-            config.height = height;
-            config.pixelFormat = kCVPixelFormatType_32BGRA;
-            config.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
-            config.queueDepth = 3;
-            config.showsCursor = YES;
+            SCStreamConfiguration *config = stream_configuration(width, height, fps);
             Class streamClass = NSClassFromString(@"SCStream");
             capture->stream = [[streamClass alloc] initWithFilter:filter configuration:config delegate:capture];
             dispatch_queue_t delivery = dispatch_queue_create("com.computerization.rcremote.capture", DISPATCH_QUEUE_SERIAL);
@@ -184,7 +205,7 @@ void *rcr_macos_capture_start(RCRDisplay *display, uint32_t longEdge, uint32_t f
             }
 
             *display = (RCRDisplay){bounds.origin.x, bounds.origin.y, bounds.size.width,
-                                    bounds.size.height, width, height};
+                                    bounds.size.height, width, height, sourceWidth, sourceHeight};
             return (__bridge_retained void *)capture;
         }
         return NULL;
@@ -203,6 +224,52 @@ static BOOL session_active(RCRCapture *capture) {
         [capture->condition broadcast];
     }
     return !capture->stopped;
+}
+
+bool rcr_macos_capture_resize(void *handle, uint16_t width, uint16_t height) {
+    if (!handle || width < 2 || height < 2 || width > 3840 || height > 3840 ||
+        (width & 1) || (height & 1) || !rcr_macos_capture_available()) return false;
+    @autoreleasepool {
+        RCRCapture *capture = (__bridge RCRCapture *)handle;
+        [capture->condition lock];
+        BOOL active = session_active(capture);
+        BOOL unchanged = capture->outputWidth == width && capture->outputHeight == height;
+        [capture->condition unlock];
+        if (!active || width > capture->backingWidth || height > capture->backingHeight) return false;
+        if (unchanged) return true;
+
+        // Rust serializes capture resize calls. Leave the current dimensions
+        // active until ScreenCaptureKit acknowledges the new configuration.
+        dispatch_semaphore_t updated = dispatch_semaphore_create(0);
+        __block BOOL applied = NO;
+        SCStreamConfiguration *config = stream_configuration(width, height, capture->fps);
+        [capture->stream updateConfiguration:config completionHandler:^(NSError *error) {
+            [capture->condition lock];
+            if (!error && session_active(capture)) {
+                capture->outputWidth = width;
+                capture->outputHeight = height;
+                if (capture->latest) {
+                    CVPixelBufferRelease(capture->latest);
+                    capture->latest = NULL;
+                }
+                applied = YES;
+            }
+            dispatch_semaphore_signal(updated);
+            [capture->condition unlock];
+        }];
+
+        BOOL signalled = dispatch_semaphore_wait(updated, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) == 0;
+        [capture->condition lock];
+        // A late completion could change the stream after the caller has
+        // received a failure. End the session if its dimensions are uncertain.
+        if (!signalled) {
+            capture->stopped = YES;
+            [capture->condition broadcast];
+        }
+        BOOL usable = signalled && applied && session_active(capture);
+        [capture->condition unlock];
+        return usable;
+    }
 }
 
 bool rcr_macos_input_begin(void *handle) {

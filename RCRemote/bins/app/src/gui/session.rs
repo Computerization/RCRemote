@@ -2079,7 +2079,7 @@ impl Session {
                 } else if self.view_only {
                     tr!("退出「仅观看」后可以更改远端屏幕的分辨率。", "Turn off view only to change the remote resolution.")
                 } else {
-                    tr!("将远端屏幕切换到这个分辨率，被控端本机也会随之改变。", "Set this resolution on the remote device.")
+                    tr!("切换远程画面分辨率。Windows 同步更改本机显示设置，Mac 仅更改共享画面。", "Change the remote resolution. Windows also changes the local display; Mac changes only the stream.")
                 };
                 if row(ui, &format!("{} × {}", mode.0, mode.1), hint, current, !self.view_only) {
                     if !current {

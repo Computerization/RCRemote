@@ -1,3 +1,4 @@
+use crate::display::Resolution;
 use rcremote::net::{ConnReader, ConnWriter};
 use rcremote::proto::{Frame, MsgType, Reader, Writer};
 use rcremote::transport::ConnectAttempt;
@@ -10,6 +11,7 @@ pub(super) const MAX_FPS: u32 = 60;
 
 pub(super) trait InputSink: Send {
     fn send(&mut self, input: Input);
+    fn resize(&mut self, _: Resolution) {}
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -25,6 +27,9 @@ pub(super) struct Controls {
     pub(super) done: AtomicBool,
     pub(super) keyframe: AtomicBool,
     pub(super) fps: AtomicU32,
+    // Only the capture thread may apply a mode. Rapid selections coalesce.
+    pub(super) requested: Mutex<Option<Resolution>>,
+    pub(super) applied: Mutex<Option<Resolution>>,
 }
 
 impl Default for Controls {
@@ -33,6 +38,8 @@ impl Default for Controls {
             done: AtomicBool::new(false),
             keyframe: AtomicBool::new(true),
             fps: AtomicU32::new(MAX_FPS),
+            requested: Mutex::default(),
+            applied: Mutex::default(),
         }
     }
 }
@@ -71,6 +78,13 @@ pub(super) fn receive_controls(
                 }
             }
             Some(MsgType::RequestKeyFrame) => state.keyframe.store(true, Ordering::Release),
+            Some(MsgType::SetDisplayMode) if frame.payload.len() == 5 => {
+                if payload.u8().ok() == Some(0) && authorized() {
+                    if let Ok(mode) = Resolution::read(&mut payload) {
+                        *state.requested.lock().unwrap() = Some(mode);
+                    }
+                }
+            }
             Some(MsgType::SetQuality) => {
                 if payload.u32().is_ok() {
                     state.fps.store(
@@ -91,6 +105,9 @@ pub(super) fn receive_controls(
                 if let Ok(Some(command)) = decode_input(kind, payload) {
                     if !authorized() {
                         break;
+                    }
+                    if let Some(mode) = state.applied.lock().unwrap().take() {
+                        input.resize(mode);
                     }
                     input.send(command);
                 }

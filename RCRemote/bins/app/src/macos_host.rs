@@ -21,7 +21,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use video::{Encoder, EPOCH};
+use video::Encoder;
 
 const POLL: Duration = Duration::from_millis(150);
 
@@ -58,7 +58,7 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    pub(crate) fn lan(size: CaptureSize) -> Result<Self, String> {
+    pub(crate) fn lan() -> Result<Self, String> {
         let ip = nat::local_ipv4().ok_or_else(|| {
             tr!(
                 "未找到可用的 IPv4 局域网地址。",
@@ -69,7 +69,7 @@ impl Host {
         let listener = Listener::bind((ip, 0)).map_err(|e| e.to_string())?;
         Self::listen(
             listener,
-            move || native::Capture::start(size),
+            || native::Capture::start(CaptureSize::default()),
             native_authorized,
         )
     }
@@ -116,7 +116,7 @@ impl Host {
         })
     }
 
-    pub(crate) fn relay(input: &str, size: CaptureSize) -> Result<Self, String> {
+    pub(crate) fn relay(input: &str) -> Result<Self, String> {
         let (address, key) = if relay::is_invitation(input) {
             let (address, key) = relay::parse_invitation(input)?;
             (address, Some(key))
@@ -126,7 +126,7 @@ impl Host {
         Self::register_relay(
             address,
             key,
-            move || native::Capture::start(size),
+            || native::Capture::start(CaptureSize::default()),
             native_authorized,
         )
     }
@@ -286,15 +286,21 @@ trait Desktop {
 
     fn dimensions(&self) -> (u16, u16);
     fn input(&self) -> Self::Input;
+    fn modes(&self) -> Vec<crate::display::Resolution> {
+        let (w, h) = self.dimensions();
+        vec![crate::display::Resolution(w, h)]
+    }
+    fn resize(&mut self, _: crate::display::Resolution) -> Result<(), String> {
+        Err("Fixed capture size".into())
+    }
     /// The tightly packed BGRA destination always matches dimensions().
     fn read(&mut self, pixels: &mut [u8]) -> Result<bool, String>;
 }
 
-fn stream(
-    mut conn: Conn,
-    mut desktop: impl Desktop,
-    attempt: &ConnectAttempt,
-    authorized: fn() -> bool,
+fn publish_display(
+    writer: &Mutex<rcremote::net::ConnWriter>,
+    desktop: &impl Desktop,
+    epoch: u32,
 ) -> Result<(), String> {
     let (width, height) = desktop.dimensions();
     let mut screen = Writer::new();
@@ -312,24 +318,35 @@ fn stream(
         .u8(1)
         .i32(0)
         .i32(0);
-    if conn
-        .send(&Frame::new(MsgType::ScreenInfo, EPOCH, screen.finish()))
-        .is_err()
-    {
-        conn.shutdown();
-        return Ok(());
-    }
+    let modes = crate::display::DisplayModes {
+        monitor: 0,
+        modes: desktop.modes(),
+    };
+    let mut writer = writer.lock().unwrap();
+    writer
+        .send(&Frame::new(MsgType::ScreenInfo, epoch, screen.finish()))
+        .and_then(|_| writer.send(&Frame::new(MsgType::DisplayModes, epoch, modes.encode())))
+        .map_err(|err| err.to_string())
+}
 
+fn stream(
+    conn: Conn,
+    mut desktop: impl Desktop,
+    attempt: &ConnectAttempt,
+    authorized: fn() -> bool,
+) -> Result<(), String> {
+    let (width, height) = desktop.dimensions();
     let (reader, writer) = conn.into_split();
     let video = writer.video_sender().ok_or("QUIC video is unavailable")?;
     let writer = Mutex::new(writer);
+    publish_display(&writer, &desktop, 1)?;
     let encoder = Encoder::new(width, height);
     let state = Controls::default();
     let input = desktop.input();
     thread::scope(|scope| {
         let controls =
             scope.spawn(|| receive_controls(reader, &writer, &state, attempt, input, authorized));
-        let result = encoder.run(&video, &mut desktop, &state, attempt);
+        let result = encoder.run(&video, &mut desktop, &state, attempt, &writer);
         state.done.store(true, Ordering::Release);
         writer.lock().unwrap().shutdown();
         let _ = controls.join();

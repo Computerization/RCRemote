@@ -7,7 +7,6 @@ use rcremote::util;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-pub(super) const EPOCH: u32 = 1;
 const KEYFRAME_INTERVAL: Duration = Duration::from_secs(2);
 
 pub(super) struct Encoder {
@@ -35,6 +34,7 @@ impl Encoder {
         desktop: &mut impl Desktop,
         state: &Controls,
         attempt: &ConnectAttempt,
+        writer: &std::sync::Mutex<rcremote::net::ConnWriter>,
     ) -> Result<(), String> {
         let mut pixels = vec![0; usize::from(self.width) * usize::from(self.height) * 4];
         let mut last_keyframe = None::<Instant>;
@@ -42,8 +42,32 @@ impl Encoder {
         let mut previous_interval = Duration::ZERO;
         let mut pending_pixels = false;
         let mut usable_frame = false;
-        let started = Instant::now();
+        let mut started = Instant::now();
+        let mut epoch = 1u32;
         while !state.done.load(Ordering::Acquire) && !attempt.is_cancelled() {
+            let requested = state.requested.lock().unwrap().take();
+            if let Some(mode) = requested {
+                if (mode.0, mode.1) != desktop.dimensions() && desktop.modes().contains(&mode) {
+                    match desktop.resize(mode) {
+                        Ok(()) => {
+                            // A fresh epoch isolates late QUIC packets and invalidates the old
+                            // delta baseline without reconnecting or restarting the input sink.
+                            let (w, h) = desktop.dimensions();
+                            epoch = epoch.wrapping_add(1);
+                            self = Self::new(w, h);
+                            pixels = vec![0; usize::from(w) * usize::from(h) * 4];
+                            last_keyframe = None;
+                            pending_pixels = false;
+                            usable_frame = false;
+                            started = Instant::now();
+                            next_slot = started;
+                            *state.applied.lock().unwrap() = Some(crate::display::Resolution(w, h));
+                            super::publish_display(writer, desktop, epoch)?;
+                        }
+                        Err(err) => rcremote::warn2!("[mac-host] resize rejected: {err}"),
+                    }
+                }
+            }
             let fresh = desktop.read(&mut pixels)?;
             usable_frame |= fresh;
             pending_pixels |= fresh;
@@ -85,7 +109,7 @@ impl Encoder {
             }
 
             let report = match video.send_owned(
-                EPOCH,
+                epoch,
                 &begin,
                 &tiles,
                 payload,
