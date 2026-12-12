@@ -156,6 +156,17 @@ pub(super) struct HardwareStream {
 }
 
 impl HardwareStream {
+    pub(super) fn can_restart_after(&self, error: &EncodeError) -> bool {
+        // A new transform must first prove that it can start a prediction chain.
+        // The native texture rejection sentinel (-10) needs the BGRA path instead.
+        self.progress.recovered_at.is_some()
+            && match error {
+                EncodeError::Encoder(EncoderError::NativeFailure(status)) => *status != -10,
+                EncodeError::Recovery(RecoveryError::BufferedTooLong) => true,
+                _ => false,
+            }
+    }
+
     /// A same-display backend swap changes the prediction boundary, not the
     /// encoder's CPU BGRA input contract. Keep its monotonic PTS but forget any
     /// in-flight recovery. encode() will force a fresh IDR or rebuild on error.
@@ -270,7 +281,8 @@ impl HardwareStream {
                 // Retry on a fresh encoder once, including when the reused
                 // transform rejected the control call or ignored the force.
                 Err(error) if retry_with_new_encoder => {
-                    rcremote::warn2!("h264_encoder_retry reason={error}");
+                    rcremote::warn2!("video_encoder_retry codec={video_codec} input={} size={}x{} fps={fps} target_kbps={target} reason={error}",
+                        if texture.is_some() { "texture" } else { "bgra" }, format.0, format.1);
                     *self = Self::default();
                 }
                 result => return result,
@@ -673,6 +685,21 @@ mod tests {
             }
             assert!(outputs > 0, "no output after bitrate change to {limit}");
         }
+    }
+
+    #[test]
+    fn runtime_restart_requires_an_established_chain_and_preserves_texture_fallback() {
+        let mut stream = HardwareStream::default();
+        let timeout = EncodeError::Encoder(EncoderError::NativeFailure(0x8007_05b4u32 as i32));
+        let buffered = EncodeError::Recovery(RecoveryError::BufferedTooLong);
+        assert!(!stream.can_restart_after(&timeout));
+        assert!(!stream.can_restart_after(&buffered));
+        assert!(stream.progress.start_recovery(false));
+        assert_eq!(stream.progress.accept_output(0, Some((0, true))), Ok(true));
+        assert!(stream.can_restart_after(&timeout));
+        assert!(stream.can_restart_after(&buffered));
+        assert!(!stream.can_restart_after(&EncodeError::Encoder(EncoderError::NativeFailure(-10))));
+        assert!(!stream.can_restart_after(&EncodeError::Encoder(EncoderError::UnsupportedSize)));
     }
 
     #[test]

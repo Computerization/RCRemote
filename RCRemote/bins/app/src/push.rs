@@ -22,6 +22,36 @@ mod picture;
 use delta::DeltaSlice;
 use picture::Picture;
 
+const ENCODER_RESTART_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct EncoderRestart {
+    last: Option<(u32, Instant)>,
+}
+
+impl EncoderRestart {
+    fn claim(&mut self, revision: u32, now: Instant) -> bool {
+        if self.last.is_some_and(|(previous_revision, restarted)| {
+            previous_revision == revision && now.duration_since(restarted) < ENCODER_RESTART_COOLDOWN
+        }) {
+            return false;
+        }
+        self.last = Some((revision, now));
+        true
+    }
+}
+
+#[test]
+fn runtime_encoder_restart_is_rate_limited_per_codec_revision() {
+    let now = Instant::now();
+    let mut restart = EncoderRestart::default();
+    assert!(restart.claim(1, now));
+    assert!(!restart.claim(1, now + ENCODER_RESTART_COOLDOWN - Duration::from_millis(1)));
+    assert!(restart.claim(1, now + ENCODER_RESTART_COOLDOWN));
+    assert!(!restart.claim(1, now + ENCODER_RESTART_COOLDOWN));
+    assert!(restart.claim(2, now + ENCODER_RESTART_COOLDOWN));
+}
+
 pub struct PushCtx {
     pub cfg: Arc<crate::server::ServerConfig>,
     pub state: Arc<Mutex<crate::server::SessionState>>,
@@ -352,6 +382,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut codec_epoch_pending = false;
     let mut bitrate_refresh = false;
     let mut hardware = h264::HardwareStream::default();
+    let mut encoder_restart = EncoderRestart::default();
     let mut full_chroma = crate::full_chroma_session::Encoder::default();
     let mut desktop_waiting = false;
     let mut uac_hint = false;
@@ -852,12 +883,23 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                             }
                             frame
                         }
+                        Err(error) if (av1 || hevc) && hardware.can_restart_after(&error)
+                            && encoder_restart.claim(codec_revision, Instant::now()) =>
+                        {
+                            let codec = stream_codec_label(true, hevc, av1, desktop_codec);
+                            let target = h264::target_bitrate(width as u32, height as u32, settings.0, settings.1);
+                            rcremote::warn2!("[host:{:016x}] {codec}_encoder_restart frame={frame_id} size={width}x{height} fps={} target_kbps={target} input={} reason={error}",
+                                ctx.session, settings.0, if texture.is_some() { "texture" } else { "bgra" });
+                            hardware = h264::HardwareStream::default();
+                            need_keyframe = true;
+                            continue;
+                        }
                         Err(error) if texture.is_some() => {
                             // On a rejected D3D surface, materialize the retained snapshot
                             // on the next tick, even
                             // if the desktop is static. Start a new prediction chain.
                             let codec = stream_codec_label(true, hevc, av1, desktop_codec);
-                            rcremote::warn2!("[host] video_path=bgra_{codec} fallback={error}");
+                            rcremote::warn2!("[host:{:016x}] video_path=bgra_{codec} frame={frame_id} size={width}x{height} fps={fps} fallback={error}", ctx.session);
                             gpu_allowed = false;
                             hardware = h264::HardwareStream::default();
                             previous = None;
@@ -885,7 +927,9 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                                 )).map_err(|error| error.to_string())?;
                             }
                             let codec = stream_codec_label(true, hevc, av1, desktop_codec);
-                            rcremote::warn2!("[host:{:016x}] {codec}_encoder_unavailable size={}x{} fps={fps} reason={error}", ctx.session, width, height);
+                            let target = h264::target_bitrate(width as u32, height as u32, settings.0, settings.1);
+                            rcremote::warn2!("[host:{:016x}] {codec}_encoder_unavailable frame={frame_id} size={width}x{height} fps={} target_kbps={target} input=bgra fallback={fallback} reason={error}",
+                                ctx.session, settings.0);
                             hardware = h264::HardwareStream::default();
                             need_keyframe = true;
                             continue;

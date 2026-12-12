@@ -612,7 +612,12 @@ impl Outbox {
             self.choose_with_selection(VideoMode::Auto, &mut selection);
         } else if codec == VIDEO_CODEC_H264 {
             self.modes.fallback();
+        } else {
+            *self.modes.requested.lock().unwrap() = VideoMode::Desktop;
         }
+        let source = if failed_attempt.is_some() { "decoder" } else { "host" };
+        rcremote::warn2!("video_fallback source={source} codec={codec} elapsed_ms={} next={}",
+            attempt.elapsed().as_millis(), self.modes.wire.load(Ordering::Acquire));
         if self.modes.wire.load(Ordering::Acquire) == VIDEO_CODEC_DESKTOP {
             if failed_attempt.is_some() {
                 self.select_video_codec(VIDEO_CODEC_DESKTOP);
@@ -2777,6 +2782,21 @@ mod tests {
         send_picture(codec::FrameMode::Full, 2, 2, &[1, 2, 3, 255]);
         wait_event(&events_rx, timeout, |event| matches!(event, NetEvent::Frame(_)));
         assert_eq!(handle.active_video_codec(), VIDEO_CODEC_DESKTOP);
+
+        // Retry over the same connection. A second genuine rejection must still
+        // fall back instead of leaving a retry loop or a stale selection.
+        handle.select_video_mode_from_menu(VideoMode::Av1);
+        assert!(!handle.video_mode_failed(VideoMode::Av1));
+        assert_eq!(recv_codec().payload, [VIDEO_DECODER_CAPABILITIES, VIDEO_DECODER_MASK]);
+        let retry = recv_codec();
+        assert_eq!(retry.payload, [VIDEO_CODEC_AV1]);
+        assert_ne!(retry.seq, av1.seq);
+        announce_epoch(retry.seq, VIDEO_CODEC_AV1, 3);
+        send_picture(codec::FrameMode::Av1Key, 3, 3, &[1]);
+        wait_event(&events_rx, timeout, |event| matches!(event, NetEvent::HardwareVideoFallback));
+        assert_eq!(handle.video_mode(), VideoMode::Desktop);
+        assert!(handle.video_mode_failed(VideoMode::Av1));
+        assert_eq!(recv_codec().payload, [VIDEO_CODEC_DESKTOP]);
         handle.disconnect();
         wait_event(&events_rx, timeout, |event| matches!(event, NetEvent::Disconnected(_)));
     }

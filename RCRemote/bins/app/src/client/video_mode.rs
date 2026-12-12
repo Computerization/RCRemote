@@ -152,6 +152,20 @@ impl Outbox {
         self.choose_with_selection(mode, &mut selection);
     }
 
+    // Capability refreshes must never clear failures. Only a deliberate menu
+    // selection can retry one negotiated codec within this connection.
+    fn choose_explicit(&self, mode: VideoMode) {
+        let mut selection = self.video_codec.lock().unwrap();
+        if let Some(id) = mode.wire_id().filter(|_| mode != VideoMode::Desktop) {
+            let bit = 1u8 << id;
+            if self.modes.capabilities.load(Ordering::Acquire) & bit == 0 || !self.local_video_mode(id) {
+                return;
+            }
+            self.modes.failed.fetch_and(!bit, Ordering::AcqRel);
+        }
+        self.choose_with_selection(mode, &mut selection);
+    }
+
     pub(super) fn choose_with_selection(&self, mode: VideoMode, selection: &mut VideoCodecSelection) {
         let Some(codec) = self.modes.resolve(mode, |id| self.local_video_mode(id)) else {
             return;
@@ -209,6 +223,9 @@ impl ClientHandle {
             _ => false,
         }
     }
+    pub(crate) fn select_video_mode_from_menu(&self, mode: VideoMode) {
+        self.out.choose_explicit(mode);
+    }
     pub(crate) fn set_video_mode(&self, mode: VideoMode) {
         if self.supports_mode(mode) {
             self.out.choose(mode);
@@ -219,6 +236,34 @@ impl ClientHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_retry_is_scoped_and_rejects_stale_failures() {
+        let out = Outbox::default();
+        let (events, _) = std::sync::mpsc::channel();
+        out.modes.test_caps((1 << VIDEO_CODEC_HEVC) | (1 << VIDEO_CODEC_AV1) | (1 << VIDEO_CODEC_H264));
+        out.choose(VideoMode::Hevc);
+        let old = out.video_codec.lock().unwrap().attempt().unwrap();
+        let request = out.video_codec_request.load(Ordering::Acquire);
+        assert!(out.fallback_h264(Some(old), true, &events));
+        assert_eq!(*out.modes.requested.lock().unwrap(), VideoMode::Desktop);
+        out.modes.mark_failed(VIDEO_CODEC_AV1);
+        out.choose(VideoMode::Hevc);
+        assert_eq!(out.modes.wire.load(Ordering::Acquire), VIDEO_CODEC_DESKTOP);
+        out.choose_explicit(VideoMode::Auto);
+        assert_eq!(out.modes.wire.load(Ordering::Acquire), VIDEO_CODEC_H264);
+        out.choose_explicit(VideoMode::Hevc);
+        assert_eq!(out.modes.wire.load(Ordering::Acquire), VIDEO_CODEC_HEVC);
+        assert_eq!(out.modes.failed.load(Ordering::Acquire), 1 << VIDEO_CODEC_AV1);
+        assert!(!out.fallback_h264(Some(old), true, &events));
+        assert!(!out.fallback_video(None, Some(request), true, &events));
+        let retry = out.video_codec.lock().unwrap().attempt().unwrap();
+        assert!(out.fallback_h264(Some(retry), true, &events));
+        out.modes.test_caps(1 << VIDEO_CODEC_H264);
+        out.choose_explicit(VideoMode::Hevc);
+        assert_eq!(out.modes.wire.load(Ordering::Acquire), VIDEO_CODEC_DESKTOP);
+        assert_ne!(out.modes.failed.load(Ordering::Acquire) & (1 << VIDEO_CODEC_HEVC), 0);
+    }
+
     #[test]
     fn explicit_desktop_survives_capability_refresh() {
         let out = Outbox::default();

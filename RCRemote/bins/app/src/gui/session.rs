@@ -2312,10 +2312,6 @@ impl Session {
                     false,
                     tr!("原始像素传输需要直连。", "Raw pixel streaming requires a direct connection."),
                 ),
-                Some(handle) if handle.video_mode_failed(mode) => (
-                    false,
-                    tr!("此编码在本次会话中初始化或解码失败，已自动回退。重新连接后会重新检测。", "This codec failed to initialize or decode in this session and was automatically replaced. Reconnect to detect it again."),
-                ),
                 Some(handle) => match handle.mode_support(mode) {
                     (true, true) => (true, description),
                     (false, true) => (false, tr!("本机解码器当前不可用；被控端已通告编码支持。", "Local decoder unavailable. The remote host advertises encoder support.")),
@@ -2323,13 +2319,17 @@ impl Session {
                     (false, false) => (false, tr!("本机解码器当前不可用，被控端也尚未通告支持此编码。", "The local decoder is currently unavailable, and the remote host has not advertised this codec.")),
                 },
             };
+            let retry = enabled && handle.is_some_and(|h| h.video_mode_failed(mode));
+            let detail = if retry { tr!("已回退 · 点击重试", "Retry codec") } else { detail };
             let backend_hint;
-            let hint = if let Some(reason) = full_chroma_codec.and_then(crate::full_chroma::unavailable_reason) {
+            let hint = if retry {
+                tr!("上次使用此编码时发生错误。点击可在当前连接中重试，无需断开。", "This codec failed earlier. Click to retry without disconnecting.")
+            } else if let Some(reason) = full_chroma_codec.and_then(crate::full_chroma::unavailable_reason) {
                 backend_hint = format!("{hint}\n{reason}");
                 backend_hint.as_str()
             } else { hint };
             let supported_hint;
-            let hint = if enabled && matches!(mode, VideoMode::Hevc | VideoMode::Av1 | VideoMode::H264) {
+            let hint = if enabled && !retry && matches!(mode, VideoMode::Hevc | VideoMode::Av1 | VideoMode::H264) {
                 supported_hint = tr!(
                     format!("{hint}\n本机解码器可用；被控端已通告编码支持。"),
                     format!("{hint}\nLocal decoder available. The remote host advertises encoder support.")
@@ -2340,7 +2340,7 @@ impl Session {
             };
             if button_with_detail(ui, label, detail, hint, false, selected == Some(mode), enabled).clicked() {
                 if let Some(handle) = handle {
-                    handle.set_video_mode(mode);
+                    handle.select_video_mode_from_menu(mode);
                     if mode != VideoMode::Raw {
                         self.preferred_video_mode = mode;
                     }

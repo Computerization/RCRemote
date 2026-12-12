@@ -114,6 +114,7 @@ struct H264Decoder {
     input: Option<(u32, i64)>,
     readback: Option<ReadbackWake>,
     recovery: Option<KeyframeRecovery>,
+    produced_frame: bool,
 }
 
 #[cfg(windows)]
@@ -162,6 +163,7 @@ impl H264Decoder {
             input: None,
             readback: None,
             recovery: None,
+            produced_frame: false,
         })
     }
 
@@ -200,10 +202,13 @@ impl H264Decoder {
                     Ok((Decoded::Frame(FramePixels::Gpu(texture)), Some(frame_id.wrapping_sub(lag))))
                 }
                 Err(status) => {
-                    rcremote::warn2!("h264_gpu_decode_failed status={status:#x}");
+                    rcremote::warn2!("gpu_decode_failed codec={} status={status:#x}", self.codec);
                     Err(DecodeError::HardwareUnavailable)
                 }
-                _ => Err(DecodeError::HardwareUnavailable),
+                Ok(Some((_, pts))) => {
+                    rcremote::warn2!("gpu_decode_invalid_pts codec={} input={input_pts} output={pts}", self.codec);
+                    Err(DecodeError::HardwareUnavailable)
+                }
             };
         }
         let bytes = (self.size[0] * self.size[1] * 4) as usize;
@@ -281,6 +286,24 @@ impl Drop for H264Decoder {
     }
 }
 
+#[cfg(windows)]
+fn allow_decoder_restart(codec: u8, produced: bool, last: Option<(u8, Instant)>, now: Instant) -> bool {
+    produced && matches!(codec, VIDEO_CODEC_HEVC | VIDEO_CODEC_AV1)
+        && !last.is_some_and(|(id, at)| id == codec && now.duration_since(at) < Duration::from_secs(30))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn decoder_restart_requires_real_output_and_limits_repeated_failures() {
+    let now = Instant::now();
+    let last = Some((VIDEO_CODEC_AV1, now));
+    assert!(!allow_decoder_restart(VIDEO_CODEC_HEVC, false, None, now));
+    assert!(!allow_decoder_restart(VIDEO_CODEC_H264, true, None, now));
+    assert!(allow_decoder_restart(VIDEO_CODEC_HEVC, true, last, now));
+    assert!(!allow_decoder_restart(VIDEO_CODEC_AV1, true, last, now + Duration::from_secs(29)));
+    assert!(allow_decoder_restart(VIDEO_CODEC_AV1, true, last, now + Duration::from_secs(30)));
+}
+
 #[derive(Default)]
 pub(super) struct VideoDecoder {
     desktop: FrameAssembler,
@@ -297,6 +320,8 @@ pub(super) struct VideoDecoder {
     surface_formats: u8,
     #[cfg(windows)]
     gpu_failed: bool,
+    #[cfg(windows)]
+    last_decoder_restart: Option<(u8, Instant)>,
     pub(super) last_packet: Option<u32>,
     /// Frame ID of the output returned by the most recent decode or readback.
     /// A buffered decoder can return an earlier access unit than `last_packet`.
@@ -519,9 +544,25 @@ impl VideoDecoder {
         result: Result<(Decoded, Option<u32>), DecodeError>,
     ) -> Result<Decoded, DecodeError> {
         let (output, output_frame_id) = match result {
-            Ok(decoded) => decoded,
+            Ok(decoded) => {
+                if let Some(decoder) = &mut self.h264 {
+                    decoder.produced_frame |= decoded.1.is_some();
+                }
+                decoded
+            }
             Err(error) => {
-                self.h264 = None;
+                // A working transform can fail transiently during either push or
+                // readback. Drop all old references and restart at an IDR once.
+                if let Some(decoder) = self.h264.take() {
+                    let now = Instant::now();
+                    if matches!(error, DecodeError::HardwareUnavailable)
+                        && allow_decoder_restart(decoder.codec, decoder.produced_frame, self.last_decoder_restart, now)
+                    {
+                        self.last_decoder_restart = Some((decoder.codec, now));
+                        rcremote::warn2!("video_decoder_restart codec={} size={}x{}", decoder.codec, decoder.size[0], decoder.size[1]);
+                        return Ok(Decoded::HardwareNeedsKeyframe);
+                    }
+                }
                 return Err(error);
             }
         };
