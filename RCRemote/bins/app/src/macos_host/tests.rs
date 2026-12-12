@@ -81,21 +81,37 @@ fn codec_reply(reader: &mut rcremote::net::ConnReader, seq: u32) -> Vec<u8> {
     }
 }
 
+#[track_caller]
 fn video_packet(
     video: &mut quic::video::Receiver,
+    stage: &str,
     mut select: impl FnMut(&quic::video::Packet) -> bool,
 ) -> quic::video::Packet {
     let deadline = Instant::now() + TIMEOUT;
+    let mut unmatched = 0;
+    let mut last_unmatched = None;
     while Instant::now() < deadline {
         if let Some(packet) = video.try_recv() {
             if select(&packet) {
                 return packet;
             }
+            unmatched += 1;
+            last_unmatched = Some((
+                packet.epoch,
+                packet.begin.frame_id,
+                packet.begin.mode,
+                packet.begin.fmt,
+                packet.begin.comp,
+                packet.payload().len(),
+            ));
         } else {
             thread::sleep(Duration::from_millis(2));
         }
     }
-    panic!("expected video packet timed out");
+    panic!(
+        "{stage}: expected video packet timed out after {TIMEOUT:?}; \
+         unmatched={unmatched}, last (epoch, id, mode, fmt, comp, bytes)={last_unmatched:?}"
+    );
 }
 
 fn assert_compressed(packet: &quic::video::Packet, width: u16, height: u16) {
@@ -313,7 +329,7 @@ fn mac_host_keeps_compressed_video_when_relay_requests_raw() {
     session::authenticate_client(&mut conn, "relay codec test", &token, true).unwrap();
     let (mut reader, mut writer) = conn.into_split();
     let mut video = reader.video_receiver().unwrap();
-    let initial = video_packet(&mut video, |_| true);
+    let initial = video_packet(&mut video, "relay initial", |_| true);
     assert!(initial.begin.is_keyframe());
     assert_compressed(&initial, WIDTH, HEIGHT);
 
@@ -330,7 +346,7 @@ fn mac_host_keeps_compressed_video_when_relay_requests_raw() {
         .unwrap();
     let mut packed = Vec::new();
     codec::bgra_to_rgb565(&CHANGED_PIXEL, 1, &mut packed);
-    video_packet(&mut video, |packet| {
+    video_packet(&mut video, "relay compressed after raw request", |packet| {
         assert_compressed(packet, WIDTH, HEIGHT);
         if !packet.begin.is_keyframe() || packet.begin.frame_id == initial.begin.frame_id {
             return false;
@@ -396,7 +412,11 @@ fn mac_host_negotiates_lossless_on_direct_and_relay_and_rejects_unsupported_hevc
         session::authenticate_client(&mut conn, "lossless codec test", &token, true).unwrap();
         let (mut reader, mut writer) = conn.into_split();
         let mut video = reader.video_receiver().unwrap();
-        assert_compressed(&video_packet(&mut video, |_| true), WIDTH, HEIGHT);
+        assert_compressed(
+            &video_packet(&mut video, "lossless negotiation initial", |_| true),
+            WIDTH,
+            HEIGHT,
+        );
 
         const HEVC_REQUEST: u32 = 37;
         writer
@@ -407,7 +427,9 @@ fn mac_host_negotiates_lossless_on_direct_and_relay_and_rejects_unsupported_hevc
         writer
             .send(&Frame::new(MsgType::VideoCodec, 38, vec![4]))
             .unwrap();
-        let full = video_packet(&mut video, |packet| packet.begin.fmt == codec::FMT_BGRA);
+        let full = video_packet(&mut video, "lossless full", |packet| {
+            packet.begin.fmt == codec::FMT_BGRA
+        });
         assert!(full.begin.is_keyframe(), "{route:?}");
         assert_eq!(
             (
@@ -434,7 +456,9 @@ fn mac_host_negotiates_lossless_on_direct_and_relay_and_rejects_unsupported_hevc
         drop(canvas);
 
         changed.store(true, Ordering::Release);
-        let delta = video_packet(&mut video, |packet| !packet.begin.is_keyframe());
+        let delta = video_packet(&mut video, "lossless update", |packet| {
+            !packet.begin.is_keyframe()
+        });
         assert_eq!(
             (delta.begin.fmt, delta.begin.comp),
             (codec::FMT_BGRA, 1),
@@ -501,7 +525,7 @@ fn mac_host_sends_raw_4k_frames_and_updates_over_existing_quic() {
     assert_eq!(conn.kind, TransportKind::Direct);
     let (mut reader, mut writer) = conn.into_split();
     let mut video = reader.video_receiver().unwrap();
-    let initial = video_packet(&mut video, |_| true);
+    let initial = video_packet(&mut video, "raw 4K initial compressed", |_| true);
     assert!(initial.begin.is_keyframe());
     assert_compressed(&initial, 3840, 2160);
     assert!(initial.payload().len() < 3840 * 2160 * 2);
@@ -520,7 +544,9 @@ fn mac_host_sends_raw_4k_frames_and_updates_over_existing_quic() {
     writer
         .send(&Frame::new(MsgType::VideoCodec, 2, vec![2]))
         .unwrap();
-    let full = video_packet(&mut video, |packet| packet.begin.fmt == codec::FMT_BGRA);
+    let full = video_packet(&mut video, "raw 4K full BGRA", |packet| {
+        packet.begin.fmt == codec::FMT_BGRA
+    });
     assert!(full.begin.is_keyframe());
     assert_eq!(
         (full.begin.width, full.begin.height, full.begin.stride),
@@ -535,7 +561,9 @@ fn mac_host_sends_raw_4k_frames_and_updates_over_existing_quic() {
     drop(full);
 
     changed.store(true, Ordering::Release);
-    let update = video_packet(&mut video, |packet| packet.begin.fmt == codec::FMT_BGRA);
+    let update = video_packet(&mut video, "raw 4K BGRA update", |packet| {
+        packet.begin.fmt == codec::FMT_BGRA
+    });
     assert_eq!(
         (update.begin.mode, update.begin.comp),
         (codec::FrameMode::Tiles as u8, 0)

@@ -1,0 +1,36 @@
+name: Windows installation checks
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'RCRemote/installer/**'
+      - '.github/workflows/windows-install.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  installation-lifecycle:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the verified Setup compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $setup -MaximumRetryCount 2 -RetryIntervalSec 3
+          if ((Get-FileHash -LiteralPath $setup).Hash -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') {
+            throw 'Compiler checksum mismatch.'
+          }
+          $directory = Join-Path $env:RUNNER_TEMP 'Inno Setup'
+          $process = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', ('/DIR="{0}"' -f $directory)) -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode) { throw "Compiler installation failed ($($process.ExitCode))." }
+      - name: Verify installation, upgrade, rollback and uninstall
+        shell: pwsh
+        run: |
+          & ./RCRemote/installer/test-upgrade.ps1 -Compiler (Join-Path $env:RUNNER_TEMP 'Inno Setup/ISCC.exe')
