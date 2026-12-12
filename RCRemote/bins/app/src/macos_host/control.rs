@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const MAX_FPS: u32 = 20;
+pub(super) const MAX_FPS: u32 = 60;
 
 pub(super) trait InputSink: Send {
     fn send(&mut self, input: Input);

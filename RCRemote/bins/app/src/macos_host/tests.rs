@@ -233,13 +233,18 @@ fn mac_host_streams_to_existing_controller_over_private_relay() {
 #[ignore = "requires an unlocked desktop and a process granted Screen Recording and Accessibility"]
 fn mac_host_streams_real_primary_display() {
     let listener = Listener::bind(("127.0.0.1", 0)).unwrap();
-    let host = Host::listen(listener, native::Capture::start, native_authorized).unwrap();
+    let host = Host::listen(
+        listener,
+        || native::Capture::start(super::CaptureSize::Detail),
+        native_authorized,
+    )
+    .unwrap();
     let (address, token) = client::parse_target(&host.status().code.unwrap()).unwrap();
     let (tx, events) = mpsc::channel();
     let _controller = client::start(address, token, true, tx);
     event(&events, |event| {
         matches!(event, NetEvent::ScreenInfo { w, h, monitor: 0, monitors: 1 }
-        if (2..=1600).contains(&w) && (2..=900).contains(&h))
+        if (2..=3840).contains(&w) && (2..=3840).contains(&h))
     });
     event(&events, |event| {
         matches!(event, NetEvent::Frame(frame)

@@ -33,7 +33,7 @@ impl Display {
 extern "C" {
     fn rcr_macos_host_permissions(request: bool) -> i32;
     fn rcr_macos_privacy_settings(input: bool);
-    fn rcr_macos_capture_start(display: *mut Display) -> *mut c_void;
+    fn rcr_macos_capture_start(display: *mut Display, long_edge: u32, fps: u32) -> *mut c_void;
     fn rcr_macos_capture_read(
         handle: *mut c_void,
         pixels: *mut u8,
@@ -129,16 +129,18 @@ pub(super) struct Capture {
 }
 
 impl Capture {
-    pub(super) fn start() -> Result<Self, String> {
+    pub(super) fn start(size: super::CaptureSize) -> Result<Self, String> {
         permissions(false).map_err(|permission| permission.message())?;
         let mut display = Display::default();
-        let handle =
-            NonNull::new(unsafe { rcr_macos_capture_start(&mut display) }).ok_or_else(|| {
-                tr!(
-                    "无法开始采集 Mac 主显示器。",
-                    "Could not start capturing the Mac primary display."
-                )
-            })?;
+        let handle = NonNull::new(unsafe {
+            rcr_macos_capture_start(&mut display, size.long_edge(), super::control::MAX_FPS)
+        })
+        .ok_or_else(|| {
+            tr!(
+                "无法开始采集 Mac 主显示器。",
+                "Could not start capturing the Mac primary display."
+            )
+        })?;
         Ok(Self {
             handle: Arc::new(CaptureHandle(handle)),
             display,
@@ -209,7 +211,8 @@ impl HeldKeys {
     }
 
     fn modifiers(&self) -> u8 {
-        self.quartz_keys().fold(0, |flags, key| flags | modifier(key))
+        self.quartz_keys()
+            .fold(0, |flags, key| flags | modifier(key))
     }
 
     fn update(
@@ -218,7 +221,9 @@ impl HeldKeys {
         down: bool,
         mut post: impl FnMut(u16, bool, bool, u8) -> bool,
     ) {
-        let Some(key) = quartz_key(wire_key) else { return };
+        let Some(key) = quartz_key(wire_key) else {
+            return;
+        };
         if down {
             let repeat = self.0.contains(&wire_key);
             let already_held = self.quartz_keys().any(|held| held == key);
@@ -258,15 +263,18 @@ impl QuartzInput {
     }
 
     fn key(&mut self, key: u16, down: bool) {
-        self.keys.update(key, down, |key, down, repeat, modifiers| unsafe {
-            rcr_macos_key(key, down, repeat, modifiers)
-        });
+        self.keys
+            .update(key, down, |key, down, repeat, modifiers| unsafe {
+                rcr_macos_key(key, down, repeat, modifiers)
+            });
     }
 
     fn button(&mut self, button: u8, down: bool) {
         let Some((x, y)) = self.pointer else { return };
         let index = usize::from(button);
-        let Some(&held) = self.buttons.get(index) else { return };
+        let Some(&held) = self.buttons.get(index) else {
+            return;
+        };
         let clicks = if down {
             if held.is_some() {
                 return;
@@ -285,9 +293,8 @@ impl QuartzInput {
         } else {
             return;
         };
-        let posted = unsafe {
-            rcr_macos_mouse(x, y, button, u8::from(!down), clicks, self.modifiers())
-        };
+        let posted =
+            unsafe { rcr_macos_mouse(x, y, button, u8::from(!down), clicks, self.modifiers()) };
         if posted {
             self.buttons[index] = down.then_some(clicks);
             if down {

@@ -1,7 +1,7 @@
 use super::app::{Backend, FIELD_CODE};
 use super::layout::Action;
 use super::state::{RelayRegistration, Snapshot, UpdateStatus, HOST_KIND_LISTEN};
-use crate::macos_host::{self, Host, Permission};
+use crate::macos_host::{self, CaptureSize, Host, Permission};
 use crate::tr;
 use eframe::egui::{self, Context};
 
@@ -23,6 +23,7 @@ pub(super) struct MacBackend {
     open: bool,
     route: Route,
     relay_address: String,
+    capture_size: CaptureSize,
     sharing: Option<Sharing>,
     error: Option<String>,
     permission: Option<Permission>,
@@ -36,8 +37,8 @@ impl MacBackend {
             return;
         }
         let host = match self.route {
-            Route::Lan => Host::lan(),
-            Route::Relay => Host::relay(self.relay_address.trim()),
+            Route::Lan => Host::lan(self.capture_size),
+            Route::Relay => Host::relay(self.relay_address.trim(), self.capture_size),
         };
         match host {
             Ok(host) => {
@@ -184,6 +185,12 @@ impl Backend for MacBackend {
                             .password(true)
                             .hint_text(tr!("中继地址:端口或节点接入码", "Relay host:port or node join code")));
                     }
+                    ui.horizontal(|ui| {
+                        ui.label(tr!("画面长边上限", "Max long edge"));
+                        for size in [CaptureSize::Compact, CaptureSize::Balanced, CaptureSize::Detail] {
+                            ui.selectable_value(&mut self.capture_size, size, format!("{} px", size.long_edge()));
+                        }
+                    });
                     let ready = self.route == Route::Lan || !self.relay_address.trim().is_empty();
                     if ui.add_enabled(ready, egui::Button::new(tr!("开始共享", "Start Sharing"))).clicked() {
                         self.start();

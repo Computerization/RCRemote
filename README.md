@@ -35,14 +35,14 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-### v1.8.45
+### v1.8.46
 
 - Windows：安装版内置独立 Rust 更新助手，负责校验、等待退出、安装、重启和失败回滚。从本版升级到下一版时启用。
 - Windows：兼容设备上的 H.264 可直接使用显卡纹理编解码。会话窗口无遮挡时可独立呈现最新帧，打开菜单时切回合成显示。驱动不支持时自动回退。
 - Windows Setup now installs a native update helper with rollback support. Compatible GPUs can encode and decode H.264 textures and present the latest frame independently of UI redraws.
 
-- Apple Silicon：在 macOS 12.3+ 首页选择「共享 Mac」，授权屏幕录制和辅助功能后，通过局域网或自建中继共享主屏和键鼠。每次限一台主控，最高 1600×900、20 fps。点击「停止共享」结束会话并撤销连接码。感谢 [HaoyeShen 的贡献](https://github.com/Computerization/RCRemote/pull/3)。
-- Apple Silicon Macs running macOS 12.3+ can share their main display and accept input from one controller over LAN or a self-hosted relay. Screen Recording and Accessibility permissions are required. Select **Stop Sharing** to end the session and revoke the code. Real-device validation is pending.
+- Apple Silicon：在 macOS 12.3+ 首页选择「共享 Mac」，授权屏幕录制和辅助功能后，通过局域网或自建中继共享主屏和键鼠。每次限一台主控，可选画面长边上限 1920、2560（默认）或 3840 像素，主控可请求最高 60 fps，实际帧率取决于画面和带宽。点击「停止共享」结束会话并撤销连接码。感谢 [HaoyeShen 的贡献](https://github.com/Computerization/RCRemote/pull/3)。
+- Apple Silicon Macs running macOS 12.3+ can share their main display and accept input from one controller over LAN or a self-hosted relay. Screen Recording and Accessibility permissions are required. Select **Stop Sharing** to end the session and revoke the code. Choose a 1920, 2560 (default) or 3840 px long-edge limit and request up to 60 fps. Actual throughput depends on content and bandwidth. Real-device validation is pending.
 
 ### v1.8.44
 

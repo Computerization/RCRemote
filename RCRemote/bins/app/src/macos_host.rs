@@ -34,6 +34,23 @@ pub(crate) struct Status {
     pub(crate) error: Option<String>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CaptureSize {
+    Compact,
+    #[default]
+    Balanced,
+    Detail,
+}
+impl CaptureSize {
+    pub(crate) fn long_edge(self) -> u32 {
+        match self {
+            Self::Compact => 1920,
+            Self::Balanced => 2560,
+            Self::Detail => 3840,
+        }
+    }
+}
+
 pub(crate) struct Host {
     attempt: Arc<ConnectAttempt>,
     status: Arc<Mutex<Status>>,
@@ -41,7 +58,7 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    pub(crate) fn lan() -> Result<Self, String> {
+    pub(crate) fn lan(size: CaptureSize) -> Result<Self, String> {
         let ip = nat::local_ipv4().ok_or_else(|| {
             tr!(
                 "未找到可用的 IPv4 局域网地址。",
@@ -50,7 +67,11 @@ impl Host {
             .to_string()
         })?;
         let listener = Listener::bind((ip, 0)).map_err(|e| e.to_string())?;
-        Self::listen(listener, native::Capture::start, native_authorized)
+        Self::listen(
+            listener,
+            move || native::Capture::start(size),
+            native_authorized,
+        )
     }
 
     fn listen<D: Desktop>(
@@ -95,14 +116,19 @@ impl Host {
         })
     }
 
-    pub(crate) fn relay(input: &str) -> Result<Self, String> {
+    pub(crate) fn relay(input: &str, size: CaptureSize) -> Result<Self, String> {
         let (address, key) = if relay::is_invitation(input) {
             let (address, key) = relay::parse_invitation(input)?;
             (address, Some(key))
         } else {
             (input.to_owned(), None)
         };
-        Self::register_relay(address, key, native::Capture::start, native_authorized)
+        Self::register_relay(
+            address,
+            key,
+            move || native::Capture::start(size),
+            native_authorized,
+        )
     }
 
     fn register_relay<D: Desktop>(

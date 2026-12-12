@@ -38,7 +38,8 @@ impl Encoder {
     ) -> Result<(), String> {
         let mut pixels = vec![0; usize::from(self.width) * usize::from(self.height) * 4];
         let mut last_keyframe = None::<Instant>;
-        let mut last_attempt = None::<Instant>;
+        let mut next_slot = Instant::now();
+        let mut previous_interval = Duration::ZERO;
         let mut pending_pixels = false;
         let mut usable_frame = false;
         let started = Instant::now();
@@ -57,7 +58,12 @@ impl Encoder {
                 continue;
             }
             let interval = Duration::from_secs(1) / state.fps.load(Ordering::Relaxed);
-            if last_attempt.is_some_and(|time| time.elapsed() < interval) {
+            let now = Instant::now();
+            if interval != previous_interval {
+                previous_interval = interval;
+                next_slot = now;
+            }
+            if now + interval / 8 < next_slot {
                 // Preserve the newest capture in pixels until the next send slot.
                 continue;
             }
@@ -67,7 +73,9 @@ impl Encoder {
             if !pending_pixels && !key {
                 continue;
             }
-            last_attempt = Some(Instant::now());
+            // Anchor to the scheduled cadence so a slightly early capture
+            // does not halve frame rate. Never catch up with a burst.
+            next_slot = (next_slot + interval).max(now + interval * 3 / 4);
             let Some((begin, tiles, payload)) = self.encode(&pixels, key) else {
                 pending_pixels = false;
                 continue;
@@ -93,7 +101,7 @@ impl Encoder {
                 self.previous.clear();
                 self.previous.extend_from_slice(&pixels);
                 if begin.is_keyframe() {
-                    last_keyframe = last_attempt;
+                    last_keyframe = Some(now);
                 }
             } else {
                 state.keyframe.store(true, Ordering::Release);

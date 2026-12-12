@@ -61,8 +61,9 @@ API_AVAILABLE(macos(12.3))
 @end
 
 bool rcr_macos_capture_available(void) {
-    if (@available(macOS 12.3, *)) return true;
-    return false;
+    // The Rust release linker omits compiler-rt's __isPlatformVersionAtLeast.
+    // Keep the controller usable before ScreenCaptureKit was introduced.
+    return [[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){12, 3, 0}];
 }
 
 int rcr_macos_host_permissions(bool request) {
@@ -84,10 +85,10 @@ void rcr_macos_privacy_settings(bool input) {
     });
 }
 
-void *rcr_macos_capture_start(RCRDisplay *display) {
-    if (!display) return NULL;
+void *rcr_macos_capture_start(RCRDisplay *display, uint32_t longEdge, uint32_t fps) {
+    if (!display || longEdge < 2 || longEdge > 3840 || !fps || fps > 120) return NULL;
     @autoreleasepool {
-        if (@available(macOS 12.3, *)) {
+        if (rcr_macos_capture_available()) {
             // Keep the existing controller launchable on macOS 12.0–12.2.
             static void *framework;
             static dispatch_once_t load;
@@ -122,9 +123,22 @@ void *rcr_macos_capture_start(RCRDisplay *display) {
             if (!mainDisplay) return NULL;
             CGRect bounds = CGDisplayBounds(displayID);
             if (CGRectIsEmpty(bounds) || mainDisplay.width < 2 || mainDisplay.height < 2) return NULL;
-            double scale = fmin(1.0, fmin(1600.0 / mainDisplay.width, 900.0 / mainDisplay.height));
-            uint16_t width = MAX(2, (uint16_t)floor(mainDisplay.width * scale) & ~1u);
-            uint16_t height = MAX(2, (uint16_t)floor(mainDisplay.height * scale) & ~1u);
+            // CGDisplayBounds is in points. Capture Retina backing pixels, but
+            // keep mouse mapping in points and never upscale the source.
+            double sourceWidth = mainDisplay.width, sourceHeight = mainDisplay.height;
+            CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displayID);
+            if (mode) {
+                double pw = CGDisplayModeGetPixelWidth(mode), ph = CGDisplayModeGetPixelHeight(mode);
+                CGDisplayModeRelease(mode);
+                if (pw >= 2 && ph >= 2) {
+                    BOOL rotated = (bounds.size.width > bounds.size.height) != (pw > ph);
+                    sourceWidth = rotated ? ph : pw;
+                    sourceHeight = rotated ? pw : ph;
+                }
+            }
+            double scale = fmin(1.0, longEdge / fmax(sourceWidth, sourceHeight));
+            uint16_t width = MAX(2, (uint16_t)lround(sourceWidth * scale) & ~1u);
+            uint16_t height = MAX(2, (uint16_t)lround(sourceHeight * scale) & ~1u);
 
             RCRCapture *capture = [RCRCapture new];
             capture->condition = [NSCondition new];
@@ -138,7 +152,7 @@ void *rcr_macos_capture_start(RCRDisplay *display) {
             config.width = width;
             config.height = height;
             config.pixelFormat = kCVPixelFormatType_32BGRA;
-            config.minimumFrameInterval = CMTimeMake(1, 20);
+            config.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
             config.queueDepth = 3;
             config.showsCursor = YES;
             Class streamClass = NSClassFromString(@"SCStream");
@@ -192,7 +206,7 @@ static BOOL session_active(RCRCapture *capture) {
 }
 
 bool rcr_macos_input_begin(void *handle) {
-    if (@available(macOS 12.3, *)) {
+    if (rcr_macos_capture_available()) {
         if (!handle) return false;
         RCRCapture *capture = (__bridge RCRCapture *)handle;
         [capture->condition lock];
@@ -203,7 +217,7 @@ bool rcr_macos_input_begin(void *handle) {
 }
 
 void rcr_macos_input_end(void *handle) {
-    if (@available(macOS 12.3, *)) {
+    if (rcr_macos_capture_available()) {
         RCRCapture *capture = (__bridge RCRCapture *)handle;
         [capture->condition unlock];
     }
@@ -214,7 +228,7 @@ int rcr_macos_capture_read(void *handle, uint8_t *pixels, size_t capacity, size_
     const size_t row_bytes = width * 4;
     if (height > capacity / row_bytes) return -1;
     @autoreleasepool {
-        if (@available(macOS 12.3, *)) {
+        if (rcr_macos_capture_available()) {
             RCRCapture *capture = (__bridge RCRCapture *)handle;
             [capture->condition lock];
             if (session_active(capture) && !capture->latest) {
@@ -251,7 +265,7 @@ int rcr_macos_capture_read(void *handle, uint8_t *pixels, size_t capacity, size_
 
 void rcr_macos_capture_stop(void *handle) {
     @autoreleasepool {
-        if (@available(macOS 12.3, *)) {
+        if (rcr_macos_capture_available()) {
             if (!handle) return;
             RCRCapture *capture = (__bridge RCRCapture *)handle;
             [capture->condition lock];
