@@ -29,7 +29,7 @@ pub(crate) mod frame_damage;
 mod video_decode;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) fn hardware_test_available(hevc: bool) -> bool {
-    if hevc { video_decode::hevc_decode_available() } else { video_decode::vt_decode_available() }
+    if hevc { video_decode::hevc_decode_available() } else { video_decode::h264_decode_available() }
 }
 mod video_mode;
 pub(crate) use video_mode::VideoMode;

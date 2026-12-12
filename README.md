@@ -35,7 +35,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-### v1.8.49
+### v1.8.50
 
 - Linux x64 主控和 X11 只读共享接入 H.264 / HEVC 硬件编解码。保留解压目录内的 `.so` 文件；需要兼容的 FFmpeg 库、驱动和 GPU 权限，不满足时自动使用桌面差分。X11 共享支持请求最高 3840×2160、60 fps，仍需本地确认。
 - Linux x64 hardware video via VA-API or NVENC/NVDEC requires compatible FFmpeg libraries and GPU drivers. Keep the bundled plugins beside the executable. X11 sharing remains consent-based and view-only.
