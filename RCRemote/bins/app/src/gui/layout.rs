@@ -24,7 +24,6 @@ pub enum Action {
     ToggleStartup,
     ToggleAutoUpdate,
     ToggleDiagnosticOptOut,
-    SecureDesktopSettings,
     CheckUpdate,
     InstallUpdate,
     ConfirmUpdate,
@@ -329,10 +328,7 @@ impl Layout {
                     width
                 };
                 let reserved = match setting {
-                    SettingRow::SecureDesktop => {
-                        control(SecureDesktopSettings, p(116), tr!("管理", "Manage"), Kind::Quiet, true, false);
-                        continue;
-                    }
+                    SettingRow::SecureDesktop => 0,
                     SettingRow::Diagnostics => control(
                         ToggleDiagnosticOptOut, switch_w, "", Kind::Switch, true,
                         crate::telemetry::opted_out(),

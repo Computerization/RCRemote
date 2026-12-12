@@ -456,7 +456,7 @@ fn draw_settings(
         tr!("关闭窗口时", "On Window Close"),
         tr!("语言", "Language"),
         super::diagnostic_settings::label(),
-        tr!("UAC 安全桌面远程授权", "UAC Secure Desktop Remote Consent"),
+        tr!("UAC 安全桌面", "UAC Secure Desktop"),
     ];
     let windows = state.settings_platform == SettingsPlatform::Windows;
     let update_status = state.update_status.label();
@@ -479,7 +479,13 @@ fn draw_settings(
                 None => tr!("未接入", "Offline"),
             },
             SettingRow::Close if !windows => tr!("直接退出 · 不可更改", "Always Quit"),
-            SettingRow::Close | SettingRow::Appearance | SettingRow::Language | SettingRow::SecureDesktop => "",
+            SettingRow::Close | SettingRow::Appearance | SettingRow::Language => "",
+            SettingRow::SecureDesktop => {
+                #[cfg(windows)]
+                { super::secure_desktop_settings::status() }
+                #[cfg(not(windows))]
+                { "" }
+            }
         };
         let delay = 38 * position as u64;
         dc.reveal(row, progress(t, delay, 320), p(14), |dc| {
@@ -510,12 +516,7 @@ fn draw_settings(
                 Align::Left,
             );
             let text_left = row.left + p(52);
-            let control = if setting == SettingRow::SecureDesktop {
-                layout.buttons.iter().find(|b| b.action == Action::SecureDesktopSettings)
-            } else {
-                help
-            };
-            let text_right = control.map_or(row.right - p(20), |button| button.rect.left - p(12));
+            let text_right = help.map_or(row.right - p(20), |button| button.rect.left - p(12));
             let title_bottom = if value.is_empty() {
                 row.bottom
             } else {
@@ -688,7 +689,7 @@ fn setting_note(setting: SettingRow, state: &Snapshot) -> &'static str {
             "When you close the window, ask what to do, keep accepting connections in the system tray, or quit.",
         ),
         Diagnostics => super::diagnostic_settings::help(),
-        SecureDesktop => "",
+        SecureDesktop => tr!("安装时自动配置，无需手动连接。未连接时，请在被控设备上处理 UAC 提示。", "Configured by Setup. No manual connection is needed. While disconnected, respond to UAC prompts on the host."),
         Language => tr!(
             "选择后立即切换界面语言。",
             "Choose a language to apply it immediately.",
@@ -1176,7 +1177,7 @@ mod tests {
     use eframe::egui;
 
     #[test]
-    fn secure_desktop_manage_fits_endfield_windows_settings() {
+    fn secure_desktop_is_read_only_in_windows_settings() {
         let state = Snapshot { page: Page::Settings, settings_platform: SettingsPlatform::Windows, ..Default::default() };
         for (width, height) in [(560, 400), (880, 600), (1200, 800)] {
             let layout = Layout::for_style(rc(0, 0, width, height), 96, &state, ThemeStyle::Endfield);
@@ -1185,11 +1186,10 @@ mod tests {
             assert!(rows.windows(2).all(|pair| pair[0].1.bottom <= pair[1].1.top));
             assert!(rows.last().unwrap().1.bottom < height);
             let (_, row) = rows.iter().find(|(setting, _)| *setting == SettingRow::SecureDesktop).unwrap();
-            let button = layout.buttons.iter().find(|b| b.action == Action::SecureDesktopSettings).unwrap();
+            let button = layout.buttons.iter().find(|b| b.kind == Kind::Help && b.group == SettingRow::SecureDesktop as u8).unwrap();
             assert!(button.rect.top >= row.top && button.rect.bottom <= row.bottom);
             assert!(button.rect.left > row.left && button.rect.right < row.right);
-            let point = layout.centre_of(Action::SecureDesktopSettings, 0).unwrap();
-            assert_eq!(layout.block_at(point), Some((Action::SecureDesktopSettings, 0)));
+            assert_eq!(button.action, Action::ToggleNote);
         }
     }
 

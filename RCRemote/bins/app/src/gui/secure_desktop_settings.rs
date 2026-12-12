@@ -1,85 +1,58 @@
 use crate::secure_desktop::{self, ServiceStatus};
 use crate::tr;
-use eframe::egui;
-use std::time::Duration;
+use std::cell::Cell;
+use std::time::{Duration, Instant};
 
-pub(super) fn title() -> &'static str {
-    tr!("UAC 安全桌面远程授权", "UAC Secure Desktop Remote Consent")
+// Cache only the comparatively expensive Windows service and account checks.
+// The live connection flags and locale are evaluated on every render.
+thread_local! {
+    static LAST: Cell<Option<(Instant, ServiceStatus, bool)>> = const { Cell::new(None) };
 }
 
-pub(super) fn endfield_modal(ctx: &egui::Context) -> bool {
-    let palette = super::theme::palette();
-    let color = super::theme::color;
-    let screen = ctx.screen_rect();
-    let response = egui::Modal::new(egui::Id::new("secure-desktop-settings"))
-        .frame(
-            egui::Frame::new()
-                .inner_margin(16)
-                .fill(color(palette.panel))
-                .stroke(egui::Stroke::new(1.0_f32, color(palette.rule))),
-        )
-        .show(ctx, |ui| {
-            ui.set_width((screen.width() - 56.0).clamp(1.0, 440.0));
-            ui.visuals_mut().override_text_color = Some(color(palette.ink));
-            ui.heading(title());
-            egui::ScrollArea::vertical()
-                .max_height((screen.height() - 120.0).max(48.0))
-                .show(ui, show);
-            ui.button(tr!("关闭", "Close")).clicked()
+pub(super) fn status() -> &'static str {
+    let (_, service, enrolled) = LAST.with(|last| {
+        if let Some(sample) = last.get().filter(|v| v.0.elapsed() < Duration::from_secs(1)) {
+            return sample;
+        }
+        let service = secure_desktop::service_status();
+        let enrolled = service == ServiceStatus::Running && secure_desktop::enrolled_here();
+        let sample = (Instant::now(), service, enrolled);
+        last.set(Some(sample));
+        sample
+    });
+    label(service, enrolled, secure_desktop::connected(), secure_desktop::secure_active())
+}
+
+fn label(service: ServiceStatus, enrolled: bool, connected: bool, active: bool) -> &'static str {
+    match service {
+        ServiceStatus::Unknown => tr!("无法读取服务状态", "Service status unavailable"),
+        ServiceStatus::NotInstalled => tr!("服务未安装", "Service not installed"),
+        ServiceStatus::Starting => tr!("服务正在启动", "Service starting"),
+        ServiceStatus::Stopped => tr!("服务未运行", "Service stopped"),
+        ServiceStatus::Running if !enrolled => tr!("无法确认账户登记", "Enrollment unverified"),
+        ServiceStatus::Running if !connected => tr!("服务运行中 · 未连接", "Service running · Disconnected"),
+        ServiceStatus::Running if active => tr!("正在回传安全桌面画面", "Streaming secure desktop"),
+        ServiceStatus::Running => tr!("已连接", "Connected"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::locale::{with_language, Language};
+
+    #[test]
+    fn running_service_is_not_a_connection() {
+        with_language(Language::Chinese, || {
+            for active in [false, true] {
+                assert_eq!(label(ServiceStatus::Running, true, false, active), "服务运行中 · 未连接");
+            }
+            assert_eq!(label(ServiceStatus::Running, true, true, false), "已连接");
         });
-    response.inner || response.should_close()
-}
-
-pub(super) fn show(ui: &mut egui::Ui) {
-    if crate::paths::legacy_migration_pending() {
-        ui.label(tr!(
-            "等待完成计算机级迁移。Windows 批准迁移后，安装程序会自动配置安全桌面桥接。",
-            "Waiting for machine-wide migration. After Windows approves the migration, Setup will configure the secure desktop bridge automatically.",
-        ));
-        return;
+        with_language(Language::English, || {
+            assert_eq!(label(ServiceStatus::Starting, true, true, true), "Service starting");
+            assert_eq!(label(ServiceStatus::Unknown, true, true, true), "Service status unavailable");
+            assert_eq!(label(ServiceStatus::Running, false, true, true), "Enrollment unverified");
+        });
     }
-    if !crate::paths::is_machine_install() {
-        ui.label(tr!(
-            "当前从按用户或便携目录运行。安全桌面桥接由计算机级安装程序自动配置。",
-            "Running from a per-user or portable installation. Machine-wide Setup configures the secure desktop bridge automatically.",
-        ));
-        return;
-    }
-
-    let status = secure_desktop::service_status();
-    let enrolled = status != ServiceStatus::NotInstalled && secure_desktop::enrolled_here();
-    let status_text = match status {
-        ServiceStatus::NotInstalled => tr!("未安装", "Not installed"),
-        ServiceStatus::Stopped => tr!("已安装 · 未运行", "Installed · not running"),
-        ServiceStatus::Running => tr!("运行中", "Running"),
-    };
-    ui.label(tr!(
-        format!("桥接服务：{status_text}"),
-        format!("Bridge service: {status_text}")
-    ));
-    if status == ServiceStatus::Running && enrolled {
-        let conn = if secure_desktop::secure_active() {
-            tr!("正在回传安全桌面画面", "Streaming the secure desktop")
-        } else if secure_desktop::connected() {
-            tr!(
-                "已连接 · 等待 UAC 弹窗",
-                "Connected · waiting for a UAC prompt"
-            )
-        } else {
-            tr!("正在连接桥接…", "Connecting to the bridge…")
-        };
-        ui.label(conn);
-    }
-    if status == ServiceStatus::Running && !enrolled {
-        ui.label(tr!(
-            "当前 Windows 账户未登记桥接。",
-            "The current Windows account is not enrolled for the bridge.",
-        ));
-    } else if status != ServiceStatus::Running {
-        ui.label(tr!(
-            "桥接服务由 RCRemote 安装程序配置和修复。",
-            "RCRemote Setup configures and repairs the bridge service.",
-        ));
-    }
-    ui.ctx().request_repaint_after(Duration::from_secs(1));
 }

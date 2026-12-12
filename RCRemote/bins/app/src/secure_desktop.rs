@@ -953,7 +953,9 @@ pub(crate) fn inject_held(epoch: u64, input: HeldInput, down: bool) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceStatus {
+    Unknown,
     NotInstalled,
+    Starting,
     Stopped,
     Running,
 }
@@ -972,22 +974,22 @@ pub fn service_status() -> ServiceStatus {
     let service_name = wide(SERVICE_NAME);
     unsafe {
         let Ok(manager) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
-            return ServiceStatus::Stopped;
+            return ServiceStatus::Unknown;
         };
         let _manager = ScHandle(manager);
-        let Ok(service) =
-            OpenServiceW(manager, PCWSTR(service_name.as_ptr()), SERVICE_QUERY_STATUS)
-        else {
-            return ServiceStatus::NotInstalled;
+        let service = match OpenServiceW(manager, PCWSTR(service_name.as_ptr()), SERVICE_QUERY_STATUS) {
+            Ok(service) => service,
+            Err(error) if win32_code(&error) == windows::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST.0 => return ServiceStatus::NotInstalled,
+            Err(_) => return ServiceStatus::Unknown,
         };
         let _service = ScHandle(service);
         let mut status = SERVICE_STATUS::default();
         if QueryServiceStatus(service, &mut status).is_err() {
-            return ServiceStatus::Stopped;
+            return ServiceStatus::Unknown;
         }
-        if status.dwCurrentState == SERVICE_RUNNING
-            || status.dwCurrentState == SERVICE_START_PENDING
-        {
+        if status.dwCurrentState == SERVICE_START_PENDING {
+            ServiceStatus::Starting
+        } else if status.dwCurrentState == SERVICE_RUNNING {
             ServiceStatus::Running
         } else {
             ServiceStatus::Stopped
