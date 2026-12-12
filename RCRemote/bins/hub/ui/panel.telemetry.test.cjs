@@ -4,7 +4,8 @@ const { join } = require("node:path");
 const { test } = require("node:test");
 const vm = require("node:vm");
 
-const source = readFileSync(join(__dirname, "panel.js"), "utf8").replace(/^import[^\n]+\n/, "");
+const source = readFileSync(join(__dirname, "panel.js"), "utf8").replace(/^import[^\n]+\n/gm, "");
+const collapseSource = readFileSync(join(__dirname, "list-collapse.js"), "utf8").replace("export ", "");
 
 function setup({ unlocked = true } = {}) {
   const elements = new Map();
@@ -12,14 +13,21 @@ function setup({ unlocked = true } = {}) {
   const chart = [];
   function element() {
     return {
-      value: "", textContent: "", hidden: false, children: [], handlers: new Map(),
+      value: "", textContent: "", hidden: false, children: [], handlers: new Map(), dataset: {},
+      ownerDocument: {},
+      contains() { return false; },
       append(child) { this.children.push(child); },
+      insertBefore(child, before) { this.children.splice(this.children.indexOf(before), 0, child); },
       replaceChildren(...children) { this.children = children; },
       addEventListener(name, handler) { this.handlers.set(name, handler); },
       setAttribute() {},
+      getAttribute() { return null; },
       removeAttribute() {},
       reset() {},
       focus() {},
+      toggleAttribute() {},
+      showModal() { this.open = true; },
+      close() { this.open = false; },
       click() { this.handlers.get("click")(); },
       change(value) {
         this.value = value;
@@ -28,7 +36,7 @@ function setup({ unlocked = true } = {}) {
     };
   }
   function getElementById(id) {
-    if (!elements.has(id)) elements.set(id, element());
+    if (!elements.has(id)) elements.set(id, { ...element(), id });
     return elements.get(id);
   }
   const document = { ...element(), getElementById, createElement: element, createDocumentFragment: element };
@@ -47,14 +55,18 @@ function setup({ unlocked = true } = {}) {
     controller: new AbortController(),
   };
   const hooks = {};
-  vm.runInNewContext(source.replace(/\}\)\(\);\s*$/, `
+  vm.runInNewContext(collapseSource + source.replace(/\}\)\(\);\s*$/, `
     if (unlocked) session = current;
     Object.assign(hooks, { paintForwardQuality, refreshTelemetry, telemetryTrend, renderTelemetry, request, refresh,
-      openAction, getSession: () => session });
+      openAction, openQueue, getSession: () => session });
   })();`), {
     document, current, unlocked, hooks, AbortSignal, AbortController, window: element(), performance,
     setInterval: () => 1, clearInterval() {},
     createDirectory: () => ({ reset() {} }),
+    bindGithubLogin: (_byId, _canStart, startSession) => {
+      hooks.authorizeGithub = startSession;
+      return { cancel() {} };
+    },
     Option: function (text, value) { Object.assign(this, { text, value }); },
     getComputedStyle: () => ({ getPropertyValue: () => "#116655" }),
     fetch: (path, options) => new Promise((resolve) => {
@@ -139,6 +151,83 @@ test("requests the default range and ignores late responses after changing it", 
   await initial;
   assert.equal(current.telemetry.hours, 168);
   assert.equal(byId("telemetry-table").hidden, false);
+});
+
+test("a GitHub token must pass admin overview before unlocking the console", async () => {
+  const { hooks, requests, byId } = setup({ unlocked: false });
+  hooks.authorizeGithub("issued-organization-token");
+  assert.equal(requests[0].path, "./overview?compact=true");
+  assert.equal(requests[0].options.headers.Authorization, "Bearer issued-organization-token");
+  assert.equal(byId("admin-key").value, "");
+  requests[0].rejectWith(403);
+  for (const request of requests.slice(1)) request.rejectWith(403);
+  await new Promise(setImmediate);
+  assert.equal(hooks.getSession(), null);
+  assert.equal(byId("dashboard").hidden, true);
+  assert.match(byId("login-status").textContent, /缺少管理员权限/);
+});
+
+test("explicit lock clears the GitHub credential locally and posts it only to admin logout", async () => {
+  const { hooks, requests, byId } = setup({ unlocked: false });
+  hooks.authorizeGithub("scoped-token");
+  const current = hooks.getSession();
+  const locked = byId("lock").handlers.get("click")();
+  assert.equal(hooks.getSession(), null);
+  assert.equal(current.token, "");
+  const logout = requests.at(-1);
+  assert.equal(logout.path, "/api/v1/admin/logout");
+  assert.equal(logout.options.method, "POST");
+  assert.equal(logout.options.headers.Authorization, "Bearer scoped-token");
+  logout.complete({});
+  await locked;
+});
+
+test("version reload preserves expansion for the same relay and folds a different relay", async () => {
+  const { hooks, current, requests, byId } = setup();
+  current.overview.relays = ["one", "two"].map((id) => ({ id, allow_updates: true, version: "1.7.0" }));
+  const notes = [
+    "## 变更", ...Array.from({ length: 7 }, (_, index) => `- 条目 ${index + 1}`),
+    "", "完整补充说明。", "- 单独的小列表",
+  ].join("\n");
+  const versions = Array.from({ length: 8 }, (_, index) => ({ version: `1.8.${8 - index}`, notes }));
+  const picker = byId("latest-release");
+  const toggle = byId("latest-release-collapse");
+  const shown = (list) => list.children.filter((row) => !row.hidden).length;
+  async function load(id, catalog = versions) {
+    byId("action-dialog").close();
+    const pending = hooks.openQueue(id);
+    assert.equal(requests.at(-1).path, "./relay-versions");
+    requests.at(-1).complete({ versions: catalog });
+    await pending;
+  }
+
+  await load("one");
+  assert.equal(shown(picker), 5);
+  const first = picker.children[0];
+  assert.equal(first.children[0].children[0].textContent, "最新版 · v1.8.8");
+  const releaseNotes = first.children.find((child) => child.className === "release-notes");
+  const [heading, notesToggle, bullets, paragraph, smallList] = releaseNotes.children;
+  assert.equal(heading.textContent, "变更");
+  assert.equal(shown(bullets), 5);
+  assert.equal(notesToggle.textContent, "展开其余 2 项");
+  assert.equal(paragraph.textContent, "完整补充说明。");
+  assert.equal(shown(smallList), 1);
+  notesToggle.click();
+  toggle.click();
+  assert.equal(shown(picker), 8);
+  assert.equal(shown(bullets), 7);
+
+  await load("one", versions.slice(0, 7));
+  assert.equal(shown(picker), 7);
+  assert.equal(toggle.textContent, "收起");
+  assert.ok(picker.children[0].children.includes(releaseNotes));
+  assert.equal(shown(bullets), 7);
+
+  await load("two");
+  assert.equal(shown(picker), 5);
+  assert.equal(toggle.textContent, "展开其余 3 项");
+  const otherNotes = picker.children[0].children.find((child) => child.className === "release-notes");
+  assert.equal(shown(otherNotes.children[2]), 5);
 });
 
 test("filters the returned rows and retains the 500-row limit notice", () => {

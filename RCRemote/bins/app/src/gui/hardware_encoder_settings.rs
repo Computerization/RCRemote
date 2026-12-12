@@ -20,6 +20,24 @@ enum Verification {
 
 static VERIFICATION: Mutex<Verification> = Mutex::new(Verification::Idle);
 
+/// Start once after the UI is ready. Device probing must never hold up the
+/// event loop or require opening Settings to populate the capability report.
+pub(super) fn start_automatic_detection() {
+    START.call_once(|| {
+        if std::thread::Builder::new()
+            .name("hardware-encoder-probe".into())
+            .spawn(|| {
+                let _ = RESULT.set(Some(hardware_video_capabilities::probe()));
+                super::wake();
+                start_verification();
+            })
+            .is_err()
+        {
+            let _ = RESULT.set(None);
+        }
+    });
+}
+
 fn start_verification() {
     {
         let mut state = VERIFICATION.lock().unwrap();
@@ -46,18 +64,7 @@ pub(super) fn title() -> &'static str {
 }
 
 pub(super) fn details() -> String {
-    START.call_once(|| {
-        if std::thread::Builder::new()
-            .name("hardware-encoder-probe".into())
-            .spawn(|| {
-                let _ = RESULT.set(Some(hardware_video_capabilities::probe()));
-                super::wake();
-            })
-            .is_err()
-        {
-            let _ = RESULT.set(None);
-        }
-    });
+    start_automatic_detection();
 
     let status = match RESULT.get() {
         Some(Some(capabilities)) => format!(
@@ -77,8 +84,8 @@ pub(super) fn details() -> String {
         .into(),
     };
     let note = tr!(
-        "结果仅反映 Windows Media Foundation 的硬件编码器注册情况。RCRemote 的编码选项和串流能力由应用决定。",
-        "This lists hardware encoders registered with Windows Media Foundation. RCRemote determines which codecs it can offer and stream.",
+        "启动时自动检测。会话取被控端编码与主控端解码能力的交集；实际分辨率下初始化失败时自动回退。",
+        "Detected automatically at startup. Sessions require a host encoder and controller decoder; initialization failure at the requested resolution triggers fallback.",
     );
     format!("{status}\n\n{note}")
 }
@@ -86,10 +93,11 @@ pub(super) fn details() -> String {
 pub(super) fn show(ui: &mut egui::Ui) {
     ui.label(details());
     ui.separator();
-    ui.label(tr!(
-        "使用 320 × 256、30 FPS 的 NV12 合成画面验证本机编码和解码。通过仅代表该验证格式可用，不能据此判断 RCRemote 能否用该编码串流。",
-        "Verify local encoding and decoding with synthetic 320 × 256 NV12 video at 30 FPS. Passing applies only to this test format and does not establish RCRemote streaming support.",
-    ));
+    ui.label(tr!("本机编解码验证", "Local encode/decode verification"))
+        .on_hover_text(tr!(
+            "使用 320 × 256、30 FPS 的 NV12 合成画面。验证通过不代表所有分辨率、帧率或色度格式都受支持；远控连接会另行协商并初始化。",
+            "Uses synthetic 320 × 256 NV12 video at 30 FPS. Passing does not guarantee every resolution, frame rate or chroma format; each session negotiates and initializes separately.",
+        ));
 
     let state = *VERIFICATION.lock().unwrap();
     let label = match state {

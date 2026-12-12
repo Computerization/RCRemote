@@ -810,6 +810,7 @@ impl Directory {
             })
             .unzip();
         Ok(Some(SyncReply {
+            administrator: false,
             controlled_devices,
             update_devices: updates.devices,
             update_status: updates.status,
@@ -1334,6 +1335,10 @@ impl Directory {
                 }
             })
             .collect()
+    }
+
+    pub(crate) fn owner_github_user(&self) -> Option<u64> {
+        self.relay_policy.accounts.owner_github_user
     }
 
     pub(crate) fn admin_policy(&self) -> AdminPolicy {

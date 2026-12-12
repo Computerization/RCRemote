@@ -1,0 +1,1167 @@
+//! UAC 安全桌面（同意提示）的远程显示与点击 —— GUI 进程侧的客户端与线协议。
+//!
+//! 背景：UAC 弹窗运行在独立的 "Winlogon" 安全桌面上。普通用户进程既抓不到
+//! 它的画面，也向它发送不了输入 —— 这是 Windows 的设计。所以本功能拆成两半：
+//!   * `secure_service`（SYSTEM 服务）按会话拉起 `secure_bridge`（SYSTEM，运行在
+//!     用户会话里），由桥接进程附着到安全桌面抓屏、注入输入；
+//!   * 本模块：运行在普通用户 GUI 进程里的客户端，通过本机命名管道取画面、发输入。
+//!
+//! 桥接端校验登记的客户端 SID、会话、映像路径和握手密钥。密钥可由 SYSTEM、
+//! Administrators 和登记的 SID 读取，登记 SID 的权限仅限读取。客户端校验管道
+//! 由 SYSTEM 所有且服务端处于同一会话。桥接在 Winlogon 桌面验证前台 consent.exe。
+//!
+//! 线协议 v2 使用小端编码，每条消息为 `[u32 长度][u8 类型][负载]`，长度含类型字节。
+//! Desktop 消息公布提示框代次（0 表示关闭），输入消息携带相同代次。会话撤销使用
+//! 普通 Key/Button 抬起消息，桥接在提示框结束或管道退出时清理仍持有的输入。
+
+#![cfg(windows)]
+
+use rcremote::input::{HeldInput, MouseMsg};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_PIPE_BUSY, HANDLE, HLOCAL,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    TOKEN_QUERY, TOKEN_USER,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE,
+    OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, PeekNamedPipe};
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::Services::{
+    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_HANDLE,
+    SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
+    SERVICE_STATUS,
+};
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::System::IO::{
+    CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
+};
+use windows::Win32::UI::Shell::{
+    FOLDERID_ProgramData, SHGetKnownFolderPath, ShellExecuteW, KF_FLAG_DEFAULT,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+pub const SERVICE_NAME: &str = "RCRemoteSecureDesktop";
+pub const PROTOCOL_VERSION: u32 = 2;
+pub const KEY_LEN: usize = 32;
+const SYSTEM_SID: &str = "S-1-5-18";
+const RETRY_MIN: Duration = Duration::from_millis(500);
+const RETRY_MAX: Duration = Duration::from_secs(10);
+const LOG_INTERVAL_SECS: u64 = 30;
+static LAST_LOG_SECS: AtomicU64 = AtomicU64::new(0);
+
+// ---------------------------------------------------------------------------
+// 线协议
+// ---------------------------------------------------------------------------
+
+pub mod wire {
+    pub const HELLO: u8 = 1;
+    pub const MOVE: u8 = 2;
+    pub const BUTTON: u8 = 3;
+    pub const WHEEL: u8 = 4;
+    pub const KEY: u8 = 5;
+    pub const UNICODE: u8 = 6;
+    pub const PING: u8 = 7;
+    pub const HELLO_ACK: u8 = 0x80;
+    pub const DESKTOP: u8 = 0x81;
+    pub const FRAME: u8 = 0x82;
+    pub const PONG: u8 = 0x83;
+    /// 一条消息（含长度前缀）的上限：8K 全屏 BGRA 也只有 ~132MB，这里按 64MB 截断。
+    pub const MAX_MESSAGE_BYTES: usize = 64 << 20;
+}
+
+#[derive(Debug, PartialEq)]
+pub struct SecureFrame {
+    pub origin: (i32, i32),
+    pub width: i32,
+    pub height: i32,
+    pub stride: usize,
+    /// BGRA，自顶向下，每行 `stride` 字节。
+    pub pixels: Vec<u8>,
+}
+
+impl SecureFrame {
+    pub fn len(&self) -> usize {
+        self.stride * self.height as usize
+    }
+}
+
+/// 桥接 → 客户端 的消息。
+#[derive(Debug, PartialEq)]
+pub enum ToClient {
+    HelloAck { ok: bool, reason: String },
+    Desktop { epoch: u32 },
+    Frame(SecureFrame),
+    Pong,
+}
+
+/// 客户端 → 桥接 的消息。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ToBridge<'a> {
+    Hello {
+        key: &'a [u8; KEY_LEN],
+        pid: u32,
+    },
+    Move {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    },
+    Button {
+        button: u8,
+        down: bool,
+    },
+    Wheel {
+        delta: i16,
+        horizontal: bool,
+    },
+    Key {
+        vk: u16,
+        scancode: u16,
+        extended: bool,
+        down: bool,
+    },
+    Unicode(&'a [u16]),
+    Ping,
+}
+
+fn put_u8(out: &mut Vec<u8>, v: u8) {
+    out.push(v);
+}
+fn put_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn put_i32(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+/// 编码成不含长度前缀的消息体（`[u8 类型][负载]`）。
+pub fn encode(msg: ToBridge<'_>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48);
+    match msg {
+        ToBridge::Hello { key, pid } => {
+            put_u8(&mut out, wire::HELLO);
+            put_u32(&mut out, PROTOCOL_VERSION);
+            out.extend_from_slice(key);
+            put_u32(&mut out, pid);
+        }
+        ToBridge::Move { x, y, w, h } => {
+            put_u8(&mut out, wire::MOVE);
+            put_i32(&mut out, x);
+            put_i32(&mut out, y);
+            put_i32(&mut out, w);
+            put_i32(&mut out, h);
+        }
+        ToBridge::Button { button, down } => {
+            put_u8(&mut out, wire::BUTTON);
+            put_u8(&mut out, button);
+            put_u8(&mut out, u8::from(down));
+        }
+        ToBridge::Wheel { delta, horizontal } => {
+            put_u8(&mut out, wire::WHEEL);
+            out.extend_from_slice(&delta.to_le_bytes());
+            put_u8(&mut out, u8::from(horizontal));
+        }
+        ToBridge::Key {
+            vk,
+            scancode,
+            extended,
+            down,
+        } => {
+            put_u8(&mut out, wire::KEY);
+            put_u16(&mut out, vk);
+            put_u16(&mut out, scancode);
+            put_u8(&mut out, u8::from(extended));
+            put_u8(&mut out, u8::from(down));
+        }
+        ToBridge::Unicode(units) => {
+            put_u8(&mut out, wire::UNICODE);
+            put_u32(&mut out, units.len() as u32);
+            for unit in units {
+                put_u16(&mut out, *unit);
+            }
+        }
+        ToBridge::Ping => put_u8(&mut out, wire::PING),
+    }
+    out
+}
+
+/// 加上长度前缀，得到可直接写入管道的字节。
+pub fn frame_message(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 4);
+    put_u32(&mut out, body.len() as u32);
+    out.extend_from_slice(body);
+    out
+}
+
+pub struct Cursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    pub fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+    pub fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+    pub fn u8(&mut self) -> Result<u8, String> {
+        let v = *self.buf.get(self.pos).ok_or("消息截断")?;
+        self.pos += 1;
+        Ok(v)
+    }
+    pub fn u16(&mut self) -> Result<u16, String> {
+        let bytes = self.take(2)?;
+        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    }
+    pub fn i16(&mut self) -> Result<i16, String> {
+        Ok(self.u16()? as i16)
+    }
+    pub fn u32(&mut self) -> Result<u32, String> {
+        let bytes = self.take(4)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+    pub fn i32(&mut self) -> Result<i32, String> {
+        Ok(self.u32()? as i32)
+    }
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if self.remaining() < n {
+            return Err(format!(
+                "消息截断：需要 {n} 字节，只剩 {}",
+                self.remaining()
+            ));
+        }
+        let slice = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(slice)
+    }
+    pub fn rest(&self) -> &'a [u8] {
+        &self.buf[self.pos..]
+    }
+}
+
+/// 解析桥接发来的消息体（不含长度前缀）。
+pub fn decode(body: &[u8]) -> Result<ToClient, String> {
+    let mut c = Cursor::new(body);
+    let kind = c.u8()?;
+    match kind {
+        wire::HELLO_ACK => {
+            let ok = c.u8()? == 1;
+            let len = c.u32()? as usize;
+            let bytes = c.take(len)?;
+            let reason = String::from_utf8_lossy(bytes).into_owned();
+            Ok(ToClient::HelloAck { ok, reason })
+        }
+        wire::DESKTOP => {
+            let epoch = c.u32()?;
+            if c.remaining() != 0 {
+                return Err("桌面状态包含多余数据".into());
+            }
+            Ok(ToClient::Desktop { epoch })
+        }
+        wire::FRAME => {
+            let origin_x = c.i32()?;
+            let origin_y = c.i32()?;
+            let width = c.i32()?;
+            let height = c.i32()?;
+            let stride = c.u32()? as usize;
+            if width <= 0
+                || height <= 0
+                || stride < width as usize * 4
+                || stride > 1 << 20
+                || height > 1 << 16
+            {
+                return Err(format!("画面几何非法: {width}x{height} stride {stride}"));
+            }
+            let pixels = c.take(stride * height as usize)?.to_vec();
+            Ok(ToClient::Frame(SecureFrame {
+                origin: (origin_x, origin_y),
+                width,
+                height,
+                stride,
+                pixels,
+            }))
+        }
+        wire::PONG => Ok(ToClient::Pong),
+        other => Err(format!("未知消息类型 {other}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 文件位置与配置
+// ---------------------------------------------------------------------------
+
+fn program_data_dir() -> Result<PathBuf, String> {
+    let folder =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_DEFAULT, HANDLE::default()) }
+            .map_err(|e| format!("无法定位 ProgramData: {e}"))?;
+    let path = unsafe { folder.to_string() };
+    unsafe { CoTaskMemFree(Some(folder.0.cast())) };
+    let path = path.map_err(|e| format!("无法读取 ProgramData 路径: {e}"))?;
+    Ok(PathBuf::from(path).join("RCRemoteSecureDesktop"))
+}
+
+/// 服务 / 桥接进程共用的追加式日志（带时间戳，失败静默）。
+pub fn log_line(message: &str) {
+    use std::io::Write;
+    let Ok(dir) = program_data_dir() else { return };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("secure-desktop.log"))
+    {
+        let _ = writeln!(file, "[{now}] {message}");
+    }
+}
+
+pub(crate) const PIPE_CLIENT_ACCESS: u32 = 0x0012_019b;
+
+fn system_owned_pipe(handle: HANDLE) -> bool {
+    let mut owner = PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    let mut sid = PWSTR::null();
+    unsafe {
+        if GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut descriptor),
+        )
+        .0 != 0
+        {
+            return false;
+        }
+        let trusted = ConvertSidToStringSidW(owner, &mut sid).is_ok()
+            && sid.to_string().ok().as_deref() == Some(SYSTEM_SID);
+        let _ = LocalFree(HLOCAL(sid.0.cast()));
+        let _ = LocalFree(HLOCAL(descriptor.0));
+        trusted
+    }
+}
+
+pub fn pipe_name(session: u32) -> String {
+    format!(r"\\.\pipe\{SERVICE_NAME}-{session}")
+}
+
+/// 安装脚本写下的配置。
+#[derive(Debug, Default, Clone)]
+pub struct Config {
+    /// 允许连接桥接的 GUI 可执行文件完整路径。
+    pub client_path: Option<PathBuf>,
+    /// 唯一允许连接桥接的用户 SID。
+    pub user_sid: Option<String>,
+}
+
+impl Config {
+    pub fn load() -> Result<Self, String> {
+        let path = program_data_dir()?.join("secure-desktop.json");
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+        Ok(Self {
+            client_path: json_string(&text, "client_path").map(PathBuf::from),
+            user_sid: json_string(&text, "user_sid"),
+        })
+    }
+}
+
+pub fn read_key() -> Result<[u8; KEY_LEN], String> {
+    let path = program_data_dir()?.join("secure-desktop.key");
+    let bytes = std::fs::read(&path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let key: [u8; KEY_LEN] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| format!("密钥长度应为 {KEY_LEN} 字节，实际 {}", bytes.len()))?;
+    Ok(key)
+}
+
+/// 极简 JSON 字符串字段读取（配置文件只有两个扁平字段，不值得引入 serde）。
+fn json_string(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = json.find(&needle)? + needle.len();
+    let rest = json[start..].trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+                }
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+pub fn current_session_id() -> u32 {
+    let mut session = 0u32;
+    unsafe {
+        let _ = ProcessIdToSessionId(std::process::id(), &mut session);
+    }
+    session
+}
+
+// ---------------------------------------------------------------------------
+// 令牌 / SID 工具
+// ---------------------------------------------------------------------------
+
+pub fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn token_user_sid(token: HANDLE) -> Option<String> {
+    unsafe {
+        let mut len = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0usize; (len as usize).div_ceil(std::mem::size_of::<usize>())];
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            len,
+            &mut len,
+        )
+        .ok()?;
+        let user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+        let mut text = PWSTR::null();
+        ConvertSidToStringSidW(user.User.Sid, &mut text).ok()?;
+        let sid = text.to_string().unwrap_or_default();
+        LocalFree(HLOCAL(text.0.cast()));
+        (!sid.is_empty()).then_some(sid)
+    }
+}
+
+/// 进程主令牌的用户 SID；无权查询时返回 None。
+pub fn process_user_sid(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut token = HANDLE::default();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+        let _ = CloseHandle(process);
+        opened.ok()?;
+        let sid = token_user_sid(token);
+        let _ = CloseHandle(token);
+        sid
+    }
+}
+
+pub fn current_user_sid() -> Option<String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let sid = token_user_sid(token);
+        let _ = CloseHandle(token);
+        sid
+    }
+}
+
+/// 同一路径的规范化比较（去掉 8.3 短名 / `\\?\` 前缀差异，忽略大小写）。
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    let canonical = |p: &Path| {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_lowercase()
+    };
+    canonical(a) == canonical(b)
+}
+
+// ---------------------------------------------------------------------------
+// 管道 I/O
+// ---------------------------------------------------------------------------
+
+pub struct Pipe(pub HANDLE);
+
+unsafe impl Send for Pipe {}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+pub fn win32_code(error: &windows::core::Error) -> u32 {
+    (error.code().0 as u32) & 0xFFFF
+}
+
+const PIPE_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) fn pipe_operation(
+    handle: HANDLE,
+    timeout: Option<Duration>,
+    start: impl FnOnce(&mut OVERLAPPED) -> windows::core::Result<()>,
+) -> windows::core::Result<u32> {
+    let event = Pipe(unsafe { CreateEventW(None, true, false, None) }?);
+    let mut operation = OVERLAPPED {
+        hEvent: event.0,
+        ..Default::default()
+    };
+    let mut transferred = 0;
+    match start(&mut operation) {
+        Ok(()) => unsafe { GetOverlappedResult(handle, &operation, &mut transferred, false) }?,
+        Err(e) if win32_code(&e) == ERROR_IO_PENDING.0 => {
+            if let Some(timeout) = timeout {
+                let result = unsafe {
+                    GetOverlappedResultEx(
+                        handle,
+                        &operation,
+                        &mut transferred,
+                        timeout.as_millis() as u32,
+                        false,
+                    )
+                };
+                if result.is_err() {
+                    // The kernel must finish with the buffer and OVERLAPPED before either is dropped.
+                    unsafe {
+                        let _ = CancelIoEx(handle, Some(&operation));
+                        let _ = GetOverlappedResult(handle, &operation, &mut transferred, true);
+                    }
+                }
+                result?;
+            } else {
+                unsafe { GetOverlappedResult(handle, &operation, &mut transferred, true) }?;
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(transferred)
+}
+
+pub(crate) fn wait_for_message(handle: HANDLE) -> Result<bool, String> {
+    let mut available = 0;
+    unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut available), None) }
+        .map_err(|e| format!("查询管道失败: {e}"))?;
+    Ok(available != 0)
+}
+
+fn read_exact(handle: HANDLE, mut buf: &mut [u8], deadline: Instant) -> Result<(), String> {
+    while !buf.is_empty() {
+        let timeout = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or("读取管道超时")?;
+        let got = pipe_operation(handle, Some(timeout), |operation| unsafe {
+            ReadFile(handle, Some(buf), None, Some(operation))
+        })
+        .map_err(|e| format!("读取管道失败: {e}"))?;
+        if got == 0 {
+            return Err("管道已关闭".into());
+        }
+        buf = &mut buf[got as usize..];
+    }
+    Ok(())
+}
+
+pub fn write_all(handle: HANDLE, mut buf: &[u8]) -> Result<(), String> {
+    let deadline = Instant::now() + PIPE_IO_TIMEOUT;
+    while !buf.is_empty() {
+        let timeout = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or("写入管道超时")?;
+        let put = pipe_operation(handle, Some(timeout), |operation| unsafe {
+            WriteFile(handle, Some(buf), None, Some(operation))
+        })
+        .map_err(|e| format!("写入管道失败: {e}"))?;
+        if put == 0 {
+            return Err("管道写入未取得进展".into());
+        }
+        buf = &buf[put as usize..];
+    }
+    Ok(())
+}
+
+/// 读取一条带长度前缀的消息体。
+pub fn read_message(handle: HANDLE) -> Result<Vec<u8>, String> {
+    read_message_limit(handle, wire::MAX_MESSAGE_BYTES)
+}
+
+pub(crate) fn read_message_limit(handle: HANDLE, max_len: usize) -> Result<Vec<u8>, String> {
+    let deadline = Instant::now() + PIPE_IO_TIMEOUT;
+    let mut len = [0u8; 4];
+    read_exact(handle, &mut len, deadline)?;
+    let len = u32::from_le_bytes(len) as usize;
+    if len == 0 || len > max_len {
+        return Err(format!("消息长度非法: {len}"));
+    }
+    let mut body = vec![0u8; len];
+    read_exact(handle, &mut body, deadline)?;
+    Ok(body)
+}
+
+pub fn write_message(handle: HANDLE, body: &[u8]) -> Result<(), String> {
+    write_all(handle, &frame_message(body))
+}
+
+// ---------------------------------------------------------------------------
+// GUI 侧客户端
+// ---------------------------------------------------------------------------
+
+struct Shared {
+    /// 已完成握手并完成 SYSTEM 服务端校验。
+    connected: AtomicBool,
+    /// 桥接正在提供安全桌面画面（只在首帧到达后置位）。
+    active: AtomicBool,
+    epoch: AtomicU64,
+    generation: AtomicU64,
+    seen: AtomicU64,
+    frame: Mutex<Option<Arc<SecureFrame>>>,
+    writer: Mutex<Option<SyncSender<(u64, Vec<u8>)>>>,
+}
+
+impl Shared {
+    fn disconnect(&self) {
+        self.connected.store(false, Ordering::Release);
+        self.active.store(false, Ordering::Release);
+        self.epoch.store(0, Ordering::Release);
+        *self.frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
+static THREAD: OnceLock<()> = OnceLock::new();
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+
+fn shared() -> Option<&'static Shared> {
+    SHARED.get().map(Arc::as_ref)
+}
+
+/// 启动（仅一次）连接桥接的后台线程。服务未安装时线程会低频重试，几乎不占资源。
+pub fn ensure_started() {
+    THREAD.get_or_init(|| {
+        let shared = SHARED
+            .get_or_init(|| {
+                Arc::new(Shared {
+                    connected: AtomicBool::new(false),
+                    active: AtomicBool::new(false),
+                    epoch: AtomicU64::new(0),
+                    generation: AtomicU64::new(0),
+                    seen: AtomicU64::new(0),
+                    frame: Mutex::new(None),
+                    writer: Mutex::new(None),
+                })
+            })
+            .clone();
+        let _ = std::thread::Builder::new()
+            .name("secure-desktop-client".into())
+            .spawn(move || connector(shared));
+    });
+}
+
+fn log_throttled(message: String) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last = LAST_LOG_SECS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= LOG_INTERVAL_SECS
+        && LAST_LOG_SECS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        rcremote::warn2!("{message}");
+    }
+}
+
+fn connector(shared: Arc<Shared>) {
+    let name = pipe_name(current_session_id());
+    let mut retry = RETRY_MIN;
+    loop {
+        if rcremote::util::is_shutdown() {
+            break;
+        }
+        match connect_once(&shared, &name) {
+            Ok(()) => retry = RETRY_MIN,
+            Err(ConnectError::Quiet) => {}
+            Err(ConnectError::Loud(e)) => {
+                log_throttled(format!("安全桌面桥接: {e}"));
+                retry = (retry * 2).min(RETRY_MAX);
+            }
+        }
+        shared.disconnect();
+        let mut waited = Duration::ZERO;
+        while waited < retry {
+            if rcremote::util::is_shutdown() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            waited += Duration::from_millis(100);
+        }
+    }
+}
+
+enum ConnectError {
+    /// 服务未安装 / 管道暂忙：常态，不打日志。
+    Quiet,
+    Loud(String),
+}
+
+fn connect_once(shared: &Arc<Shared>, name: &str) -> Result<(), ConnectError> {
+    let name = wide(name);
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(name.as_ptr()),
+            PIPE_CLIENT_ACCESS,
+            FILE_SHARE_NONE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL
+                | FILE_FLAG_OVERLAPPED
+                | SECURITY_SQOS_PRESENT
+                | SECURITY_IDENTIFICATION,
+            None,
+        )
+    }
+    .map_err(|e| {
+        let code = win32_code(&e);
+        if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_PIPE_BUSY.0 {
+            ConnectError::Quiet
+        } else {
+            ConnectError::Loud(format!("打开管道失败: {e}"))
+        }
+    })?;
+    let pipe = Pipe(handle);
+    let mut server_pid = 0u32;
+    unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid) }
+        .map_err(|e| ConnectError::Loud(format!("查询管道服务端失败: {e}")))?;
+    let mut server_session = 0;
+    if !system_owned_pipe(handle)
+        || unsafe { ProcessIdToSessionId(server_pid, &mut server_session) }.is_err()
+        || server_session != current_session_id()
+    {
+        return Err(ConnectError::Loud(format!(
+            "拒绝非 SYSTEM 的管道服务端（pid {server_pid}）"
+        )));
+    }
+    let key = read_key().map_err(ConnectError::Loud)?;
+    write_message(
+        handle,
+        &encode(ToBridge::Hello {
+            key: &key,
+            pid: std::process::id(),
+        }),
+    )
+    .map_err(|e| ConnectError::Loud(e))?;
+    let first = read_message_limit(handle, 4096).map_err(ConnectError::Loud)?;
+    match decode(&first) {
+        Ok(ToClient::HelloAck { ok: true, .. }) => {}
+        Ok(ToClient::HelloAck { ok: false, reason }) => {
+            return Err(ConnectError::Loud(format!("桥接拒绝握手: {reason}")));
+        }
+        Ok(other) => return Err(ConnectError::Loud(format!("握手应答异常: {other:?}"))),
+        Err(e) => return Err(ConnectError::Loud(format!("握手应答解析失败: {e}"))),
+    }
+    rcremote::info!("安全桌面桥接已连接（服务端 pid {server_pid}）");
+    let (sender, receiver) = mpsc::sync_channel::<(u64, Vec<u8>)>(64);
+    *shared.writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(sender);
+    shared.connected.store(true, Ordering::Release);
+    let pipe_address = pipe.0 .0 as usize;
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let handle = HANDLE(pipe_address as *mut core::ffi::c_void);
+            while let Ok((epoch, body)) = receiver.recv() {
+                if !shared.connected.load(Ordering::Acquire) {
+                    break;
+                }
+                if shared.epoch.load(Ordering::Acquire) == epoch
+                    && write_message(handle, &body).is_err()
+                {
+                    shared.disconnect();
+                    break;
+                }
+            }
+        });
+        let connection = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed) << 32;
+        let result = receive_frames(shared, handle, connection);
+        shared.disconnect();
+        result
+    })
+}
+
+fn receive_frames(shared: &Shared, handle: HANDLE, connection: u64) -> Result<(), ConnectError> {
+    loop {
+        if !shared.connected.load(Ordering::Acquire) {
+            return Err(ConnectError::Quiet);
+        }
+        if !wait_for_message(handle).map_err(ConnectError::Loud)? {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        let body = read_message(handle).map_err(ConnectError::Loud)?;
+        match decode(&body) {
+            Ok(ToClient::Frame(frame)) => {
+                if shared.epoch.load(Ordering::Acquire) == 0 {
+                    return Err(ConnectError::Loud("未登记安全桌面代次".into()));
+                }
+                *shared.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(frame));
+                shared.generation.fetch_add(1, Ordering::Release);
+                shared.active.store(true, Ordering::Release);
+            }
+            Ok(ToClient::Desktop { epoch }) => {
+                shared.active.store(false, Ordering::Release);
+                let epoch = if epoch == 0 {
+                    0
+                } else {
+                    connection | u64::from(epoch)
+                };
+                shared.epoch.store(epoch, Ordering::Release);
+                *shared.frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            Ok(ToClient::Pong) | Ok(ToClient::HelloAck { .. }) => {}
+            Err(e) => return Err(ConnectError::Loud(format!("桥接消息解析失败: {e}"))),
+        }
+    }
+}
+
+/// 已与桥接完成握手（不代表安全桌面当前可见）。
+pub fn connected() -> bool {
+    shared().is_some_and(|s| s.connected.load(Ordering::Acquire))
+}
+
+/// 桥接正在提供 UAC 安全桌面的画面。
+pub fn secure_active() -> bool {
+    shared().is_some_and(|s| s.active.load(Ordering::Acquire))
+}
+
+/// 取尚未被采集线程消费的最新安全桌面帧。
+pub fn take_frame() -> Option<Arc<SecureFrame>> {
+    let s = shared()?;
+    if !s.active.load(Ordering::Acquire) {
+        return None;
+    }
+    let generation = s.generation.load(Ordering::Acquire);
+    if generation == s.seen.load(Ordering::Acquire) {
+        return None;
+    }
+    let frame = s.frame.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    s.seen.store(generation, Ordering::Release);
+    Some(frame)
+}
+
+pub(crate) fn active_input_epoch() -> Option<u64> {
+    let s = shared()?;
+    let epoch = s.epoch.load(Ordering::Acquire);
+    (epoch != 0 && s.connected.load(Ordering::Acquire) && s.active.load(Ordering::Acquire))
+        .then_some(epoch)
+}
+
+fn send(epoch: u64, msg: ToBridge<'_>) -> bool {
+    let Some(s) = shared() else {
+        return false;
+    };
+    let mut body = encode(msg);
+    body.extend_from_slice(&(epoch as u32).to_le_bytes());
+    let queued = {
+        let writer = s.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if active_input_epoch() != Some(epoch) {
+            return false;
+        }
+        writer.as_ref().map(|sender| sender.try_send((epoch, body)))
+    };
+    match queued {
+        Some(Ok(())) => true,
+        Some(Err(TrySendError::Full(_))) if matches!(msg, ToBridge::Move { .. }) => true,
+        Some(Err(TrySendError::Full(_))) => false,
+        _ => {
+            // Closing the pipe revokes pending input and releases delivered holds.
+            s.disconnect();
+            false
+        }
+    }
+}
+
+/// 把鼠标消息转发到安全桌面；安全桌面不可见时返回 false（调用方走原路径）。
+pub(crate) fn inject_mouse(epoch: u64, msg: MouseMsg) -> bool {
+    let msg = match msg {
+        MouseMsg::Move { x, y, abs: _, w, h } => ToBridge::Move { x, y, w, h },
+        MouseMsg::Button { button, down } => ToBridge::Button { button, down },
+        MouseMsg::Wheel { delta, horizontal } => ToBridge::Wheel { delta, horizontal },
+    };
+    send(epoch, msg)
+}
+
+pub(crate) fn inject_unicode(epoch: u64, units: &[u16]) -> bool {
+    send(epoch, ToBridge::Unicode(units))
+}
+
+pub(crate) fn inject_held(epoch: u64, input: HeldInput, down: bool) -> bool {
+    let msg = match input {
+        HeldInput::ScanCode { scancode, extended } => ToBridge::Key {
+            vk: 0,
+            scancode,
+            extended,
+            down,
+        },
+        HeldInput::Pause => ToBridge::Key {
+            vk: windows::Win32::UI::Input::KeyboardAndMouse::VK_PAUSE.0,
+            scancode: 0,
+            extended: false,
+            down,
+        },
+        HeldInput::Button(button) => ToBridge::Button { button, down },
+    };
+    send(epoch, msg)
+}
+
+// ---------------------------------------------------------------------------
+// 服务状态 / 安装
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceStatus {
+    NotInstalled,
+    Stopped,
+    Running,
+}
+
+struct ScHandle(SC_HANDLE);
+
+impl Drop for ScHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseServiceHandle(self.0);
+        }
+    }
+}
+
+pub fn service_status() -> ServiceStatus {
+    let service_name = wide(SERVICE_NAME);
+    unsafe {
+        let Ok(manager) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+            return ServiceStatus::Stopped;
+        };
+        let _manager = ScHandle(manager);
+        let Ok(service) =
+            OpenServiceW(manager, PCWSTR(service_name.as_ptr()), SERVICE_QUERY_STATUS)
+        else {
+            return ServiceStatus::NotInstalled;
+        };
+        let _service = ScHandle(service);
+        let mut status = SERVICE_STATUS::default();
+        if QueryServiceStatus(service, &mut status).is_err() {
+            return ServiceStatus::Stopped;
+        }
+        if status.dwCurrentState == SERVICE_RUNNING
+            || status.dwCurrentState == SERVICE_START_PENDING
+        {
+            ServiceStatus::Running
+        } else {
+            ServiceStatus::Stopped
+        }
+    }
+}
+
+/// 通过 UAC 提权运行安装脚本（弹一次系统提权确认）。
+pub fn install() -> Result<(), String> {
+    run_script("Install")
+}
+
+pub fn uninstall() -> Result<(), String> {
+    run_script("Uninstall")
+}
+
+fn run_script(action: &str) -> Result<(), String> {
+    const SCRIPT: &str = include_str!("../../../installer/secure-desktop.ps1");
+    let exe = std::env::current_exe().map_err(|e| format!("定位程序路径失败: {e}"))?;
+    let exe = exe.to_str().ok_or("程序路径无法转换为 Unicode")?;
+    let sid = current_user_sid().ok_or("无法读取当前用户 SID")?;
+    // Keep the elevated payload and path out of writable files and command syntax.
+    let hex = |value: &str| -> String { value.bytes().map(|byte| format!("{byte:02x}")).collect() };
+    let script_hex = hex(SCRIPT);
+    let exe_hex = hex(exe);
+    let params = format!(
+        "-NoProfile -NonInteractive -WindowStyle Hidden -Command \"$ErrorActionPreference='Stop'; function FromHex($h) {{$b=[byte[]]::new($h.Length / 2); for($i=0;$i -lt $b.Length;$i++){{$b[$i]=[Convert]::ToByte($h.Substring(2*$i,2),16)}}; [Text.Encoding]::UTF8.GetString($b)}}; & ([ScriptBlock]::Create((FromHex '{script_hex}'))) -Action {action} -ClientPath (FromHex '{exe_hex}') -UserSid {sid}\""
+    );
+    if params.len() > 30_000 {
+        return Err("安装程序的命令行超出 Windows 长度限制".into());
+    }
+    let mut system_directory = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(Some(&mut system_directory)) } as usize;
+    if len == 0 || len >= system_directory.len() {
+        return Err("无法定位 Windows 系统目录".into());
+    }
+    let powershell = PathBuf::from(String::from_utf16_lossy(&system_directory[..len]))
+        .join(r"WindowsPowerShell\v1.0\powershell.exe");
+    let powershell = wide(powershell.to_str().ok_or("系统目录无法转换为 Unicode")?);
+    let params = wide(&params);
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            windows::core::w!("runas"),
+            PCWSTR(powershell.as_ptr()),
+            PCWSTR(params.as_ptr()),
+            None,
+            SW_HIDE,
+        )
+    };
+    let code = result.0 as isize;
+    if code <= 32 {
+        return Err(format!("启动安装程序失败（代码 {code}）"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roundtrip(msg: ToBridge<'_>) {
+        let body = encode(msg);
+        let framed = frame_message(&body);
+        assert_eq!(
+            u32::from_le_bytes([framed[0], framed[1], framed[2], framed[3]]) as usize,
+            body.len()
+        );
+        assert_eq!(&framed[4..], body.as_slice());
+    }
+
+    #[test]
+    fn client_messages_roundtrip_with_length_prefix() {
+        roundtrip(ToBridge::Hello {
+            key: &[7u8; KEY_LEN],
+            pid: 42,
+        });
+        roundtrip(ToBridge::Move {
+            x: -3,
+            y: 9,
+            w: 1920,
+            h: 1080,
+        });
+        roundtrip(ToBridge::Button {
+            button: 1,
+            down: true,
+        });
+        roundtrip(ToBridge::Wheel {
+            delta: -120,
+            horizontal: false,
+        });
+        roundtrip(ToBridge::Key {
+            vk: 65,
+            scancode: 30,
+            extended: false,
+            down: true,
+        });
+        roundtrip(ToBridge::Unicode(&[0x4e2d, 0x6587]));
+        roundtrip(ToBridge::Ping);
+    }
+
+    #[test]
+    fn bridge_messages_decode_and_reject_truncation() {
+        let mut body = vec![wire::HELLO_ACK, 1];
+        body.extend_from_slice(&2u32.to_le_bytes());
+        body.extend_from_slice("ok".as_bytes());
+        assert_eq!(
+            decode(&body),
+            Ok(ToClient::HelloAck {
+                ok: true,
+                reason: "ok".into()
+            })
+        );
+        assert!(decode(&body[..body.len() - 1]).is_err());
+
+        assert_eq!(
+            decode(&[wire::DESKTOP, 1, 0, 0, 0]),
+            Ok(ToClient::Desktop { epoch: 1 })
+        );
+        assert_eq!(
+            decode(&[wire::DESKTOP, 0, 0, 0, 0]),
+            Ok(ToClient::Desktop { epoch: 0 })
+        );
+        assert!(decode(&[wire::DESKTOP, 1]).is_err());
+        assert_eq!(decode(&[wire::PONG]), Ok(ToClient::Pong));
+        assert!(decode(&[0x7f]).is_err());
+
+        let mut frame = vec![wire::FRAME];
+        for v in [-1920i32, 0, 4, 2, 16] {
+            frame.extend_from_slice(&v.to_le_bytes());
+        }
+        frame.extend_from_slice(&[0u8; 32]);
+        let decoded = decode(&frame).unwrap();
+        let ToClient::Frame(f) = decoded else {
+            panic!("expected frame")
+        };
+        assert_eq!(
+            (f.origin, f.width, f.height, f.stride),
+            ((-1920, 0), 4, 2, 16)
+        );
+        assert_eq!(f.len(), 32);
+        assert!(decode(&frame[..frame.len() - 1]).is_err());
+        assert!(decode(&frame[..frame.len() - 5]).is_err());
+
+        let mut bad = vec![wire::FRAME];
+        for v in [0i32, 0, 4, 2, 8] {
+            bad.extend_from_slice(&v.to_le_bytes());
+        }
+        assert!(decode(&bad).is_err());
+    }
+
+    #[test]
+    fn json_string_field_parser_handles_escapes() {
+        let json = r#"{"client_path": "C:\\Program Files\\RC\\rcr.exe", "user_sid": "S-1-5-21-1"}"#;
+        assert_eq!(
+            json_string(json, "client_path").as_deref(),
+            Some(r"C:\Program Files\RC\rcr.exe")
+        );
+        assert_eq!(json_string(json, "user_sid").as_deref(), Some("S-1-5-21-1"));
+        assert_eq!(json_string(json, "missing"), None);
+    }
+
+    #[test]
+    fn same_path_ignores_case_and_verbatim_prefix() {
+        let a = Path::new(r"C:\Users\A\rcr.exe");
+        let b = Path::new(r"\\?\c:\users\a\rcr.exe");
+        assert!(same_path(a, b));
+        assert!(!same_path(a, Path::new(r"C:\Users\A\other.exe")));
+    }
+
+    #[test]
+    fn pipe_name_is_session_scoped() {
+        assert_eq!(pipe_name(3), r"\\.\pipe\RCRemoteSecureDesktop-3");
+    }
+}

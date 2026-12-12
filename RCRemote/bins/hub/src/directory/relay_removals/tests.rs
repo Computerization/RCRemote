@@ -88,11 +88,11 @@ fn confirmation_expires_is_bound_to_node_and_cannot_be_reused_after_failure() {
     }
     let first = directory.prepare_relay_removal("old", now).unwrap();
     assert!(matches!(
-        directory.queue_relay_removal("other", &first, now),
+        directory.queue_relay_removal("other", &first, now, "admin"),
         Err(RemovalError::Confirmation)
     ));
     assert!(matches!(
-        directory.queue_relay_removal("old", &first, now + POLL_FRESHNESS),
+        directory.queue_relay_removal("old", &first, now + POLL_FRESHNESS, "admin"),
         Err(RemovalError::NotReady)
     ));
     let expired = now + CONFIRMATION_LIFETIME;
@@ -100,12 +100,12 @@ fn confirmation_expires_is_bound_to_node_and_cannot_be_reused_after_failure() {
         .relay_removal("old", OLD, RemovalAction::Poll, expired)
         .unwrap();
     assert!(matches!(
-        directory.queue_relay_removal("old", &first, expired),
+        directory.queue_relay_removal("old", &first, expired, "admin"),
         Err(RemovalError::Confirmation)
     ));
     let confirmation = directory.prepare_relay_removal("old", expired).unwrap();
     directory
-        .queue_relay_removal("old", &confirmation, expired)
+        .queue_relay_removal("old", &confirmation, expired, "admin")
         .unwrap();
     let job = directory
         .relay_removal("old", OLD, RemovalAction::Poll, expired)
@@ -128,12 +128,12 @@ fn confirmation_expires_is_bound_to_node_and_cannot_be_reused_after_failure() {
     assert_eq!(status[0]["removal_detail"], "hook could not start");
     assert_eq!(status[0]["accepting"], true);
     assert!(matches!(
-        directory.queue_relay_removal("old", &confirmation, expired),
+        directory.queue_relay_removal("old", &confirmation, expired, "admin"),
         Err(RemovalError::Confirmation)
     ));
     let retry = directory.prepare_relay_removal("old", expired).unwrap();
     directory
-        .queue_relay_removal("old", &retry, expired)
+        .queue_relay_removal("old", &retry, expired, "admin")
         .unwrap();
     let action = RemovalAction::Claim { job };
     assert!(matches!(
@@ -192,6 +192,7 @@ fn jobs_and_receipts_survive_restart_purging_only_the_removed_credential() {
                 .patch_relay(
                     node,
                     serde_json::from_value(json!({"capacity": 2})).unwrap(),
+                    "admin",
                 )
                 .unwrap();
         }
@@ -204,7 +205,7 @@ fn jobs_and_receipts_survive_restart_purging_only_the_removed_credential() {
             .unwrap();
         let confirmation = directory.prepare_relay_removal("old", now).unwrap();
         directory
-            .queue_relay_removal("old", &confirmation, now)
+            .queue_relay_removal("old", &confirmation, now, "admin")
             .unwrap();
         let updates = serde_json::to_value(directory.store.relay_updates().unwrap()).unwrap();
         assert_eq!(updates[0]["state"], "cancelled");

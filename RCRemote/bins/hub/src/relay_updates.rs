@@ -18,7 +18,7 @@ type AdminError = (StatusCode, &'static str);
 
 pub async fn versions(State(app): State<App>, headers: HeaderMap) -> impl IntoResponse {
     let result = match require_admin(&app, &headers) {
-        Ok(()) => catalog::release_versions(&app.relay_catalog)
+        Ok(_) => catalog::release_versions(&app.relay_catalog)
             .await
             .map(Json)
             .map_err(|error| {
@@ -28,7 +28,7 @@ pub async fn versions(State(app): State<App>, headers: HeaderMap) -> impl IntoRe
                 };
                 (status, error.message())
             }),
-        Err(status) => Err((status, "需要组织管理员密钥")),
+        Err(status) => Err((status, "需要组织管理员权限")),
     };
     ([(header::CACHE_CONTROL, "private, no-store")], result)
 }
@@ -82,7 +82,7 @@ pub async fn queue(
     headers: HeaderMap,
     request: Result<Json<QueueRequest>, JsonRejection>,
 ) -> Result<Json<RelayUpdate>, AdminError> {
-    require_admin(&app, &headers).map_err(|status| (status, "需要组织管理员密钥"))?;
+    require_admin(&app, &headers).map_err(|status| (status, "需要组织管理员权限"))?;
     let Json(request) = request.map_err(|error| (error.status(), "中继更新请求格式无效"))?;
     let version = Catalog::target_version(&request.version).map_err(catalog_error)?;
     {
@@ -97,6 +97,8 @@ pub async fn queue(
         .await
         .map_err(catalog_error)?;
     let mut directory = app.directory.lock().unwrap();
+    crate::require_admin_locked(&app, &headers, &directory)
+        .map_err(|status| (status, "需要组织管理员权限"))?;
     let credential = require_opt_in(&directory.nodes, &node)?.credential_fingerprint();
     directory
         .store
@@ -128,8 +130,8 @@ pub async fn cancel(
     Path(node): Path<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode, StatusCode> {
-    require_admin(&app, &headers)?;
     let mut directory = app.directory.lock().unwrap();
+    crate::require_admin_locked(&app, &headers, &directory)?;
     let credential = find_node(&directory.nodes, &node)
         .ok_or(StatusCode::NOT_FOUND)?
         .credential_fingerprint();

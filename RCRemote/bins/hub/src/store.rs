@@ -222,12 +222,7 @@ impl Store {
     ) -> rusqlite::Result<bool> {
         let tx = self.0.transaction()?;
         let now = unix_time();
-        let admitted = tx.execute(
-            "INSERT INTO accounts(account,login) VALUES (?,?)
-             ON CONFLICT(account) DO UPDATE SET login=excluded.login WHERE accounts.suspended=0",
-            params![account, login],
-        )? != 0;
-        if !admitted {
+        if !Self::register_account(&tx, account, login)? {
             return Ok(false);
         }
         tx.execute(
@@ -332,8 +327,9 @@ impl Store {
         action: &str,
         target: &str,
         node: &str,
+        actor: &str,
     ) -> rusqlite::Result<()> {
-        Self::record(&self.0, action, "admin", target, node)
+        Self::record(&self.0, action, actor, target, node)
     }
 
     pub fn audit(&self, action: &str, actor: &str, target: &str, node: &str) {

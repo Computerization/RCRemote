@@ -1,9 +1,15 @@
 import { createDirectory } from "./directory.js";
+import { bindGithubLogin } from "./login.js";
+import { createListCollapse } from "./list-collapse.js";
 
 (() => {
   "use strict";
 
   const byId = (id) => document.getElementById(id);
+  const collapses = new Map([
+    "relay-list", "session-list", "audit-body", "operations-relays",
+    "telemetry-body", "telemetry-trend-body", "latest-release",
+  ].map((id) => [id, createListCollapse(byId(id), byId(`${id}-collapse`))]));
   const key = byId("admin-key");
   const unlock = byId("unlock");
   const dialog = byId("action-dialog");
@@ -20,6 +26,7 @@ import { createDirectory } from "./directory.js";
   ]);
   let session = null;
   let action = null;
+  let releasePicker;
 
   const updateStates = new Map([
     ["queued", ["已排队", "warning"]],
@@ -56,7 +63,10 @@ import { createDirectory } from "./directory.js";
   ]);
   const telemetryRoles = new Map([["controller", "主控端"], ["host", "被控端"]]);
   const telemetryRoutes = new Map([["direct", "直连"], ["relay", "中继"]]);
-  const telemetryCodecs = new Map([["h264", "H.264 视频"], ["delta", "增量编码"]]);
+  const telemetryCodecs = new Map([
+    ["h264", "H.264 视频"], ["hevc", "HEVC 视频"], ["av1", "AV1 视频"],
+    ["lossless", "无损差分"], ["raw", "原始像素"], ["delta", "桌面差分"],
+  ]);
   const telemetryGroups = new Map([
     ["platform", new Map()], ["version", new Map()], ["role", telemetryRoles],
     ["route", telemetryRoutes], ["codec", telemetryCodecs], ["target_fps", new Map()],
@@ -175,14 +185,14 @@ import { createDirectory } from "./directory.js";
 
   function renderRows(container, views, rows, create, paint) {
     const retained = new Set();
-    for (const row of rows) {
+    for (const [index, row] of rows.entries()) {
       retained.add(row.id);
       let view = views.get(row.id);
       if (!view) {
         view = create(row);
         views.set(row.id, view);
-        container.append(view.root);
       }
+      if (container.children[index] !== view.root) container.insertBefore(view.root, container.children[index] ?? null);
       paint(view, row);
     }
     for (const [id, view] of views) {
@@ -191,6 +201,7 @@ import { createDirectory } from "./directory.js";
         views.delete(id);
       }
     }
+    collapses.get(container.id).update();
   }
 
   function newRelay(node) {
@@ -335,6 +346,7 @@ import { createDirectory } from "./directory.js";
       rows.append(row);
     }
     byId("audit-body").replaceChildren(rows);
+    collapses.get("audit-body").update();
     byId("audit-scroll").hidden = !audit.length;
     byId("audit-empty").hidden = Boolean(audit.length);
   }
@@ -428,6 +440,7 @@ import { createDirectory } from "./directory.js";
       fragment.append(element);
     }
     byId("telemetry-body").replaceChildren(fragment);
+    collapses.get("telemetry-body").update();
     byId("telemetry-table").hidden = !rows.length;
     byId("telemetry-empty").hidden = !data || Boolean(rows.length);
     text(byId("telemetry-empty"), allRows.length ? "当前筛选条件下暂无诊断数据。" : "此时间范围暂无诊断数据。");
@@ -471,6 +484,7 @@ import { createDirectory } from "./directory.js";
       fragment.append(row);
     }
     byId("telemetry-trend-body").replaceChildren(fragment);
+    collapses.get("telemetry-trend-body").update();
     if (!points.length) return;
     const hours = allRows.map((row) => row.hour);
     drawTelemetryTrend(points, Math.min(...hours), Math.max(...hours));
@@ -615,6 +629,7 @@ import { createDirectory } from "./directory.js";
   }
 
   function lock(message = "", tone = "", focus = true) {
+    githubLogin.cancel();
     if (session) {
       session.token = "";
       session.controller.abort();
@@ -623,6 +638,7 @@ import { createDirectory } from "./directory.js";
     }
     if (dialog.open) dialog.close();
     action = null;
+    releasePicker = undefined;
     byId("action-form").reset();
     key.value = "";
     key.removeAttribute("aria-invalid");
@@ -638,9 +654,10 @@ import { createDirectory } from "./directory.js";
     feedback("telemetry-operation-status");
     relayCards.clear();
     sessionRows.clear();
-    for (const id of ["relay-list", "session-list", "audit-body", "latest-release", "older-release-list", "operations-relays"]) {
+    for (const id of ["relay-list", "session-list", "audit-body", "latest-release", "operations-relays"]) {
       byId(id).replaceChildren();
     }
+    for (const collapse of collapses.values()) collapse.reset();
     for (const id of [
       "hub-version", "summary-relays", "summary-reserved", "summary-sessions", "summary-devices", "summary-users",
       "member-max", "vip-max", "owner", "admission-policy", "last-refresh", "sync-state",
@@ -664,7 +681,9 @@ import { createDirectory } from "./directory.js";
     if (current !== session) return;
     current.refreshing = false;
     if (overview.reason?.status === 401 || overview.reason?.status === 403 || updates.reason?.status === 401) {
-      lock("管理员密钥无效或访问已被撤销，请重新解锁。", "error");
+      lock(current.github
+        ? "此 GitHub 会话缺少管理员权限或已失效，请重新登录或使用管理员密钥。"
+        : "管理员密钥无效或访问已被撤销，请重新解锁。", "error");
       return;
     }
     if (revision !== current.revision) {
@@ -726,6 +745,7 @@ import { createDirectory } from "./directory.js";
         rows.append(row);
       }
       byId("operations-relays").replaceChildren(rows);
+      collapses.get("operations-relays").update();
       byId("operations-table").hidden = !health.relays.length;
       byId("operations-empty").hidden = Boolean(health.relays.length);
       text(byId("operations-version"), `Hub ${health.version} · 更新于 ${dateTime.format(Date.now())}`);
@@ -789,16 +809,17 @@ import { createDirectory } from "./directory.js";
     return 0;
   }
 
-  function appendNotes(card, notes) {
-    if (!notes) return;
+  function releaseNotes(notes) {
     const section = document.createElement("div");
     section.className = "release-notes";
+    const lists = [];
     let list = null;
     for (const line of notes.split(/\r?\n/)) {
       const content = line.trim();
       if (content.startsWith("- ")) {
         if (!list) {
           list = document.createElement("ul");
+          lists.push(list);
           section.append(list);
         }
         appendText(list, "li", content.slice(2));
@@ -810,7 +831,16 @@ import { createDirectory } from "./directory.js";
         }
       }
     }
-    card.append(section);
+    for (const [index, items] of lists.entries()) {
+      if (items.children.length <= 5) continue;
+      items.id = `latest-release-notes-${index + 1}`;
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.dataset.listName = `发布说明列表 ${index + 1}`;
+      section.insertBefore(toggle, items);
+      createListCollapse(items, toggle);
+    }
+    return section;
   }
 
   function versionCard(release, installed, pending, latest, current, next) {
@@ -832,7 +862,14 @@ import { createDirectory } from "./directory.js";
     card.append(heading);
     const published = Date.parse(release.published_at);
     if (Number.isFinite(published)) appendText(card, "p", dateTime.format(published));
-    if (latest) appendNotes(card, release.notes);
+    if (latest && release.notes) {
+      if (releasePicker.notesVersion !== release.version || releasePicker.notesText !== release.notes) {
+        releasePicker.notes = releaseNotes(release.notes);
+        releasePicker.notesVersion = release.version;
+        releasePicker.notesText = release.notes;
+      }
+      card.append(releasePicker.notes);
+    }
     const notesLink = appendText(card, "a", "发行页面");
     notesLink.href = `https://github.com/Computerization/RCRemote/releases/tag/v${release.version}`;
     notesLink.target = "_blank";
@@ -867,29 +904,32 @@ import { createDirectory } from "./directory.js";
     };
     if (!openAction(next)) return;
     const latest = byId("latest-release");
-    const older = byId("older-releases");
+    const message = byId("release-message");
+    const collapse = collapses.get("latest-release");
     latest.replaceChildren();
-    older.open = false;
-    older.hidden = true;
-    byId("older-release-list").replaceChildren();
-    appendText(latest, "p", "正在查询正式版本…").role = "status";
+    if (releasePicker?.node !== id) {
+      releasePicker = { node: id };
+      collapse.reset();
+    } else {
+      collapse.update();
+    }
+    message.hidden = false;
+    text(message, "正在查询正式版本…");
     try {
       const catalog = await request(current, "./relay-versions");
       if (current !== session || next !== action) return;
       if (!Array.isArray(catalog?.versions)) throw new Error("版本列表格式无效。");
       const versions = catalog.versions.filter((release) => versionParts(release.version));
-      latest.replaceChildren();
+      message.hidden = Boolean(versions.length);
       if (!versions.length) {
-        appendText(latest, "p", "暂无可托管更新的正式版本。");
+        text(message, "暂无可托管更新的正式版本。");
         return;
       }
       const previous = versionParts(installed);
-      latest.append(versionCard(versions[0], previous, pending, true, current, next));
-      older.hidden = versions.length === 1;
-      text(byId("older-summary"), `其他版本 · ${versions.length - 1}`);
-      for (const release of versions.slice(1)) {
-        byId("older-release-list").append(versionCard(release, previous, pending, false, current, next));
+      for (const [index, release] of versions.entries()) {
+        latest.append(versionCard(release, previous, pending, index === 0, current, next));
       }
+      collapse.update();
     } catch (error) {
       if (current !== session || next !== action) return;
       if (error.status === 401) {
@@ -897,6 +937,8 @@ import { createDirectory } from "./directory.js";
         return;
       }
       latest.replaceChildren();
+      collapse.update();
+      message.hidden = true;
       feedback("action-error", errorMessage(error), "error");
       const retry = appendText(latest, "button", "重试");
       retry.type = "button";
@@ -1130,6 +1172,9 @@ import { createDirectory } from "./directory.js";
     makeView, text, badge, count, timestamp, errorMessage,
   });
 
+  const githubLogin = bindGithubLogin(byId, () => !session,
+    (token) => startSession(token, "admin", true), feedback);
+
   byId("unlock-form").addEventListener("submit", (event) => {
     event.preventDefault();
     if (session) return;
@@ -1143,13 +1188,21 @@ import { createDirectory } from "./directory.js";
       key.focus();
       return;
     }
+    githubLogin.cancel();
+    startSession(token, role);
+  });
+
+  function startSession(token, role, github = false) {
     key.removeAttribute("aria-invalid");
+    key.value = "";
     key.disabled = true;
     unlock.disabled = true;
-    feedback("login-status", "正在验证密钥并读取 Hub 状态…");
+    byId("github-start").disabled = true;
+    feedback("login-status", github ? "正在验证 GitHub 管理员权限…" : "正在验证密钥并读取 Hub 状态…");
     session = {
       token,
       role,
+      github,
       controller: new AbortController(),
       revision: 0,
       overview: null,
@@ -1157,7 +1210,7 @@ import { createDirectory } from "./directory.js";
       telemetryHours: 24,
     };
     void refresh(session, true);
-  });
+  }
   key.addEventListener("input", () => key.removeAttribute("aria-invalid"));
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && session && (session.overview || session.role === "operations")) void refresh(session);
@@ -1172,7 +1225,23 @@ import { createDirectory } from "./directory.js";
       void refresh(session);
     }
   });
-  byId("lock").addEventListener("click", () => lock("控制台已锁定。"));
+  byId("lock").addEventListener("click", async () => {
+    const token = session?.github ? session.token : "";
+    const message = "控制台已锁定。";
+    lock(message);
+    if (!token) return;
+    try {
+      const response = await fetch("/api/v1/admin/logout", {
+        method: "POST", headers: { Authorization: `Bearer ${token}` },
+        cache: "no-store", credentials: "omit", redirect: "error", keepalive: true,
+      });
+      if (!response.ok && response.status !== 401) throw new Error();
+    } catch {
+      if (!session && byId("login-status").textContent === message) {
+        feedback("login-status", "控制台已锁定。Hub 未确认撤销 GitHub 会话。", "warning");
+      }
+    }
+  });
   byId("edit-policy").addEventListener("click", openPolicyEditor);
   byId("telemetry-toggle").addEventListener("click", () => openTelemetryAction());
   byId("telemetry-clear").addEventListener("click", () => openTelemetryAction(true));

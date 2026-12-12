@@ -1,5 +1,5 @@
 use crate::directory::{PolicyPatch, PolicyPatchError, RelayPatch, RelayPatchError};
-use crate::{database_error, require_admin, App};
+use crate::{admin_audit_actor, database_error, require_admin, require_admin_locked, App};
 use axum::extract::{
     rejection::{JsonRejection, QueryRejection},
     Path, Query, State,
@@ -12,15 +12,22 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
 mod accounts;
+mod login;
+pub(crate) use login::AdminLogins;
 #[cfg(test)]
 mod tests;
 
 pub(crate) fn routes() -> Router<App> {
     Router::new()
+        .route("/login", post(login::begin))
+        .route("/login/poll", post(login::poll))
+        .route("/logout", post(login::logout))
         .route("/console", get(index))
         .route("/console/panel.css", get(styles))
         .route("/console/panel.js", get(script))
+        .route("/console/login.js", get(login_script))
         .route("/console/directory.js", get(directory_script))
+        .route("/console/list-collapse.js", get(list_collapse_script))
         .route("/overview", get(overview))
         .route("/devices", get(accounts::devices))
         .route("/devices/{device}", delete(revoke_device))
@@ -46,12 +53,20 @@ async fn script(State(app): State<App>) -> impl IntoResponse {
     asset(&app, "text/javascript", include_str!("../ui/panel.js"))
 }
 
+async fn login_script(State(app): State<App>) -> impl IntoResponse {
+    asset(&app, "text/javascript", include_str!("../ui/login.js"))
+}
+
 async fn directory_script(State(app): State<App>) -> impl IntoResponse {
     asset(&app, "text/javascript", include_str!("../ui/directory.js"))
 }
 
+async fn list_collapse_script(State(app): State<App>) -> impl IntoResponse {
+    asset(&app, "text/javascript", include_str!("../ui/list-collapse.js"))
+}
+
 fn asset(app: &App, mime: &str, content: &'static str) -> axum::response::Response {
-    if app.admin_hash.is_none() {
+    if !app.admin_enabled(&app.directory.lock().unwrap()) {
         return StatusCode::NOT_FOUND.into_response();
     }
     (
@@ -129,14 +144,10 @@ async fn revoke_device(
     headers: HeaderMap,
     Path(device): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
-    require_admin(&app, &headers)?;
+    let mut directory = app.directory.lock().unwrap();
+    let actor = admin_audit_actor(require_admin_locked(&app, &headers, &directory)?);
     validate_id(&device)?;
-    mutation_result(
-        app.directory
-            .lock()
-            .unwrap()
-            .revoke_device(&device, Instant::now()),
-    )
+    mutation_result(directory.revoke_device(&device, Instant::now(), &actor))
 }
 
 async fn disconnect_device(
@@ -144,14 +155,10 @@ async fn disconnect_device(
     headers: HeaderMap,
     Path(device): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
-    require_admin(&app, &headers)?;
+    let mut directory = app.directory.lock().unwrap();
+    let actor = admin_audit_actor(require_admin_locked(&app, &headers, &directory)?);
     validate_id(&device)?;
-    mutation_result(
-        app.directory
-            .lock()
-            .unwrap()
-            .disconnect_device(&device, Instant::now()),
-    )
+    mutation_result(directory.disconnect_device(&device, Instant::now(), &actor))
 }
 
 async fn terminate_session(
@@ -159,14 +166,10 @@ async fn terminate_session(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
-    require_admin(&app, &headers)?;
+    let mut directory = app.directory.lock().unwrap();
+    let actor = admin_audit_actor(require_admin_locked(&app, &headers, &directory)?);
     validate_id(&id)?;
-    mutation_result(
-        app.directory
-            .lock()
-            .unwrap()
-            .terminate_session(&id, Instant::now()),
-    )
+    mutation_result(directory.terminate_session(&id, Instant::now(), &actor))
 }
 
 fn validate_id(id: &str) -> Result<(), StatusCode> {
@@ -191,12 +194,14 @@ async fn patch_relay(
     Path(node): Path<String>,
     request: Result<Json<RelayPatch>, JsonRejection>,
 ) -> Result<StatusCode, (StatusCode, &'static str)> {
-    require_admin(&app, &headers).map_err(|status| (status, "需要组织管理员密钥"))?;
+    let mut directory = app.directory.lock().unwrap();
+    let actor = admin_audit_actor(
+        require_admin_locked(&app, &headers, &directory)
+            .map_err(|status| (status, "需要组织管理员权限"))?,
+    );
     let Json(patch) = request.map_err(|error| (error.status(), "中继配置格式无效"))?;
-    app.directory
-        .lock()
-        .unwrap()
-        .patch_relay(&node, patch)
+    directory
+        .patch_relay(&node, patch, &actor)
         .map_err(|error| match error {
             RelayPatchError::NotFound => (StatusCode::NOT_FOUND, "找不到该中继节点"),
             RelayPatchError::Removing => (StatusCode::CONFLICT, "该中继节点正在移除"),
@@ -211,13 +216,14 @@ async fn patch_policy(
     headers: HeaderMap,
     request: Result<Json<PolicyPatch>, JsonRejection>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    require_admin(&app, &headers).map_err(|status| (status, "需要组织管理员密钥".into()))?;
+    let mut directory = app.directory.lock().unwrap();
+    let account = require_admin_locked(&app, &headers, &directory)
+        .map_err(|status| (status, "需要组织管理员权限".into()))?;
     let Json(patch) = request.map_err(|error| (error.status(), "组织策略格式无效".into()))?;
-    app.directory
-        .lock()
-        .unwrap()
-        .patch_policy(patch)
+    directory
+        .patch_policy(patch, account, &admin_audit_actor(account))
         .map_err(|error| match error {
+            PolicyPatchError::SelfVipGrant => (StatusCode::FORBIDDEN, "不能给自己的账号授予 VIP 档位".into()),
             PolicyPatchError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
             PolicyPatchError::Database(error) => (database_error(error), "无法保存组织策略".into()),
         })?;

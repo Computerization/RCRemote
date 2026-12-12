@@ -315,6 +315,9 @@ pub struct ConnectRequest {
 
 #[derive(Deserialize, Serialize)]
 pub struct SyncReply {
+    /// Whether this authenticated organization session has management access.
+    #[serde(default)]
+    pub administrator: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controlled_devices: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

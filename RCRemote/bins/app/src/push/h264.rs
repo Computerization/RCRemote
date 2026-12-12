@@ -3,6 +3,7 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use crate::hardware_video::{AccessUnit, Encoder, EncoderError};
 use rcremote::{
     codec::{self, FrameBegin, FrameMode},
+    proto::{VIDEO_CODEC_AV1, VIDEO_CODEC_HEVC},
     util,
 };
 use std::sync::Arc;
@@ -141,7 +142,7 @@ impl EncodeProgress {
 
 struct ActiveEncoder {
     encoder: Encoder,
-    format: (u32, u32, u32, bool),
+    format: (u32, u32, u32, u8),
     bitrate: u32,
     bitrate_change: PendingOutput,
 }
@@ -187,9 +188,9 @@ impl HardwareStream {
         target: u32,
         keyframe: bool,
         fresh_capture: bool,
-        hevc: bool,
+        video_codec: u8,
     ) -> Result<Option<AccessUnit>, EncodeError> {
-        let format = (picture.width as u32, picture.height as u32, fps, hevc);
+        let format = (picture.width as u32, picture.height as u32, fps, video_codec);
         let mut retuned = false;
         if let Some(active) = &mut self.encoder {
             if active.format != format {
@@ -209,8 +210,8 @@ impl HardwareStream {
                 Some(active) => active,
                 slot @ None => {
                     let started = std::time::Instant::now();
-                    let encoder = Encoder::with_codec(format.0, format.1, fps, target, hevc).map_err(EncodeError::Encoder)?;
-                    rcremote::info!("video_init hevc={hevc} size={}x{} fps={fps} target_kbps={target} elapsed_ms={}", format.0, format.1, started.elapsed().as_millis());
+                    let encoder = Encoder::with_video_codec(format.0, format.1, fps, target, video_codec).map_err(EncodeError::Encoder)?;
+                    rcremote::info!("video_init codec={video_codec} size={}x{} fps={fps} target_kbps={target} elapsed_ms={}", format.0, format.1, started.elapsed().as_millis());
                     slot.insert(ActiveEncoder {
                         encoder,
                         format,
@@ -287,13 +288,13 @@ impl HardwareStream {
         monitor: u8,
         keyframe: bool,
         fresh_capture: bool,
-        hevc: bool,
+        video_codec: u8,
     ) -> Result<Option<PreparedFrame>, EncodeError> {
         let width = picture.width as u32;
         let height = picture.height as u32;
         let (fps, limit) = settings;
         let target = target_bitrate(width, height, fps, limit);
-        let Some(unit) = self.encode(picture, &data, texture, fps, target, keyframe, fresh_capture, hevc)? else {
+        let Some(unit) = self.encode(picture, &data, texture, fps, target, keyframe, fresh_capture, video_codec)? else {
             return Ok(None);
         };
         if keyframe {
@@ -310,12 +311,13 @@ impl HardwareStream {
             crc: util::crc32(&unit.bytes),
             monitor,
             ts_ms: util::now_ms(),
-            mode: if hevc {
-                if unit.idr { FrameMode::HevcKey } else { FrameMode::HevcDelta }
-            } else if unit.idr {
-                FrameMode::H264Key
-            } else {
-                FrameMode::H264Delta
+            mode: match (video_codec, unit.idr) {
+                (VIDEO_CODEC_AV1, true) => FrameMode::Av1Key,
+                (VIDEO_CODEC_AV1, false) => FrameMode::Av1Delta,
+                (VIDEO_CODEC_HEVC, true) => FrameMode::HevcKey,
+                (VIDEO_CODEC_HEVC, false) => FrameMode::HevcDelta,
+                (_, true) => FrameMode::H264Key,
+                (_, false) => FrameMode::H264Delta,
             } as u8,
             tile: 0,
             tile_count: 0,
@@ -658,7 +660,7 @@ mod tests {
             let mut outputs = 0;
             loop {
                 let fresh = frame_id == 0;
-                if stream.prepare(picture, data.clone(), None, (60, limit), frame_id, 0, fresh, fresh, false)
+                if stream.prepare(picture, data.clone(), None, (60, limit), frame_id, 0, fresh, fresh, rcremote::proto::VIDEO_CODEC_H264)
                     .unwrap_or_else(|error| panic!("static bitrate change to {limit}: {error}"))
                     .is_some()
                 {
@@ -698,7 +700,7 @@ mod tests {
         for fps in [60, 120, 60] {
             let mut frames = 0;
             for _ in 0..40 {
-                let frame = stream.prepare(picture, data.clone(), None, (fps, 0), frame_id, 0, frames == 0, true, false)
+                let frame = stream.prepare(picture, data.clone(), None, (fps, 0), frame_id, 0, frames == 0, true, rcremote::proto::VIDEO_CODEC_H264)
                     .unwrap_or_else(|error| panic!("encoder at {fps} fps: {error}"));
                 let Some(frame) = frame else { continue };
                 if frames == 0 {
@@ -712,7 +714,7 @@ mod tests {
             stream.restart_prediction_chain();
             let mut recovered = false;
             for _ in 0..12 {
-                if let Some(frame) = stream.prepare(picture, data.clone(), None, (fps, 0), frame_id, 0, true, true, false)
+                if let Some(frame) = stream.prepare(picture, data.clone(), None, (fps, 0), frame_id, 0, true, true, rcremote::proto::VIDEO_CODEC_H264)
                     .unwrap_or_else(|error| panic!("keyframe recovery at {fps} fps: {error}"))
                 {
                     assert!(frame.begin.is_keyframe(), "recovery must return an IDR");
@@ -739,7 +741,7 @@ mod tests {
             let mut frames = 0;
             let mut decoded_frames = 0;
             for _ in 0..40 {
-                let frame = stream.prepare(picture, data.clone(), None, (fps, 0), frame_id, 0, frames == 0, true, false)
+                let frame = stream.prepare(picture, data.clone(), None, (fps, 0), frame_id, 0, frames == 0, true, rcremote::proto::VIDEO_CODEC_H264)
                     .unwrap_or_else(|error| panic!("encoder at {fps} fps: {error}"));
                 let Some(frame) = frame else { continue };
                 if frames == 0 {

@@ -95,6 +95,7 @@ impl Directory {
         node: &str,
         confirmation: &str,
         now: Instant,
+        actor: &str,
     ) -> Result<(), RemovalError> {
         let credential = self
             .require_relay_removal_ready(node, now)?
@@ -109,7 +110,7 @@ impl Directory {
         if !valid {
             return Err(RemovalError::Confirmation);
         }
-        let job = self.store.queue_relay_removal(node, credential)?;
+        let job = self.store.queue_relay_removal(node, credential, actor)?;
         self.removals.confirmations.remove(node);
         self.removals.jobs.insert(node.into(), job);
         Ok(())

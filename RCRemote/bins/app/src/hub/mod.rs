@@ -66,6 +66,8 @@ impl From<&Profile> for Settings {
 pub(crate) struct State {
     pub settings: Settings,
     pub signed_in: bool,
+    /// Granted only by the latest authenticated organization heartbeat.
+    pub administrator: bool,
     pub account: String,
     pub display_name: String,
     pub github_id: u64,
@@ -90,6 +92,7 @@ impl State {
         Self {
             settings: profile.into(),
             signed_in: profile.token.is_some(),
+            administrator: false,
             account: profile.account.clone(),
             display_name: profile.display_name.clone(),
             github_id: profile.github_id,
@@ -1096,6 +1099,7 @@ impl Worker {
         self.profile.github_id = 0;
         self.update_identity();
         self.state.service_version.clear();
+        self.state.administrator = false;
         self.state.devices.clear();
         self.state.boot_devices.clear();
         self.state.clear_device_update_state();
@@ -1266,6 +1270,7 @@ impl Worker {
         };
         crate::telemetry::policy(reply.as_ref().is_some_and(|r| r.telemetry_enabled));
         let Some(mut reply) = reply else {
+            self.state.administrator = false;
             self.state.online = false;
             self.state.devices.clear();
             self.state.boot_devices.clear();
@@ -1317,6 +1322,7 @@ impl Worker {
         }
         self.direct_candidates = reply.supports_direct_candidates && punch::enabled();
         self.state.service_version = reply.version;
+        self.state.administrator = reply.administrator;
         self.state.devices = reply.devices;
         self.state.boot_devices = reply.boot_devices;
         self.state.relay_presets = reply.relay_presets;
@@ -1648,7 +1654,7 @@ fn response_json<T: serde::de::DeserializeOwned>(
 
 fn http_message(status: reqwest::StatusCode) -> String {
     match status.as_u16() {
-        403 => tr!("此 GitHub 账号没有组织接入权限", "This GitHub account cannot join the organization").into(),
+        403 => tr!("组织服务拒绝授权。请确认接入码有效，且账号未被停用或限制接入。", "The organization denied authorization. Check that the join code is valid and the account is not suspended or restricted.").into(),
         429 => tr!("登录请求过多，请稍后重试", "Too many sign-in requests. Try again later.").into(),
         502 => tr!("组织服务暂时无法完成 GitHub 授权", "The organization service cannot complete GitHub authorization right now").into(),
         value => tr!(format!("组织服务请求失败 / HTTP {value}"), format!("Organization service request failed / HTTP {value}")),

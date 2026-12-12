@@ -61,7 +61,12 @@ impl Directory {
             .collect()
     }
 
-    pub(crate) fn terminate_session(&mut self, id: &str, now: Instant) -> rusqlite::Result<bool> {
+    pub(crate) fn terminate_session(
+        &mut self,
+        id: &str,
+        now: Instant,
+        actor: &str,
+    ) -> rusqlite::Result<bool> {
         let Some(link) = self
             .links
             .iter()
@@ -71,22 +76,32 @@ impl Directory {
             return Ok(false);
         };
         self.store
-            .record_admin("session_terminated", id, link.offer.path.node_id())?;
+            .record_admin("session_terminated", id, link.offer.path.node_id(), actor)?;
         self.end_admin_links(now, |link| link.admin_id == id);
         Ok(true)
     }
 
-    pub(crate) fn disconnect_device(&mut self, id: &str, now: Instant) -> rusqlite::Result<bool> {
+    pub(crate) fn disconnect_device(
+        &mut self,
+        id: &str,
+        now: Instant,
+        actor: &str,
+    ) -> rusqlite::Result<bool> {
         if !self.store.device_exists(id)? {
             return Ok(false);
         }
-        self.store.record_admin("device_disconnected", id, "")?;
+        self.store.record_admin("device_disconnected", id, "", actor)?;
         self.end_admin_links(now, |link| link.controller == id || link.host == id);
         Ok(true)
     }
 
-    pub(crate) fn revoke_device(&mut self, id: &str, now: Instant) -> rusqlite::Result<bool> {
-        if !self.store.revoke_as(id, "device_revoked", "admin")? {
+    pub(crate) fn revoke_device(
+        &mut self,
+        id: &str,
+        now: Instant,
+        actor: &str,
+    ) -> rusqlite::Result<bool> {
+        if !self.store.revoke_as(id, "device_revoked", actor)? {
             return Ok(false);
         }
         // As in refresh_authorizations, remove presence before ticking leases.

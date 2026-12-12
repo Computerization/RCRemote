@@ -421,6 +421,7 @@ pub struct Session {
     audio: bool,
     menu: Option<Section>,
     relay_menu_open: bool,
+    delta_menu_open: bool,
     overlay: bool,
 }
 
@@ -572,6 +573,7 @@ impl Session {
             audio: false,
             menu: None,
             relay_menu_open: false,
+            delta_menu_open: false,
             overlay: false,
         }
     }
@@ -1411,7 +1413,7 @@ impl Session {
                                 TransportKind::Relay => "relay",
                             };
                             let codec = match sample_codec {
-                                "h264" | "hevc" | "raw" | "lossless" => sample_codec,
+                                "h264" | "hevc" | "av1" | "raw" | "lossless" => sample_codec,
                                 "desktop" => "delta",
                                 _ => continue,
                             };
@@ -1841,8 +1843,12 @@ impl Session {
             if let Some(section) = self.menu {
                 ui.vertical(|ui| {
                     ui.set_width(ui.available_width());
-                    let relay_submenu = section == Section::Advanced && self.relay_menu_open;
-                    egui::ScrollArea::vertical().id_salt((section, relay_submenu)).max_height(height).show(ui, |ui| {
+                    let submenu = match section {
+                        Section::Advanced => self.relay_menu_open,
+                        Section::VideoCodec => self.delta_menu_open,
+                        _ => false,
+                    };
+                    egui::ScrollArea::vertical().id_salt((section, submenu)).max_height(height).show(ui, |ui| {
                         ui.push_id(section, |ui| match section {
                             Section::Display => self.display_controls(ui),
                             Section::FrameRate => self.fps_controls(ui),
@@ -2120,16 +2126,6 @@ impl Session {
             }
         }
         ui.separator();
-        if row(
-            ui,
-            if self.true_color { tr!("24 位真彩色 · 开", "24-bit true color · On") } else { tr!("24 位真彩色 · 关", "24-bit true color · Off") },
-            tr!("桌面差分模式下请求 24 位 RGB。实际色深受画质策略和可用带宽影响。", "Request 24-bit RGB for desktop delta encoding. Actual color depth depends on the quality profile and available bandwidth."),
-            self.true_color,
-            true,
-        ) {
-            self.true_color = !self.true_color;
-            self.tune();
-        }
         if row(ui, tr!("请求关键帧", "Request keyframe"), tr!("请求被控端发送一张可独立解码的画面，用于恢复残影或画面缺块。", "Request an independently decodable frame to clear stale or missing regions."), false, true)
         {
             if let Some(handle) = &self.handle {
@@ -2139,54 +2135,145 @@ impl Session {
     }
 
     fn video_codec_controls(&mut self, ui: &mut Ui) {
+        if self.delta_menu_open && row(ui, tr!("返回视频编码", "Back to video codecs"), tr!("查看所有编码方式。", "View all encoding modes."), false, true) {
+            self.delta_menu_open = false;
+            return;
+        }
+        let desktop_active = self.handle.as_ref().is_some_and(|handle| {
+            handle.active_video_codec() == rcremote::proto::VIDEO_CODEC_DESKTOP
+        });
+        let active = match self.actual_codec {
+            _ if !self.connected() || self.presentation.last_frame.is_none() => tr!("等待画面", "Waiting for video"),
+            _ if desktop_active => tr!("当前桌面差分", "Active desktop delta"),
+            "hevc" => tr!("当前 HEVC", "Active HEVC"),
+            "h264" => tr!("当前 H.264", "Active H.264"),
+            "av1" => tr!("当前 AV1", "Active AV1"),
+            "raw" => tr!("当前原始像素", "Active raw"),
+            "lossless" => tr!("当前无损", "Active lossless"),
+            "desktop" | "delta" => tr!("当前桌面差分", "Active desktop delta"),
+            _ => tr!("编码未知", "Codec unknown"),
+        };
         let selected = self.handle.as_ref().map(|handle| handle.video_mode());
         let direct = matches!(self.route, Some(TransportKind::Direct | TransportKind::UdpPunch));
-        for (mode, label, description) in [
+        for (mode, label, detail, description) in [
             (
                 VideoMode::Auto,
                 tr!("自动选择", "Automatic"),
-                tr!("根据双方支持的编码自动选择。", "Choose automatically from the codecs supported by both devices."),
-            ),
-            (
-                VideoMode::H264,
-                tr!("H.264 硬件编码", "H.264 hardware encoding"),
-                tr!("使用被控端的 H.264 硬件编码，减少动态画面的带宽用量。", "Use the remote host's H.264 hardware encoder to reduce bandwidth for motion."),
+                active,
+                tr!("优先选择 HEVC，其次是已协商支持的 AV1、H.264，再回退到桌面差分。右侧显示最近呈现画面的实际编码。", "Prefer HEVC, then AV1 or H.264 when supported, then desktop delta. The label shows the codec of the latest displayed frame."),
             ),
             (
                 VideoMode::Hevc,
                 tr!("HEVC 硬件编码", "HEVC hardware encoding"),
+                tr!("画质 / 带宽均衡", "Quality / bandwidth"),
                 tr!("使用被控端的 HEVC（H.265）硬件编码。双方均需支持 HEVC。", "Use the remote host's HEVC (H.265) hardware encoder. Both devices must support HEVC."),
             ),
             (
+                VideoMode::Av1,
+                "AV1",
+                tr!("高效压缩 · 新硬件", "Efficient · New hardware"),
+                tr!("使用本次连接协商的 AV1 硬件编码和解码，双方需具备兼容硬件。压缩效率较高，实际速度取决于硬件和驱动。", "Use AV1 hardware encoding and decoding negotiated for this connection. Both devices need compatible hardware. AV1 offers efficient compression, while speed depends on the hardware and drivers."),
+            ),
+            (
+                VideoMode::H264,
+                tr!("H.264 硬件编码", "H.264 hardware encoding"),
+                tr!("兼容性广", "Broad compatibility"),
+                tr!("使用被控端的 H.264 硬件编码，减少动态画面的带宽用量。", "Use the remote host's H.264 hardware encoder to reduce bandwidth for motion."),
+            ),
+            (
+                VideoMode::Desktop,
+                tr!("自适应桌面差分", "Adaptive desktop delta"),
+                tr!("按画质策略调整", "Quality profile"),
+                tr!("按画质策略和可用带宽压缩变化区域，可请求 24 位真彩色。", "Compress changed regions according to the quality profile and available bandwidth, with optional 24-bit true color."),
+            ),
+            (
                 VideoMode::Lossless,
-                tr!("无损差分压缩", "Lossless delta compression"),
-                tr!("无损压缩变化的画面区域，适合文字和静态桌面。", "Compress changed screen regions without loss, suited to text and static desktops."),
+                tr!("无损全 RGB", "Lossless full RGB"),
+                tr!("无损 RGB", "Lossless RGB"),
+                tr!("无损压缩变化区域的全 24 位 RGB，保留每个像素的色彩，不进行色度子采样。", "Compress changed regions losslessly in full 24-bit RGB, preserving per-pixel color without chroma subsampling."),
             ),
             (
                 VideoMode::Raw,
                 tr!("原始像素传输", "Raw pixel streaming"),
-                tr!("实验功能。通过直连传输未压缩像素，可能显著增加带宽用量。仅本次连接生效。", "Experimental. Send uncompressed pixels over a direct connection. This can use substantially more bandwidth and applies only to this connection."),
+                tr!("未压缩 RGB", "Uncompressed RGB"),
+                tr!("实验功能。通过直连无损传输未压缩的全 24 位 RGB，无色度子采样。带宽占用可能显著增加，仅本次连接生效。", "Experimental. Send full 24-bit RGB losslessly over a direct connection, without compression or chroma subsampling. This can use substantially more bandwidth and applies only to this connection."),
             ),
         ] {
-            let handle = self.handle.as_ref().filter(|handle| {
-                self.connected() && (mode != VideoMode::Raw || direct) && handle.supports_mode(mode)
-            });
-            let hint = if handle.is_some() {
-                description
-            } else if !self.connected() {
-                tr!("连接后才能选择编码。", "Connect before choosing a codec.")
-            } else if mode == VideoMode::Raw && !direct {
-                tr!("原始像素传输需要直连。", "Raw pixel streaming requires a direct connection.")
-            } else {
-                tr!("当前连接不支持此编码。", "This connection does not support this mode.")
+            let delta = matches!(mode, VideoMode::Desktop | VideoMode::Lossless);
+            if self.delta_menu_open && !delta {
+                continue;
+            }
+            if !self.delta_menu_open && mode == VideoMode::Lossless {
+                continue;
+            }
+            if !self.delta_menu_open && mode == VideoMode::Desktop {
+                if button_with_detail(
+                    ui,
+                    tr!("差分压缩", "Delta compression"),
+                    tr!("自适应 · 无损 ›", "Adaptive · Lossless ›"),
+                    tr!("选择自适应桌面差分或无损全 RGB，并设置桌面差分的真彩色。", "Choose adaptive desktop delta or lossless full RGB, and configure true color for desktop delta."),
+                    false,
+                    matches!(selected, Some(VideoMode::Desktop | VideoMode::Lossless)),
+                    true,
+                ).clicked() {
+                    self.delta_menu_open = true;
+                    return;
+                }
+                continue;
+            }
+            let handle = self.handle.as_ref().filter(|_| self.connected());
+            let (enabled, hint) = match handle {
+                None => (false, tr!("连接后检查编码支持。", "Connect to check codec support.")),
+                Some(_) if mode == VideoMode::Raw && !direct => (
+                    false,
+                    tr!("原始像素传输需要直连。", "Raw pixel streaming requires a direct connection."),
+                ),
+                Some(handle) if handle.video_mode_failed(mode) => (
+                    false,
+                    tr!("此编码在本次会话中初始化或解码失败，已自动回退。重新连接后会重新检测。", "This codec failed to initialize or decode in this session and was automatically replaced. Reconnect to detect it again."),
+                ),
+                Some(handle) => match handle.mode_support(mode) {
+                    (true, true) => (true, description),
+                    (false, true) => (false, tr!("本机解码器当前不可用；被控端已通告编码支持。", "Local decoder unavailable. The remote host advertises encoder support.")),
+                    (true, false) => (false, tr!("本机解码器可用；被控端尚未通告编码支持。", "Local decoder available. The remote host has not advertised encoder support.")),
+                    (false, false) => (false, tr!("本机解码器当前不可用，被控端也尚未通告支持此编码。", "The local decoder is currently unavailable, and the remote host has not advertised this codec.")),
+                },
             };
-            if row(ui, label, hint, selected == Some(mode), handle.is_some()) {
+            let supported_hint;
+            let hint = if enabled && matches!(mode, VideoMode::Hevc | VideoMode::Av1 | VideoMode::H264) {
+                supported_hint = tr!(
+                    format!("{hint}\n本机解码器可用；被控端已通告编码支持。"),
+                    format!("{hint}\nLocal decoder available. The remote host advertises encoder support.")
+                );
+                &supported_hint
+            } else {
+                hint
+            };
+            if button_with_detail(ui, label, detail, hint, false, selected == Some(mode), enabled).clicked() {
                 if let Some(handle) = handle {
                     handle.set_video_mode(mode);
                     if mode != VideoMode::Raw {
                         self.preferred_video_mode = mode;
                     }
                 }
+            }
+        }
+        if self.delta_menu_open {
+            let true_color_enabled = self.connected()
+                && self.handle.as_ref().is_some_and(ClientHandle::desktop_color_enabled)
+                && (selected == Some(VideoMode::Desktop)
+                    || (selected == Some(VideoMode::Auto)
+                        && desktop_active
+                        && self.presentation.last_frame.is_some()));
+            if row(
+                ui,
+                if self.true_color { tr!("24 位真彩色 · 开", "24-bit true color · On") } else { tr!("24 位真彩色 · 关", "24-bit true color · Off") },
+                tr!("自适应桌面差分下请求 24 位 RGB，实际色深受画质策略和可用带宽影响。自动模式回退到桌面差分时也可调整。无损全 RGB 始终保留完整色彩。", "Request 24-bit RGB for adaptive desktop delta. Actual color depth depends on the quality profile and available bandwidth. This also applies when Automatic falls back to desktop delta. Lossless full RGB always preserves full color."),
+                self.true_color,
+                true_color_enabled,
+            ) {
+                self.true_color = !self.true_color;
+                self.tune();
             }
         }
     }
@@ -2525,6 +2612,10 @@ fn hint(response: egui::Response, message: &str) -> egui::Response {
 }
 
 fn button(ui: &mut Ui, label: &str, message: &str, bar: bool, selected: bool, enabled: bool) -> egui::Response {
+    button_with_detail(ui, label, "", message, bar, selected, enabled)
+}
+
+fn button_with_detail(ui: &mut Ui, label: &str, detail: &str, message: &str, bar: bool, selected: bool, enabled: bool) -> egui::Response {
     let pal = theme::palette();
     let (fill, ink) = if selected {
         (pal.accent, pal.on_accent)
@@ -2536,6 +2627,7 @@ fn button(ui: &mut Ui, label: &str, message: &str, bar: bool, selected: bool, en
     let width = if bar { 0.0 } else { ui.available_width() };
     let weight = if selected { theme::Face::Bold } else { theme::Face::Body };
     let widget = egui::Button::new(RichText::new(label).color(theme::color(ink)).font(weight.id(14)))
+        .shortcut_text(RichText::new(detail).color(theme::color(ink)).font(theme::Face::Body.id(11)))
         .fill(theme::color(fill))
         .stroke(egui::Stroke::NONE)
         .truncate()
@@ -4188,16 +4280,22 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn video_codec_menu_lists_all_modes_and_rejects_selection_without_a_handle() {
+    fn video_codec_menu_shows_disabled_av1_and_nests_true_color() {
         let ctx = Context::default();
         theme::load_fonts(&ctx);
         let mut session = Session::new(1, "test".into());
         session.route = Some(TransportKind::Direct);
         session.menu = Some(Section::VideoCodec);
         let draw = |session: &mut Session, time, events| {
-            frame(&ctx, time, events, |ctx| {
-                assert!(!session.draw(ctx, None));
-            })
+            ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(640.0, 480.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| assert!(!session.draw(ctx, None)),
+            )
         };
         draw(&mut session, 0.0, vec![]);
         let output = draw(&mut session, 0.2, vec![]);
@@ -4205,8 +4303,10 @@ pub(super) mod tests {
             "自动选择",
             "H.264 硬件编码",
             "HEVC 硬件编码",
-            "无损差分压缩",
+            "差分压缩",
             "原始像素传输",
+            "等待画面",
+            "AV1",
         ] {
             assert!(visible_text(&output, label).is_some(), "{label}");
         }
@@ -4214,6 +4314,26 @@ pub(super) mod tests {
         draw(&mut session, 0.3, vec![Event::PointerMoved(position), pointer(position, true)]);
         draw(&mut session, 0.4, vec![pointer(position, false)]);
         assert_eq!(session.preferred_video_mode, VideoMode::Auto);
+        let av1 = visible_text(&output, "AV1").unwrap().center();
+        draw(&mut session, 0.41, vec![Event::PointerMoved(av1)]);
+        draw(&mut session, 1.3, vec![]);
+        let hover = draw(&mut session, 1.5, vec![]);
+        assert!(visible_text(&hover, "连接后检查编码支持。").is_some());
+        draw(&mut session, 1.6, vec![pointer(av1, true)]);
+        draw(&mut session, 1.7, vec![pointer(av1, false)]);
+        assert_eq!(session.preferred_video_mode, VideoMode::Auto);
+        assert!(visible_text(&output, "24 位真彩色 · 关").is_none());
+        let position = visible_text(&output, "差分压缩").unwrap().center();
+        draw(&mut session, 1.8, vec![Event::PointerMoved(position), pointer(position, true)]);
+        draw(&mut session, 1.9, vec![pointer(position, false)]);
+        let output = draw(&mut session, 2.0, vec![]);
+        assert!(visible_text(&output, "24 位真彩色 · 关").is_some());
+        assert!(visible_text(&output, "自适应桌面差分").is_some());
+        assert!(visible_text(&output, "无损全 RGB").is_some());
+        let position = visible_text(&output, "24 位真彩色 · 关").unwrap().center();
+        draw(&mut session, 2.1, vec![Event::PointerMoved(position), pointer(position, true)]);
+        draw(&mut session, 2.2, vec![pointer(position, false)]);
+        assert!(!session.true_color);
     }
 
     #[test]

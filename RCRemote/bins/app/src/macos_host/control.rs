@@ -2,7 +2,8 @@ use crate::display::Resolution;
 use rcremote::net::{ConnReader, ConnWriter};
 use rcremote::proto::{Frame, MsgType, Reader, Writer};
 use rcremote::proto::{
-    VIDEO_CODEC_DESKTOP, VIDEO_CODEC_H264, VIDEO_CODEC_HEVC, VIDEO_CODEC_LOSSLESS, VIDEO_CODEC_RAW,
+    VIDEO_CODEC_AV1, VIDEO_CODEC_DESKTOP, VIDEO_CODEC_H264, VIDEO_CODEC_HEVC, VIDEO_CODEC_LOSSLESS,
+    VIDEO_CODEC_RAW, VIDEO_DECODER_CAPABILITIES, VIDEO_DECODER_MASK,
 };
 use rcremote::transport::ConnectAttempt;
 use rcremote::util;
@@ -40,6 +41,9 @@ pub(super) struct Controls {
     pub(super) vt: bool,
     pub(super) hevc: bool,
     pub(super) codec: AtomicU8,
+    // Serialize selection metadata with codec updates, including same-codec
+    // requests and rapid A -> B -> A transitions.
+    pub(super) selection: Mutex<Selection>,
     pub(super) kbps: AtomicU32,
     pub(super) done: AtomicBool,
     pub(super) keyframe: AtomicBool,
@@ -49,6 +53,46 @@ pub(super) struct Controls {
     pub(super) applied: Mutex<Option<Resolution>>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct Selection {
+    pub(super) request: u32,
+    pub(super) revision: u64,
+    pub(super) decoder_mask: Option<u8>,
+}
+
+impl Controls {
+    pub(super) fn select_codec(&self, payload: &[u8], request: u32) -> Option<bool> {
+        let mut selection = self.selection.lock().unwrap();
+        if let [VIDEO_DECODER_CAPABILITIES, mask] = payload {
+            selection.decoder_mask = Some(mask & VIDEO_DECODER_MASK);
+            return None;
+        }
+        let &[requested @ (VIDEO_CODEC_DESKTOP | VIDEO_CODEC_H264 | VIDEO_CODEC_HEVC
+        | VIDEO_CODEC_AV1 | VIDEO_CODEC_RAW | VIDEO_CODEC_LOSSLESS)] = payload
+        else {
+            return None;
+        };
+        // H.264/HEVC remain selectable by legacy controllers without a mask.
+        let supported = match requested {
+            VIDEO_CODEC_H264 => self.vt,
+            VIDEO_CODEC_HEVC => self.hevc,
+            VIDEO_CODEC_RAW => self.direct,
+            VIDEO_CODEC_AV1 => false,
+            _ => true,
+        };
+        let mode = if supported {
+            requested
+        } else {
+            VIDEO_CODEC_DESKTOP
+        };
+        self.codec.store(mode, Ordering::Release);
+        selection.request = request;
+        selection.revision = selection.revision.wrapping_add(1);
+        self.keyframe.store(true, Ordering::Release);
+        Some(supported)
+    }
+}
+
 impl Default for Controls {
     fn default() -> Self {
         Self {
@@ -56,6 +100,7 @@ impl Default for Controls {
             vt: false,
             hevc: false,
             codec: AtomicU8::new(VIDEO_CODEC_DESKTOP),
+            selection: Mutex::default(),
             kbps: AtomicU32::new(20_000),
             done: AtomicBool::new(false),
             keyframe: AtomicBool::new(true),
@@ -108,31 +153,18 @@ pub(super) fn receive_controls(
                 }
             }
             Some(MsgType::VideoCodec) => {
-                let mode = match frame.payload.as_slice() {
-                    [VIDEO_CODEC_DESKTOP] => VIDEO_CODEC_DESKTOP,
-                    [VIDEO_CODEC_H264] if state.vt => VIDEO_CODEC_H264,
-                    [VIDEO_CODEC_RAW] if state.direct => VIDEO_CODEC_RAW,
-                    [VIDEO_CODEC_HEVC] if state.hevc => VIDEO_CODEC_HEVC,
-                    [VIDEO_CODEC_LOSSLESS] => VIDEO_CODEC_LOSSLESS,
-                    [VIDEO_CODEC_H264] | [VIDEO_CODEC_HEVC] | [VIDEO_CODEC_RAW] => {
-                        if writer
-                            .lock()
-                            .unwrap()
-                            .send(&Frame::new(
-                                MsgType::VideoCodec,
-                                frame.seq,
-                                vec![VIDEO_CODEC_DESKTOP],
-                            ))
-                            .is_err()
-                        {
-                            break;
-                        }
-                        VIDEO_CODEC_DESKTOP
-                    }
-                    _ => continue,
-                };
-                if state.codec.swap(mode, Ordering::AcqRel) != mode {
-                    state.keyframe.store(true, Ordering::Release);
+                if state.select_codec(&frame.payload, frame.seq) == Some(false)
+                    && writer
+                        .lock()
+                        .unwrap()
+                        .send(&Frame::new(
+                            MsgType::VideoCodec,
+                            frame.seq,
+                            vec![VIDEO_CODEC_DESKTOP],
+                        ))
+                        .is_err()
+                {
+                    break;
                 }
             }
             Some(MsgType::SetQuality) => {
@@ -226,4 +258,35 @@ pub(super) fn decode_input(
         _ => return Ok(None),
     };
     Ok((payload.remaining() == 0).then_some(input))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoder_caps_are_optional_and_aba_advances_revision() {
+        let state = Controls {
+            vt: true,
+            hevc: true,
+            ..Controls::default()
+        };
+        assert_eq!(state.select_codec(&[VIDEO_CODEC_H264], 1), Some(true));
+        assert_eq!(state.select_codec(&[VIDEO_CODEC_HEVC], 2), Some(true));
+        assert_eq!(state.select_codec(&[VIDEO_CODEC_H264], 3), Some(true));
+        assert_eq!(state.codec.load(Ordering::Acquire), VIDEO_CODEC_H264);
+        let selection = *state.selection.lock().unwrap();
+        assert_eq!((selection.request, selection.revision), (3, 3));
+        assert_eq!(selection.decoder_mask, None);
+
+        assert_eq!(
+            state.select_codec(&[VIDEO_DECODER_CAPABILITIES, 0xff], 0),
+            None
+        );
+        let selection = *state.selection.lock().unwrap();
+        assert_eq!((selection.request, selection.revision), (3, 3));
+        assert_eq!(selection.decoder_mask, Some(VIDEO_DECODER_MASK));
+        assert_eq!(state.select_codec(&[VIDEO_CODEC_AV1], 4), Some(false));
+        assert_eq!(state.codec.load(Ordering::Acquire), VIDEO_CODEC_DESKTOP);
+    }
 }

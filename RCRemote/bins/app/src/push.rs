@@ -88,7 +88,7 @@ impl StreamWindow {
         });
         let (target_fps, selected_codec) = {
             let state = ctx.state.lock().unwrap();
-            (state.fps, stream_codec_label(state.hardware_video, state.hevc, state.desktop_codec))
+            (state.fps, stream_codec_label(state.hardware_video, state.hevc, state.av1, state.desktop_codec))
         };
         let codec = self.last_sent_codec.unwrap_or(selected_codec);
         if let Some(offer_id) = ctx.offer_id.as_deref() {
@@ -118,13 +118,28 @@ impl StreamWindow {
     }
 }
 
-fn stream_codec_label(hardware: bool, hevc: bool, desktop_codec: u8) -> &'static str {
-    match (hardware, hevc, desktop_codec) {
-        (true, true, _) => "hevc",
-        (true, false, _) => "h264",
-        (false, _, VIDEO_CODEC_RAW) => "raw",
-        (false, _, VIDEO_CODEC_LOSSLESS) => "lossless",
+fn stream_codec_label(hardware: bool, hevc: bool, av1: bool, desktop_codec: u8) -> &'static str {
+    if hardware {
+        return match hardware_codec(hevc, av1) {
+            VIDEO_CODEC_AV1 => "av1",
+            VIDEO_CODEC_HEVC => "hevc",
+            _ => "h264",
+        };
+    }
+    match desktop_codec {
+        VIDEO_CODEC_RAW => "raw",
+        VIDEO_CODEC_LOSSLESS => "lossless",
         _ => "delta",
+    }
+}
+
+fn hardware_codec(hevc: bool, av1: bool) -> u8 {
+    if av1 {
+        VIDEO_CODEC_AV1
+    } else if hevc {
+        VIDEO_CODEC_HEVC
+    } else {
+        VIDEO_CODEC_H264
     }
 }
 
@@ -184,7 +199,7 @@ fn predictive_video_delta_can_expire_between_tick_start_and_offer() {
     };
     let limit = Duration::from_millis(100);
     let at_offer = limit + Duration::from_millis(1);
-    for (delta, key) in [(FrameMode::H264Delta, FrameMode::H264Key), (FrameMode::HevcDelta, FrameMode::HevcKey)] {
+    for (delta, key) in [(FrameMode::H264Delta, FrameMode::H264Key), (FrameMode::HevcDelta, FrameMode::HevcKey), (FrameMode::Av1Delta, FrameMode::Av1Key)] {
         begin.mode = delta as u8;
         assert!(!expired_video_delta(&begin, limit, limit));
         assert!(expired_video_delta(&begin, at_offer, limit));
@@ -332,6 +347,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut recovery_ack = None::<(u32, Instant)>;
     let mut waiting_for_stream = false;
     let mut encoding = None;
+    let mut codec_epoch_pending = false;
     let mut bitrate_refresh = false;
     let mut hardware = h264::HardwareStream::default();
     let mut desktop_waiting = false;
@@ -350,7 +366,10 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             true_color,
             hardware_video,
             hevc,
+            av1,
             desktop_codec,
+            codec_revision,
+            codec_request,
             profile,
             keyframe,
             display_request,
@@ -367,7 +386,10 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 s.true_color,
                 s.hardware_video,
                 s.hevc,
+                s.av1,
                 s.desktop_codec,
+                s.video_codec_revision,
+                s.video_codec_request,
                 s.stream_profile,
                 std::mem::take(&mut s.want_keyframe),
                 if desktop_active { s.display_request.take() } else { None },
@@ -448,7 +470,8 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         let encoder_settings = |(fps, limit)| {
             (fps, h264::target_bitrate(cap.width as u32, cap.height as u32, fps, limit))
         };
-        let codec_mode = (hardware_video, hevc, desktop_codec);
+        let active_codec = if hardware_video { hardware_codec(hevc, av1) } else { desktop_codec };
+        let codec_mode = (active_codec, codec_revision);
         let next_encoding = (true_color, quality, stage, hardware_settings, codec_mode);
         let (confirmed_keyframe, failed_frame) = video.take_frame_status(epoch);
         let expired_video = failed_frame.is_some();
@@ -509,6 +532,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             last_partial_tile = None;
             gpu_allowed = gpu_enabled;
             gpu_reported = false;
+            codec_epoch_pending = true;
         }
         if keyframe || expired_video || encoder_changed || (!hardware_video && settings_changed) {
             // Repeated requests can share the recovery IDR already waiting for
@@ -713,7 +737,8 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                     state.size = (cap.width, cap.height);
                 }
                 epoch = epoch.wrapping_add(1).max(1);
-                send_screen_info(&ctx.writer, &cap, epoch)?;
+                send_screen_info(&ctx.writer, &cap, epoch, active_codec, codec_request)?;
+                codec_epoch_pending = false;
                 rcremote::info!(
                     "[host:{:016x}] screen backend={} monitor={} size={}x{}",
                     ctx.session,
@@ -722,6 +747,11 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                     cap.width,
                     cap.height
                 );
+            }
+            if codec_epoch_pending && epoch != 0 && !cap.needs_keyframe {
+                epoch = epoch.wrapping_add(1).max(1);
+                send_screen_info(&ctx.writer, &cap, epoch, active_codec, codec_request)?;
+                codec_epoch_pending = false;
             }
 
             let size = Resolution(cap.width as u16, cap.height as u16);
@@ -808,7 +838,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 };
                 window.region_scans += u64::from(damage.is_some() && !full);
                 let frame = if let Some(settings) = hardware_settings {
-                    match hardware.prepare(picture, data, texture, settings, frame_id, cap.monitor_index as u8, full, fresh_capture, hevc) {
+                    match hardware.prepare(picture, data, texture, settings, frame_id, cap.monitor_index as u8, full, fresh_capture, active_codec) {
                         Ok(frame) => {
                             if texture.is_some() && !gpu_reported {
                                 gpu_reported = true;
@@ -820,7 +850,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                             // On a rejected D3D surface, materialize the retained snapshot
                             // on the next tick, even
                             // if the desktop is static. Start a new prediction chain.
-                            let codec = if hevc { "hevc" } else { "h264" };
+                            let codec = stream_codec_label(true, hevc, av1, desktop_codec);
                             rcremote::warn2!("[host] video_path=bgra_{codec} fallback={error}");
                             gpu_allowed = false;
                             hardware = h264::HardwareStream::default();
@@ -831,9 +861,11 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                         Err(error) => {
                             let fallback = {
                                 let mut state = ctx.state.lock().unwrap();
-                                if state.hardware_video && state.hevc == hevc {
+                                if state.hardware_video && state.video_codec_revision == codec_revision {
+                                    state.video_codec_revision = codec_revision.wrapping_add(1);
                                     state.hardware_video = false;
                                     state.hevc = false;
+                                    state.av1 = false;
                                     state.desktop_codec = VIDEO_CODEC_DESKTOP;
                                     state.want_keyframe = true;
                                     true
@@ -843,10 +875,10 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                             };
                             if fallback {
                                 ctx.writer.lock().unwrap().send(&Frame::new(
-                                    MsgType::VideoCodec, 0, vec![VIDEO_CODEC_DESKTOP],
+                                    MsgType::VideoCodec, codec_request, vec![VIDEO_CODEC_DESKTOP],
                                 )).map_err(|error| error.to_string())?;
                             }
-                            let codec = if hevc { "hevc" } else { "h264" };
+                            let codec = stream_codec_label(true, hevc, av1, desktop_codec);
                             rcremote::warn2!("[host:{:016x}] {codec}_encoder_unavailable size={}x{} fps={fps} reason={error}", ctx.session, width, height);
                             hardware = h264::HardwareStream::default();
                             need_keyframe = true;
@@ -990,7 +1022,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             window.send_gap.record(previous.elapsed());
         }
         window.frames += 1;
-        window.last_sent_codec = Some(stream_codec_label(begin.is_video(), begin.is_hevc(), desktop_codec));
+        window.last_sent_codec = Some(stream_codec_label(begin.is_video(), begin.is_hevc(), begin.is_av1(), desktop_codec));
         window.delta_slices += u64::from(end.is_some());
         need_keyframe = false;
         window.full += u64::from(begin.is_keyframe());
@@ -1261,7 +1293,13 @@ fn encode_raw_tiles(
     Some((tiles, payload))
 }
 
-fn send_screen_info(writer: &Mutex<ConnWriter>, cap: &Capturer, epoch: u32) -> Result<(), String> {
+fn send_screen_info(
+    writer: &Mutex<ConnWriter>,
+    cap: &Capturer,
+    epoch: u32,
+    video_codec: u8,
+    codec_request: u32,
+) -> Result<(), String> {
     let mut w = Writer::new();
     let monitors = crate::capture::enumerate_monitor_infos();
     w.u16(cap.width as u16)
@@ -1280,6 +1318,12 @@ fn send_screen_info(writer: &Mutex<ConnWriter>, cap: &Capturer, epoch: u32) -> R
     w.i32(cap.origin.0).i32(cap.origin.1);
     let modes = DisplayModes::enumerate(cap.monitor_index as u8, &monitors);
     let mut tx = writer.lock().unwrap();
+    if codec_request != 0 {
+        let mut payload = vec![VIDEO_CODEC_EPOCH, video_codec];
+        payload.extend_from_slice(&epoch.to_le_bytes());
+        tx.send(&Frame::new(MsgType::VideoCodec, codec_request, payload))
+            .map_err(|error| error.to_string())?;
+    }
     tx.send(&Frame::new(MsgType::ScreenInfo, epoch, w.finish()))
         .and_then(|_| tx.send(&Frame::new(MsgType::DisplayModes, 0, modes.encode())))
         .map_err(|e| e.to_string())

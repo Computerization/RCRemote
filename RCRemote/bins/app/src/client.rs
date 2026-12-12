@@ -283,6 +283,8 @@ struct Outbox {
     cached_image_transfer: AtomicU32,
     video_codec: Mutex<VideoCodecSelection>,
     modes: video_mode::Modes,
+    video_codec_request: AtomicU32,
+    peer_accepts_video_decoder_caps: AtomicBool,
     #[cfg(windows)]
     gpu_decode_enabled: AtomicBool,
     #[cfg(windows)]
@@ -556,7 +558,9 @@ fn clipboard_worker(
 
 impl Outbox {
     fn select_video_codec(&self, mode: u8) {
-        self.send(MsgType::VideoCodec, vec![mode]);
+        let request = self.video_codec_request.load(Ordering::Relaxed).wrapping_add(1).max(1);
+        self.video_codec_request.store(request, Ordering::Release);
+        self.send_tagged(MsgType::VideoCodec, request, vec![mode]);
         // The host only requests a keyframe if the codec selection changes.
         self.send(MsgType::RequestKeyFrame, Vec::new());
     }
@@ -569,18 +573,44 @@ impl Outbox {
         request_keyframe: bool,
         events: &Sender<NetEvent>,
     ) -> bool {
+        self.fallback_video(failed_attempt, None, request_keyframe, events)
+    }
+
+    fn fallback_video(
+        &self,
+        failed_attempt: Option<Instant>,
+        host_request: Option<u32>,
+        request_keyframe: bool,
+        events: &Sender<NetEvent>,
+    ) -> bool {
         let mut selection = self.video_codec.lock().unwrap();
+        if host_request.is_some_and(|id| id != self.video_codec_request.load(Ordering::Acquire)) {
+            return false;
+        }
         let Some(attempt) = selection.attempt() else { return false };
         if failed_attempt.is_some_and(|failed| failed != attempt) {
             return false;
         }
-        *selection = VideoCodecSelection::Fallback;
-        self.modes.fallback();
-        if failed_attempt.is_some() {
-            self.select_video_codec(VIDEO_CODEC_DESKTOP);
-        } else if request_keyframe {
-            self.send(MsgType::RequestKeyFrame, Vec::new());
+        let codec = self.modes.wire.load(Ordering::Acquire);
+        let requested = *self.modes.requested.lock().unwrap();
+        if requested == VideoMode::Auto || codec != VIDEO_CODEC_H264 {
+            self.modes.mark_failed(codec);
         }
+        *selection = VideoCodecSelection::Fallback;
+        self.modes.wire.store(VIDEO_CODEC_DESKTOP, Ordering::Release);
+        if requested == VideoMode::Auto {
+            self.choose_with_selection(VideoMode::Auto, &mut selection);
+        } else if codec == VIDEO_CODEC_H264 {
+            self.modes.fallback();
+        }
+        if self.modes.wire.load(Ordering::Acquire) == VIDEO_CODEC_DESKTOP {
+            if failed_attempt.is_some() {
+                self.select_video_codec(VIDEO_CODEC_DESKTOP);
+            } else if request_keyframe {
+                self.send(MsgType::RequestKeyFrame, Vec::new());
+            }
+        }
+        drop(selection);
         emit(events, NetEvent::HardwareVideoFallback);
         true
     }
@@ -602,6 +632,7 @@ impl Outbox {
             return None;
         }
         *selection = VideoCodecSelection::H264(attempt);
+        self.modes.active.store(self.modes.wire.load(Ordering::Acquire), Ordering::Release);
         let (replaced, _frame) = presentation.submit(frame, events, wake);
         drop(selection);
         #[cfg(windows)]
@@ -1145,7 +1176,13 @@ impl ClientHandle {
     #[cfg(windows)]
     pub fn set_gpu_decode_enabled(&self, enabled: bool) {
         if self.out.gpu_decode_enabled.swap(enabled, Ordering::AcqRel) == enabled { return; }
-        if enabled && self.supports_mode(VideoMode::Hevc) {
+        if self.out.peer_accepts_video_decoder_caps.load(Ordering::Acquire) {
+            self.out.report_video_decoders();
+        }
+        if self.video_mode() == VideoMode::Auto {
+            self.out.choose(VideoMode::Auto);
+        }
+        if enabled && (self.supports_mode(VideoMode::Hevc) || self.supports_mode(VideoMode::Av1)) {
             // The capability may have arrived before the session window was ready.
             emit(&self.events, NetEvent::HardwareVideoAvailable);
         }
@@ -1619,6 +1656,18 @@ fn parse_server_stat(payload: &[u8]) -> Option<NetEvent> {
     Some(NetEvent::ServerStat { fps, kbps, limited, dropped, bitrate_cap, timings })
 }
 
+fn matches_video_selection(
+    begin: &codec::FrameBegin,
+    codec: u8,
+    request: u32,
+    epoch: u32,
+    codec_epochs: bool,
+    confirmed: Option<(u32, u8, u32)>,
+) -> bool {
+    begin.video_codec() == Some(codec)
+        && (!codec_epochs || confirmed == Some((request, codec, epoch)))
+}
+
 fn take_video(
     receiver: &mut video::Receiver,
     waiting: &mut Option<video::Packet>,
@@ -1697,7 +1746,8 @@ impl Presentation {
 }
 
 fn codec_label(begin: &codec::FrameBegin) -> &'static str {
-    if begin.is_hevc() { "hevc" }
+    if begin.is_av1() { "av1" }
+    else if begin.is_hevc() { "hevc" }
     else if begin.is_h264() { "h264" }
     else if begin.fmt == codec::FMT_BGRA && begin.comp == 0 { "raw" }
     else if begin.fmt == codec::FMT_BGRA { "lossless" }
@@ -1766,6 +1816,8 @@ fn receive(
         return tr!("画面需要 QUIC 会话", "Video requires a QUIC session").into();
     };
     let mut video_epoch = 0;
+    let mut codec_epochs = false;
+    let mut confirmed_codec_epoch = None;
     let mut blocked_epoch = None;
     let mut waiting_video = None;
     let mut prefer_video = false;
@@ -1864,7 +1916,7 @@ fn receive(
                         let frame = ready_frame(begin, pixels, session, video_epoch, id, Vec::new());
                         if let Some(replaced) = out.submit_h264(attempt, &mut presentation, frame, events, frame_wake) {
                             window.frames += 1;
-                            video_codec = if begin.is_hevc() { "hevc" } else { "h264" };
+                            video_codec = codec_label(begin);
                             window.replaced_frames += u64::from(replaced);
                         }
                     }
@@ -1879,11 +1931,12 @@ fn receive(
                 Err(_) => {
                     decoder.reset();
                     presentation.damage.clear();
+                    let failed_codec = codec_label(begin);
                     last_h264 = None;
                     if out.fallback_h264(Some(attempt), true, events) {
                         #[cfg(windows)]
                         presentation.clear_sink(&out);
-                        rcremote::warn2!("[client:{session:016x}] h264_decoder_unavailable stage=readback");
+                        rcremote::warn2!("[client:{session:016x}] video_decoder_unavailable codec={failed_codec} stage=readback");
                     }
                 }
                 Ok(Decoded::Buffered) => {}
@@ -1919,6 +1972,16 @@ fn receive(
                 continue;
             }
             let b = &packet.begin;
+            if codec_epochs && !b.is_video() {
+                let request = out.video_codec_request.load(Ordering::Acquire);
+                let codec = out.modes.wire.load(Ordering::Acquire);
+                if request != 0
+                    && (matches!(codec, VIDEO_CODEC_H264 | VIDEO_CODEC_HEVC | VIDEO_CODEC_AV1)
+                        || confirmed_codec_epoch != Some((request, codec, packet.epoch)))
+                {
+                    continue;
+                }
+            }
             if decoder.last_packet.is_some_and(|last| {
                 let advance = b.frame_id.wrapping_sub(last);
                 advance == 0 || advance >= 0x8000_0000
@@ -1939,7 +2002,11 @@ fn receive(
                 // Reject streams whose receive began before the new selection.
                 let received_at = packet.assembled_at - packet.assembled_in;
                 let selection = *out.video_codec.lock().unwrap();
-                if b.is_hevc() != (out.modes.wire.load(Ordering::Acquire) == VIDEO_CODEC_HEVC) { continue; }
+                let codec = out.modes.wire.load(Ordering::Acquire);
+                let request = out.video_codec_request.load(Ordering::Acquire);
+                if !matches_video_selection(b, codec, request, packet.epoch, codec_epochs, confirmed_codec_epoch) {
+                    continue;
+                }
                 let Some(attempt) = selection.attempt_at(received_at) else { continue };
                 if last_h264.as_ref().is_some_and(|(_, previous)| *previous != attempt) {
                     decoder.discard_h264();
@@ -1965,10 +2032,17 @@ fn receive(
                     let frame = ready_frame(b, pixels, session, video_epoch, id, packet.tiles);
                     let replaced = if let Some(attempt) = h264_attempt {
                         let Some(replaced) = out.submit_h264(attempt, &mut presentation, frame, events, frame_wake) else { continue };
-                        video_codec = if b.is_hevc() { "hevc" } else { "h264" };
+                        video_codec = codec_label(b);
                         replaced
                     } else {
                         video_codec = codec_label(b);
+                        let wire = out.modes.wire.load(Ordering::Acquire);
+                        let active = match (wire, video_codec) {
+                            (VIDEO_CODEC_RAW, "raw") => VIDEO_CODEC_RAW,
+                            (VIDEO_CODEC_LOSSLESS, "raw" | "lossless") => VIDEO_CODEC_LOSSLESS,
+                            _ => VIDEO_CODEC_DESKTOP,
+                        };
+                        out.modes.active.store(active, Ordering::Release);
                         let (replaced, _frame) = presentation.submit(frame, events, frame_wake);
                         #[cfg(windows)]
                         presentation.notify_sink(&out, &_frame);
@@ -1994,7 +2068,7 @@ fn receive(
                         if out.fallback_h264(Some(attempt), true, events) {
                             #[cfg(windows)]
                             presentation.clear_sink(&out);
-                            rcremote::warn2!("[client:{session:016x}] h264_decoder_unavailable stage=packet");
+                            rcremote::warn2!("[client:{session:016x}] video_decoder_unavailable codec={} stage=packet", codec_label(b));
                         }
                     }
                 } else if last_recovery.elapsed() >= Duration::from_secs(1) {
@@ -2029,10 +2103,31 @@ fn receive(
         }
         match MsgType::from_u16(f.msg_type) {
             Some(MsgType::VideoCodec) => match f.payload.as_slice() {
-                [id] if out.modes.advertise(*id,direct) => emit(events,NetEvent::HardwareVideoAvailable),
+                [VIDEO_CODEC_EPOCH, 0] => {
+                    codec_epochs = true;
+                    if !out.peer_accepts_video_decoder_caps.swap(true, Ordering::AcqRel) {
+                        out.report_video_decoders();
+                    }
+                }
+                [VIDEO_CODEC_EPOCH, codec, a, b, c, d] if codec_epochs => {
+                    confirmed_codec_epoch = Some((f.seq, *codec, u32::from_le_bytes([*a, *b, *c, *d])));
+                }
+                [id] if out.modes.advertise(*id,direct) => {
+                    if *id == VIDEO_CODEC_AV1
+                        && !out.peer_accepts_video_decoder_caps.swap(true, Ordering::AcqRel)
+                    {
+                        out.report_video_decoders();
+                    }
+                    emit(events, NetEvent::HardwareVideoAvailable);
+                }
                 [VIDEO_CODEC_DESKTOP] => {
-                    if out.modes.wire.load(Ordering::Acquire) == VIDEO_CODEC_RAW { out.modes.fallback(); }
-                    if out.fallback_h264(None, blocked_epoch != Some(video_epoch), events) {
+                    let host_request = (codec_epochs || f.seq != 0).then_some(f.seq);
+                    if host_request.is_none_or(|id| id == out.video_codec_request.load(Ordering::Acquire))
+                        && out.modes.wire.load(Ordering::Acquire) == VIDEO_CODEC_RAW
+                    {
+                        out.modes.fallback();
+                    }
+                    if out.fallback_video(None, host_request, blocked_epoch != Some(video_epoch), events) {
                         #[cfg(windows)]
                         presentation.clear_sink(&out);
                     }
@@ -2054,6 +2149,7 @@ fn receive(
                     decoder.reset_stream();
                     last_h264 = None;
                     video_codec = "-";
+                    out.modes.active.store(VIDEO_CODEC_DESKTOP, Ordering::Release);
                     let monitors = r.u8().unwrap_or(1) as usize;
                     caret.lock().unwrap().set_viewport([w.into(), h.into()], monitors, r);
                     rcremote::info!("[client:{session:016x}] screen monitor={monitor} count={monitors} size={w}x{h}");
@@ -2268,6 +2364,58 @@ mod tests {
     use rcremote::quic::Listener;
     use rcremote::transport::TransportKind;
     use std::{net::UdpSocket, sync::mpsc};
+
+    #[test]
+    fn av1_reselect_rejects_old_epochs_and_other_codecs() {
+        use rcremote::codec::{FrameBegin, FrameMode};
+        use rcremote::proto::{VIDEO_CODEC_AV1, VIDEO_CODEC_H264};
+
+        let mut bytes = [0; 34];
+        bytes[29] = FrameMode::Av1Key as u8;
+        let av1 = FrameBegin::decode(&bytes).unwrap();
+        let confirmed = Some((3, VIDEO_CODEC_AV1, 7));
+        let accepts = |begin, codec, request, epoch| {
+            super::matches_video_selection(begin, codec, request, epoch, true, confirmed)
+        };
+
+        assert!(accepts(&av1, VIDEO_CODEC_AV1, 3, 7));
+        assert!(!accepts(&av1, VIDEO_CODEC_AV1, 4, 7));
+        assert!(!accepts(&av1, VIDEO_CODEC_AV1, 3, 6));
+        assert!(!accepts(&av1, VIDEO_CODEC_H264, 3, 7));
+        let h264 = FrameBegin { mode: FrameMode::H264Key as u8, ..av1 };
+        assert!(!accepts(&h264, VIDEO_CODEC_AV1, 3, 7));
+        assert!(super::matches_video_selection(&h264, VIDEO_CODEC_H264, 0, 1, false, None));
+    }
+
+    #[test]
+    fn auto_fallback_advances_and_reports_av1_decoder_before_requesting_it() {
+        use super::{Command, Outbox, VideoMode, VIDEO_CODEC_AV1, VIDEO_CODEC_H264, VIDEO_CODEC_HEVC,
+            VIDEO_CODEC_DESKTOP, VIDEO_DECODER_CAPABILITIES, VIDEO_DECODER_MASK};
+
+        let out = Outbox::default();
+        let (events, _) = mpsc::channel();
+        out.modes.test_caps(VIDEO_DECODER_MASK);
+        out.choose(VideoMode::Auto);
+        assert_eq!(out.modes.wire.load(Ordering::Acquire), VIDEO_CODEC_HEVC);
+        let hevc = out.video_codec.lock().unwrap().attempt().unwrap();
+        out.queue.lock().unwrap().clear();
+
+        assert!(out.fallback_h264(Some(hevc), true, &events));
+        assert_eq!(out.modes.wire.load(Ordering::Acquire), VIDEO_CODEC_AV1);
+        let payloads: Vec<_> = out.queue.lock().unwrap().drain(..).filter_map(|command| match command {
+            Command::Send(message) if message.kind == MsgType::VideoCodec => Some(message.payload),
+            _ => None,
+        }).collect();
+        assert_eq!(payloads, [vec![VIDEO_DECODER_CAPABILITIES, VIDEO_DECODER_MASK], vec![VIDEO_CODEC_AV1]]);
+        let av1_request = out.video_codec_request.load(Ordering::Acquire);
+        assert!(!out.fallback_video(None, Some(av1_request - 1), true, &events));
+        assert!(out.fallback_video(None, Some(av1_request), true, &events));
+        assert_eq!(out.modes.wire.load(Ordering::Acquire), VIDEO_CODEC_H264);
+        let h264 = out.video_codec.lock().unwrap().attempt().unwrap();
+        assert!(out.fallback_h264(Some(h264), true, &events));
+        out.choose(VideoMode::Auto);
+        assert_eq!(out.modes.wire.load(Ordering::Acquire), VIDEO_CODEC_DESKTOP);
+    }
 
     #[test]
     fn h264_fallback_and_manual_reselect_only_accept_the_current_attempt() {
@@ -2506,6 +2654,96 @@ mod tests {
             }
         }
         assert!(handle.out.closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    fn quic_av1_negotiates_and_recovers_to_desktop_after_decode_rejection() {
+        use super::{VideoMode, VIDEO_CODEC_AV1, VIDEO_CODEC_DESKTOP, VIDEO_CODEC_EPOCH,
+            VIDEO_DECODER_CAPABILITIES, VIDEO_DECODER_MASK};
+        use rcremote::{codec, proto::Frame, util};
+
+        let listener = Listener::bind("127.0.0.1:0").unwrap();
+        let timeout = Duration::from_secs(5);
+        let token = "LOCAL-TEST-TOKEN";
+        let (events_tx, events_rx) = mpsc::channel();
+        let handle = start(listener.local_addr().unwrap().to_string(), token.into(), true, events_tx);
+        handle.out.modes.test_local_caps(VIDEO_DECODER_MASK);
+        #[cfg(windows)]
+        handle.out.gpu_decode_enabled.store(true, Ordering::Release);
+        let (transport, _) = listener.accept(timeout).unwrap().establish(TransportKind::Direct).unwrap();
+        let mut host = Conn::new(Box::new(transport)).unwrap();
+        authenticate_host(&mut host, &Mutex::new(token.into()), true).unwrap();
+        wait_event(&events_rx, timeout, |event| matches!(event, NetEvent::Connected(..)));
+        assert_eq!(handle.mode_support(VideoMode::Av1), (true, false));
+        let (mut control, mut writer) = host.into_split();
+        let sender = writer.video_sender().unwrap();
+
+        let mut recv_codec = || {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let frame = control.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap().unwrap();
+                if frame.msg_type == MsgType::VideoCodec as u16 {
+                    break frame;
+                }
+            }
+        };
+        writer.send(&Frame::new(MsgType::VideoCodec, 0, vec![VIDEO_CODEC_EPOCH, 0])).unwrap();
+        writer.send(&Frame::new(MsgType::VideoCodec, 0, vec![VIDEO_CODEC_AV1])).unwrap();
+        wait_event(&events_rx, timeout, |event| matches!(event, NetEvent::HardwareVideoAvailable));
+        assert_eq!(handle.mode_support(VideoMode::Av1), (true, true));
+        assert_eq!(recv_codec().payload, [VIDEO_DECODER_CAPABILITIES, VIDEO_DECODER_MASK]);
+
+        handle.set_video_mode(VideoMode::Auto);
+        assert_eq!(recv_codec().payload, [VIDEO_DECODER_CAPABILITIES, VIDEO_DECODER_MASK]);
+        let av1 = recv_codec();
+        assert_eq!(av1.payload, [VIDEO_CODEC_AV1]);
+        assert_ne!(av1.seq, 0);
+
+        let mut announce_epoch = |request, codec, epoch: u32| {
+            let mut confirmation = vec![VIDEO_CODEC_EPOCH, codec];
+            confirmation.extend_from_slice(&epoch.to_le_bytes());
+            writer.send(&Frame::new(MsgType::VideoCodec, request, confirmation)).unwrap();
+            let mut screen = Writer::new();
+            screen.u16(1).u16(1).u8(0).u16(0).u8(0);
+            writer.send(&Frame::new(MsgType::ScreenInfo, epoch, screen.finish())).unwrap();
+            wait_event(&events_rx, timeout, |event| matches!(event, NetEvent::ScreenInfo { .. }));
+        };
+        let send_picture = |mode: codec::FrameMode, epoch, frame_id, payload: &[u8]| {
+            let begin = codec::FrameBegin {
+                frame_id,
+                width: 1,
+                height: 1,
+                stride: 4,
+                fmt: codec::FMT_BGRA,
+                chunks: 0,
+                comp: 0,
+                crc: util::crc32(payload),
+                monitor: 0,
+                ts_ms: 0,
+                mode: mode as u8,
+                tile: if mode == codec::FrameMode::Full { codec::TILE as u16 } else { 0 },
+                tile_count: 0,
+            };
+            assert!(sender.send(epoch, &begin, &[], payload, timeout, true).unwrap().delivered);
+        };
+        announce_epoch(av1.seq, VIDEO_CODEC_AV1, 1);
+        // The header passes the transport checks, but 1x1 fails decoder size validation
+        // before touching a native decoder or the local desktop.
+        send_picture(codec::FrameMode::Av1Key, 1, 1, &[1]);
+        wait_event(&events_rx, timeout, |event| matches!(event, NetEvent::HardwareVideoFallback));
+        assert!(handle.video_mode_failed(VideoMode::Av1));
+        let desktop = recv_codec();
+        assert_eq!(desktop.payload, [VIDEO_CODEC_DESKTOP]);
+        assert_ne!(desktop.seq, av1.seq);
+
+        announce_epoch(desktop.seq, VIDEO_CODEC_DESKTOP, 2);
+        send_picture(codec::FrameMode::Full, 2, 2, &[1, 2, 3, 255]);
+        wait_event(&events_rx, timeout, |event| matches!(event, NetEvent::Frame(_)));
+        assert_eq!(handle.active_video_codec(), VIDEO_CODEC_DESKTOP);
+        handle.disconnect();
+        wait_event(&events_rx, timeout, |event| matches!(event, NetEvent::Disconnected(_)));
     }
 
     #[test]

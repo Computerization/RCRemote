@@ -11,6 +11,8 @@
 #include <libavutil/opt.h>
 #include <libswscale/swscale.h>
 
+enum { RcrH264, RcrHevc, RcrAv1 };
+
 typedef struct {
     AVCodecContext *codec;
     struct SwsContext *scale;
@@ -19,6 +21,7 @@ typedef struct {
     AVPacket *packet;
     int64_t pts;
     int need_idr;
+    int mode;
 } RcrEncoder;
 
 void rcr_enc_free(void *handle)
@@ -69,11 +72,15 @@ static int init_nvenc(AVCodecContext *ctx)
            av_opt_set_int(opts, "forced-idr", 1, 0) < 0 ? -1 : 0;
 }
 
-static RcrEncoder *open_encoder(int vaapi, int hevc, int width, int height,
+static RcrEncoder *open_encoder(int vaapi, int mode, int width, int height,
                                 int fps, int kbps)
 {
-    const char *name = vaapi ? (hevc ? "hevc_vaapi" : "h264_vaapi")
-                             : (hevc ? "hevc_nvenc" : "h264_nvenc");
+    static const char *const names[][2] = {
+        [RcrH264] = {"h264_nvenc", "h264_vaapi"},
+        [RcrHevc] = {"hevc_nvenc", "hevc_vaapi"},
+        [RcrAv1] = {"av1_nvenc", "av1_vaapi"},
+    };
+    const char *name = names[mode][vaapi];
     const AVCodec *codec = avcodec_find_encoder_by_name(name);
     if (!codec)
         return NULL;
@@ -91,8 +98,7 @@ static RcrEncoder *open_encoder(int vaapi, int hevc, int width, int height,
     ctx->gop_size = fps * 2;
     ctx->max_b_frames = 0;
     ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
-    // Both backends emit Annex B with in-band parameter sets at each IDR
-    // when global headers are disabled (NVENC repeatSPSPPS).
+    // Keep parameter sets or AV1 sequence headers in-band for random access.
     ctx->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
     ctx->pix_fmt = vaapi ? AV_PIX_FMT_VAAPI : AV_PIX_FMT_NV12;
     if ((vaapi ? init_vaapi(ctx) : init_nvenc(ctx)) < 0 ||
@@ -116,6 +122,7 @@ static RcrEncoder *open_encoder(int vaapi, int hevc, int width, int height,
     if (!enc->scale)
         goto fail;
     enc->need_idr = 1;
+    enc->mode = mode;
     return enc;
 
 fail:
@@ -123,14 +130,24 @@ fail:
     return NULL;
 }
 
-void *rcr_enc_new(int hevc, int width, int height, int fps, int kbps)
+static void *encoder_new(int mode, int width, int height, int fps, int kbps)
 {
     if (width <= 0 || height <= 0 || (width & 1) || (height & 1) ||
         width > INT_MAX / 3 || fps <= 0 || fps > INT_MAX / 2 || kbps <= 0 ||
         av_image_check_size(width, height, 0, NULL) < 0)
         return NULL;
-    RcrEncoder *enc = open_encoder(1, hevc, width, height, fps, kbps);
-    return enc ? enc : open_encoder(0, hevc, width, height, fps, kbps);
+    RcrEncoder *enc = open_encoder(1, mode, width, height, fps, kbps);
+    return enc ? enc : open_encoder(0, mode, width, height, fps, kbps);
+}
+
+void *rcr_enc_new(int hevc, int width, int height, int fps, int kbps)
+{
+    return encoder_new(hevc ? RcrHevc : RcrH264, width, height, fps, kbps);
+}
+
+void *rcr_enc_new_av1(int width, int height, int fps, int kbps)
+{
+    return encoder_new(RcrAv1, width, height, fps, kbps);
 }
 
 int rcr_enc_available(int hevc)
@@ -141,6 +158,36 @@ int rcr_enc_available(int hevc)
         return 0;
     rcr_enc_free(handle);
     return 1;
+}
+
+// AV1 keyframes need a sized sequence-header OBU so receivers can join or
+// recover without out-of-band parameters.
+static int av1_has_sequence_header(const uint8_t *data, size_t len)
+{
+    while (len) {
+        const uint8_t header = *data++;
+        --len;
+        if ((header & 0x83) != 0x02)
+            return 0;
+        if (header & 4) {
+            if (!len) return 0;
+            ++data;
+            --len;
+        }
+        uint64_t size = 0;
+        for (unsigned shift = 0;; shift += 7) {
+            if (!len || shift == 56) return 0;
+            const uint8_t byte = *data++;
+            --len;
+            size |= (uint64_t)(byte & 0x7f) << shift;
+            if (!(byte & 0x80)) break;
+        }
+        if (size > len) return 0;
+        if (((header >> 3) & 15) == 1) return size != 0;
+        data += (size_t)size;
+        len -= (size_t)size;
+    }
+    return 0;
 }
 
 int rcr_encode(void *handle, const unsigned char *rgb24, int force_idr,
@@ -190,10 +237,42 @@ int rcr_encode(void *handle, const unsigned char *rgb24, int force_idr,
         av_packet_unref(pkt);
         return -1;
     }
+    if (enc->mode == RcrAv1 && (pkt->flags & AV_PKT_FLAG_KEY) &&
+        !av1_has_sequence_header(pkt->data, pkt->size)) {
+        enc->need_idr = 1;
+        av_packet_unref(pkt);
+        return -1;
+    }
     int size = pkt->size;
     memcpy(out, pkt->data, size);
     if (key)
         *key = !!(pkt->flags & AV_PKT_FLAG_KEY);
     av_packet_unref(pkt);
     return size;
+}
+
+int rcr_enc_av1_available(void)
+{
+    enum { Width = 1280, Height = 720, Capacity = Width * Height * 4 };
+    RcrEncoder *enc = rcr_enc_new_av1(Width, Height, 30, 3000);
+    if (!enc) return 0;
+
+    unsigned char *rgb = calloc(Width * Height, 3);
+    unsigned char *output = malloc(Capacity);
+    int available = 0;
+    if (rgb && output) {
+        for (int i = 0; i < 8; ++i) {
+            int key;
+            int result = rcr_encode(enc, rgb, i == 0, output, Capacity, &key);
+            if (result < 0) break;
+            if (result > 0 && key) {
+                available = 1;
+                break;
+            }
+        }
+    }
+    free(output);
+    free(rgb);
+    rcr_enc_free(enc);
+    return available;
 }

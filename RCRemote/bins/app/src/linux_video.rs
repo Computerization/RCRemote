@@ -1,11 +1,16 @@
 //! Optional, versioned FFmpeg bridge. Never search PATH or the working directory.
 use libloading::Library;
+use rcremote::proto::{VIDEO_CODEC_AV1, VIDEO_CODEC_H264, VIDEO_CODEC_HEVC};
 use std::{ffi::c_void, ptr::NonNull, sync::LazyLock};
 type Handle = *mut c_void;
 type Probe = unsafe extern "C" fn(i32) -> i32;
 type Free = unsafe extern "C" fn(Handle);
 struct Api {
     enc_available: Probe,
+    enc_av1_available: Option<unsafe extern "C" fn() -> i32>,
+    dec_av1_available: Option<unsafe extern "C" fn() -> i32>,
+    enc_new_av1: Option<unsafe extern "C" fn(i32, i32, i32, i32) -> Handle>,
+    dec_new_av1: Option<unsafe extern "C" fn() -> Handle>,
     dec_available: Probe,
     enc_new: unsafe extern "C" fn(i32, i32, i32, i32, i32) -> Handle,
     dec_new: unsafe extern "C" fn(i32) -> Handle,
@@ -26,6 +31,10 @@ static API: LazyLock<Option<Api>> = LazyLock::new(|| {
                 continue;
             };
             return Some(Api {
+                enc_av1_available: lib.get(b"rcr_enc_av1_available").ok().map(|symbol| *symbol),
+                dec_av1_available: lib.get(b"rcr_dec_av1_available").ok().map(|symbol| *symbol),
+                enc_new_av1: lib.get(b"rcr_enc_new_av1").ok().map(|symbol| *symbol),
+                dec_new_av1: lib.get(b"rcr_dec_new_av1").ok().map(|symbol| *symbol),
                 enc_available: *lib.get(b"rcr_enc_available").ok()?,
                 dec_available: *lib.get(b"rcr_dec_available").ok()?,
                 enc_new: *lib.get(b"rcr_enc_new").ok()?,
@@ -44,6 +53,7 @@ pub(crate) struct Encoder {
     api: &'static Api,
     handle: NonNull<c_void>,
     input: usize,
+    codec: u8,
     packet: Vec<u8>,
 }
 impl Encoder {
@@ -52,16 +62,48 @@ impl Encoder {
             .is_some_and(|a| unsafe { (a.enc_available)(hevc.into()) == 1 })
     }
     pub fn new(hevc: bool, w: u32, h: u32, fps: u32, kbps: u32) -> Option<Self> {
+        Self::with_video_codec(
+            w,
+            h,
+            fps,
+            kbps,
+            if hevc {
+                VIDEO_CODEC_HEVC
+            } else {
+                VIDEO_CODEC_H264
+            },
+        )
+    }
+    pub fn av1_available() -> bool {
+        API.as_ref().is_some_and(|api| {
+            api.enc_new_av1.is_some()
+                && api
+                    .enc_av1_available
+                    .is_some_and(|probe| unsafe { probe() == 1 })
+        })
+    }
+    pub fn with_video_codec(w: u32, h: u32, fps: u32, kbps: u32, codec: u8) -> Option<Self> {
         let api = API.as_ref()?;
         if !(16..=4096).contains(&w) || !(16..=4096).contains(&h) || w * h > 4096 * 2304 {
             return None;
         }
         let handle = NonNull::new(unsafe {
-            (api.enc_new)(hevc.into(), w as _, h as _, fps as _, kbps as _)
+            match codec {
+                VIDEO_CODEC_AV1 => (api.enc_new_av1?)(w as _, h as _, fps as _, kbps as _),
+                VIDEO_CODEC_H264 | VIDEO_CODEC_HEVC => (api.enc_new)(
+                    i32::from(codec == VIDEO_CODEC_HEVC),
+                    w as _,
+                    h as _,
+                    fps as _,
+                    kbps as _,
+                ),
+                _ => return None,
+            }
         })?;
         Some(Self {
             api,
             handle,
+            codec,
             input: (w * h * 3) as usize,
             packet: vec![0; (w * h * 4).clamp(1024 * 1024, 32 * 1024 * 1024) as usize],
         })
@@ -88,7 +130,10 @@ impl Encoder {
             .packet
             .get(..n as usize)
             .ok_or("hardware encoding failed")?;
-        if !data.starts_with(&[0, 0, 1]) && !data.starts_with(&[0, 0, 0, 1]) {
+        if self.codec != VIDEO_CODEC_AV1
+            && !data.starts_with(&[0, 0, 1])
+            && !data.starts_with(&[0, 0, 0, 1])
+        {
             return Err("expected Annex B".into());
         }
         Ok(Some((data.to_vec(), key != 0)))
@@ -103,7 +148,23 @@ pub(crate) struct HardwareDecoder {
     api: &'static Api,
     handle: NonNull<c_void>,
 }
+pub(crate) fn av1_decode_available() -> bool {
+    API.as_ref().is_some_and(|api| {
+        api.dec_new_av1.is_some()
+            && api
+                .dec_av1_available
+                .is_some_and(|probe| unsafe { probe() == 1 })
+    })
+}
+
 impl HardwareDecoder {
+    pub fn new_av1() -> Option<Self> {
+        let api = API.as_ref()?;
+        Some(Self {
+            api,
+            handle: NonNull::new(unsafe { (api.dec_new_av1?)() })?,
+        })
+    }
     pub fn available(hevc: bool) -> bool {
         API.as_ref()
             .is_some_and(|a| unsafe { (a.dec_available)(hevc.into()) == 1 })

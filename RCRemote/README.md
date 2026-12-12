@@ -25,14 +25,31 @@ Windows x64 supports controller, host and relay roles. Linux x64 and macOS on Ap
 
 On macOS 12.3+ (Apple Silicon), choose **Share This Mac** and grant Screen Recording and Accessibility permissions. Closing the panel does not stop sharing. Select **Stop Sharing** to disconnect and revoke access.
 
+## 管理面板与 Windows 安全桌面
+
+管理面板的数据列表超过 5 项时默认仅显示前 5 项，可展开或收起。自动刷新保留展开状态，搜索和分页照常使用。客户端仅在组织服务确认账号是 admin 或 owner 后显示管理入口。网页使用独立的 30 分钟 GitHub 管理会话，锁定面板即撤销凭据。
+
+Windows 安全桌面桥接要求受管理员保护的安装路径。当前按用户安装的 Setup 尚未集成该部署，普通安装不能直接启用；真实 UAC 远程交互尚待验收。
+
+Admin-console lists initially show five entries and retain expansion across refreshes. The desktop management entry requires a server-confirmed admin or owner account. Browser management sessions expire after 30 minutes. The optional Windows secure-desktop service requires a protected installation path and is not provisioned by the current per-user Setup; live UAC interaction remains unverified.
+
 ## 控制中心 → 视频编码
 
-- **自动选择**：优先使用双方支持的 H.264，否则尝试可用的 HEVC 或桌面差分。旧版设备不需要升级协议才能使用原有模式。
-- **H.264 / HEVC 硬件编码**：适合视频和滚动。Mac 使用 VideoToolbox，Windows 使用 Media Foundation。HEVC 需要双方具备对应能力，Windows 主控还需要可用的 D3D11 纹理显示路径。Linux 使用 VA-API 或 NVIDIA NVENC/NVDEC。
+- **自动选择**：优先 HEVC，其次尝试双方可用的 AV1、H.264，再回退桌面差分。右侧显示最近实际呈现画面的编码。初始化或解码失败时在本次会话中排除失败编码，避免反复重试。
+- **自适应桌面差分**：按画面变化发送差分，可在下一级菜单开启 24 位真彩色。这个选择会随设备偏好保存。
+- **H.264 / HEVC / AV1 硬件编码**：适合视频和滚动。Windows 使用 Media Foundation，Linux 使用 VA-API 或 NVIDIA NVENC/NVDEC。Mac 使用 VideoToolbox，提供 H.264 / HEVC 编码，以及兼容芯片上的 AV1 解码。选择取决于被控端编码和主控端解码能力；Windows HEVC / AV1 主控还需要可用的 D3D11 纹理显示路径。
 - **无损差分压缩**：保留采集后的 BGRA 像素。适合文字、图纸和静态画面，快速变化时可能需要较高带宽。
 - **原始像素传输**：仅直连会话手动启用，不经过中继，不记忆。4K 全屏持续变化时每帧约 33 MB，不建议在普通网络使用。
 
 点击具体编码即可切换，无需断开。不可用的选项可悬停查看原因。可通过传输统计核对实际画面格式。硬件编码不可用时会退回桌面差分。
+
+「24 位真彩色」位于「视频编码 → 差分压缩」，只影响自适应桌面差分的颜色请求。硬件视频目前为 8 位 4:2:0，无损差分保留完整 RGB。原生压缩 4:4:4、RDP AVC444 和跨平台端到端 GPU 零拷贝尚未提供。
+
+## 组织管理员
+
+Hub 可通过 `admin_github_users` 配置 GitHub 数字账号 ID。管理员权限独立于普通成员、VIP 的中继码率等级，唯一 owner 身份保持不变。客户端在组织心跳确认管理员或 owner 权限后，在「组织服务」显示「打开管理面板」。网页使用组织接入码和 GitHub 设备授权登录；管理接口独立验证登录身份、授权有效期和停用状态。退出组织、授权失效或失去服务连接后，客户端隐藏入口。
+
+GitHub account administration is independent of relay bandwidth tiers. The console link appears only after an authenticated Hub heartbeat confirms administrator or owner access. The web console verifies permissions again; a visible link alone grants no authority.
 
 ## 局域网直连
 

@@ -1,3 +1,4 @@
+use rcremote::proto::{VIDEO_CODEC_AV1, VIDEO_CODEC_H264, VIDEO_CODEC_HEVC};
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 
@@ -43,6 +44,20 @@ impl Encoder {
                 format!("Could not create a hardware VideoToolbox {codec} encoder ({status})")
             })?;
         Ok(Self { handle, codec })
+    }
+
+    pub(super) fn av1_available() -> bool {
+        // VideoToolbox exposes AV1 hardware decode only.
+        false
+    }
+
+    pub(super) fn with_video_codec(w: u16, h: u16, codec: u8) -> Result<Self, String> {
+        match codec {
+            VIDEO_CODEC_H264 => Self::new(w, h, false),
+            VIDEO_CODEC_HEVC => Self::new(w, h, true),
+            VIDEO_CODEC_AV1 => Err("VideoToolbox hardware AV1 encoding is unavailable".into()),
+            _ => Err("Unsupported VideoToolbox codec".into()),
+        }
     }
 
     /// The caller supplies a valid CVPixelBufferRef borrowed for this call.

@@ -456,6 +456,7 @@ fn draw_settings(
         tr!("关闭窗口时", "On Window Close"),
         tr!("语言", "Language"),
         super::diagnostic_settings::label(),
+        tr!("UAC 安全桌面远程授权", "UAC Secure Desktop Remote Consent"),
     ];
     let windows = state.settings_platform == SettingsPlatform::Windows;
     let update_status = state.update_status.label();
@@ -478,7 +479,7 @@ fn draw_settings(
                 None => tr!("未接入", "Offline"),
             },
             SettingRow::Close if !windows => tr!("直接退出 · 不可更改", "Always Quit"),
-            SettingRow::Close | SettingRow::Appearance | SettingRow::Language => "",
+            SettingRow::Close | SettingRow::Appearance | SettingRow::Language | SettingRow::SecureDesktop => "",
         };
         let delay = 38 * position as u64;
         dc.reveal(row, progress(t, delay, 320), p(14), |dc| {
@@ -509,7 +510,12 @@ fn draw_settings(
                 Align::Left,
             );
             let text_left = row.left + p(52);
-            let text_right = help.map_or(row.right - p(20), |button| button.rect.left - p(12));
+            let control = if setting == SettingRow::SecureDesktop {
+                layout.buttons.iter().find(|b| b.action == Action::SecureDesktopSettings)
+            } else {
+                help
+            };
+            let text_right = control.map_or(row.right - p(20), |button| button.rect.left - p(12));
             let title_bottom = if value.is_empty() {
                 row.bottom
             } else {
@@ -682,6 +688,7 @@ fn setting_note(setting: SettingRow, state: &Snapshot) -> &'static str {
             "When you close the window, ask what to do, keep accepting connections in the system tray, or quit.",
         ),
         Diagnostics => super::diagnostic_settings::help(),
+        SecureDesktop => "",
         Language => tr!(
             "选择后立即切换界面语言。",
             "Choose a language to apply it immediately.",
@@ -1169,9 +1176,27 @@ mod tests {
     use eframe::egui;
 
     #[test]
+    fn secure_desktop_manage_fits_endfield_windows_settings() {
+        let state = Snapshot { page: Page::Settings, settings_platform: SettingsPlatform::Windows, ..Default::default() };
+        for (width, height) in [(560, 400), (880, 600), (1200, 800)] {
+            let layout = Layout::for_style(rc(0, 0, width, height), 96, &state, ThemeStyle::Endfield);
+            let rows = layout.settings_entries().collect::<Vec<_>>();
+            assert_eq!(rows.len(), 9);
+            assert!(rows.windows(2).all(|pair| pair[0].1.bottom <= pair[1].1.top));
+            assert!(rows.last().unwrap().1.bottom < height);
+            let (_, row) = rows.iter().find(|(setting, _)| *setting == SettingRow::SecureDesktop).unwrap();
+            let button = layout.buttons.iter().find(|b| b.action == Action::SecureDesktopSettings).unwrap();
+            assert!(button.rect.top >= row.top && button.rect.bottom <= row.bottom);
+            assert!(button.rect.left > row.left && button.rect.right < row.right);
+            let point = layout.centre_of(Action::SecureDesktopSettings, 0).unwrap();
+            assert_eq!(layout.block_at(point), Some((Action::SecureDesktopSettings, 0)));
+        }
+    }
+
+    #[test]
     fn language_segments_track_the_locale_and_keep_settings_in_order() {
         let screen = rc(0, 0, 560, 400);
-        let state = Snapshot { page: Page::Settings, ..Default::default() };
+        let state = Snapshot { page: Page::Settings, settings_platform: SettingsPlatform::Linux, ..Default::default() };
         for (selected, language) in [Language::Chinese, Language::English].into_iter().enumerate() {
             with_language(language, || {
                 let layout = Layout::for_style(screen, 96, &state, ThemeStyle::Endfield);

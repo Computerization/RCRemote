@@ -1,6 +1,6 @@
 use crate::directory::AccountPatchError;
 use crate::store::accounts::{AccountRole, AccountStatus, DeviceStatus, PageFilter};
-use crate::{database_error, require_admin, App};
+use crate::{admin_audit_actor, database_error, require_admin, require_admin_locked, App};
 use axum::extract::{
     rejection::{JsonRejection, QueryRejection},
     Path, Query, State,
@@ -89,7 +89,8 @@ pub(super) async fn users(
     headers: HeaderMap,
     query: Result<Query<ListQuery<AccountStatus>>, QueryRejection>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    require_admin(&app, &headers)?;
+    let directory = app.directory.lock().unwrap();
+    require_admin_locked(&app, &headers, &directory)?;
     let Query(query) = query.map_err(|error| error.status())?;
     if query.github_id.is_some() {
         return Err(StatusCode::BAD_REQUEST);
@@ -98,11 +99,10 @@ pub(super) async fn users(
     let online = query
         .presence
         .map(|presence| matches!(presence, Presence::Online));
-    let page = app
-        .directory
-        .lock()
-        .unwrap()
-        .admin_account_page(&filters, query.status, online, Instant::now())
+    let page = directory
+        .admin_account_page(&filters, query.status, online, Instant::now(), |id| {
+            app.is_administrator(&directory, id)
+        })
         .map_err(database_error)?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)))
 }
@@ -120,20 +120,31 @@ pub(super) async fn patch_user(
     Path(id): Path<String>,
     request: Result<Json<AccountPatch>, JsonRejection>,
 ) -> Result<StatusCode, StatusCode> {
-    require_admin(&app, &headers)?;
+    let mut directory = app.directory.lock().unwrap();
+    let account = require_admin_locked(&app, &headers, &directory)?;
     let id = github_id(&id)?;
     let Json(patch) = request.map_err(|error| error.status())?;
     if patch.role.is_none() && patch.status.is_none() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    app.directory
-        .lock()
-        .unwrap()
-        .patch_admin_account(id, patch.role, patch.status, Instant::now())
+    if account == Some(id as u64) && matches!(patch.role, Some(AccountRole::Vip)) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    directory
+        .patch_admin_account(
+            id,
+            patch.role,
+            patch.status,
+            Instant::now(),
+            &admin_audit_actor(account),
+        )
         .map_err(|error| match error {
             AccountPatchError::NotFound => StatusCode::NOT_FOUND,
             AccountPatchError::Owner => StatusCode::CONFLICT,
             AccountPatchError::Database(error) => database_error(error),
         })?;
+    if matches!(patch.status, Some(AccountStatus::Suspended)) {
+        app.admin_logins.revoke_account(id as u64);
+    }
     Ok(StatusCode::NO_CONTENT)
 }

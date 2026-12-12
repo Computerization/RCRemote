@@ -87,6 +87,7 @@ fn backfills_legacy_devices_and_keeps_account_controls_across_restart() {
                 Some(AccountRole::Vip),
                 Some(AccountStatus::Suspended),
                 now,
+                "admin",
             )
             .unwrap();
         assert!(directory.store.user(&current_token).unwrap().is_none());
@@ -96,7 +97,7 @@ fn backfills_legacy_devices_and_keeps_account_controls_across_restart() {
         directory.load_policy_override().unwrap();
         let now = Instant::now();
         let users = directory
-            .admin_account_page(&filter, None, Some(false), now)
+            .admin_account_page(&filter, None, Some(false), now, |_| false)
             .unwrap();
         assert_eq!(
             serde_json::to_value(users.items).unwrap(),
@@ -104,6 +105,7 @@ fn backfills_legacy_devices_and_keeps_account_controls_across_restart() {
                 "github_id": ACCOUNT.to_string(),
                 "login": "current-login",
                 "role": "vip",
+                "administrator": false,
                 "status": "suspended",
                 "device_count": 2,
                 "online_device_count": 0
@@ -121,7 +123,7 @@ fn backfills_legacy_devices_and_keeps_account_controls_across_restart() {
         assert!(devices.items[0].last_seen_at.is_some());
         assert!(directory.authorize(ACCOUNT, "denied").unwrap().is_none());
         directory
-            .patch_admin_account(ACCOUNT as i64, None, Some(AccountStatus::Active), now)
+            .patch_admin_account(ACCOUNT as i64, None, Some(AccountStatus::Active), now, "admin")
             .unwrap();
         assert!(directory.store.user(&current_token).unwrap().is_some());
         assert!(directory.store.revoke("old", "device_revoked").unwrap());
@@ -131,7 +133,7 @@ fn backfills_legacy_devices_and_keeps_account_controls_across_restart() {
         let mut directory = make_directory();
         directory.load_policy_override().unwrap();
         let users = directory
-            .admin_account_page(&filter, Some(AccountStatus::Active), None, Instant::now())
+            .admin_account_page(&filter, Some(AccountStatus::Active), None, Instant::now(), |_| false)
             .unwrap();
         assert_eq!(users.total, 1);
         assert_eq!(users.items[0].device_count, 0);

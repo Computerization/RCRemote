@@ -874,20 +874,28 @@ mod readback_tests {
     #[test]
     #[ignore = "requires hardware D3D11 video processor and MF H.264 encoder/decoder"]
     fn native_texture_round_trip_preserves_red_and_blue() {
-        texture_round_trip(false);
+        texture_round_trip(rcremote::proto::VIDEO_CODEC_H264);
     }
 
     #[test]
     #[ignore = "requires HEVC hardware encode and D3D11 decode"]
     fn native_texture_round_trip_hevc() {
         assert!(crate::hardware_video::hevc_available(), "no HEVC encoder");
-        texture_round_trip(true);
+        texture_round_trip(rcremote::proto::VIDEO_CODEC_HEVC);
     }
 
-    fn texture_round_trip(hevc: bool) {
+    #[test]
+    #[ignore = "requires AV1 hardware encode and D3D11 decode"]
+    fn native_texture_round_trip_av1() {
+        assert!(crate::hardware_video::av1_available(), "no AV1 encoder");
+        texture_round_trip(rcremote::proto::VIDEO_CODEC_AV1);
+    }
+
+    fn texture_round_trip(codec: u8) {
         use std::ffi::c_void;
         use crate::hardware_video::Encoder;
         unsafe extern "C" {
+            fn rcr_mf_decoder_new_av1_gpu(w: u32, h: u32, device: *mut c_void) -> *mut c_void;
             fn rcr_mf_decoder_new_hevc_gpu(w: u32, h: u32, device: *mut c_void) -> *mut c_void;
             fn rcr_mf_decoder_new_gpu(w: u32, h: u32, device: *mut c_void) -> *mut c_void;
             fn rcr_mf_decoder_push_gpu(ctx: *mut c_void, input: *const u8, len: usize,
@@ -905,8 +913,12 @@ mod readback_tests {
             px.copy_from_slice(if i % w < w / 2 { &[0,0,255,255] } else { &[255,0,0,255] });
         }
         let source = upload(&device, w as i32, h as i32, &pixels);
-        let mut encoder = Encoder::with_codec(w as u32, h as u32, 60, 12000, hevc).unwrap();
-        let create = if hevc { rcr_mf_decoder_new_hevc_gpu } else { rcr_mf_decoder_new_gpu };
+        let mut encoder = Encoder::with_video_codec(w as u32, h as u32, 60, 12000, codec).unwrap();
+        let create = match codec {
+            rcremote::proto::VIDEO_CODEC_AV1 => rcr_mf_decoder_new_av1_gpu,
+            rcremote::proto::VIDEO_CODEC_HEVC => rcr_mf_decoder_new_hevc_gpu,
+            _ => rcr_mf_decoder_new_gpu,
+        };
         let decoder = Decoder(unsafe { create(w as u32, h as u32, std::ptr::null_mut()) });
         assert!(!decoder.0.is_null(), "GPU decoder unavailable");
         let mut decoded = 0;
@@ -931,7 +943,7 @@ mod readback_tests {
             decoded += 1;
         }
         timings.sort_unstable();
-        println!("GPU 1080p hevc={hevc}: encoded={encoded} decoded={decoded} submit_us_p50={} p95={}", timings[29], timings[56]);
+        println!("GPU 1080p codec={codec}: encoded={encoded} decoded={decoded} submit_us_p50={} p95={}", timings[29], timings[56]);
         assert!(decoded >= 60);
         // Only the test reads back the last image to verify color and channel order.
         let texture = last.unwrap();

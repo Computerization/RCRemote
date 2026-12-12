@@ -30,6 +30,8 @@ pub enum FrameMode {
     H264Delta = 3,
     HevcKey = 4,
     HevcDelta = 5,
+    Av1Key = 6,
+    Av1Delta = 7,
 }
 
 #[derive(Debug, Clone)]
@@ -55,13 +57,31 @@ pub struct FrameBegin {
 impl FrameBegin {
     pub fn is_keyframe(&self) -> bool {
         self.mode == FrameMode::Full as u8 || self.mode == FrameMode::H264Key as u8 || self.mode == FrameMode::HevcKey as u8
+            || self.mode == FrameMode::Av1Key as u8
     }
 
     pub fn is_hevc(&self) -> bool {
         self.mode == FrameMode::HevcKey as u8 || self.mode == FrameMode::HevcDelta as u8
     }
 
-    pub fn is_video(&self) -> bool { self.is_h264() || self.is_hevc() }
+    pub fn is_av1(&self) -> bool {
+        self.mode == FrameMode::Av1Key as u8 || self.mode == FrameMode::Av1Delta as u8
+    }
+
+    pub fn video_codec(&self) -> Option<u8> {
+        use crate::proto::{VIDEO_CODEC_AV1, VIDEO_CODEC_H264, VIDEO_CODEC_HEVC};
+        if self.is_h264() {
+            Some(VIDEO_CODEC_H264)
+        } else if self.is_hevc() {
+            Some(VIDEO_CODEC_HEVC)
+        } else if self.is_av1() {
+            Some(VIDEO_CODEC_AV1)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_video(&self) -> bool { self.video_codec().is_some() }
 
     pub fn is_h264(&self) -> bool {
         self.mode == FrameMode::H264Key as u8 || self.mode == FrameMode::H264Delta as u8

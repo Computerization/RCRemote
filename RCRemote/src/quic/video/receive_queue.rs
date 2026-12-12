@@ -163,8 +163,7 @@ impl ReceiveQueue {
             || next.height != last.height
             || next.fmt != last.fmt
             || next.monitor != last.monitor
-            || next.is_h264() != last.is_h264()
-            || next.is_hevc() != last.is_hevc()
+            || next.video_codec() != last.video_codec()
         {
             self.recover(RecoveryReason::IncompatibleDelta, next.frame_id);
         } else if self.ready.len() == BUFFER_LIMIT {
@@ -218,7 +217,7 @@ impl ReceiveQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::FrameMode::{self, Full, H264Delta, H264Key, HevcDelta, HevcKey, Tiles};
+    use crate::codec::FrameMode::{self, Av1Delta, Av1Key, Full, H264Delta, H264Key, HevcDelta, HevcKey, Tiles};
 
     fn packet(epoch: u32, frame_id: u32, mode: FrameMode) -> Packet {
         Packet {
@@ -457,7 +456,7 @@ mod tests {
     #[test]
     fn a_consecutive_keyframe_replaces_an_older_ready_picture() {
         let now = Instant::now();
-        for (key, delta) in [(Full, Tiles), (H264Key, H264Delta), (HevcKey, HevcDelta)] {
+        for (key, delta) in [(Full, Tiles), (H264Key, H264Delta), (HevcKey, HevcDelta), (Av1Key, Av1Delta)] {
             let mut queue = ReceiveQueue::default();
             queue.push(packet(1, 1, key), now);
             queue.push(packet(1, 3, delta), now);
@@ -488,25 +487,32 @@ mod tests {
     }
 
     #[test]
-    fn h264_deltas_wait_for_a_keyframe_in_their_epoch_and_codec() {
-        let mut queue = ReceiveQueue::default();
+    fn video_deltas_wait_for_a_keyframe_in_their_epoch_and_codec() {
         let now = Instant::now();
-        queue.push(packet(u32::MAX, 9, Full), now);
-        queue.push(packet(1, 11, H264Delta), now);
-        queue.push(packet(u32::MAX, 99, H264Key), now);
-        assert_eq!(pop_id(&mut queue, now), None);
-        queue.push(packet(1, 10, H264Key), now);
-        assert_eq!(pop_id(&mut queue, now), Some(10));
-        assert_eq!(pop_id(&mut queue, now), Some(11));
+        for (key, delta, incompatible) in [
+            (H264Key, H264Delta, Tiles),
+            (Av1Key, Av1Delta, HevcDelta),
+        ] {
+            let mut queue = ReceiveQueue::default();
+            queue.push(packet(u32::MAX, 9, Full), now);
+            queue.push(packet(1, 11, delta), now);
+            queue.push(packet(u32::MAX, 99, key), now);
+            assert_eq!(pop_id(&mut queue, now), None);
+            queue.push(packet(1, 10, key), now);
+            assert_eq!(pop_id(&mut queue, now), Some(10));
+            assert_eq!(pop_id(&mut queue, now), Some(11));
 
-        queue.push(packet(1, 12, Tiles), now);
-        assert_eq!(pop_id(&mut queue, now), None);
-        assert_eq!(queue.deadline(), None);
-        assert!(queue.needs_keyframe());
-        let recovery = queue.take_recovery().unwrap();
-        assert_eq!(recovery.reason, RecoveryReason::IncompatibleDelta);
-        assert_eq!(recovery.expected, Some(12));
-        queue.push(packet(1, 13, H264Delta), now + HOLD);
-        assert_eq!(pop_id(&mut queue, now + HOLD), None);
+            queue.push(packet(1, 12, incompatible), now);
+            assert_eq!(pop_id(&mut queue, now), None);
+            assert_eq!(queue.deadline(), None);
+            assert!(queue.needs_keyframe());
+            let recovery = queue.take_recovery().unwrap();
+            assert_eq!(recovery.reason, RecoveryReason::IncompatibleDelta);
+            assert_eq!(recovery.expected, Some(12));
+            queue.push(packet(1, 13, delta), now + HOLD);
+            assert_eq!(pop_id(&mut queue, now + HOLD), None);
+            queue.push(packet(1, 14, key), now + HOLD);
+            assert_eq!(pop_id(&mut queue, now + HOLD), Some(14));
+        }
     }
 }

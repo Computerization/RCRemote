@@ -91,6 +91,7 @@ impl Directory {
         status: Option<AccountStatus>,
         online: Option<bool>,
         now: Instant,
+        is_administrator: impl Fn(u64) -> bool,
     ) -> rusqlite::Result<Page<AccountRecord>> {
         let online_ids = self.online_ids(now);
         let vips = self.vip_ids();
@@ -99,6 +100,7 @@ impl Directory {
             filters,
             status,
             online,
+            is_administrator,
         )
     }
 
@@ -112,6 +114,7 @@ impl Directory {
         role: Option<AccountRole>,
         status: Option<AccountStatus>,
         now: Instant,
+        actor: &str,
     ) -> Result<(), AccountPatchError> {
         let account = id as u64;
         let accounts = &self.relay_policy.accounts;
@@ -138,6 +141,7 @@ impl Directory {
                 id,
                 status,
                 vip_change.as_ref().map(|(role, _, patch)| (*role, patch)),
+                actor,
             )
             .map_err(AccountPatchError::Database)?;
         if !found {

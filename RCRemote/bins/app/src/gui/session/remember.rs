@@ -251,7 +251,7 @@ impl Session {
             bitrate: saved.bitrate,
             quality: self.profile as u8,
             true_color: self.true_color,
-            hardware_video: self.preferred_video_mode != VideoMode::Lossless,
+            hardware_video: !matches!(self.preferred_video_mode, VideoMode::Desktop | VideoMode::Lossless),
             video_mode: session_preferences::SavedVideoMode::from_mode(self.preferred_video_mode),
             monitor: saved.monitor,
             resolution: saved.resolution,
@@ -357,12 +357,13 @@ mod tests {
         });
         assert_eq!(session.current_preferences(), Some(previous));
         session.goal = 90;
-        session.preferred_video_mode = VideoMode::Hevc;
+        session.preferred_video_mode = VideoMode::Desktop;
         session.restore_preferences_from(Some(first), |_| {
             panic!("a handover must retain live settings")
         });
         assert_eq!(session.current_preferences().unwrap().fps, 90);
-        assert_eq!(session.current_preferences().unwrap().preferred_video_mode(), VideoMode::Hevc);
+        assert_eq!(session.current_preferences().unwrap().preferred_video_mode(), VideoMode::Desktop);
+        assert!(!session.current_preferences().unwrap().hardware_video);
         session.restore_preferences_from(Some(second), |key| {
             assert_eq!(key, second);
             None

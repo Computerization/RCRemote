@@ -92,6 +92,7 @@ impl Store {
         &mut self,
         node: &str,
         credential: [u8; 32],
+        actor: &str,
     ) -> rusqlite::Result<RemovalJob> {
         // A local CLI can queue updates using a separate database connection.
         let tx = self
@@ -108,7 +109,7 @@ impl Store {
             return Err(rusqlite::Error::InvalidQuery);
         }
         Self::cancel_pending_relay_update(&tx, node)?;
-        Self::record(&tx, "relay_removal_queued", "admin", node, node)?;
+        Self::record(&tx, "relay_removal_queued", actor, node, node)?;
         tx.commit()?;
         Ok(RemovalJob {
             id,

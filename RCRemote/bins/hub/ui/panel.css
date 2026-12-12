@@ -365,9 +365,8 @@ dialog h2 { margin-bottom: 8px; }
 .release-notes h4 { margin: 8px 0 4px; }
 .release-notes p + p { margin-top: 4px; }
 .release-notes ul { margin: 4px 0; padding-left: 24px; }
-#older-releases { margin: 12px 0; }
-#older-releases summary { font-weight: 600; cursor: pointer; }
-#older-release-list { display: grid; gap: 8px; margin-top: 8px; }
+#latest-release { display: grid; gap: 8px; }
+button[data-list-name], #directory-list-collapse, #session-list-collapse { margin-bottom: 8px; }
 #version-picker { margin-bottom: 16px; }
 .editor-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 12px; border: 1px solid var(--rule); border-radius: var(--small-radius); }
 .editor-fields legend, .editor-fields label { font-weight: 600; }

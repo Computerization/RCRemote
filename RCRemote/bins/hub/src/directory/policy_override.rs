@@ -17,6 +17,7 @@ pub(crate) struct PolicyPatch {
 
 #[derive(Debug)]
 pub(crate) enum PolicyPatchError {
+    SelfVipGrant,
     Invalid(String),
     Database(rusqlite::Error),
 }
@@ -40,6 +41,8 @@ impl Directory {
     pub(crate) fn patch_policy(
         &mut self,
         patch: PolicyPatch,
+        account: Option<u64>,
+        actor: &str,
     ) -> Result<AdminPolicy, PolicyPatchError> {
         if patch.is_empty() {
             return Err(PolicyPatchError::Invalid("请选择需要修改的中继策略".into()));
@@ -47,8 +50,14 @@ impl Directory {
         let policy = patch
             .apply_to(&self.relay_policy, self.max_session_kbps)
             .map_err(PolicyPatchError::Invalid)?;
+        if account.is_some_and(|id| {
+            policy.accounts.vip_github_users.contains(&id)
+                && !self.relay_policy.accounts.vip_github_users.contains(&id)
+        }) {
+            return Err(PolicyPatchError::SelfVipGrant);
+        }
         self.store
-            .save_policy_override(&patch)
+            .save_policy_override(&patch, actor)
             .map_err(PolicyPatchError::Database)?;
         self.relay_policy = policy;
         Ok(self.admin_policy())
@@ -162,10 +171,10 @@ mod tests {
                 .patch_policy(patch(json!({
                     "admission_percent": 81,
                     "vip_github_users": ["9007199254740993"]
-                })))
+                })), None, "admin")
                 .unwrap();
             directory
-                .patch_policy(patch(json!({"presets_kbps": [80_000, 15_000]})))
+                .patch_policy(patch(json!({"presets_kbps": [80_000, 15_000]})), None, "admin")
                 .unwrap();
             for invalid in [
                 json!({}),
@@ -173,7 +182,7 @@ mod tests {
                 json!({"vip_github_users":["0"]}),
             ] {
                 assert!(matches!(
-                    directory.patch_policy(patch(invalid)),
+                    directory.patch_policy(patch(invalid), None, "admin"),
                     Err(PolicyPatchError::Invalid(_))
                 ));
             }
@@ -211,7 +220,7 @@ mod tests {
                 |entry| entry["action"] == "relay_policy_updated" && entry["actor"] == "admin"
             ));
             directory
-                .patch_policy(patch(json!({"vip_github_users": []})))
+                .patch_policy(patch(json!({"vip_github_users": []})), None, "admin")
                 .unwrap();
         }
         let mut directory = open(18_000, 43);
@@ -291,13 +300,13 @@ mod tests {
         directory
             .patch_policy(patch(
                 json!({"admission_percent": 30, "headroom_percent": 50}),
-            ))
+            ), None, "admin")
             .unwrap();
         reserve(&mut directory, &second, 10_000);
         assert_eq!(directory.reserved("test-relay"), (1, 24_000));
 
         directory
-            .patch_policy(patch(json!({"admission_percent": 50})))
+            .patch_policy(patch(json!({"admission_percent": 50})), None, "admin")
             .unwrap();
         reserve(&mut directory, &second, 10_000);
         assert_eq!(directory.reserved("test-relay"), (2, 39_000));

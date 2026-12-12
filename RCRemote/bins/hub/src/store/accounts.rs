@@ -110,6 +110,7 @@ pub(crate) struct AccountRecord {
     github_id: String,
     login: String,
     role: AccountRole,
+    administrator: bool,
     status: AccountStatus,
     device_count: u64,
     online_device_count: u64,
@@ -181,6 +182,26 @@ const ACCOUNT_FILTER: &str = "FROM matching
       AND (?8 IS NULL OR (online_count>0)=?8)";
 
 impl Store {
+    pub(super) fn register_account(db: &Connection, account: u64, login: &str) -> rusqlite::Result<bool> {
+        db.execute(
+            "INSERT INTO accounts(account,login) VALUES (?,?)
+             ON CONFLICT(account) DO UPDATE SET login=excluded.login WHERE accounts.suspended=0",
+            params![account, login],
+        ).map(|changed| changed != 0)
+    }
+
+    pub(crate) fn register_admin_account(&self, account: u64, login: &str) -> rusqlite::Result<bool> {
+        Self::register_account(&self.0, account, login)
+    }
+
+    pub(crate) fn admin_account_active(&self, account: u64) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE account=? AND suspended=0)",
+            [account],
+            |row| row.get(0),
+        )
+    }
+
     pub(super) fn initialize_accounts(db: &mut Connection) -> rusqlite::Result<()> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
@@ -293,6 +314,7 @@ impl Store {
         filter: &PageFilter,
         status: Option<AccountStatus>,
         online: Option<bool>,
+        is_administrator: impl Fn(u64) -> bool,
     ) -> rusqlite::Result<Page<AccountRecord>> {
         let tx = self.0.unchecked_transaction()?;
         let suspended = status.map(AccountStatus::suspended);
@@ -320,8 +342,10 @@ impl Store {
             let mut bindings = args.to_vec();
             bindings.extend([&filter.page_size as &dyn rusqlite::ToSql, &filter.offset]);
             let rows = statement.query_map(bindings.as_slice(), |row| {
+                let github_id = row.get::<_, u64>(0)?;
                 Ok(AccountRecord {
-                    github_id: row.get::<_, u64>(0)?.to_string(),
+                    github_id: github_id.to_string(),
+                    administrator: is_administrator(github_id),
                     login: row.get(1)?,
                     status: if row.get::<_, bool>(2)? {
                         AccountStatus::Suspended
@@ -372,6 +396,7 @@ impl Store {
         id: i64,
         status: Option<AccountStatus>,
         vip_change: Option<(AccountRole, &PolicyPatch)>,
+        actor: &str,
     ) -> rusqlite::Result<bool> {
         let tx = self
             .0
@@ -397,7 +422,7 @@ impl Store {
             } else {
                 "user_resumed"
             };
-            Self::record(&tx, action, "admin", &target, "")?;
+            Self::record(&tx, action, actor, &target, "")?;
         }
         if let Some((role, patch)) = vip_change {
             Self::write_policy_override(&tx, patch)?;
@@ -406,7 +431,7 @@ impl Store {
             } else {
                 "user_vip_revoked"
             };
-            Self::record(&tx, action, "admin", &target, "")?;
+            Self::record(&tx, action, actor, &target, "")?;
         }
         tx.commit()?;
         Ok(true)

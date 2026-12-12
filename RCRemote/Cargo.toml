@@ -1,6 +1,6 @@
 [package]
 name = "rcremote"
-version = "1.8.51"
+version = "1.8.52"
 edition = "2021"
 description = "RCRemote - 低延迟自建远程控制软件"
 authors = ["RCRemote"]
@@ -50,7 +50,11 @@ windows = { version = "0.58", features = [
   "Win32_System_Diagnostics_Debug",
   "Win32_System_Registry",
   "Win32_Security",
+  "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
+  "Win32_System_Pipes",
+  "Win32_System_RemoteDesktop",
+  "Win32_UI_Shell",
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinSock",

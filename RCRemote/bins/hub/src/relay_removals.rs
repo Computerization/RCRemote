@@ -1,5 +1,5 @@
 use crate::directory::{RemovalAction, RemovalError};
-use crate::{bearer, database_error, require_admin, App};
+use crate::{bearer, database_error, require_admin_locked, App};
 use axum::extract::{rejection::JsonRejection, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
@@ -25,11 +25,10 @@ pub(crate) async fn prepare(
     Path(node): Path<String>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    require_admin(&app, &headers).map_err(|status| (status, "需要组织管理员密钥"))?;
-    let confirmation = app
-        .directory
-        .lock()
-        .unwrap()
+    let mut directory = app.directory.lock().unwrap();
+    require_admin_locked(&app, &headers, &directory)
+        .map_err(|status| (status, "需要组织管理员权限"))?;
+    let confirmation = directory
         .prepare_relay_removal(&node, Instant::now())
         .map_err(api_error)?;
     Ok((
@@ -44,12 +43,14 @@ pub(crate) async fn queue(
     headers: HeaderMap,
     request: Result<Json<Confirmation>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
-    require_admin(&app, &headers).map_err(|status| (status, "需要组织管理员密钥"))?;
+    let mut directory = app.directory.lock().unwrap();
+    let actor = crate::admin_audit_actor(
+        require_admin_locked(&app, &headers, &directory)
+            .map_err(|status| (status, "需要组织管理员权限"))?,
+    );
     let Json(request) = request.map_err(|error| (error.status(), "删除确认格式无效"))?;
-    app.directory
-        .lock()
-        .unwrap()
-        .queue_relay_removal(&node, &request.confirmation, Instant::now())
+    directory
+        .queue_relay_removal(&node, &request.confirmation, Instant::now(), &actor)
         .map_err(api_error)?;
     Ok(StatusCode::NO_CONTENT)
 }

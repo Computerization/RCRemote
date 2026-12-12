@@ -24,6 +24,7 @@ pub enum Action {
     ToggleStartup,
     ToggleAutoUpdate,
     ToggleDiagnosticOptOut,
+    SecureDesktopSettings,
     CheckUpdate,
     InstallUpdate,
     ConfirmUpdate,
@@ -66,12 +67,14 @@ pub(super) enum SettingRow {
     Close,
     Language,
     Diagnostics,
+    SecureDesktop,
 }
 
 impl SettingRow {
-    fn order(style: ThemeStyle) -> &'static [Self] {
+    fn order(style: ThemeStyle, windows: bool) -> &'static [Self] {
         use SettingRow::*;
         match style {
+            ThemeStyle::Endfield if windows => &[Startup, Close, AutoUpdate, Update, SecureDesktop, Relay, Diagnostics, Language, Appearance],
             ThemeStyle::Endfield => &[Startup, Close, AutoUpdate, Update, Relay, Diagnostics, Language, Appearance],
             ThemeStyle::Apple => &[Startup, AutoUpdate, Update, Relay, Appearance, Close],
         }
@@ -131,6 +134,7 @@ pub struct Layout {
     /// Endfield's extra row, before appearance.
     language_row: RECT,
     diagnostics_row: RECT,
+    secure_desktop_row: Option<RECT>,
     /// Settings: where the explanation appears when a row's disclosure is open.
     pub note: RECT,
     /// Relay pages: the content column.
@@ -244,6 +248,7 @@ impl Layout {
         let mut settings_rows = [RECT::default(); 6];
         let mut language_row = RECT::default();
         let mut diagnostics_row = RECT::default();
+        let mut secure_desktop_row = None;
         let mut note = RECT::default();
         let mut relay_panel = RECT::default();
         let mut relay_inputs = [None; 3];
@@ -265,6 +270,8 @@ impl Layout {
         } else if page == Page::Settings {
             crumb = tr!("设置", "Settings");
             crumb_width = p(tr!(56, 80));
+            let windows = state.settings_platform == SettingsPlatform::Windows;
+            let settings = SettingRow::order(style, windows);
             let mut y = bar_h + if apple {
                 // Fit six targets, status and a bottom inset.
                 (h - bar_h - 6 * TOUCH - p(48) - 4).clamp(1, 6)
@@ -275,7 +282,7 @@ impl Layout {
                 // Reserve space for the status line.
                 ((h - y - p(48) - 4) / 6).clamp(TOUCH, ROW_H)
             } else {
-                ((h - y - p(48) - 4) / 8).clamp(button_h, p(ROW_H))
+                ((h - y - p(48) - 4) / settings.len() as i32).clamp(button_h, p(ROW_H))
             };
             add(
                 Back,
@@ -291,19 +298,20 @@ impl Layout {
             let switch_w = if apple { 56 } else { p(56) };
             let help_d = if apple { TOUCH } else { p(36) };
             let gap = p(10);
-            let windows = state.settings_platform == SettingsPlatform::Windows;
             let update_supported = !matches!(state.update_status, UpdateStatus::Unsupported);
             let update_w = if apple { p(132).max(100) } else { p(tr!(132, 170)) };
             let appearance_w = if apple { p(112).max(72) } else { p(112) };
             let close_w = if apple { p(124).max(104) } else { p(124) };
             let mut slots = settings_rows.iter_mut();
-            for &setting in SettingRow::order(style) {
+            for &setting in settings {
                 let row = rc(left, y, right, y + row_height);
                 y = row.bottom;
                 if setting == SettingRow::Language {
                     language_row = row;
                 } else if setting == SettingRow::Diagnostics {
                     diagnostics_row = row;
+                } else if setting == SettingRow::SecureDesktop {
+                    secure_desktop_row = Some(row);
                 } else {
                     *slots.next().expect("shared settings row") = row;
                 }
@@ -321,6 +329,10 @@ impl Layout {
                     width
                 };
                 let reserved = match setting {
+                    SettingRow::SecureDesktop => {
+                        control(SecureDesktopSettings, p(116), tr!("管理", "Manage"), Kind::Quiet, true, false);
+                        continue;
+                    }
                     SettingRow::Diagnostics => control(
                         ToggleDiagnosticOptOut, switch_w, "", Kind::Switch, true,
                         crate::telemetry::opted_out(),
@@ -662,6 +674,7 @@ impl Layout {
             settings_rows,
             language_row,
             diagnostics_row,
+            secure_desktop_row,
             note,
             relay_panel,
             relay_inputs,
@@ -687,11 +700,13 @@ impl Layout {
 
     pub(super) fn settings_entries(&self) -> impl Iterator<Item = (SettingRow, RECT)> + '_ {
         let mut slots = self.settings_rows.into_iter();
-        SettingRow::order(self.style).iter().copied().map(move |setting| {
+        SettingRow::order(self.style, self.secure_desktop_row.is_some()).iter().copied().map(move |setting| {
             let rect = if setting == SettingRow::Language {
                 self.language_row
             } else if setting == SettingRow::Diagnostics {
                 self.diagnostics_row
+            } else if setting == SettingRow::SecureDesktop {
+                self.secure_desktop_row.expect("Windows Endfield settings row")
             } else {
                 slots.next().expect("shared settings row")
             };

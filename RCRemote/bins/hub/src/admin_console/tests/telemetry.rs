@@ -29,7 +29,7 @@ async fn usage_requires_admin_opt_in_and_a_matching_active_offer() {
     );
     for method in [Method::GET, Method::POST] {
         let response = hub
-            .request(method, "telemetry", Some(DEVICE_TOKEN))
+            .request(method, "telemetry", Some(OTHER_DEVICE_TOKEN))
             .json(&json!({"enabled":true}))
             .send()
             .await

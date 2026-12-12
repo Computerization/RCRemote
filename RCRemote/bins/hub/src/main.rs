@@ -46,6 +46,8 @@ struct Config {
     #[serde(default)]
     github_users: HashSet<u64>,
     #[serde(default)]
+    admin_github_users: HashSet<u64>,
+    #[serde(default)]
     allow_any_github_user: bool,
     #[serde(default)]
     access_rules: Vec<AccessRule>,
@@ -68,6 +70,8 @@ struct App {
     relay_catalog: reqwest::Client,
     github_client_id: String,
     github_users: Arc<HashSet<u64>>,
+    admin_github_users: Arc<HashSet<u64>>,
+    admin_logins: Arc<admin_console::AdminLogins>,
     allow_any_github_user: bool,
     admin_hash: Option<[u8; 32]>,
     diagnostics_reader: Option<[u8; 32]>,
@@ -77,6 +81,16 @@ struct App {
 }
 
 impl App {
+    fn admin_enabled(&self, directory: &Directory) -> bool {
+        self.admin_hash.is_some()
+            || !self.admin_github_users.is_empty()
+            || directory.owner_github_user().is_some()
+    }
+
+    fn is_administrator(&self, directory: &Directory, account: u64) -> bool {
+        directory.owner_github_user() == Some(account) || self.admin_github_users.contains(&account)
+    }
+
     fn admits(&self, account: u64) -> bool {
         self.allow_any_github_user || self.github_users.contains(&account)
     }
@@ -276,6 +290,8 @@ async fn main() -> Result<(), String> {
         github_client_id: config.github_client_id,
         github_users: Arc::new(config.github_users),
         allow_any_github_user: config.allow_any_github_user,
+        admin_github_users: Arc::new(config.admin_github_users),
+        admin_logins: Arc::default(),
         admin_hash,
         diagnostics_reader: reader.as_deref().map(store::token_hash),
         operations_reader: operations_reader.as_deref().map(store::token_hash),
@@ -348,6 +364,13 @@ fn load_nodes(root: &Path, config: &Config, revoked: &HashSet<[u8; 32]>) -> Resu
     }
     if config.github_users.is_empty() && !config.allow_any_github_user {
         return Err("请配置 github_users，或明确开启 allow_any_github_user".into());
+    }
+    if config
+        .admin_github_users
+        .iter()
+        .any(|id| *id == 0 || i64::try_from(*id).is_err())
+    {
+        return Err("admin_github_users 须为有效的正整数 GitHub ID".into());
     }
     if !(1..=150).contains(&config.max_session_mbps) {
         return Err("max_session_mbps 须为 1–150".into());
@@ -442,14 +465,16 @@ async fn sync(
             request.region = location.relay_region_hint().into();
         }
     }
-    let mut reply = app.directory
-        .lock()
-        .unwrap()
-        .sync(token, request, Instant::now(), |account| {
-            app.admits(account)
-        })
-        .map_err(database_error)?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let mut reply = {
+        let mut directory = app.directory.lock().unwrap();
+        let mut reply = directory
+            .sync(token, request, Instant::now(), |account| app.admits(account))
+            .map_err(database_error)?
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        // Sync sets github_id from the authenticated device in the store.
+        reply.administrator = app.is_administrator(&directory, reply.github_id);
+        reply
+    };
     reply.supports_direct_candidates = location::observed_public_ipv4(peer, &headers, app.geoip.is_some()).is_some();
     reply.egress_location = egress;
     Ok(Json(reply))
@@ -539,13 +564,36 @@ fn management_reader(app: &App, headers: &HeaderMap) -> Result<ManagementReader,
     Ok(role)
 }
 
-fn require_admin(app: &App, headers: &HeaderMap) -> Result<(), StatusCode> {
-    let expected = app.admin_hash.ok_or(StatusCode::NOT_FOUND)?;
-    let provided = store::token_hash(bearer(headers)?);
-    if !rcremote::crypto::ct_eq(&expected, &provided) {
+fn require_admin(app: &App, headers: &HeaderMap) -> Result<Option<u64>, StatusCode> {
+    require_admin_locked(app, headers, &app.directory.lock().unwrap())
+}
+
+fn require_admin_locked(
+    app: &App,
+    headers: &HeaderMap,
+    directory: &Directory,
+) -> Result<Option<u64>, StatusCode> {
+    if !app.admin_enabled(directory) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let token = bearer_value(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    if relay::valid_secret(token)
+        && app.admin_hash.is_some_and(|expected| rcremote::crypto::ct_eq(&expected, &store::token_hash(token)))
+    {
+        return Ok(None);
+    }
+    let account = app.admin_logins.account(token, Instant::now()).ok_or(StatusCode::UNAUTHORIZED)?;
+    if !app.admits(account) || !app.is_administrator(directory, account) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if !directory.store.admin_account_active(account).map_err(database_error)? {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    Ok(())
+    Ok(Some(account))
+}
+
+fn admin_audit_actor(account: Option<u64>) -> String {
+    account.map_or_else(|| "admin".into(), |id| format!("github:{id}"))
 }
 
 fn bearer(headers: &HeaderMap) -> Result<&str, StatusCode> {

@@ -71,7 +71,10 @@ fn codec_reply(reader: &mut rcremote::net::ConnReader, seq: u32) -> Vec<u8> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(!remaining.is_zero(), "control reply timed out");
         if let Some(frame) = reader.recv_timeout(remaining).unwrap() {
-            if frame.msg_type == MsgType::VideoCodec as u16 && frame.seq == seq {
+            if frame.msg_type == MsgType::VideoCodec as u16
+                && frame.seq == seq
+                && frame.payload.len() == 1
+            {
                 return frame.payload;
             }
         }
@@ -715,8 +718,7 @@ fn mac_host_changes_display_mode_without_reconnecting() {
                 (frame.width, frame.height),
                 (u32::from(RESIZED.0), u32::from(RESIZED.1))
             );
-            assert_eq!(frame.epoch, resized.epoch);
-            frame.frame_id != resized.frame_id && frame.data[..4] == [0, 255, 0, 255]
+            frame.epoch != resized.epoch && frame.data[..4] == [0, 255, 0, 255]
         }),
         _ => false,
     });

@@ -18,10 +18,16 @@ extern "C" void* rcr_mf_decoder_new_hevc_gpu(uint32_t width, uint32_t height, vo
 // device, otherwise 0. The requested device and size must still be opened.
 extern "C" int rcr_mf_hevc_decode_available();
 
-// Calls on a decoder must be serialized. Submit one Annex B access unit or
-// poll with null/zero input. PTS is in 100 ns units. Returns 0 for no output,
-// 1 for a completed texture and its PTS, or a negative HRESULT. On failure,
-// recreate the CPU decoder at an IDR for H.264, or renegotiate for HEVC.
+// AV1 Main 8-bit with the same D3D11 output ABI. Input uses sized low-overhead
+// OBUs, with the sequence header carried in-band at each random-access frame.
+extern "C" void* rcr_mf_decoder_new_av1_gpu(uint32_t width, uint32_t height, void* device);
+// Decode a known AV1 keyframe through the GPU texture path.
+extern "C" int rcr_mf_av1_decode_available();
+
+// Calls on a decoder must be serialized. Submit one access unit or poll with
+// null/zero input. PTS is in 100 ns units. Returns 0 for no output, 1 for a
+// completed texture and its PTS, or a negative HRESULT. On failure, recreate
+// the CPU decoder at an IDR for H.264, or renegotiate for HEVC or AV1.
 // Use the existing has_readback to check for queued GPU work and the existing
 // flush/free functions for this context.
 //
@@ -29,5 +35,5 @@ extern "C" int rcr_mf_hevc_decode_available();
 // unique, single-sample BGRA render target, with GPU writes complete before
 // publication. Use GetDevice for WGL interop, register read-only, lock/unlock
 // around GL access, unregister before Release. No keyed mutex is used.
-extern "C" int rcr_mf_decoder_push_gpu(void* ctx, const uint8_t* annex_b, size_t bytes,
+extern "C" int rcr_mf_decoder_push_gpu(void* ctx, const uint8_t* data, size_t bytes,
                                        int64_t input_pts, void** texture, int64_t* output_pts);

@@ -131,7 +131,64 @@ struct DesktopHolds {
 }
 
 static DESKTOP_HOLDS: Mutex<DesktopHolds> = Mutex::new(DesktopHolds::new());
+static SECURE_HOLDS: Mutex<SecureHolds> = Mutex::new(SecureHolds {
+    epoch: None,
+    holds: DesktopHolds::new(),
+    retrying: false,
+});
 const RELEASE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputDesktop {
+    Normal,
+    Secure(u64),
+}
+
+struct SecureHolds {
+    epoch: Option<u64>,
+    holds: DesktopHolds,
+    retrying: bool,
+}
+
+impl SecureHolds {
+    fn for_epoch(&mut self, epoch: Option<u64>) -> &mut DesktopHolds {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.holds = DesktopHolds::new();
+        }
+        &mut self.holds
+    }
+
+    fn ensure_retry_worker(&mut self) {
+        if self.retrying || !self.holds.has_pending() {
+            return;
+        }
+        self.retrying = true;
+        std::thread::spawn(|| loop {
+            {
+                let mut secure = SECURE_HOLDS.lock().unwrap();
+                let epoch = crate::secure_desktop::active_input_epoch();
+                let holds = secure.for_epoch(epoch);
+                let pending = epoch.is_some_and(|epoch| {
+                    holds.retry_pending(|input| crate::secure_desktop::inject_held(epoch, input, false))
+                });
+                if !pending {
+                    secure.retrying = false;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        });
+    }
+}
+
+fn forward_secure_input(epoch: u64, submit: impl FnOnce()) {
+    let mut secure = SECURE_HOLDS.lock().unwrap();
+    let active = crate::secure_desktop::active_input_epoch();
+    if !secure.for_epoch(active).has_pending() && active == Some(epoch) {
+        submit();
+    }
+}
 
 impl DesktopHolds {
     const fn new() -> Self {
@@ -217,11 +274,12 @@ struct VideoCodecs {
     raw: bool,
     h264: bool,
     hevc: bool,
+    av1: bool,
 }
 
 impl VideoCodecs {
-    fn for_transport(kind: TransportKind, h264: bool, hevc: bool) -> Self {
-        Self { raw: kind == TransportKind::Direct, h264, hevc }
+    fn for_transport(kind: TransportKind, h264: bool, hevc: bool, av1: bool) -> Self {
+        Self { raw: kind == TransportKind::Direct, h264, hevc, av1 }
     }
 
     fn supports(self, mode: u8) -> bool {
@@ -230,6 +288,7 @@ impl VideoCodecs {
             VIDEO_CODEC_RAW => self.raw,
             VIDEO_CODEC_H264 => self.h264,
             VIDEO_CODEC_HEVC => self.hevc,
+            VIDEO_CODEC_AV1 => self.av1,
             _ => false,
         }
     }
@@ -239,11 +298,13 @@ impl VideoCodecs {
 #[test]
 fn host_video_codecs_gate_raw_by_transport_and_hardware_by_capability() {
     for kind in [TransportKind::Direct, TransportKind::Relay, TransportKind::UdpPunch] {
-        let codecs = VideoCodecs::for_transport(kind, false, true);
+        let codecs = VideoCodecs::for_transport(kind, false, true, true);
         assert_eq!(codecs.supports(VIDEO_CODEC_RAW), kind == TransportKind::Direct);
         assert!(codecs.supports(VIDEO_CODEC_DESKTOP));
         assert!(codecs.supports(VIDEO_CODEC_LOSSLESS));
         assert!(codecs.supports(VIDEO_CODEC_HEVC));
+        assert!(codecs.supports(VIDEO_CODEC_AV1));
+        assert!(!VideoCodecs::for_transport(kind, true, true, false).supports(VIDEO_CODEC_AV1));
         assert!(!codecs.supports(VIDEO_CODEC_H264));
         assert!(!codecs.supports(u8::MAX));
     }
@@ -260,8 +321,12 @@ pub struct SessionState {
     pub true_color: bool,
     pub hardware_video: bool,
     pub(crate) hevc: bool,
+    pub(crate) av1: bool,
     pub(crate) desktop_codec: u8,
     video_codecs: VideoCodecs,
+    peer_video_decoders: u8,
+    pub(crate) video_codec_revision: u32,
+    pub(crate) video_codec_request: u32,
     pub stream_profile: Option<Profile>,
     lock_after_disconnect: bool,
     pub want_keyframe: bool,
@@ -282,8 +347,15 @@ impl SessionState {
     }
 
     pub(crate) fn resume_desktop_input(&mut self) -> bool {
-        if self.desktop_interrupted_by_input || !self.alive.load(Ordering::Acquire)
-            || !crate::capture::is_input_desktop().unwrap_or(false)
+        if self.paused || !self.alive.load(Ordering::Acquire) {
+            self.block_desktop_input();
+            return false;
+        }
+        if crate::secure_desktop::secure_active() {
+            self.desktop_input_blocked = false;
+            return true;
+        }
+        if self.desktop_interrupted_by_input || !crate::capture::is_input_desktop().unwrap_or(false)
         {
             return false;
         }
@@ -292,24 +364,46 @@ impl SessionState {
         true
     }
 
-    fn accepts_desktop_input(&mut self) -> bool {
+    fn input_desktop(&mut self) -> Option<InputDesktop> {
+        if self.paused || !self.alive.load(Ordering::Acquire) {
+            self.block_desktop_input();
+            return None;
+        }
         if self.desktop_input_blocked {
-            return false;
+            return None;
+        }
+        if let Some(epoch) = crate::secure_desktop::active_input_epoch() {
+            self.release_normal_input();
+            return Some(InputDesktop::Secure(epoch));
         }
         if crate::capture::is_input_desktop().unwrap_or(false) {
-            return true;
+            self.release_secure_input();
+            return Some(InputDesktop::Normal);
         }
         // Input can observe a switch before capture does.
         self.desktop_interrupted_by_input = true;
         self.block_desktop_input();
-        false
+        None
     }
 
-    fn update_held_input(&self, input: HeldInput, down: bool) {
-        if !self.desktop_input_blocked {
-            let mut holds = DESKTOP_HOLDS.lock().unwrap();
-            holds.update(self.input_session, input, down, submit_held_input);
-            holds.ensure_retry_worker();
+    fn update_held_input(&self, desktop: InputDesktop, input: HeldInput, down: bool) {
+        match desktop {
+            InputDesktop::Normal => {
+                let mut holds = DESKTOP_HOLDS.lock().unwrap();
+                holds.update(self.input_session, input, down, submit_held_input);
+                holds.ensure_retry_worker();
+            }
+            InputDesktop::Secure(epoch) => {
+                let mut secure = SECURE_HOLDS.lock().unwrap();
+                let active = crate::secure_desktop::active_input_epoch();
+                let holds = secure.for_epoch(active);
+                if active == Some(epoch) && (!down || !holds.has_pending()) {
+                    holds.update(self.input_session, input, down, |input, down| {
+                        crate::secure_desktop::inject_held(epoch, input, down)
+                    });
+                    secure.ensure_retry_worker();
+                }
+            }
         }
     }
 
@@ -321,6 +415,23 @@ impl SessionState {
     }
 
     fn release_desktop_input(&self) {
+        self.release_secure_input();
+        self.release_normal_input();
+    }
+
+    fn release_secure_input(&self) {
+        let mut secure = SECURE_HOLDS.lock().unwrap();
+        let active = crate::secure_desktop::active_input_epoch();
+        let holds = secure.for_epoch(active);
+        if let Some(epoch) = active {
+            holds.release_session(self.input_session, |input| {
+                crate::secure_desktop::inject_held(epoch, input, false)
+            });
+            secure.ensure_retry_worker();
+        }
+    }
+
+    fn release_normal_input(&self) {
         let mut holds = DESKTOP_HOLDS.lock().unwrap();
         holds.release_session(self.input_session, release_held_input);
         holds.ensure_retry_worker();
@@ -334,6 +445,8 @@ struct Download {
 }
 
 pub fn run(cfg: Arc<ServerConfig>) -> Result<(), String> {
+    // 启动 UAC 安全桌面桥接客户端（服务未安装时低频重试，几乎不占资源）。
+    crate::secure_desktop::ensure_started();
     // ---- 中继模式：主动连中继并登记房间 ----
     if let (Some(relay_addr), Some(room)) = (&cfg.relay_addr, &cfg.relay_room) {
         info!("中继模式：连接 {relay_addr}");
@@ -441,10 +554,18 @@ pub(crate) fn handle_client_with_offer(
     on_authenticated(&peer);
     let session = conn.session_id;
     let relay = conn.kind == rcremote::transport::TransportKind::Relay;
+    static H264_ENCODER: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        crate::hardware_video::Encoder::new(1280, 720, 30, 3000).is_ok()
+    });
+    static HEVC_ENCODER: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        crate::hardware_video::hevc_available()
+            && crate::hardware_video::Encoder::with_video_codec(1280, 720, 30, 3000, VIDEO_CODEC_HEVC).is_ok()
+    });
     let video_codecs = VideoCodecs::for_transport(
         conn.kind,
-        crate::hardware_video::available(),
-        crate::hardware_video::hevc_available(),
+        *H264_ENCODER,
+        *HEVC_ENCODER,
+        crate::hardware_video::av1_available(),
     );
     let peer_version = peer.version.as_deref().unwrap_or("unknown");
     info!("[host:{session:016x}] controller_version={peer_version} protocol={}", peer.protocol);
@@ -455,7 +576,9 @@ pub(crate) fn handle_client_with_offer(
         Vec::new(),
     ))
     .map_err(|error| error.to_string())?;
-    for mode in [VIDEO_CODEC_H264, VIDEO_CODEC_RAW, VIDEO_CODEC_HEVC, VIDEO_CODEC_LOSSLESS] {
+    conn.send(&Frame::new(MsgType::VideoCodec, 0, vec![VIDEO_CODEC_EPOCH, 0]))
+        .map_err(|error| error.to_string())?;
+    for mode in [VIDEO_CODEC_HEVC, VIDEO_CODEC_AV1, VIDEO_CODEC_H264, VIDEO_CODEC_RAW, VIDEO_CODEC_LOSSLESS] {
         if video_codecs.supports(mode) {
             conn.send(&Frame::new(MsgType::VideoCodec, 0, vec![mode]))
                 .map_err(|error| error.to_string())?;
@@ -476,6 +599,10 @@ pub(crate) fn handle_client_with_offer(
         true_color: false,
         hardware_video: false,
         hevc: false,
+        av1: false,
+        peer_video_decoders: 0,
+        video_codec_revision: 0,
+        video_codec_request: 0,
         desktop_codec: VIDEO_CODEC_DESKTOP,
         video_codecs,
         stream_profile: conn.adaptive_viewport.then_some(Profile::Balanced),
@@ -576,10 +703,15 @@ pub(crate) fn handle_client_with_offer(
                     )
                 );
                 let started = Instant::now();
-                if input && !state.lock().unwrap().accepts_desktop_input() {
-                    desktop_blocked += 1;
-                    continue;
-                }
+                let input_desktop = if input {
+                    let Some(desktop) = state.lock().unwrap().input_desktop() else {
+                        desktop_blocked += 1;
+                        continue;
+                    };
+                    Some(desktop)
+                } else {
+                    None
+                };
                 match kind {
                     Some(MsgType::ImeCaret) => {
                         caret.subscribe(&frame);
@@ -628,7 +760,7 @@ pub(crate) fn handle_client_with_offer(
                     }
                     _ => {}
                 }
-                if let Err(reason) = handle_control(frame, &state, &writer, session) {
+                if let Err(reason) = handle_control(frame, &state, &writer, session, input_desktop) {
                     break reason;
                 }
                 if input {
@@ -695,6 +827,7 @@ fn handle_control(
     state: &Arc<Mutex<SessionState>>,
     writer: &Mutex<ConnWriter>,
     session: u64,
+    input_desktop: Option<InputDesktop>,
 ) -> Result<(), String> {
     let mt = match MsgType::from_u16(f.msg_type) {
         Some(m) => m,
@@ -744,37 +877,56 @@ fn handle_control(
             let (virtual_x, virtual_y, w, h) = crate::capture::virtual_bounds();
             let x = origin_x - virtual_x + x.clamp(0, width.saturating_sub(1).max(0));
             let y = origin_y - virtual_y + y.clamp(0, height.saturating_sub(1).max(0));
-            s.injector.inject_mouse(MouseMsg::Move {
+            let msg = MouseMsg::Move {
                 x,
                 y,
                 abs: true,
                 w,
                 h,
-            });
+            };
+            match s.input_desktop().filter(|desktop| Some(*desktop) == input_desktop) {
+                Some(InputDesktop::Secure(epoch)) => forward_secure_input(epoch, || {
+                    crate::secure_desktop::inject_mouse(epoch, msg);
+                }),
+                Some(InputDesktop::Normal) => s.injector.inject_mouse(msg),
+                None => {}
+            }
         }
         MsgType::MouseButton => {
             let mut r = Reader::new(&f.payload);
             let button = r.u8()?;
             let down = r.u8()? == 1;
-            state.lock().unwrap().update_held_input(HeldInput::Button(button), down);
+            let mut s = state.lock().unwrap();
+            if let Some(desktop) = s.input_desktop().filter(|desktop| Some(*desktop) == input_desktop) {
+                s.update_held_input(desktop, HeldInput::Button(button), down);
+            }
         }
         MsgType::MouseWheel => {
             let mut r = Reader::new(&f.payload);
             let delta = r.i16()?;
             let horizontal = r.u8().unwrap_or(0) == 1;
+            let msg = MouseMsg::Wheel { delta, horizontal };
             let mut s = state.lock().unwrap();
-            s.injector
-                .inject_mouse(MouseMsg::Wheel { delta, horizontal });
+            match s.input_desktop().filter(|desktop| Some(*desktop) == input_desktop) {
+                Some(InputDesktop::Secure(epoch)) => forward_secure_input(epoch, || {
+                    crate::secure_desktop::inject_mouse(epoch, msg);
+                }),
+                Some(InputDesktop::Normal) => s.injector.inject_mouse(msg),
+                None => {}
+            }
         }
         MsgType::KeyEvent => {
             let mut r = Reader::new(&f.payload);
             let kind = r.u8()?;
             let mut s = state.lock().unwrap();
+            let Some(desktop) = s.input_desktop().filter(|desktop| Some(*desktop) == input_desktop) else {
+                return Ok(());
+            };
             if kind == 0 {
                 let vk = r.u16()?;
                 let down = r.u8()? == 1;
                 if let Some(input) = HeldInput::from_vk(vk) {
-                    s.update_held_input(input, down);
+                    s.update_held_input(desktop, input, down);
                 }
             } else {
                 let n = r.u32()? as usize;
@@ -783,7 +935,12 @@ fn handle_control(
                     .chunks_exact(2)
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
-                s.injector.inject_key(KeyMsg::Unicode(units));
+                match desktop {
+                    InputDesktop::Secure(epoch) => forward_secure_input(epoch, || {
+                        crate::secure_desktop::inject_unicode(epoch, &units);
+                    }),
+                    InputDesktop::Normal => s.injector.inject_key(KeyMsg::Unicode(units)),
+                }
             }
         }
         MsgType::SetQuality => {
@@ -826,16 +983,33 @@ fn handle_control(
             state.lock().unwrap().want_keyframe = true;
         }
         MsgType::VideoCodec => {
-            if let [mode] = f.payload.as_slice() {
+            if let [VIDEO_DECODER_CAPABILITIES, decoders] = f.payload.as_slice() {
                 let mut state = state.lock().unwrap();
-                if state.video_codecs.supports(*mode) {
-                    let hardware = matches!(*mode, VIDEO_CODEC_H264 | VIDEO_CODEC_HEVC);
+                state.peer_video_decoders = decoders & VIDEO_DECODER_MASK;
+                info!("[host:{session:016x}] peer_video_decoders h264={} hevc={} av1={}",
+                    state.peer_video_decoders & (1 << VIDEO_CODEC_H264) != 0,
+                    state.peer_video_decoders & (1 << VIDEO_CODEC_HEVC) != 0,
+                    state.peer_video_decoders & (1 << VIDEO_CODEC_AV1) != 0);
+            } else if let [mode] = f.payload.as_slice() {
+                let mut state = state.lock().unwrap();
+                if state.video_codecs.supports(*mode)
+                    && (*mode != VIDEO_CODEC_AV1 || state.peer_video_decoders & (1 << VIDEO_CODEC_AV1) != 0)
+                {
+                    let hardware = matches!(*mode, VIDEO_CODEC_H264 | VIDEO_CODEC_HEVC | VIDEO_CODEC_AV1);
                     let hevc = *mode == VIDEO_CODEC_HEVC;
+                    let av1 = *mode == VIDEO_CODEC_AV1;
                     let desktop = if hardware { VIDEO_CODEC_DESKTOP } else { *mode };
-                    state.want_keyframe |= (hardware, hevc, desktop)
-                        != (state.hardware_video, state.hevc, state.desktop_codec);
+                    if (hardware, hevc, av1, desktop)
+                        != (state.hardware_video, state.hevc, state.av1, state.desktop_codec)
+                        || f.seq != state.video_codec_request
+                    {
+                        state.video_codec_revision = state.video_codec_revision.wrapping_add(1);
+                        state.want_keyframe = true;
+                    }
+                    state.video_codec_request = f.seq;
                     state.hardware_video = hardware;
                     state.hevc = hevc;
+                    state.av1 = av1;
                     state.desktop_codec = desktop;
                 }
             }
@@ -1038,6 +1212,44 @@ fn run_download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secure_revocation_releases_only_final_owners_and_defers_queue_pressure() {
+        let mut secure = SecureHolds { epoch: None, holds: DesktopHolds::new(), retrying: false };
+        let key = HeldInput::from_vk(0x11).unwrap();
+        let first_button = HeldInput::Button(0);
+        let other_button = HeldInput::Button(1);
+        let holds = secure.for_epoch(Some(1));
+        for (session, input) in [(1, key), (2, key), (1, first_button), (2, other_button)] {
+            holds.update(session, input, true, |_, _| true);
+        }
+        let mut released = Vec::new();
+        holds.release_session(1, |input| { released.push(input); false });
+        assert_eq!(released, [first_button]);
+        assert!(holds.has_pending());
+        assert!(!holds.retry_pending(|input| { assert_eq!(input, first_button); true }));
+        assert_eq!(holds.owners.get(&key), Some(&BTreeSet::from([2])));
+        assert_eq!(holds.owners.get(&other_button), Some(&BTreeSet::from([2])));
+        released.clear();
+        holds.release_session(2, |input| { released.push(input); true });
+        assert_eq!(released.into_iter().collect::<BTreeSet<_>>(), BTreeSet::from([key, other_button]));
+        assert!(holds.owners.is_empty());
+    }
+
+    #[test]
+    fn secure_revocation_never_replays_old_holds_into_another_epoch() {
+        let mut secure = SecureHolds { epoch: None, holds: DesktopHolds::new(), retrying: false };
+        let button = HeldInput::Button(0);
+        let holds = secure.for_epoch(Some(1));
+        holds.update(1, button, true, |_, _| true);
+        holds.release_session(1, |_| false);
+        assert!(holds.has_pending());
+        let holds = secure.for_epoch(Some(2));
+        assert!(!holds.retry_pending(|_| panic!("old release reached the new epoch")));
+        holds.update(2, button, true, |_, _| true);
+        holds.release_session(1, |_| panic!("other session's hold was released"));
+        assert_eq!(holds.owners.get(&button), Some(&BTreeSet::from([2])));
+    }
     use std::io;
     use std::net::SocketAddr;
     use std::path::PathBuf;

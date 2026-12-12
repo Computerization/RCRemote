@@ -241,7 +241,7 @@ async fn ticket_login_enforces_join_and_target_account_policy() {
     );
     directory.authorize(43, "user-43").unwrap().unwrap();
     directory
-        .patch_admin_account(43, None, Some(AccountStatus::Suspended), Instant::now())
+        .patch_admin_account(43, None, Some(AccountStatus::Suspended), Instant::now(), "admin")
         .unwrap();
     let http = reqwest::Client::builder()
         .no_proxy()
@@ -257,6 +257,8 @@ async fn ticket_login_enforces_join_and_target_account_policy() {
         relay_catalog: crate::relay_updates::catalog::client().unwrap(),
         github_client_id: "legacyOAuthApp".into(),
         github_users: Arc::new([42, 43].into_iter().collect()),
+        admin_github_users: Arc::default(),
+        admin_logins: Arc::default(),
         allow_any_github_user: false,
         diagnostics_reader: None,
         operations_reader: None,

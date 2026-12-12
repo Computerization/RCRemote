@@ -48,9 +48,9 @@ pub async fn change(
     headers: HeaderMap,
     change: Result<Json<Change>, JsonRejection>,
 ) -> Response {
-    require_admin(&app, &headers)?;
-    let Json(change) = change.map_err(|error| error.status())?;
     let directory = app.directory.lock().unwrap();
+    let actor = crate::admin_audit_actor(crate::require_admin_locked(&app, &headers, &directory)?);
+    let Json(change) = change.map_err(|error| error.status())?;
     let db = &directory.store;
     let action = match (change.enabled, change.clear) {
         (Some(value), None) => {
@@ -67,7 +67,7 @@ pub async fn change(
         }
         _ => return Err(StatusCode::BAD_REQUEST),
     };
-    db.audit(action, "admin", "", "");
+    db.audit(action, &actor, "", "");
     db.telemetry_overview()
         .map(|v| ([(header::CACHE_CONTROL, "no-store")], Json(v)))
         .map_err(database_error)

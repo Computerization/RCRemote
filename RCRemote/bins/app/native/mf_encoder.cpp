@@ -44,13 +44,14 @@ void check(HRESULT hr) {
     if (FAILED(hr)) throw hr;
 }
 
-enum class VideoCodec { H264, Hevc };
+enum class VideoCodec { H264, Hevc, Av1 };
 
 struct Format {
     UINT32 width, height, fps, bitrate, nv12_bytes;
     VideoCodec codec;
 
     const GUID& subtype() const {
+        if (codec == VideoCodec::Av1) return MFVideoFormat_AV1;
         return codec == VideoCodec::Hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264;
     }
 
@@ -276,6 +277,7 @@ private:
 };
 
 #include "mf_encoder_hevc.h"
+#include "mf_av1.h"
 
 struct Activations {
     IMFActivate** entries = nullptr;
@@ -425,7 +427,10 @@ public:
 
         auto compressed = media_type(format_, format_.subtype());
         check(compressed->SetUINT32(MF_MT_AVG_BITRATE, format_.bitrate));
-        if (format_.codec == VideoCodec::Hevc) {
+        if (format_.codec == VideoCodec::Av1) {
+            check(compressed->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncAV1VProfile_Main_420_8));
+            check(mft_->SetOutputType(output_, compressed.Get(), 0));
+        } else if (format_.codec == VideoCodec::Hevc) {
             check(compressed->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8));
             check(mft_->SetOutputType(output_, compressed.Get(), 0));
         } else {
@@ -576,6 +581,21 @@ private:
         ComPtr<IMFMediaType> current;
         check(mft_->GetOutputCurrentType(output_, &current));
         if (format_.codec == VideoCodec::Hevc) hevc_.read_header(current.Get());
+        if (format_.codec == VideoCodec::Av1) {
+            UINT32 size = 0;
+            if (SUCCEEDED(current->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &size)) && size && size <= 65536) {
+                std::vector<BYTE> header(size);
+                if (SUCCEEDED(current->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, header.data(), size, nullptr))) {
+                    // Some MFTs provide an AV1CodecConfigurationRecord before the config OBUs.
+                    const size_t offset = size > 4 && header[0] == 0x81 ? 4 : 0;
+                    Av1Obus config{};
+                    if (inspectAv1(header.data() + offset, size - offset, false, config) && config.sequence) {
+                        av1_sequence_.assign(config.sequence, config.sequence + config.sequenceBytes);
+                        av1_sequence_reduced_ = config.reduced;
+                    }
+                }
+            }
+        }
         else h264_.read_header(current.Get());
     }
 
@@ -603,9 +623,30 @@ private:
         check(sample->ConvertToContiguousBuffer(&buffer));
         BufferLock lock(buffer.Get());
         if (!lock.length) return;
-        auto packet = format_.codec == VideoCodec::Hevc
-            ? hevc_.normalize(lock.bytes, lock.length, mft_.Get(), output_)
-            : h264_.normalize(lock.bytes, lock.length, mft_.Get(), output_);
+        Packet packet;
+        if (format_.codec == VideoCodec::Av1) {
+            Av1Obus obus{};
+            check(inspectAv1(lock.bytes, lock.length, av1_sequence_reduced_, obus)
+                ? S_OK : MF_E_INVALID_STREAM_DATA);
+            if (obus.sequence) {
+                av1_sequence_.assign(obus.sequence, obus.sequence + obus.sequenceBytes);
+                av1_sequence_reduced_ = obus.reduced;
+            }
+            if (!obus.frame) return;
+            if (obus.key && av1_sequence_.empty()) check(MF_E_INVALID_STREAM_DATA);
+            packet.idr = obus.key;
+            // Keep the temporal delimiter first when repeating the sequence header.
+            const BYTE* bytes = lock.bytes;
+            const BYTE* prefix = bytes + obus.delimiterBytes;
+            packet.bytes.assign(bytes, prefix);
+            if (packet.idr && !obus.sequence)
+                packet.bytes.insert(packet.bytes.end(), av1_sequence_.begin(), av1_sequence_.end());
+            packet.bytes.insert(packet.bytes.end(), prefix, bytes + lock.length);
+        } else if (format_.codec == VideoCodec::Hevc) {
+            packet = hevc_.normalize(lock.bytes, lock.length, mft_.Get(), output_);
+        } else {
+            packet = h264_.normalize(lock.bytes, lock.length, mft_.Get(), output_);
+        }
         if (packet.bytes.empty()) return;
         check(sample->GetSampleTime(&packet.pts));
         auto end = in_flight_.begin() + in_flight_count_;
@@ -632,6 +673,8 @@ private:
     bool streaming_ = false;
     H264 h264_;
     Hevc hevc_;
+    std::vector<BYTE> av1_sequence_;
+    bool av1_sequence_reduced_ = false;
     std::array<LONGLONG, max_pending> in_flight_{};
     std::deque<Packet> pending_;
     Packet delivered_;
@@ -848,6 +891,30 @@ extern "C" void* rcr_mf_encoder_new_hevc(uint32_t width, uint32_t height, uint32
     return new_encoder(VideoCodec::Hevc, width, height, fps, bitrate_kbps, status);
 }
 
+extern "C" void* rcr_mf_encoder_new_av1(uint32_t width, uint32_t height, uint32_t fps,
+                                       uint32_t bitrate_kbps, int32_t* status) noexcept {
+    return new_encoder(VideoCodec::Av1, width, height, fps, bitrate_kbps, status);
+}
+
+extern "C" int rcr_mf_av1_encode_available() noexcept {
+    constexpr uint32_t width = 1280, height = 720, fps = 30;
+    try {
+        std::unique_ptr<Encoder> encoder(static_cast<Encoder*>(
+            rcr_mf_encoder_new_av1(width, height, fps, 3000, nullptr)));
+        if (!encoder) return 0;
+        std::vector<BYTE> bgra(size_t(width) * height * 4, 0x80);
+        for (unsigned i = 0; i < 16; ++i) {
+            Request request{bgra.data(), width * 4, i == 0};
+            encoder->submit(request);
+            if (request.status < 0) return 0;
+            if (request.packet && request.packet->idr) return 1;
+        }
+    } catch (...) {
+        return 0;
+    }
+    return 0;
+}
+
 // Enumeration is a capability hint. The constructor validates the requested
 // profile, dimensions and input mode against a concrete hardware transform.
 extern "C" int rcr_mf_hevc_encode_available() noexcept {
@@ -892,8 +959,9 @@ extern "C" int rcr_mf_encoder_set_bitrate(void* ctx, uint32_t kbps) noexcept {
 }
 
 // Status 0 or 1 consumes the frame and reports its input PTS in 100 ns units.
-// Status 1 borrows one Annex B access unit until the next push or free and
-// reports its transform-provided output PTS in the same units. Unset PTS is -1.
+// Status 1 borrows one access unit until the next push or free and reports
+// its transform-provided output PTS in the same units. Unset PTS is -1.
+// H.264 and HEVC use Annex B. AV1 uses one low-overhead OBU temporal unit.
 extern "C" int rcr_mf_encoder_push(void* ctx, const uint8_t* bgra, size_t bgra_len,
                                    uint32_t stride, int force_idr, const uint8_t** data,
                                    size_t* len, int* is_idr, int64_t* input_pts, int64_t* output_pts) noexcept {

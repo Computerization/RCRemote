@@ -677,6 +677,14 @@ impl Controller {
         // Navigation belongs to the shared controller, so every platform has
         // the same pages.
         match action {
+            SecureDesktopSettings => {
+                #[cfg(windows)]
+                {
+                    self.note_row = Some(super::layout::SettingRow::SecureDesktop as u8);
+                    ctx.request_repaint();
+                }
+                return;
+            }
             ToggleDiagnosticOptOut => {
                 self.status = match crate::telemetry::set_opted_out(!crate::telemetry::opted_out()) {
                     Ok(()) => String::new(),
@@ -937,7 +945,11 @@ impl Controller {
             && snapshot.settings_platform == super::state::SettingsPlatform::Windows
             && self.note_row == Some(super::layout::SettingRow::Update as u8);
         #[cfg(windows)]
-        let modal_active = modal_active || hardware_dialog;
+        let secure_desktop_dialog = !modal_active
+            && layout.page == Page::Settings
+            && self.note_row == Some(super::layout::SettingRow::SecureDesktop as u8);
+        #[cfg(windows)]
+        let modal_active = modal_active || hardware_dialog || secure_desktop_dialog;
         let primary_press = ctx.input(|i| i.events.iter().find_map(|event| match event {
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
             _ => None,
@@ -1030,6 +1042,11 @@ impl Controller {
 
         #[cfg(windows)]
         if hardware_dialog && super::hardware_encoder_settings::endfield_modal(ctx) {
+            self.note_row = None;
+            ctx.request_repaint();
+        }
+        #[cfg(windows)]
+        if secure_desktop_dialog && super::secure_desktop_settings::endfield_modal(ctx) {
             self.note_row = None;
             ctx.request_repaint();
         }

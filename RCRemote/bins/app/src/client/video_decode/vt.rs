@@ -6,6 +6,14 @@ use std::{
 };
 
 extern "C" {
+    fn rcr_vt_av1_decoder_available() -> bool;
+    fn rcr_vt_av1_decoder_new(
+        width: u32,
+        height: u32,
+        config: *const u8,
+        config_len: usize,
+        result: *mut i32,
+    ) -> *mut c_void;
     fn rcr_vt_decoder_available(hevc: bool) -> bool;
     fn rcr_vt_decoder_new(
         width: u32,
@@ -33,10 +41,26 @@ extern "C" {
 pub(super) enum Codec {
     H264,
     Hevc,
+    Av1,
 }
 
 pub(super) fn available(codec: Codec) -> bool {
-    unsafe { rcr_vt_decoder_available(codec == Codec::Hevc) }
+    match codec {
+        Codec::Av1 => av1_decode_available(),
+        _ => unsafe { rcr_vt_decoder_available(codec == Codec::Hevc) },
+    }
+}
+
+pub(super) fn av1_decode_available() -> bool {
+    // Exercise both the VideoToolbox hardware session and its BGRA output.
+    static AVAILABLE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        if !unsafe { rcr_vt_av1_decoder_available() } {
+            return false;
+        }
+        let mut decoder = Decoder::new(0, [320, 240], Codec::Av1);
+        matches!(decoder.push(AV1_PROBE, true), Ok(Some(_)))
+    });
+    *AVAILABLE
 }
 
 pub(super) fn validate_size([width, height]: [u32; 2]) -> Result<(), DecodeError> {
@@ -110,6 +134,7 @@ pub(super) struct Decoder {
     pub(super) size: [u32; 2],
     pub(super) codec: Codec,
     session: Option<Session>,
+    av1_config: Option<Vec<u8>>,
     avcc: Vec<u8>,
     pixels: Vec<u8>,
 }
@@ -121,6 +146,7 @@ impl Decoder {
             size,
             codec,
             session: None,
+            av1_config: None,
             avcc: Vec::new(),
             pixels: Vec::new(),
         }
@@ -128,10 +154,13 @@ impl Decoder {
 
     pub(super) fn push(
         &mut self,
-        annex_b: &[u8],
+        data: &[u8],
         keyframe: bool,
     ) -> Result<Option<Arc<Vec<u8>>>, DecodeError> {
-        let sets = convert_annex_b(annex_b, self.codec, keyframe, &mut self.avcc)?;
+        if self.codec == Codec::Av1 {
+            return self.push_av1(data, keyframe);
+        }
+        let sets = convert_annex_b(data, self.codec, keyframe, &mut self.avcc)?;
         let needs_session = self.session.as_ref().is_none_or(|session| {
             sets.vps
                 .is_some_and(|vps| Some(vps) != session.vps.as_deref())
@@ -152,7 +181,58 @@ impl Decoder {
             self.session = Some(Session::new(self.size, self.codec, sets.vps, sps, pps)?);
         }
 
+        self.decode_sample(None)
+    }
+
+    fn push_av1(
+        &mut self,
+        data: &[u8],
+        keyframe: bool,
+    ) -> Result<Option<Arc<Vec<u8>>>, DecodeError> {
+        if !unsafe { rcr_vt_av1_decoder_available() } {
+            return Err(DecodeError::HardwareUnavailable);
+        }
+        if let Some(config) = av1_config(data)? {
+            if self.av1_config.as_ref() != Some(&config) {
+                if !keyframe {
+                    return Err(bad_frame("AV1 configuration changed outside a keyframe"));
+                }
+                self.session = None;
+                self.av1_config = None;
+                let mut status = 0;
+                let handle = unsafe {
+                    rcr_vt_av1_decoder_new(
+                        self.size[0],
+                        self.size[1],
+                        config.as_ptr(),
+                        config.len(),
+                        &mut status,
+                    )
+                };
+                self.session = Some(Session {
+                    handle: NonNull::new(handle).ok_or_else(|| {
+                        if status == 2 {
+                            bad_frame("Invalid AV1 configuration")
+                        } else {
+                            DecodeError::HardwareUnavailable
+                        }
+                    })?,
+                    vps: None,
+                    sps: Vec::new(),
+                    pps: Vec::new(),
+                });
+                self.av1_config = Some(config);
+            }
+        }
+        if self.session.is_none() {
+            return Err(bad_frame("AV1 keyframe must carry a sequence header"));
+        }
+        self.decode_sample(Some(data))
+    }
+
+    fn decode_sample(&mut self, av1: Option<&[u8]>) -> Result<Option<Arc<Vec<u8>>>, DecodeError> {
         let handle = self.session.as_ref().unwrap().handle;
+        let sample = av1.unwrap_or(&self.avcc);
         let bytes = (self.size[0] * self.size[1] * 4) as usize;
         self.pixels
             .try_reserve_exact(bytes)
@@ -160,8 +240,8 @@ impl Decoder {
         let status = unsafe {
             rcr_vt_decoder_push(
                 handle.as_ptr(),
-                self.avcc.as_ptr(),
-                self.avcc.len(),
+                sample.as_ptr(),
+                sample.len(),
                 self.pixels.as_mut_ptr(),
                 bytes,
             )
@@ -177,6 +257,194 @@ impl Decoder {
             _ => Err(DecodeError::HardwareUnavailable),
         }
     }
+}
+
+// Synthetic 320x240 gray keyframe generated by libaom (Main, 8-bit 4:2:0).
+const AV1_PROBE: &[u8] = &[
+    0x12, 0x00, 0x0a, 0x0b, 0x00, 0x00, 0x00, 0x04, 0x3c, 0xff, 0xbc, 0xda, 0xf9, 0x00, 0x40, 0x32,
+    0x16, 0x10, 0x00, 0x84, 0x00, 0x00, 0x00, 0x80, 0x00, 0x20, 0x08, 0xfa, 0xe7, 0x1a, 0x53, 0x9c,
+    0x9a, 0x81, 0x26, 0x05, 0xff, 0x94, 0x3c,
+];
+
+// ISO BMFF AV1CodecConfigurationRecord: four record bytes followed by the
+// sized sequence header OBU. Samples are low-overhead OBUs, without NAL lengths.
+fn av1_config(mut data: &[u8]) -> Result<Option<Vec<u8>>, DecodeError> {
+    let invalid = || bad_frame("Malformed low-overhead AV1 OBU");
+    let mut config = None;
+    while let Some((&header, _)) = data.split_first() {
+        if header & 0x83 != 0x02 {
+            return Err(invalid());
+        }
+        let prefix = 1 + usize::from(header & 4 != 0);
+        let mut offset = prefix;
+        let mut size = 0u64;
+        loop {
+            if offset - prefix == 8 {
+                return Err(invalid());
+            }
+            let byte = *data.get(offset).ok_or_else(invalid)?;
+            size |= u64::from(byte & 127) << ((offset - prefix) * 7);
+            offset += 1;
+            if byte & 128 == 0 {
+                break;
+            }
+        }
+        let end = usize::try_from(size)
+            .ok()
+            .and_then(|size| offset.checked_add(size))
+            .filter(|end| *end <= data.len())
+            .ok_or_else(invalid)?;
+        if (header >> 3) & 15 == 1 {
+            if end > u16::MAX as usize || config.is_some() {
+                return Err(invalid());
+            }
+            let mut record = av1_record(&data[offset..end])
+                .ok_or_else(|| bad_frame("Invalid or unsupported AV1 sequence header"))?
+                .to_vec();
+            record.extend_from_slice(&data[..end]);
+            config = Some(record);
+        }
+        data = &data[end..];
+    }
+    Ok(config)
+}
+
+struct Bits<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl Bits<'_> {
+    fn read(&mut self, count: usize) -> Option<usize> {
+        let mut value = 0;
+        for _ in 0..count {
+            let byte = *self.bytes.get(self.offset / 8)?;
+            value = (value << 1) | usize::from((byte >> (7 - self.offset % 8)) & 1);
+            self.offset += 1;
+        }
+        Some(value)
+    }
+
+    fn flag(&mut self) -> Option<bool> {
+        Some(self.read(1)? != 0)
+    }
+}
+
+fn av1_record(sequence: &[u8]) -> Option<[u8; 4]> {
+    let mut bits = Bits {
+        bytes: sequence,
+        offset: 0,
+    };
+    // RCRemote hardware encoders use the Main profile (8/10-bit 4:2:0).
+    if bits.read(3)? != 0 {
+        return None;
+    }
+    bits.flag()?; // still_picture
+    let reduced = bits.flag()?;
+    let mut tier = false;
+    let mut level;
+    if reduced {
+        level = bits.read(5)?;
+    } else {
+        let mut decoder_delay_bits = None;
+        if bits.flag()? {
+            // timing_info_present_flag
+            bits.read(32)?; // num_units_in_display_tick
+            bits.read(32)?; // time_scale
+            if bits.flag()? {
+                // equal_picture_interval, followed by uvlc
+                let mut leading = 0;
+                while !bits.flag()? {
+                    leading += 1;
+                    if leading == 32 {
+                        return None;
+                    }
+                }
+                bits.read(leading)?;
+            }
+            if bits.flag()? {
+                // decoder_model_info_present_flag
+                decoder_delay_bits = Some(bits.read(5)? + 1);
+                bits.read(32)?;
+                bits.read(5)?;
+                bits.read(5)?;
+            }
+        }
+        let display_delay_present = bits.flag()?;
+        let operating_points = bits.read(5)? + 1;
+        level = 0;
+        for point in 0..operating_points {
+            bits.read(12)?; // operating_point_idc
+            let point_level = bits.read(5)?;
+            let point_tier = point_level > 7 && bits.flag()?;
+            if point == 0 {
+                level = point_level;
+                tier = point_tier;
+            }
+            if let Some(delay_bits) = decoder_delay_bits {
+                if bits.flag()? {
+                    bits.read(delay_bits)?;
+                    bits.read(delay_bits)?;
+                    bits.flag()?;
+                }
+            }
+            if display_delay_present && bits.flag()? {
+                bits.read(4)?;
+            }
+        }
+    }
+
+    let width_bits = bits.read(4)? + 1;
+    let height_bits = bits.read(4)? + 1;
+    let width = bits.read(width_bits)? + 1;
+    let height = bits.read(height_bits)? + 1;
+    if width > 4096 || height > 4096 || width * height > 4096 * 2304 {
+        return None;
+    }
+    if !reduced && bits.flag()? {
+        // frame_id_numbers_present_flag
+        bits.read(7)?;
+    }
+    bits.read(3)?; // superblock size, filter intra, intra edge filter
+    if !reduced {
+        bits.read(4)?; // inter-intra, masked compound, warped motion, dual filter
+        let order_hint = bits.flag()?;
+        if order_hint {
+            bits.read(2)?;
+        }
+        let screen_content_tools = bits.flag()? || bits.flag()?;
+        if screen_content_tools && !bits.flag()? {
+            bits.flag()?; // seq_force_integer_mv
+        }
+        if order_hint {
+            bits.read(3)?;
+        }
+    }
+    bits.read(3)?; // super-resolution, CDEF, restoration
+    let high_bitdepth = bits.flag()?;
+    let monochrome = bits.flag()?;
+    let (primaries, transfer, matrix) = if bits.flag()? {
+        (bits.read(8)?, bits.read(8)?, bits.read(8)?)
+    } else {
+        (2, 2, 2)
+    };
+    // Main profile has both subsampling flags set. RGB identity is outside
+    // the supported Main 4:2:0 stream format.
+    if !monochrome && (primaries, transfer, matrix) == (1, 13, 0) {
+        return None;
+    }
+    bits.flag()?; // color_range
+    let position = if monochrome { 0 } else { bits.read(2)? };
+    Some([
+        0x81,
+        level as u8,
+        (u8::from(tier) << 7)
+            | (u8::from(high_bitdepth) << 6)
+            | (u8::from(monochrome) << 4)
+            | 0x0c
+            | position as u8,
+        0, // initial_presentation_delay_present is optional and omitted
+    ])
 }
 
 fn bad_frame(message: &str) -> DecodeError {
@@ -230,6 +498,7 @@ fn convert_annex_b<'a>(
                     _ => None,
                 }
             }
+            Codec::Av1 => return Err(bad_frame("AV1 does not use NAL units")),
             Codec::Hevc => {
                 if nal.get(1).is_none_or(|byte| byte & 7 == 0) {
                     return Err(bad_frame("Invalid HEVC NAL header"));
@@ -295,6 +564,47 @@ mod tests {
         0x00, 0x01, 0x44, 0x01, 0xc0, 0x71, 0x81, 0x12, 0x00, 0x00, 0x01, 0x28, 0x01, 0xad, 0xe0,
         0xd1, 0x17, 0xff, 0xd3, 0x91, 0x73, 0x22, 0xee, 0xba, 0xed, 0xa7, 0x18, 0xa0, 0x07, 0x14,
     ];
+
+    #[test]
+    fn builds_av1c_from_a_sized_sequence_header() {
+        let Ok(Some(config)) = av1_config(AV1_PROBE) else {
+            panic!("valid AV1 sequence header was rejected");
+        };
+        assert_eq!(&config[..4], &[0x81, 0, 0x0c, 0]);
+        assert_eq!(&config[4..], &AV1_PROBE[2..15]);
+        assert!(av1_config(&AV1_PROBE[..14]).is_err());
+        assert!(av1_config(&[0x08, 0]).is_err());
+        assert!(matches!(av1_config(&AV1_PROBE[15..]), Ok(None)));
+
+        // Same Main sequence in 10-bit. The expected record matches FFmpeg's
+        // MP4 muxer extradata for the corresponding libaom sample.
+        let sequence = [
+            0x0a, 0x0b, 0, 0, 0, 4, 0x3c, 0xff, 0xbc, 0xda, 0xf9, 0x40, 0x40,
+        ];
+        let Ok(Some(config)) = av1_config(&sequence) else {
+            panic!("valid 10-bit AV1 sequence header was rejected");
+        };
+        assert_eq!(&config[..4], &[0x81, 0, 0x4c, 0]);
+        assert_eq!(&config[4..], &sequence);
+    }
+
+    #[test]
+    #[ignore = "requires macOS with VideoToolbox hardware AV1 decoding"]
+    fn video_toolbox_decodes_av1_into_bgra() {
+        assert!(av1_decode_available(), "hardware decode probe failed");
+        let mut decoder = Decoder::new(1, [320, 240], Codec::Av1);
+        let Ok(Some(pixels)) = decoder.push(AV1_PROBE, true) else {
+            panic!("VideoToolbox did not return the AV1 keyframe");
+        };
+        assert_eq!(pixels.len(), 320 * 240 * 4);
+        assert!(pixels.chunks_exact(4).all(|pixel| {
+            let gray = pixel[0];
+            (110..=145).contains(&gray)
+                && gray.abs_diff(pixel[1]) <= 3
+                && gray.abs_diff(pixel[2]) <= 3
+                && pixel[3] == 255
+        }));
+    }
 
     #[test]
     fn converts_synthetic_idr_and_checks_frame_type() {

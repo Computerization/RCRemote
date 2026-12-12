@@ -1,6 +1,9 @@
 //! Thread-local Media Foundation codecs for the optional Windows video mode.
 
-use rcremote::assembler::MAX_FRAME_BYTES;
+use rcremote::{
+    assembler::MAX_FRAME_BYTES,
+    proto::{VIDEO_CODEC_AV1, VIDEO_CODEC_H264, VIDEO_CODEC_HEVC},
+};
 use std::{
     ffi::c_void,
     ptr::{self, NonNull},
@@ -14,6 +17,8 @@ extern "C" {
     // Version the symbol whenever the C ABI changes, so an old native object
     // fails to link instead of silently ignoring the status argument.
     fn rcr_mf_hevc_encode_available() -> i32;
+    fn rcr_mf_av1_encode_available() -> i32;
+    fn rcr_mf_encoder_new_av1(width: u32, height: u32, fps: u32, kbps: u32, status: *mut i32) -> *mut c_void;
     fn rcr_mf_encoder_new_hevc(width: u32, height: u32, fps: u32, kbps: u32, status: *mut i32) -> *mut c_void;
     fn rcr_mf_encoder_new_v2(width: u32, height: u32, fps: u32, kbps: u32, status: *mut i32) -> *mut c_void;
     fn rcr_mf_encoder_set_bitrate(encoder: *mut c_void, kbps: u32) -> i32;
@@ -50,6 +55,12 @@ pub(crate) fn hevc_available() -> bool {
     *HEVC
 }
 
+pub(crate) fn av1_available() -> bool {
+    static AV1: LazyLock<bool> =
+        LazyLock::new(|| available() && unsafe { rcr_mf_av1_encode_available() > 0 });
+    *AV1
+}
+
 pub(crate) fn available() -> bool {
     static AVAILABLE: LazyLock<bool> = LazyLock::new(|| unsafe {
         // Keep optional Windows media components loaded once found. Windows N
@@ -61,6 +72,7 @@ pub(crate) fn available() -> bool {
 
 pub(crate) struct AccessUnit {
     pub bytes: Vec<u8>,
+    /// Independently decodable access unit, including AV1 keyframes.
     pub idr: bool,
     pub pts: i64,
 }
@@ -70,6 +82,7 @@ pub(crate) struct Encoder(NonNull<c_void>);
 #[derive(Debug)]
 pub(crate) enum EncoderError {
     UnsupportedSize,
+    UnsupportedCodec(u8),
     MediaFoundationUnavailable,
     InitializationFailed(i32),
     NativeFailure(i32),
@@ -80,6 +93,7 @@ impl std::fmt::Display for EncoderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnsupportedSize => f.write_str("unsupported_size"),
+            Self::UnsupportedCodec(codec) => write!(f, "unsupported_codec({codec})"),
             Self::MediaFoundationUnavailable => f.write_str("media_foundation_unavailable"),
             Self::InitializationFailed(status) => write!(f, "initialization_failed(0x{:08x})", *status as u32),
             Self::NativeFailure(status) => write!(f, "native_failure(0x{:08x})", *status as u32),
@@ -95,7 +109,22 @@ impl Encoder {
         Self::with_codec(width, height, fps, kbps, false)
     }
 
-    pub fn with_codec(width:u32,height:u32,fps:u32,kbps:u32,hevc:bool) -> Result<Self,EncoderError> {
+    pub fn with_codec(
+        width: u32, height: u32, fps: u32, kbps: u32, hevc: bool,
+    ) -> Result<Self, EncoderError> {
+        let codec = if hevc { VIDEO_CODEC_HEVC } else { VIDEO_CODEC_H264 };
+        Self::with_video_codec(width, height, fps, kbps, codec)
+    }
+
+    pub fn with_video_codec(
+        width: u32, height: u32, fps: u32, kbps: u32, codec: u8,
+    ) -> Result<Self, EncoderError> {
+        let create = match codec {
+            VIDEO_CODEC_H264 => rcr_mf_encoder_new_v2,
+            VIDEO_CODEC_HEVC => rcr_mf_encoder_new_hevc,
+            VIDEO_CODEC_AV1 => rcr_mf_encoder_new_av1,
+            _ => return Err(EncoderError::UnsupportedCodec(codec)),
+        };
         if !supports_size(width, height) {
             return Err(EncoderError::UnsupportedSize);
         }
@@ -104,7 +133,7 @@ impl Encoder {
         }
         // The owning capture thread creates, uses and destroys the COM object.
         let mut status = 0i32;
-        let create = if hevc { rcr_mf_encoder_new_hevc } else { rcr_mf_encoder_new_v2 };
+
         NonNull::new(unsafe { create(width, height, fps, kbps, &mut status) })
             .map(Self)
             .ok_or(EncoderError::InitializationFailed(status))

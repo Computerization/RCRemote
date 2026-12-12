@@ -35,6 +35,19 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.52
+
+- 视频编码自动模式优先 HEVC，其次尝试双方可用的 AV1、H.264，再回退桌面差分。控制中心显示实际接收编码、各模式特点及两端能力；24 位真彩色移至「视频编码 → 差分压缩」。
+- Windows 接入 AV1 Media Foundation 硬件编码和 D3D11 解码，Linux 插件接入 VA-API / NVENC / NVDEC AV1；需要支持对应编码的显卡与驱动。Apple Silicon 主控接入 VideoToolbox AV1 硬件解码，仅在系统和芯片支持并通过探测时启用；Mac 被控端继续提供 H.264 / HEVC。
+- Hub 可按 GitHub 账号授权管理员，管理权限与 VIP 码率等级分开。客户端仅在 Hub 确认管理员或 owner 身份后显示管理面板入口；网页可使用 GitHub 登录，并保留管理密钥入口。
+- 管理面板的数据列表超过 5 项时默认收起，可展开其余项目；自动刷新保留展开状态，搜索和分页继续可用。GitHub 管理登录使用独立的 30 分钟会话，锁定面板时撤销凭据。
+- Admin-console data lists show five items initially and preserve expansion across refreshes. Search and pagination remain available. GitHub management sessions expire after 30 minutes and are revoked when the console is locked.
+- Windows 新增可选的安全桌面服务与授权配置界面。桥接要求受管理员保护的安装路径；当前按用户安装的 Setup 尚未集成这项部署，因此普通安装暂不能直接启用，真实 UAC 远程交互尚待验收。
+- Windows includes an optional secure-desktop service and authorization controls. It requires an administrator-protected installation path; the current per-user Setup does not provision it. Live remote UAC interaction remains unverified.
+- Automatic video selection prefers HEVC, then compatible AV1 or H.264, with desktop-delta fallback. Codec controls show the active format and endpoint support. AV1 requires compatible hardware and drivers; Mac hosting continues to use H.264 / HEVC. Hub administrators can sign in with GitHub, independently of bandwidth tiers.
+
+硬件视频当前使用 8 位 4:2:0。完整 RGB 可使用无损差分或直连原始像素；这两种模式不是 AVC444。压缩视频原生 4:4:4、RDP AVC444 和全平台端到端 GPU 零拷贝仍未提供。 Hardware video currently uses 8-bit 4:2:0. Lossless RGB and direct raw pixels preserve full color, but are not AVC444. Native compressed 4:4:4, RDP AVC444 and end-to-end GPU zero copy across all platforms are not yet available.
+
 ### v1.8.51
 
 - Linux 中继使用批量 UDP 收发、按带宽配置的接收缓冲区和可选多核发送分片；Windows 中继改用非阻塞发送。主控与被控无需同时升级。

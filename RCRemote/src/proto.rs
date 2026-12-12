@@ -112,6 +112,15 @@ pub const VIDEO_CODEC_H264: u8 = 1;
 pub const VIDEO_CODEC_RAW: u8 = 2;
 pub const VIDEO_CODEC_HEVC: u8 = 3;
 pub const VIDEO_CODEC_LOSSLESS: u8 = 4;
+pub const VIDEO_CODEC_AV1: u8 = 5;
+
+/// Tag for a two-byte VideoCodec message carrying the controller's decoder mask.
+pub const VIDEO_DECODER_CAPABILITIES: u8 = 0;
+/// Host extension announcement [tag, 0], or confirmation [tag, codec, epoch (u32 LE)].
+/// A confirmation echoes the controller's selection sequence in the frame header.
+pub const VIDEO_CODEC_EPOCH: u8 = 1;
+pub const VIDEO_DECODER_MASK: u8 =
+    (1 << VIDEO_CODEC_H264) | (1 << VIDEO_CODEC_HEVC) | (1 << VIDEO_CODEC_AV1);
 
 impl MsgType {
     pub fn from_u16(v: u16) -> Option<MsgType> {

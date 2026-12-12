@@ -3,7 +3,7 @@
 
 use super::{block, bounded, runtime, INITIAL_VIDEO_STREAMS, VIDEO_STREAMS};
 use crate::assembler::MAX_FRAME_BYTES;
-use crate::codec::{FrameBegin, TileDesc};
+use crate::codec::{FrameBegin, FrameMode, TileDesc, FMT_BGRA};
 use std::borrow::Cow;
 use std::future::Future;
 use std::io;
@@ -45,6 +45,21 @@ impl Packet {
             .ok_or("画面头不完整")?;
         let epoch = u32::from_le_bytes(header[..4].try_into().unwrap());
         let begin = FrameBegin::decode(&header[4..])?;
+        if begin.mode > FrameMode::Av1Delta as u8 {
+            return Err("Unknown frame mode".into());
+        }
+        if begin.is_av1()
+            && (begin.width == 0
+                || begin.height == 0
+                || begin.fmt != FMT_BGRA
+                || begin.stride != u32::from(begin.width) * 4
+                || begin.comp != 0
+                || begin.chunks != 0
+                || begin.tile != 0
+                || begin.tile_count != 0)
+        {
+            return Err("Invalid AV1 frame header".into());
+        }
         let count = usize::from(begin.tile_count);
         let payload_offset = header.len() + count * TILE_HEADER;
         if count > MAX_TILES
@@ -388,16 +403,108 @@ async fn complete(mut stream: quinn::SendStream, start: Instant, budget: Duratio
 pub(super) struct ReceiveState {
     connection_id: usize,
     queue: Mutex<ReceiveQueue>,
+    rejected: Mutex<RejectedPackets>,
     ready: Notify,
 }
 
+const REJECTED_PACKET_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct RejectedPackets {
+    pending: bool,
+    wake: bool,
+    last_taken: Option<Instant>,
+}
+
+impl RejectedPackets {
+    fn signal(&mut self, now: Instant) -> bool {
+        if self.pending
+            || self.last_taken.is_some_and(|last| {
+                now.saturating_duration_since(last) < REJECTED_PACKET_INTERVAL
+            })
+        {
+            return false;
+        }
+        self.pending = true;
+        self.wake = true;
+        true
+    }
+
+    fn take(&mut self, now: Instant) -> bool {
+        if !std::mem::take(&mut self.pending) {
+            return false;
+        }
+        self.wake = false;
+        self.last_taken = Some(now);
+        true
+    }
+}
+
 impl ReceiveState {
+    fn reject_packet(&self) {
+        // An invalid packet cannot establish the epoch or frame ID.
+        // Ask for a clean frame while preserving the queue's ordering.
+        if self.rejected.lock().unwrap().signal(Instant::now()) {
+            self.ready.notify_one();
+        }
+    }
+
+    fn receive_bytes(&self, bytes: Vec<u8>, started: Instant) {
+        let packet = match Packet::decode(bytes, started) {
+            Ok(packet) => packet,
+            Err(_) => {
+                self.reject_packet();
+                return;
+            }
+        };
+        // Publish on completion so polling the join set cannot age a filled
+        // reorder gap or shuffle completed streams.
+        let became_ready = {
+            let mut queue = self.queue.lock().unwrap();
+            let was_idle = !queue.can_wake_reader();
+            queue.push(packet, Instant::now());
+            was_idle && queue.can_wake_reader()
+        };
+        if became_ready {
+            self.ready.notify_one();
+        }
+    }
+
+    fn take_recovery(&self) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        let recovery = queue.take_recovery();
+        if recovery.is_none() && queue.can_wake_reader() {
+            return false;
+        }
+        let rejected = self.rejected.lock().unwrap().take(Instant::now());
+        drop(queue);
+        if let Some(recovery) = recovery {
+            crate::warn2!(
+                "[quic-video] recovery reason={:?} epoch={} expected={:?} frame_id={}",
+                recovery.reason,
+                recovery.epoch,
+                recovery.expected,
+                recovery.frame_id
+            );
+            true
+        } else {
+            if rejected {
+                crate::warn2!("[quic-video] recovery reason=RejectedPacket");
+            }
+            rejected
+        }
+    }
+
     pub(super) async fn packet_or_recovery_ready(&self) {
         loop {
             {
                 let mut queue = self.queue.lock().unwrap();
                 queue.expire(Instant::now());
-                if queue.can_wake_reader() {
+                // The controller can defer recovery while the screen is
+                // blocked. Wake once for a rejection to avoid spinning then.
+                if queue.can_wake_reader()
+                    || std::mem::take(&mut self.rejected.lock().unwrap().wake)
+                {
                     return;
                 }
             }
@@ -433,6 +540,7 @@ impl Receiver {
         let state = Arc::new(ReceiveState {
             connection_id: connection.stable_id(),
             queue: Mutex::new(ReceiveQueue::default()),
+            rejected: Mutex::new(RejectedPackets::default()),
             ready: Notify::new(),
         });
         let incoming = state.clone();
@@ -458,20 +566,13 @@ impl Receiver {
                         let incoming = incoming.clone();
                         reading.spawn(async move {
                             let started = Instant::now();
-                            let Ok(Ok(bytes)) = tokio::time::timeout(
+                            match tokio::time::timeout(
                                 Duration::from_secs(15), stream.read_to_end(MAX_WIRE_SIZE),
-                            ).await else { return };
-                            let Ok(packet) = Packet::decode(bytes, started) else { return };
-                            // Publish on completion so polling the join set cannot
-                            // age a filled reorder gap or shuffle completed streams.
-                            let became_ready = {
-                                let mut queue = incoming.queue.lock().unwrap();
-                                let was_idle = !queue.can_wake_reader();
-                                queue.push(packet, Instant::now());
-                                was_idle && queue.can_wake_reader()
-                            };
-                            if became_ready {
-                                incoming.ready.notify_one();
+                            ).await {
+                                Ok(Ok(bytes)) => incoming.receive_bytes(bytes, started),
+                                Ok(Err(quinn::ReadToEndError::TooLong)) => incoming.reject_packet(),
+                                // Sender resets and timeouts can be normal expiry.
+                                _ => {}
                             }
                         });
                     }
@@ -518,20 +619,9 @@ impl Receiver {
         self.state.queue.lock().unwrap().needs_keyframe()
     }
 
-    /// Take one recovery request for this gap. Call after draining ready packets.
+    /// Take a recovery request for a gap or rejected packet after draining ready packets.
     pub fn take_recovery(&self) -> bool {
-        let recovery = self.state.queue.lock().unwrap().take_recovery();
-        let Some(recovery) = recovery else {
-            return false;
-        };
-        crate::warn2!(
-            "[quic-video] recovery reason={:?} epoch={} expected={:?} frame_id={}",
-            recovery.reason,
-            recovery.epoch,
-            recovery.expected,
-            recovery.frame_id
-        );
-        true
+        self.state.take_recovery()
     }
 }
 
@@ -544,6 +634,86 @@ mod tests {
     use super::*;
     use crate::transport::Transport;
     use std::sync::mpsc;
+
+    #[test]
+    fn av1_packets_require_a_video_header_and_nonempty_payload() {
+        fn decode(begin: &FrameBegin, payload: &[u8]) -> Result<Packet, String> {
+            let mut bytes = 1u32.to_le_bytes().to_vec();
+            bytes.extend_from_slice(&begin.encode());
+            bytes.extend_from_slice(payload);
+            Packet::decode(bytes, Instant::now())
+        }
+
+        let begin = FrameBegin {
+            frame_id: 1,
+            width: 320,
+            height: 240,
+            stride: 1280,
+            fmt: FMT_BGRA,
+            chunks: 0,
+            comp: 0,
+            crc: 0,
+            monitor: 0,
+            ts_ms: 0,
+            mode: FrameMode::Av1Key as u8,
+            tile: 0,
+            tile_count: 0,
+        };
+        let key = decode(&begin, &[1]).unwrap();
+        assert!(key.begin.is_keyframe());
+        assert_eq!(key.begin.video_codec(), Some(crate::proto::VIDEO_CODEC_AV1));
+        let delta = FrameBegin { mode: FrameMode::Av1Delta as u8, ..begin.clone() };
+        assert!(!decode(&delta, &[1]).unwrap().begin.is_keyframe());
+        for invalid in [
+            FrameBegin { stride: 320, ..begin.clone() },
+            FrameBegin { fmt: crate::codec::FMT_RGB565, ..begin.clone() },
+            FrameBegin { comp: 1, ..begin.clone() },
+            FrameBegin { chunks: 1, ..begin.clone() },
+            FrameBegin { tile_count: 1, ..begin.clone() },
+            FrameBegin { mode: 255, ..begin.clone() },
+        ] {
+            assert!(decode(&invalid, &[1]).is_err());
+        }
+        assert!(decode(&begin, &[]).is_err());
+    }
+
+    #[test]
+    fn rejected_video_packet_wakes_control_for_one_recovery() {
+        let state = ReceiveState {
+            connection_id: 0,
+            queue: Mutex::new(ReceiveQueue::default()),
+            rejected: Mutex::new(RejectedPackets::default()),
+            ready: Notify::new(),
+        };
+        block(async {
+            let waiting = state.packet_or_recovery_ready();
+            tokio::pin!(waiting);
+            assert!(std::future::poll_fn(|cx| {
+                Poll::Ready(waiting.as_mut().poll(cx).is_pending())
+            }).await);
+            state.receive_bytes(vec![0; 3], Instant::now());
+            tokio::time::timeout(Duration::from_secs(1), waiting).await.unwrap();
+            let waiting_again = state.packet_or_recovery_ready();
+            tokio::pin!(waiting_again);
+            assert!(std::future::poll_fn(|cx| {
+                Poll::Ready(waiting_again.as_mut().poll(cx).is_pending())
+            }).await);
+        });
+        assert!(state.take_recovery());
+        assert!(!state.take_recovery());
+    }
+
+    #[test]
+    fn rejected_video_packets_coalesce_and_are_rate_limited() {
+        let start = Instant::now();
+        let mut rejected = RejectedPackets::default();
+        assert!(rejected.signal(start));
+        assert!(!rejected.signal(start + REJECTED_PACKET_INTERVAL));
+        let taken = start + REJECTED_PACKET_INTERVAL;
+        assert!(rejected.take(taken));
+        assert!(!rejected.signal(taken + REJECTED_PACKET_INTERVAL / 2));
+        assert!(rejected.signal(taken + REJECTED_PACKET_INTERVAL));
+    }
 
     #[test]
     fn an_incomplete_update_does_not_block_control_or_a_new_frame() {

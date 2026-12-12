@@ -301,6 +301,17 @@ impl Page {
                     ));
                 }
                 ui.separator();
+                if let Some(origin) = management_console_origin(&agent.state) {
+                    if button(ui, tr!("打开管理面板", "Open Management Console"), 190.0, false, true) {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
+                            "{origin}/api/v1/admin/console"
+                        )));
+                    }
+                    help(ui, tr!(
+                        "在浏览器中使用组织管理员的 GitHub 账号登录。管理权限由服务端验证。",
+                        "Sign in with an organization administrator's GitHub account in your browser. The service verifies management permissions."
+                    ));
+                }
                 self.device_profile(ui, agent);
                 if button(ui, tr!("退出组织服务", "Leave Organization"), 144.0, false, !agent.state.busy) {
                     self.sign_out = Some(SignOut::Organization);
@@ -433,6 +444,12 @@ impl Page {
             self.avatar_result = None;
         }
     }
+}
+
+fn management_console_origin(state: &State) -> Option<String> {
+    (state.signed_in && state.online && state.administrator)
+        .then(|| rcremote::hub::service_url(&state.settings.url).ok())
+        .flatten()
 }
 
 pub(super) fn connection_status(online: bool) -> &'static str {
@@ -925,6 +942,7 @@ mod tests {
                 allow_cross_account: false,
             },
             signed_in: false,
+            administrator: false,
             account: "org-user".into(),
             display_name: "Organization User".into(),
             github_id: 0,
@@ -941,6 +959,21 @@ mod tests {
             multi_session: false,
             status: String::new(),
         };
+        state.settings.url = "https://organization.example".into();
+        for signed_in in [false, true] {
+            for online in [false, true] {
+                for administrator in [false, true] {
+                    state.signed_in = signed_in;
+                    state.online = online;
+                    state.administrator = administrator;
+                    assert_eq!(management_console_origin(&state).is_some(),
+                        signed_in && online && administrator);
+                }
+            }
+        }
+        state.online = false;
+        state.administrator = false;
+        state.settings.url.clear();
         let personal = Identity {
             id: 0,
             login: "personal-user".into(),

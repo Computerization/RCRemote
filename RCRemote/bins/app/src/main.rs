@@ -36,6 +36,26 @@ fn main() {
         std::process::exit(boot_service::dispatch());
     }
 
+    // UAC 安全桌面桥接：SYSTEM 服务监督进程与按会话拉起的桥接子进程。
+    // 两者都不走 GUI / 单实例逻辑，直接分发后退出。
+    #[cfg(windows)]
+    {
+        let first = std::env::args().nth(1);
+        match first.as_deref() {
+            Some("--secure-desktop-service") => {
+                std::process::exit(rcr::secure_service::dispatch());
+            }
+            Some("--secure-desktop-bridge") => {
+                let session = std::env::args()
+                    .nth(2)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                std::process::exit(rcr::secure_bridge::run(session));
+            }
+            _ => {}
+        }
+    }
+
     // 先接上父控制台再干别的：--version / --help 这类"只打印就退出"的用法
     // 如果不先接控制台，输出会全部丢掉（windows 子系统下没有自己的 stdout）。
     let argc = std::env::args().count();

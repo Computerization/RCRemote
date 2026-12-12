@@ -67,7 +67,9 @@ impl SessionStats<'_> {
             let count = self.monitors.max(1);
             tr!(format!("屏幕 {index}/{count}"), format!("Display {index}/{count}"))
         };
-        let color = if self.codec == "hevc" {
+        let color = if self.codec == "av1" {
+            "AV1 · 4:2:0"
+        } else if self.codec == "hevc" {
             "HEVC · 4:2:0"
         } else if self.codec == "raw" {
             tr!("原始 BGRA", "Raw BGRA")

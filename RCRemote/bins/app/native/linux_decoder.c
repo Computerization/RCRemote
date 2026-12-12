@@ -1,5 +1,5 @@
 // Optional Linux decoder: libavcodec, libavutil and libswscale only.
-// One serialized handle per stream, one complete Annex B access unit per call.
+// One serialized handle per stream, one Annex B access unit or low-overhead AV1 temporal unit per call.
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,10 +67,10 @@ void rcr_dec_free(void *opaque) {
     free(d);
 }
 
-void *rcr_dec_new(int hevc) {
+static void *decoder_new(const AVCodec *codec) {
     RcrDecoder *d = calloc(1, sizeof(*d));
     if (!d) return NULL;
-    d->codec = avcodec_find_decoder(hevc ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
+    d->codec = codec;
     d->packet = av_packet_alloc();
     d->hw = av_frame_alloc();
     d->cpu = av_frame_alloc();
@@ -83,6 +83,15 @@ void *rcr_dec_new(int hevc) {
         return NULL;
     }
     return d;
+}
+
+void *rcr_dec_new(int hevc) {
+    return decoder_new(avcodec_find_decoder(hevc ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264));
+}
+
+void *rcr_dec_new_av1(void) {
+    // The native AV1 decoder exposes hardware configurations. libdav1d is CPU-only.
+    return decoder_new(avcodec_find_decoder_by_name("av1"));
 }
 
 static int convert_frame(RcrDecoder *d, int w, int h) {
@@ -130,19 +139,21 @@ static int submit(RcrDecoder *d, int w, int h) {
 
 // 1: newest available frame, 0: accepted but delayed, -1: failure.
 // On 0 or -1 the caller's tightly packed BGRA buffer is untouched.
-int rcr_decode(void *opaque, const unsigned char *annexb, int len,
+int rcr_decode(void *opaque, const unsigned char *input, int len,
                unsigned char *bgra, int width, int height) {
     RcrDecoder *d = opaque;
-    if (!d || !d->ctx || !annexb || !bgra || len < 4 || len > MAX_PACKET ||
+    if (!d || !d->ctx || !input || !bgra || len <= 0 || len > MAX_PACKET ||
         width < 16 || width > 4096 || height < 16 || height > 4096 ||
         ((width | height) & 1) || width * height > MAX_PIXELS) return -1;
-    int i = 0;
-    while (i < len && !annexb[i]) ++i;
-    if (i < 2 || i >= len - 1 || annexb[i] != 1) return -1;
+    if (d->codec->id != AV_CODEC_ID_AV1) {
+        int i = 0;
+        while (i < len && !input[i]) ++i;
+        if (i < 2 || i >= len - 1 || input[i] != 1) return -1;
+    }
 
     // av_new_packet supplies the zero padding required by libavcodec.
     if (av_new_packet(d->packet, len) < 0) return -1;
-    memcpy(d->packet->data, annexb, len);
+    memcpy(d->packet->data, input, len);
     int result = submit(d, width, height);
     // Device creation alone does not establish codec/profile support. Retry
     // only the initial access unit: later packets may depend on lost references.
@@ -186,6 +197,21 @@ int rcr_dec_available(int hevc) {
     const unsigned char *sample = hevc ? probe_hevc : probe_h264;
     int len = (hevc ? sizeof(probe_hevc) : sizeof(probe_h264)) - 1;
     int ok = pixels && rcr_decode(d, sample, len, pixels, 320, 240) == 1;
+    free(pixels);
+    rcr_dec_free(d);
+    return ok;
+}
+
+// Synthetic 320x240 gray keyframe, libaom Main 8-bit 4:2:0, low-overhead OBUs.
+int rcr_dec_av1_available(void) {
+    static const unsigned char sample[] =
+        "\x12\x00\x0a\x0b\x00\x00\x00\x04\x3c\xff\xbc\xda\xf9\x00\x40\x32"
+        "\x16\x10\x00\x84\x00\x00\x00\x80\x00\x20\x08\xfa\xe7\x1a\x53\x9c"
+        "\x9a\x81\x26\x05\xff\x94\x3c";
+    RcrDecoder *d = rcr_dec_new_av1();
+    if (!d) return 0;
+    unsigned char *pixels = malloc(320 * 240 * 4);
+    int ok = pixels && rcr_decode(d, sample, sizeof(sample) - 1, pixels, 320, 240) == 1;
     free(pixels);
     rcr_dec_free(d);
     return ok;

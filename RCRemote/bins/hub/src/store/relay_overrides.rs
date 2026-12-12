@@ -26,6 +26,7 @@ impl Store {
         &mut self,
         node: &str,
         patch: &RelayPatch,
+        actor: &str,
     ) -> rusqlite::Result<()> {
         let settings = serde_json::to_string(patch)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -36,7 +37,7 @@ impl Store {
              ON CONFLICT(node) DO UPDATE SET settings=json_patch(relay_overrides.settings, excluded.settings)",
             params![node, settings],
         )?;
-        Self::record(&tx, "relay_config_updated", "admin", node, node)?;
+        Self::record(&tx, "relay_config_updated", actor, node, node)?;
         tx.commit()
     }
 }

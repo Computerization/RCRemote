@@ -41,6 +41,22 @@
   <main class="shell">
     <section id="login" class="login surface" aria-labelledby="login-title">
       <h1 id="login-title">组织控制台</h1>
+      <form id="github-login-form">
+        <div class="field">
+          <label for="join-code">组织接入码</label>
+          <input id="join-code" type="password" placeholder="RCR-ORG-…" autocomplete="off"
+                 spellcheck="false" autocapitalize="off" required>
+        </div>
+        <button id="github-start" class="primary" type="submit" disabled>GitHub 管理员登录</button>
+        <div id="github-challenge" class="field" hidden>
+          <p>GitHub 设备验证码 <strong id="github-code" class="mono"></strong></p>
+          <div>
+            <a id="github-device-page" target="_blank" rel="noopener noreferrer">打开 GitHub 授权页面</a>
+            <button id="github-copy" type="button">复制验证码</button>
+          </div>
+        </div>
+        <button id="github-cancel" type="button" hidden>取消登录</button>
+      </form>
       <form id="unlock-form" novalidate>
         <div class="field">
           <label for="admin-key">控制台凭证</label>
@@ -48,7 +64,7 @@
                  autocapitalize="off" required aria-describedby="key-hint">
           <details class="help" id="key-hint"><summary>凭证格式</summary><p>管理员使用 32 位十六进制密钥。只读运维使用带 rcr-ops- 前缀的 32 位十六进制密钥。</p></details>
         </div>
-        <button id="unlock" class="primary" type="submit" disabled>解锁控制台</button>
+        <button id="unlock" type="submit" disabled>使用密钥解锁</button>
       </form>
       <p id="login-status" class="feedback" role="status" hidden></p>
       <noscript><p class="feedback error">请启用 JavaScript 以使用管理员控制台。</p></noscript>
@@ -81,12 +97,14 @@
           <h2 id="relays-heading">中继节点</h2>
           <details class="help"><summary>准入规则</summary><p id="admission-policy"></p></details>
         </div>
+        <button id="relay-list-collapse" data-list-name="中继节点" type="button" hidden></button>
         <div id="relay-list" class="relay-grid"></div>
         <p id="relay-empty" class="empty surface" hidden>尚未配置中继节点。</p>
       </section>
 
       <section id="sessions" class="section" aria-labelledby="sessions-heading">
         <div class="section-heading"><h2 id="sessions-heading">远程会话</h2></div>
+        <button id="session-list-collapse" data-list-name="远程会话" type="button" hidden></button>
         <ul id="session-list" class="device-list surface" aria-label="远程会话" hidden></ul>
         <p id="session-empty" class="empty surface">当前没有远程会话。</p>
       </section>
@@ -143,6 +161,7 @@
             <div id="directory-header" class="directory-grid directory-header" aria-hidden="true" hidden>
               <span id="directory-kind"></span><span id="directory-detail"></span><span>在线状态</span><span>操作</span>
             </div>
+            <button id="directory-list-collapse" data-list-name="组织目录" type="button" hidden></button>
             <ul id="directory-list" class="directory-list" aria-label="组织用户"></ul>
             <p id="directory-status-message" class="directory-message" role="status">正在加载…</p>
             <div id="directory-error" class="directory-error" hidden>
@@ -179,6 +198,7 @@
         <div class="section-heading">
           <h2 id="audit-heading">近期审计</h2>
         </div>
+        <button id="audit-body-collapse" data-list-name="近期审计" type="button" hidden></button>
         <div id="audit-scroll" class="table-scroll surface" tabindex="0" role="region" aria-labelledby="audit-heading">
           <table>
             <thead><tr><th scope="col">本地时间</th><th scope="col">事件</th><th scope="col">发起方</th><th scope="col">目标</th><th scope="col">节点</th></tr></thead>
@@ -196,6 +216,7 @@
           </div>
           <span class="badge">只读</span>
         </div>
+        <button id="operations-relays-collapse" data-list-name="只读运维中继" type="button" hidden></button>
         <div id="operations-table" class="table-scroll surface" tabindex="0" role="region" aria-labelledby="operations-heading" hidden>
           <table>
             <thead><tr>
@@ -257,6 +278,7 @@
           </div>
           <details id="telemetry-trend-values">
             <summary>查看每小时数值</summary>
+            <button id="telemetry-trend-body-collapse" data-list-name="每小时数值" type="button" hidden></button>
             <div class="table-scroll">
               <table>
                 <thead><tr><th scope="col">小时</th><th scope="col" id="telemetry-trend-metric">数值</th></tr></thead>
@@ -265,6 +287,7 @@
             </div>
           </details>
         </div>
+        <button id="telemetry-body-collapse" data-list-name="诊断数据" type="button" hidden></button>
         <div id="telemetry-table" class="table-scroll surface" tabindex="0" role="region" aria-labelledby="telemetry-heading" hidden>
           <table>
             <thead>
@@ -288,10 +311,9 @@
     <p id="action-description"></p>
     <form id="action-form" novalidate>
       <div id="version-picker" hidden>
+        <button id="latest-release-collapse" data-list-name="正式更新版本" type="button" hidden></button>
         <div id="latest-release"></div>
-        <details id="older-releases" hidden>
-          <summary id="older-summary">其他版本</summary><div id="older-release-list"></div>
-        </details>
+        <p id="release-message" role="status" hidden></p>
       </div>
       <div id="relay-editor" hidden>
         <fieldset class="editor-fields">

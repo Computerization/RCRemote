@@ -1,3 +1,5 @@
+import { createListCollapse } from "./list-collapse.js";
+
 const roles = { owner: "所有者", vip: "VIP", member: "普通成员" };
 const refreshInterval = 15_000;
 
@@ -5,6 +7,7 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
   const el = (id) => document.getElementById(id);
   const tabs = { users: el("users-tab"), devices: el("devices-tab") };
   const list = el("directory-list");
+  const collapse = createListCollapse(list, el("directory-list-collapse"));
   const search = el("directory-search");
   const status = el("directory-status");
   const role = el("directory-role");
@@ -64,6 +67,7 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
   function clearRows(resetPager = true) {
     rows.clear();
     list.replaceChildren();
+    collapse.reset();
     el("directory-header").hidden = true;
     if (resetPager) el("directory-pager").hidden = true;
   }
@@ -298,6 +302,7 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
       paintRow(view, item);
     }
     if (focused?.isConnected && focused !== document.activeElement) focused.focus({ preventScroll: true });
+    collapse.update();
     const size = Number(limit.value);
     pages = Math.max(1, Math.ceil(data.total / size));
     const haveRows = data.items.length > 0;

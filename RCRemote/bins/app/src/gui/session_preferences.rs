@@ -14,8 +14,10 @@ const MAX_RECORD_BYTES: usize = 4 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum SavedVideoMode {
+    Desktop,
     H264,
     Hevc,
+    Av1,
     Lossless,
 }
 
@@ -23,8 +25,10 @@ impl SavedVideoMode {
     pub(super) fn from_mode(mode: VideoMode) -> Option<Self> {
         match mode {
             VideoMode::Auto | VideoMode::Raw => None,
+            VideoMode::Desktop => Some(Self::Desktop),
             VideoMode::H264 => Some(Self::H264),
             VideoMode::Hevc => Some(Self::Hevc),
+            VideoMode::Av1 => Some(Self::Av1),
             VideoMode::Lossless => Some(Self::Lossless),
         }
     }
@@ -72,8 +76,10 @@ impl Default for Preferences {
 impl Preferences {
     pub(super) fn preferred_video_mode(self) -> VideoMode {
         match self.video_mode {
+            Some(SavedVideoMode::Desktop) => VideoMode::Desktop,
             Some(SavedVideoMode::H264) => VideoMode::H264,
             Some(SavedVideoMode::Hevc) => VideoMode::Hevc,
+            Some(SavedVideoMode::Av1) => VideoMode::Av1,
             Some(SavedVideoMode::Lossless) => VideoMode::Lossless,
             None if self.hardware_video => VideoMode::Auto,
             None => VideoMode::Lossless,
@@ -164,6 +170,33 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn av1_preference_round_trips() {
+        let preferences = Preferences {
+            video_mode: SavedVideoMode::from_mode(VideoMode::Av1),
+            ..Preferences::default()
+        };
+        let json = serde_json::to_value(preferences).unwrap();
+        assert_eq!(json["video_mode"], "av1");
+        let restored: Preferences = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.preferred_video_mode(), VideoMode::Av1);
+    }
+
+    #[test]
+    fn desktop_preference_round_trips_with_true_color() {
+        let preferences = Preferences {
+            hardware_video: false,
+            true_color: true,
+            video_mode: SavedVideoMode::from_mode(VideoMode::Desktop),
+            ..Preferences::default()
+        };
+        let json = serde_json::to_value(preferences).unwrap();
+        assert_eq!(json["video_mode"], "desktop");
+        let restored: Preferences = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.preferred_video_mode(), VideoMode::Desktop);
+        assert!(restored.true_color);
     }
 
     #[test]

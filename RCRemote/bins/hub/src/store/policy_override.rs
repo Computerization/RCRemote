@@ -22,10 +22,14 @@ impl Store {
             .optional()
     }
 
-    pub(crate) fn save_policy_override(&mut self, patch: &PolicyPatch) -> rusqlite::Result<()> {
+    pub(crate) fn save_policy_override(
+        &mut self,
+        patch: &PolicyPatch,
+        actor: &str,
+    ) -> rusqlite::Result<()> {
         let tx = self.0.transaction()?;
         Self::write_policy_override(&tx, patch)?;
-        Self::record(&tx, "relay_policy_updated", "admin", "relay_policy", "")?;
+        Self::record(&tx, "relay_policy_updated", actor, "relay_policy", "")?;
         tx.commit()
     }
 

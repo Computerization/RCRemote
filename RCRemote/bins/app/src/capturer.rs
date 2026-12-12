@@ -65,6 +65,8 @@ pub struct Capturer {
     desktop_interrupted: bool,
     recovering: bool,
     recover_retry_at: Instant,
+    /// 上一轮是否在用 UAC 安全桌面桥接帧（用于进出安全桌面时强制关键帧）。
+    secure_streaming: bool,
 }
 
 impl Capturer {
@@ -97,6 +99,7 @@ impl Capturer {
             desktop_interrupted: false,
             recovering: false,
             recover_retry_at: Instant::now(),
+            secure_streaming: false,
         }
     }
 
@@ -178,6 +181,12 @@ impl Capturer {
     }
 
     pub fn poll_desktop(&mut self) -> bool {
+        // UAC 安全桌面：普通桌面不可采集，但 SYSTEM 桥接正在回传安全桌面画面，
+        // 对上层视为"桌面可用"，让推流与恢复流程继续走关键帧/确认链路。
+        if crate::secure_desktop::secure_active() {
+            self.observe_desktop(true);
+            return true;
+        }
         let active = match is_input_desktop() {
             Ok(active) => active,
             Err(error) => {
@@ -289,6 +298,15 @@ impl Capturer {
 
     /// 抓一帧，`Ok(None)` 表示本轮无新内容。可请求 DXGI 提供桌面更新范围。
     pub(crate) fn grab_stream(&mut self, collect_damage: bool, gpu: bool) -> Result<Option<Captured>, String> {
+        // UAC 安全桌面：绕过 DXGI/GDI，直接用 SYSTEM 桥接回传的整屏帧裁剪到本监视器。
+        if crate::secure_desktop::secure_active() {
+            return self.grab_secure();
+        }
+        if self.secure_streaming {
+            // 刚离开安全桌面：强制一帧关键帧，让主控端从安全画面切回普通桌面。
+            self.secure_streaming = false;
+            self.needs_keyframe = true;
+        }
         if !self.poll_desktop() || (self.recovering && Instant::now() < self.recover_retry_at) {
             self.consecutive_failures = 0;
             return Ok(None);
@@ -318,6 +336,78 @@ impl Capturer {
             }
         }
         self.finish_grab(r)
+    }
+
+    /// 用 SYSTEM 桥接回传的安全桌面整屏帧，裁剪出本监视器区域。
+    /// 几何与正常采集保持一致，主控端输入映射无需改动。
+    fn grab_secure(&mut self) -> Result<Option<Captured>, String> {
+        let Some(frame) = crate::secure_desktop::take_frame() else {
+            return Ok(None);
+        };
+        if frame.width <= 0 || frame.height <= 0 || frame.pixels.is_empty() {
+            return Ok(None);
+        }
+        let all_monitors = self.monitor_index == usize::from(rcremote::proto::ALL_MONITORS);
+        let (mx, my, mw, mh) = if all_monitors {
+            (frame.origin.0, frame.origin.1, frame.width, frame.height)
+        } else {
+            self.secure_monitor_rect()
+        };
+        if mw <= 0 || mh <= 0 {
+            return Ok(None);
+        }
+        // 监视器矩形换算到安全帧局部坐标并裁剪到帧边界。
+        let left = (mx - frame.origin.0).clamp(0, frame.width);
+        let top = (my - frame.origin.1).clamp(0, frame.height);
+        let right = (mx + mw - frame.origin.0).clamp(0, frame.width);
+        let bottom = (my + mh - frame.origin.1).clamp(0, frame.height);
+        let cw = right - left;
+        let ch = bottom - top;
+        if cw <= 0 || ch <= 0 {
+            return Ok(None);
+        }
+        let geometry_changed =
+            self.origin != (mx, my) || self.width != cw || self.height != ch;
+        let pixels = if all_monitors && cw == frame.width && ch == frame.height {
+            frame.pixels.clone()
+        } else {
+            let out_stride = cw as usize * 4;
+            let mut out = vec![0u8; out_stride * ch as usize];
+            let row_len = cw as usize * 4;
+            for row in 0..ch as usize {
+                let src = (top as usize + row) * frame.stride + left as usize * 4;
+                let dst = row * out_stride;
+                if src + row_len <= frame.pixels.len() {
+                    out[dst..dst + row_len].copy_from_slice(&frame.pixels[src..src + row_len]);
+                }
+            }
+            out
+        };
+        self.origin = (mx, my);
+        self.width = cw;
+        self.height = ch;
+        self.stride = cw as usize * 4;
+        if !self.secure_streaming || geometry_changed {
+            self.needs_keyframe = true;
+        }
+        self.secure_streaming = true;
+        self.recovering = false;
+        self.consecutive_failures = 0;
+        self.failure_streak = 0;
+        Ok(Some(Captured::Pixels(pixels)))
+    }
+
+    /// 本监视器在虚拟屏幕中的矩形；几何未初始化时回退到枚举/整屏。
+    fn secure_monitor_rect(&self) -> (i32, i32, i32, i32) {
+        if self.width > 0 && self.height > 0 {
+            return (self.origin.0, self.origin.1, self.width, self.height);
+        }
+        let infos = crate::capture::enumerate_monitor_infos();
+        if let Some(info) = infos.get(self.monitor_index) {
+            (info.x, info.y, info.width, info.height)
+        } else {
+            crate::capture::virtual_bounds()
+        }
     }
 
     fn finish_grab(&mut self, result: Result<Grab, String>) -> Result<Option<Captured>, String> {

@@ -5,6 +5,7 @@ use std::sync::{Arc, LazyLock};
 pub(super) enum Codec {
     H264,
     Hevc,
+    Av1,
 }
 pub(super) fn available(codec: Codec) -> bool {
     static H264: LazyLock<bool> = LazyLock::new(|| HardwareDecoder::available(false));
@@ -12,7 +13,12 @@ pub(super) fn available(codec: Codec) -> bool {
     match codec {
         Codec::H264 => *H264,
         Codec::Hevc => *HEVC,
+        Codec::Av1 => av1_decode_available(),
     }
+}
+pub(super) fn av1_decode_available() -> bool {
+    static AV1: LazyLock<bool> = LazyLock::new(crate::linux_video::av1_decode_available);
+    *AV1
 }
 pub(super) fn validate_size([w, h]: [u32; 2]) -> Result<(), DecodeError> {
     if (16..=4096).contains(&w)
@@ -39,7 +45,11 @@ impl Decoder {
             epoch,
             size,
             codec,
-            inner: HardwareDecoder::new(codec == Codec::Hevc),
+            inner: match codec {
+                Codec::H264 => HardwareDecoder::new(false),
+                Codec::Hevc => HardwareDecoder::new(true),
+                Codec::Av1 => HardwareDecoder::new_av1(),
+            },
             pending: 0,
             buffer: Vec::new(),
         }

@@ -353,7 +353,7 @@ fn rejected_rotations_preserve_tokens_sessions_links_and_notices() {
         RotateStatus::Unauthorized
     );
     dir.store
-        .update_account(42, Some(AccountStatus::Suspended), None)
+        .update_account(42, Some(AccountStatus::Suspended), None, "admin")
         .unwrap();
     assert_eq!(
         dir.rotate_token(&old, &new, |_| true).unwrap(),
@@ -364,7 +364,7 @@ fn rejected_rotations_preserve_tokens_sessions_links_and_notices() {
         RotateStatus::Unauthorized
     );
     dir.store
-        .update_account(42, Some(AccountStatus::Active), None)
+        .update_account(42, Some(AccountStatus::Active), None, "admin")
         .unwrap();
     assert!(dir.store.user(&token_hash(&old)).unwrap().is_some());
     assert!(dir.store.user(&token_hash(&other)).unwrap().is_some());
@@ -443,6 +443,7 @@ fn epoch_wire_fields_default_for_legacy_hubs_and_devices() {
     }))
     .unwrap();
     assert!(!legacy.supports_host_epoch);
+    assert!(!legacy.administrator);
 }
 
 #[test]
@@ -788,7 +789,7 @@ fn boot_presence_is_separate_from_routes_and_desktop_leases() {
     dir.tick(refreshed + BOOT_OFFLINE_AFTER);
     assert!(dir.boot_leases.is_empty());
     assert!(dir.boot_heartbeat(&boot, refreshed, |_| true).unwrap());
-    assert!(dir.revoke_device(&id, refreshed).unwrap());
+    assert!(dir.revoke_device(&id, refreshed, "admin").unwrap());
     assert!(dir.boot_leases.is_empty());
     assert!(!dir.boot_heartbeat(&boot, refreshed, |_| true).unwrap());
 }
@@ -829,6 +830,8 @@ async fn device_endpoints_enforce_credential_scope_and_validate_rotation() {
         relay_catalog: crate::relay_updates::catalog::client().unwrap(),
         github_client_id: "test".into(),
         github_users: Arc::new([42].into_iter().collect()),
+        admin_github_users: Arc::default(),
+        admin_logins: Arc::default(),
         allow_any_github_user: false,
         diagnostics_reader: None,
         operations_reader: None,
@@ -3068,7 +3071,7 @@ fn device_update_offline_receipt_is_removed_on_logout_or_revocation() {
         assert!(dir.device_updates.contains_key(&target_id));
         match revoke {
             "logout" => dir.logout(&target).unwrap(),
-            "admin" => assert!(dir.revoke_device(&target_id, offline).unwrap()),
+            "admin" => assert!(dir.revoke_device(&target_id, offline, "admin").unwrap()),
             "store" => {
                 assert!(dir.store.revoke(&target_id, "device_revoked").unwrap());
                 dir.refresh_authorizations(offline, |_| true);

@@ -48,6 +48,12 @@ mod relayui;
 #[cfg(windows)]
 pub mod server;
 #[cfg(windows)]
+pub mod secure_bridge;
+#[cfg(windows)]
+pub mod secure_desktop;
+#[cfg(windows)]
+pub mod secure_service;
+#[cfg(windows)]
 mod tray;
 #[cfg(windows)]
 mod updater;

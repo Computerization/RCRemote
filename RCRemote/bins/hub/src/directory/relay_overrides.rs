@@ -55,6 +55,7 @@ impl Directory {
         &mut self,
         id: &str,
         patch: RelayPatch,
+        actor: &str,
     ) -> Result<(), RelayPatchError> {
         if self.relay_removal_pending(id) {
             return Err(RelayPatchError::Removing);
@@ -71,7 +72,7 @@ impl Directory {
             .apply_to(&node.config)
             .map_err(RelayPatchError::Invalid)?;
         self.store
-            .save_relay_override(id, &patch)
+            .save_relay_override(id, &patch, actor)
             .map_err(RelayPatchError::Database)?;
         node.config = config;
         Ok(())

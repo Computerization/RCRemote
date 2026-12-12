@@ -66,7 +66,7 @@ rcrrelay --managed --port 9100 --public-address relay.example.org:9100 \
 
 ## 浏览器管理面板
 
-从 Hub v1.8.8 起，管理员可以打开组织 HTTPS 地址下的 `/api/v1/admin/console`，例如 `https://remote.example.org/api/v1/admin/console`。使用 `admin_key_file` 内容解锁。页面关闭或主动锁定后需要重新解锁。Hub 直接提供页面和接口。
+管理员可以打开组织 HTTPS 地址下的 `/api/v1/admin/console`，例如 `https://remote.example.org/api/v1/admin/console`。使用组织接入码完成 GitHub 登录后，Hub 会检查该账号的管理权限。也可使用 `admin_key_file` 内容恢复访问。主动锁定面板会撤销当前的短期管理令牌。
 
 - **中继节点**分别显示在线状态与接入状态。使用 Hub 到节点的认证 UDP 往返探测，展示当前 RTT、近一分钟的失败率和最近响应时间。「运行详情」还显示探测地址、平均和最低 RTT、相邻响应的 RTT 变化、预留带宽及房间计数。可暂停分配新会话、恢复接入、修改带宽与地区，或选择 GitHub 正式版本安排空闲时更新。
 - **用户与设备**按页显示记录。可搜索名称或 ID，筛选角色、在线状态、访问状态或过期设备，并从用户跳转到其设备列表。管理员可调整普通成员与 VIP、停用或恢复用户的组织访问。停用会结束该用户的组织会话。恢复后仍有效的设备授权可继续使用。组织所有者由 Hub 配置指定。
@@ -146,7 +146,7 @@ rcrhub --config hub.json --relay-updates
 rcrhub --config hub.json --cancel-relay-update shanghai-1
 ```
 
-也可通过 HTTPS 调用管理 API，请求携带 `Authorization: Bearer <管理员密钥>`。
+也可通过 HTTPS 调用管理 API，使用通过管理登录获得的短期令牌或恢复密钥作为 Bearer 凭据。
 
 | 请求 | 用途 |
 | --- | --- |
@@ -182,12 +182,31 @@ rcrhub --config hub.json --cancel-relay-update shanghai-1
 
 ## 权限与运维
 
-- `github_users` 限定组织成员。`allow_any_github_user` 用于明确允许公开注册的场景。
+- `github_users` 限定组织成员。设置 `allow_any_github_user: true` 后，任何 GitHub 账号都可按组织接入流程登录。配置了 `join_key_file` 的组织仍要求有效接入码。
 - 配置 `join_key_file` 后，服务只为携带有效组织接入码的请求发起 GitHub 授权。轮换接入密钥并重启服务后，旧码无法发起新的登录。已有设备授权可用 `--revoke` 单独撤销。自 v1.6.3 起支持带密钥的接入码。
 - `same_account_connections` 控制同账号免码连接。跨账号授权写入 `access_rules`，例如 `{"controller": 12345678, "host_owner": 87654321}`。可用 `controller_device`、`host_device` 设备 ID 收窄权限。被控端需单独允许管理员授权的其他账号。
 - `rcrhub --config hub.json --devices` 查看已登记设备。`--revoke DEVICE_ID` 撤销设备。`--audit` 读取最近 200 条审计事件，其中含设备 ID、选用节点和连接结果。
-- 可选的 `admin_key_file` 保存独立生成的 32 位十六进制随机密钥。以 `Authorization: Bearer <管理员密钥>` 调用 `GET /api/v1/admin/relays`，可查看机房、配置带宽与容量、节点版本、健康状态、活跃和预留会话。仅需直连时可将 `relays` 配置为空数组。
+- 可选的 `admin_key_file` 保存独立生成的 32 位十六进制随机密钥，作为恢复凭据。管理 API 接受 `Authorization: Bearer <短期管理令牌>` 或 `Authorization: Bearer <管理员密钥>`。例如 `GET /api/v1/admin/relays` 可查看机房、配置带宽与容量、节点版本、健康状态、活跃和预留会话。仅需直连时可将 `relays` 配置为空数组。
 - SQLite 保留设备登记、凭据哈希、审计和中继更新。在线状态与线路分配保存在进程内。可使用 SQLite 在线备份，另行保护配置和节点密钥。重启组织服务会触发设备重新登记，受影响的会话需要重新建立连接。一个数据库对应一个运行中的组织服务进程。
+
+### GitHub 管理员配置
+
+在 `hub.json` 顶层加入 `admin_github_users`。以下片段使用占位 ID，合并时保留已有的其他配置项。
+
+```json
+{
+  "admin_github_users": [12345678],
+  "relay_policy": {
+    "accounts": {
+      "owner_github_user": 87654321
+    }
+  }
+}
+```
+
+管理员名单与组织接入规则独立。管理员和 Owner 需要在管理面板完成一次独立的 GitHub 授权。Hub 按验证出的 GitHub 数字 ID 授予 30 分钟的管理令牌，令牌仅保存在 Hub 内存中。管理登录不会登记远控设备。桌面的组织会话只用于同步和判断是否显示管理入口。面板主动锁定时会撤销其管理令牌，Hub 重启也会清除管理会话。普通成员和 VIP 是带宽档位。管理面板的用户列表会单独标记由配置授予的管理权限，账号当前是否停用仍由访问状态显示。
+
+管理员名单和 Owner 由 Hub 配置控制，调整后重启 Hub 生效。面板的策略接口只接受可在线调整的带宽配置，账号管理接口会拒绝 Owner 的角色或状态变更。GitHub 管理员也不能通过账号或策略接口给自己授予 VIP。已审计的 GitHub 管理操作以 `github:<数字 ID>` 记录操作者。
 
 ## 传输路线
 
@@ -215,7 +234,7 @@ rcrhub --config hub.json --cancel-relay-update shanghai-1
 | `GET /api/v1/admin/relays` | Hub 版本，以及各中继的节点 ID、版本、健康、探测状态、负载、容量和汇总预留情况。 |
 | `GET /api/v1/admin/telemetry?hours=24` | 组织性能诊断开关状态和指定时段的聚合数据。 |
 
-设备和用户目录、会话详情、审计、管理写操作和中继变更仍需管理员密钥。现有 `rcr-metrics-` 凭据只可读聚合诊断。管理员继续使用原有凭据和完整响应。
+设备和用户目录、会话详情、审计、管理写操作和中继变更需要有效的短期管理会话或恢复密钥。`rcr-metrics-` 凭据可读取聚合诊断。
 
 ### 自动模式的中继切换
 

@@ -17,6 +17,8 @@ mod file_picker;
 #[cfg(windows)]
 mod hardware_encoder_settings;
 mod input;
+#[cfg(windows)]
+mod secure_desktop_settings;
 #[cfg(target_os = "macos")]
 mod macos;
 mod organization;
@@ -120,6 +122,8 @@ pub fn run(code: String, token: String) -> Result<(), String> {
         Box::new(|cc| {
             crate::paths::ensure_dirs();
             let _ = CONTEXT.set(cc.egui_ctx.clone());
+            #[cfg(windows)]
+            hardware_encoder_settings::start_automatic_detection();
             crate::client::set_event_wake(wake);
             theme::load_fonts(&cc.egui_ctx);
             theme::set_appearance(theme::load_appearance());
