@@ -9,6 +9,8 @@
 #include <stdint.h>
 #include <string.h>
 
+enum { RCRMaxWidth = 3840, RCRMaxHeight = 2160 };
+
 typedef struct {
     double x, y, width, height;
     uint16_t pixels_wide, pixels_high;
@@ -160,8 +162,11 @@ void *rcr_macos_capture_start(RCRDisplay *display, uint32_t longEdge, uint32_t f
                 }
             }
             uint32_t backingEdge = MAX(sourceWidth, sourceHeight);
-            uint16_t width = scaled_axis(sourceWidth, backingEdge, longEdge);
-            uint16_t height = scaled_axis(sourceHeight, backingEdge, longEdge);
+            uint32_t outputEdge = (uint32_t)MIN((uint64_t)longEdge,
+                MIN((uint64_t)RCRMaxWidth * backingEdge / sourceWidth,
+                    (uint64_t)RCRMaxHeight * backingEdge / sourceHeight));
+            uint16_t width = scaled_axis(sourceWidth, backingEdge, outputEdge);
+            uint16_t height = scaled_axis(sourceHeight, backingEdge, outputEdge);
 
             RCRCapture *capture = [RCRCapture new];
             capture->condition = [NSCondition new];
@@ -227,7 +232,7 @@ static BOOL session_active(RCRCapture *capture) {
 }
 
 bool rcr_macos_capture_resize(void *handle, uint16_t width, uint16_t height) {
-    if (!handle || width < 2 || height < 2 || width > 3840 || height > 3840 ||
+    if (!handle || width < 2 || height < 2 || width > RCRMaxWidth || height > RCRMaxHeight ||
         (width & 1) || (height & 1) || !rcr_macos_capture_available()) return false;
     @autoreleasepool {
         RCRCapture *capture = (__bridge RCRCapture *)handle;

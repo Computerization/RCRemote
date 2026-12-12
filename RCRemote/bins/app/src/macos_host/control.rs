@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-pub(super) const MAX_FPS: u32 = 60;
+pub(super) const MAX_FPS: u32 = 120;
+const DEFAULT_FPS: u32 = 60;
 
 pub(super) trait InputSink: Send {
     fn send(&mut self, input: Input);
@@ -37,7 +38,7 @@ impl Default for Controls {
         Self {
             done: AtomicBool::new(false),
             keyframe: AtomicBool::new(true),
-            fps: AtomicU32::new(MAX_FPS),
+            fps: AtomicU32::new(DEFAULT_FPS),
             requested: Mutex::default(),
             applied: Mutex::default(),
         }
@@ -88,7 +89,7 @@ pub(super) fn receive_controls(
             Some(MsgType::SetQuality) => {
                 if payload.u32().is_ok() {
                     state.fps.store(
-                        payload.u32().unwrap_or(MAX_FPS).clamp(1, MAX_FPS),
+                        payload.u32().unwrap_or(DEFAULT_FPS).clamp(1, MAX_FPS),
                         Ordering::Relaxed,
                     );
                 }
@@ -116,6 +117,8 @@ pub(super) fn receive_controls(
         }
     }
     state.done.store(true, Ordering::Release);
+    // Interrupt an in-flight raw frame as soon as the control session ends.
+    reader.shutdown();
 }
 
 pub(super) fn decode_input(

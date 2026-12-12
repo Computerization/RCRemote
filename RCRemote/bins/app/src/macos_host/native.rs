@@ -6,6 +6,9 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub(super) const MAX_WIDTH: u16 = 3840;
+pub(super) const MAX_HEIGHT: u16 = 2160;
+
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct Display {
@@ -21,9 +24,12 @@ struct Display {
 
 impl Display {
     fn scaled_mode(self, long_edge: u32) -> Resolution {
-        let backing_edge = self.backing_width.max(self.backing_height);
-        let edge = u64::from(long_edge.min(backing_edge));
-        let axis = |pixels| ((u64::from(pixels) * edge / u64::from(backing_edge)) & !1).max(2) as u16;
+        let backing_edge = u64::from(self.backing_width.max(self.backing_height));
+        let edge = u64::from(long_edge)
+            .min(backing_edge)
+            .min(u64::from(MAX_WIDTH) * backing_edge / u64::from(self.backing_width))
+            .min(u64::from(MAX_HEIGHT) * backing_edge / u64::from(self.backing_height));
+        let axis = |pixels| ((u64::from(pixels) * edge / backing_edge) & !1).max(2) as u16;
         Resolution(axis(self.backing_width), axis(self.backing_height))
     }
 
@@ -528,7 +534,15 @@ mod tests {
 
         (display.backing_width, display.backing_height) = (1965, 3025);
         let mode = display.scaled_mode(3840);
-        assert_eq!((mode.0, mode.1), (1964, 3024));
+        assert_eq!((mode.0, mode.1), (1402, 2160));
+
+        (display.backing_width, display.backing_height) = (5120, 2880);
+        let mode = display.scaled_mode(3840);
+        assert_eq!((mode.0, mode.1), (3840, 2160));
+
+        (display.backing_width, display.backing_height) = (3840, 2400);
+        let mode = display.scaled_mode(3840);
+        assert_eq!((mode.0, mode.1), (3456, 2160));
     }
 
     #[test]

@@ -307,7 +307,7 @@ fn publish_display(
     screen
         .u16(width)
         .u16(height)
-        .u8(codec::FMT_RGB565)
+        .u8(codec::FMT_BGRA)
         .u16(0)
         .u8(1)
         .str("Mac primary display")
