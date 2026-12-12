@@ -1,15 +1,25 @@
 # RCRemote 使用说明
 
-RCRemote 用于控制 Windows 电脑。Windows 便携版打开后会监听入站连接，退出时会停止监听。点击 × 缩到托盘会继续接受连接。可从「设置 → 关闭窗口时」更改这一行为，或右键单击托盘图标退出。连接码含令牌，只交给你授权的人。
+RCRemote 用于控制 Windows 电脑或已开启共享的 Mac。Windows 桌面版打开后会监听入站连接，退出时会停止监听。点击 × 缩到托盘会继续接受连接。可从「设置 → 关闭窗口时」更改这一行为，或右键单击托盘图标退出。连接码含令牌，只交给你授权的人。
 
 ## Linux 和 macOS 主控端
 
 - **Linux x64** 下载并解压 `rcr-client-linux-x64.tar.gz`，在桌面环境下运行 `./rcr-client`。需要 OpenGL 和 glibc 2.35 或更新版本。在 X11 上需要 `libxkbcommon-x11`（Ubuntu 和 Debian 的包名为 `libxkbcommon-x11-0`）。中文字体可使用系统的 `fonts-noto-cjk`。剪贴板需要 X11，或支持 data-control 协议的 Wayland 合成器。
 - **Apple Silicon（macOS 12 或更新版本）** 下载 Apple Silicon 的 ZIP，解压后打开 `RCRemote.app`。安装包使用临时签名，尚未经过 Apple 公证。
 - **Intel Mac** 已停止更新，v1.5.0 是最后一版。[下载 Intel Mac v1.5.0](https://github.com/Computerization/RCRemote/releases/download/v1.5.0/rcr-client-macos-x64.zip)
-- 主控端首页支持粘贴 Windows 被控端生成的直连或中继连接码。连接后点击画面即可发送键鼠输入，也可同步文本剪贴板和拖入文件。被控端使用 Windows 图形版，音频播放适用于 Windows 主控端。
+- 主控端首页支持粘贴 Windows 被控端生成的直连或中继连接码。连接后点击画面即可发送键鼠输入，也可同步文本剪贴板和拖入文件。音频播放适用于 Windows 主控端。
 
 Windows x64 supports controller, host and relay roles. Linux x64 and macOS on Apple Silicon provide graphical controllers. Linux also has standalone relay builds. The final Intel Mac release is v1.5.0.
+
+## 共享 Mac 主屏
+
+需要已登录的 Apple Silicon Mac，运行 macOS 12.3 或更新版本。在首页点击「共享 Mac」，选择局域网或自建中继并开始共享。首次使用时为 RCRemote 授予屏幕录制和辅助功能权限，按系统提示重新打开应用。自建中继可填独立节点的 `RCR-NODE` 接入码，或能创建私人房间的中继地址。
+
+复制连接码到 Windows、Linux 或另一台 Mac 的 RCRemote 主控端。被控端共享主显示器和键鼠，一次接受一个会话，画面最高 1600×900、20 fps。点「停止共享」可立即撤销连接码并结束会话。中继会话断开后，重新开始共享会生成新连接码。Mac 作为主控端时，可继续粘贴 Windows 被控端的直连或中继连接码。
+
+关闭设置浮窗不会停止共享。局域网共享开启期间，持有码的主控可以重新连接。不要将连接码发给未授权的人。本版本不支持 Mac 登录前被控或通过组织账号无人值守接入 Mac。
+
+On macOS 12.3+ (Apple Silicon), choose **Share This Mac** and grant Screen Recording and Accessibility permissions. Closing the panel does not stop sharing. Select **Stop Sharing** to disconnect and revoke access.
 
 ## 局域网直连
 

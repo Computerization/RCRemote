@@ -110,6 +110,10 @@ impl Controller {
             if let Some(message) = self.snapshot.host_notice {
                 notice(ui, message);
             }
+            #[cfg(target_os = "macos")]
+            if self.snapshot.macos_host {
+                self.apple_button(ui, tr!("共享 Mac", "Share Mac"), Action::MacHost, true, true);
+            }
             if host {
                 if let Some(addr) = self.snapshot.host_address {
                     ui.label(tr!(format!("局域网 · UDP {addr}"), format!("LAN · UDP {addr}")));

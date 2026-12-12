@@ -338,6 +338,8 @@ jobs:
             <key>CFBundleVersion</key><string>$version</string>
             <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
             <key>NSHighResolutionCapable</key><true/>
+            <key>NSScreenCaptureUsageDescription</key><string>RCRemote shares your primary display when you start a remote control session.</string>
+            <key>NSLocalNetworkUsageDescription</key><string>RCRemote connects to devices that you choose on your local network.</string>
           </dict>
           </plist>
           EOF

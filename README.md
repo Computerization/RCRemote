@@ -1,8 +1,8 @@
 # RCRemote
 
-RCRemote 用连接码远程控制 Windows 电脑。Windows 桌面版可作主控、被控或中继，Linux 和 macOS 提供图形主控端。
+RCRemote 用连接码远程控制 Windows 电脑或已开启共享的 Mac。Windows 桌面版可作主控、被控或中继，Linux 和 macOS 提供图形主控端。
 
-RCRemote lets you control a Windows computer using a connection code. The Windows desktop app can act as a controller, host, or relay. Graphical controllers are also available for Linux and macOS.
+RCRemote lets you control a Windows computer or a Mac that has enabled sharing using a connection code. The Windows desktop app can act as a controller, host, or relay. Graphical controllers are also available for Linux and macOS.
 
 ## 亮点 / Highlights
 
@@ -21,7 +21,7 @@ RCRemote lets you control a Windows computer using a connection code. The Window
 
 Windows 后续版本统一通过安装包发布。v1.8.35 及更早版本首次升级需手动运行一次新版 Setup，之后可在应用内更新。从便携版迁移时，关闭 RCRemote 后可将原来的 `RCRemote-Data` 复制到新安装目录。 Future Windows releases use Setup. Run the new Setup manually once to upgrade from v1.8.35 or earlier, then update from within the app. To migrate settings from a portable copy, close RCRemote and copy its `RCRemote-Data` folder to the new installation directory.
 
-图形主控端 / Graphical controller: [Linux x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-client-linux-x64.tar.gz) · [macOS Apple Silicon](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-client-macos-arm64.zip)
+桌面客户端 / Desktop clients: [Linux x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-client-linux-x64.tar.gz) · [macOS Apple Silicon](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-client-macos-arm64.zip)
 
 **Intel Mac 版已停止更新。** v1.5.0 是最后一版，仍可下载。[下载 Intel Mac v1.5.0](https://github.com/Computerization/RCRemote/releases/download/v1.5.0/rcr-client-macos-x64.zip)
 
@@ -34,6 +34,11 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 组织服务 / Organization service: [Linux x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcrhub-linux-x64) · [Windows x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcrhub-windows-x64.exe)
 
 ## 版本与平台支持 / Versions and platform support
+
+### v1.8.45
+
+- Apple Silicon：在 macOS 12.3+ 首页选择「共享 Mac」，授权屏幕录制和辅助功能后，通过局域网或自建中继共享主屏和键鼠。每次限一台主控，最高 1600×900、20 fps。点击「停止共享」结束会话并撤销连接码。感谢 [HaoyeShen 的贡献](https://github.com/Computerization/RCRemote/pull/3)。
+- Apple Silicon Macs running macOS 12.3+ can share their main display and accept input from one controller over LAN or a self-hosted relay. Screen Recording and Accessibility permissions are required. Select **Stop Sharing** to end the session and revoke the code. Real-device validation is pending.
 
 ### v1.8.44
 
@@ -294,11 +299,11 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 | 功能 / Feature | Windows x64 | Linux x64 | macOS Apple Silicon |
 | --- | --- | --- | --- |
-| 被控端（被远程控制）/ Host | 有 / Yes | 无 / No | 无 / No |
+| 被控端（被远程控制）/ Host | 有 / Yes | 无 / No | 主动共享 / Attended sharing (12.3+) |
 | 主控端 / Controller | 有 / Yes | 有 / Yes | 有 / Yes |
 | 个人 GitHub 登录 / Personal GitHub sign-in | 有 / Yes | 有 / Yes | 有，待真机验证 / Yes, device testing pending |
 | 组织接入码与设备发现 / Organization codes and device discovery | 主控与被控 / Both | 主控 / Controller | 主控，待真机验证 / Controller, device testing pending |
-| UDP + QUIC 远控 / UDP + QUIC sessions | 主控、被控、中继 / Controller, host, relay | 主控、中继 / Controller, relay | 主控，待真机验证 / Controller, device testing pending |
+| UDP + QUIC 远控 / UDP + QUIC sessions | 主控、被控、中继 / Controller, host, relay | 主控、中继 / Controller, relay | 主控、主动共享 / Controller, attended host |
 | 统一界面（egui，三个桌面共用一套实现）/ One shared interface (egui, one implementation for all three desktops) | 有 / Yes | 有 / Yes | 有 / Yes |
 | 中继节点 / Relay node | 有 / Yes | 有 / Yes | 无 / No |
 | 服务端调度中继更新 / Server-scheduled relay updates | 独立中继 / Standalone relay | 独立中继 / Standalone relay | 无 / No |

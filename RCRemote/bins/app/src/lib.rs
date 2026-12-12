@@ -18,6 +18,8 @@ pub mod linux_x11_host;
 #[cfg(target_os = "linux")]
 mod linux_x11_share;
 mod locale;
+#[cfg(target_os = "macos")]
+mod macos_host;
 pub(crate) use locale::tr;
 pub mod paths;
 pub mod telemetry;

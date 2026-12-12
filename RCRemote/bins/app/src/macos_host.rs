@@ -1,0 +1,312 @@
+//! Opt-in macOS host for the existing encrypted QUIC desktop protocol.
+
+mod control;
+mod native;
+#[cfg(test)]
+mod tests;
+mod video;
+
+pub(crate) use native::{permissions, privacy_settings, Permission};
+
+use crate::tr;
+use control::{receive_controls, Controls, Input, InputSink};
+use rcremote::codec;
+use rcremote::net::Conn;
+use rcremote::proto::{Frame, MsgType, Writer};
+use rcremote::quic::{self, Admission, Listener, QuicTransport};
+use rcremote::transport::{ConnectAttempt, TransportKind};
+use rcremote::{conncode, nat, relay, session};
+use std::net::{IpAddr, SocketAddrV4};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+use video::{Encoder, EPOCH};
+
+const POLL: Duration = Duration::from_millis(150);
+
+#[derive(Clone, Default)]
+pub(crate) struct Status {
+    pub(crate) address: Option<SocketAddrV4>,
+    pub(crate) code: Option<String>,
+    pub(crate) connected: bool,
+    pub(crate) stopped: bool,
+    pub(crate) error: Option<String>,
+}
+
+pub(crate) struct Host {
+    attempt: Arc<ConnectAttempt>,
+    status: Arc<Mutex<Status>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Host {
+    pub(crate) fn lan() -> Result<Self, String> {
+        let ip = nat::local_ipv4().ok_or_else(|| {
+            tr!(
+                "未找到可用的 IPv4 局域网地址。",
+                "No LAN IPv4 address is available.",
+            )
+            .to_string()
+        })?;
+        let listener = Listener::bind((ip, 0)).map_err(|e| e.to_string())?;
+        Self::listen(listener, native::Capture::start, native_authorized)
+    }
+
+    fn listen<D: Desktop>(
+        listener: Listener,
+        capture: impl Fn() -> Result<D, String> + Send + 'static,
+        authorized: fn() -> bool,
+    ) -> Result<Self, String> {
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let IpAddr::V4(ip) = addr.ip() else {
+            unreachable!()
+        };
+        let token = relay::random_secret();
+        let status = Status {
+            address: Some(SocketAddrV4::new(ip, addr.port())),
+            code: Some(conncode::encode(&ip.to_string(), addr.port(), &token)),
+            ..Status::default()
+        };
+        Self::spawn(status, move |attempt, shared| {
+            let token = Mutex::new(token);
+            while !attempt.is_cancelled() {
+                let Some(incoming) = listener.accept(POLL) else {
+                    continue;
+                };
+                if let Ok((transport, Admission::Code)) = incoming.establish(TransportKind::Direct)
+                {
+                    let result = accept(transport, &token, attempt, shared, &capture, authorized);
+                    attempt.finish();
+                    match result {
+                        Ok(SessionEnd::Finished) => {
+                            update(shared, |status| status.connected = false)
+                        }
+                        Ok(SessionEnd::Unauthenticated) => {}
+                        Err(error) => {
+                            if !attempt.is_cancelled() {
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn relay(input: &str) -> Result<Self, String> {
+        let (address, key) = if relay::is_invitation(input) {
+            let (address, key) = relay::parse_invitation(input)?;
+            (address, Some(key))
+        } else {
+            (input.to_owned(), None)
+        };
+        Self::register_relay(address, key, native::Capture::start, native_authorized)
+    }
+
+    fn register_relay<D: Desktop>(
+        address: String,
+        key: Option<String>,
+        capture: impl FnOnce() -> Result<D, String> + Send + 'static,
+        authorized: fn() -> bool,
+    ) -> Result<Self, String> {
+        relay::validate_address(&address)?;
+        Self::spawn(Status::default(), move |attempt, shared| {
+            let mut capture = Some(capture);
+            while !attempt.is_cancelled() {
+                let room = relay::random_secret();
+                let token = relay::random_secret();
+                let invitation = format!("rcr-relay://{address}/{room}/{token}");
+                let transport = quic::relay::connect(
+                    &address,
+                    &room,
+                    key.as_deref(),
+                    true,
+                    attempt,
+                    Duration::from_secs(15),
+                    |_| update(shared, |status| status.code = Some(invitation)),
+                )?;
+                let result = accept(
+                    transport,
+                    &Mutex::new(token),
+                    attempt,
+                    shared,
+                    || capture.take().expect("capture starts at most once")(),
+                    authorized,
+                );
+                attempt.finish();
+                match result? {
+                    SessionEnd::Finished => break,
+                    SessionEnd::Unauthenticated => update(shared, |status| status.code = None),
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn spawn(
+        status: Status,
+        run: impl FnOnce(&ConnectAttempt, &Mutex<Status>) -> Result<(), String> + Send + 'static,
+    ) -> Result<Self, String> {
+        let status = Arc::new(Mutex::new(status));
+        let attempt = Arc::new(ConnectAttempt::default());
+        let shared = Arc::clone(&status);
+        let worker_attempt = Arc::clone(&attempt);
+        let worker = thread::Builder::new()
+            .name("rcr-macos-host".into())
+            .spawn(move || {
+                let result = run(&worker_attempt, &shared);
+                worker_attempt.cancel();
+                update(&shared, |status| {
+                    status.connected = false;
+                    status.code = None;
+                    status.stopped = true;
+                    status.error = result.err();
+                });
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            attempt,
+            status,
+            worker: Some(worker),
+        })
+    }
+
+    pub(crate) fn status(&self) -> Status {
+        self.status.lock().unwrap().clone()
+    }
+
+    pub(crate) fn stop(&self) {
+        self.attempt.cancel();
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.stop();
+        // Give an active Quartz session time to release held keys and buttons.
+        let status = self.status();
+        if status.connected || status.stopped {
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+
+fn update(shared: &Mutex<Status>, edit: impl FnOnce(&mut Status)) {
+    edit(&mut shared.lock().unwrap());
+    crate::gui::wake();
+}
+
+fn native_authorized() -> bool {
+    native::permissions(false).is_ok()
+}
+
+enum SessionEnd {
+    Unauthenticated,
+    Finished,
+}
+
+fn accept<D: Desktop>(
+    transport: QuicTransport,
+    token: &Mutex<String>,
+    attempt: &ConnectAttempt,
+    shared: &Mutex<Status>,
+    capture: impl FnOnce() -> Result<D, String>,
+    authorized: fn() -> bool,
+) -> Result<SessionEnd, String> {
+    if transport.bind_attempt(attempt).is_err() {
+        return Ok(SessionEnd::Unauthenticated);
+    }
+    let Ok(mut conn) = Conn::new(Box::new(transport)) else {
+        return Ok(SessionEnd::Unauthenticated);
+    };
+    match session::authenticate_host(&mut conn, token, true) {
+        Ok(None) => return Ok(SessionEnd::Unauthenticated),
+        Err(_) => {
+            conn.shutdown();
+            return Ok(SessionEnd::Unauthenticated);
+        }
+        Ok(Some(_)) => {}
+    }
+    if attempt.is_cancelled() {
+        conn.shutdown();
+        return Ok(SessionEnd::Finished);
+    }
+    if !authorized() {
+        conn.shutdown();
+        return Err(tr!(
+            "Mac 共享权限已失效。",
+            "Mac sharing permissions are no longer available."
+        )
+        .into());
+    }
+    update(shared, |status| status.connected = true);
+    let desktop = match capture() {
+        Ok(desktop) => desktop,
+        Err(error) => {
+            conn.shutdown();
+            return Err(error);
+        }
+    };
+    stream(conn, desktop, attempt, authorized)?;
+    Ok(SessionEnd::Finished)
+}
+
+trait Desktop {
+    type Input: InputSink;
+
+    fn dimensions(&self) -> (u16, u16);
+    fn input(&self) -> Self::Input;
+    /// The tightly packed BGRA destination always matches dimensions().
+    fn read(&mut self, pixels: &mut [u8]) -> Result<bool, String>;
+}
+
+fn stream(
+    mut conn: Conn,
+    mut desktop: impl Desktop,
+    attempt: &ConnectAttempt,
+    authorized: fn() -> bool,
+) -> Result<(), String> {
+    let (width, height) = desktop.dimensions();
+    let mut screen = Writer::new();
+    screen
+        .u16(width)
+        .u16(height)
+        .u8(codec::FMT_RGB565)
+        .u16(0)
+        .u8(1)
+        .str("Mac primary display")
+        .i32(0)
+        .i32(0)
+        .i32(i32::from(width))
+        .i32(i32::from(height))
+        .u8(1)
+        .i32(0)
+        .i32(0);
+    if conn
+        .send(&Frame::new(MsgType::ScreenInfo, EPOCH, screen.finish()))
+        .is_err()
+    {
+        conn.shutdown();
+        return Ok(());
+    }
+
+    let (reader, writer) = conn.into_split();
+    let video = writer.video_sender().ok_or("QUIC video is unavailable")?;
+    let writer = Mutex::new(writer);
+    let encoder = Encoder::new(width, height);
+    let state = Controls::default();
+    let input = desktop.input();
+    thread::scope(|scope| {
+        let controls =
+            scope.spawn(|| receive_controls(reader, &writer, &state, attempt, input, authorized));
+        let result = encoder.run(&video, &mut desktop, &state, attempt);
+        state.done.store(true, Ordering::Release);
+        writer.lock().unwrap().shutdown();
+        let _ = controls.join();
+        result
+    })
+}

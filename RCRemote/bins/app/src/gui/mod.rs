@@ -17,6 +17,8 @@ mod file_picker;
 #[cfg(windows)]
 mod hardware_encoder_settings;
 mod input;
+#[cfg(target_os = "macos")]
+mod macos;
 mod organization;
 mod relay_catalog;
 mod session {
@@ -123,7 +125,9 @@ pub fn run(code: String, token: String) -> Result<(), String> {
             theme::set_appearance(theme::load_appearance());
             #[cfg(windows)]
             let backend = Box::new(windows::WindowsBackend::new(token, cc)) as Box<dyn app::Backend>;
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            let backend = Box::new(macos::MacBackend::default()) as Box<dyn app::Backend>;
+            #[cfg(not(any(windows, target_os = "macos")))]
             let backend = Box::new(app::NoBackend) as Box<dyn app::Backend>;
             Ok(Box::new(app::Controller::new(code, backend)))
         }),

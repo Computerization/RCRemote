@@ -1,0 +1,23 @@
+name: macOS host checks
+on:
+  push:
+    branches: ['codex/macos-host-check']
+  pull_request:
+    paths:
+      - 'RCRemote/bins/app/**'
+      - 'RCRemote/src/**'
+      - '.github/workflows/macos-host.yml'
+permissions:
+  contents: read
+jobs:
+  macos-host:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify synthetic Mac desktop and controller interoperability
+        run: cargo test --locked -p rcr --lib -- macos_host macos_share_button --test-threads=1
