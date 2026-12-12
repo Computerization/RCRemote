@@ -517,6 +517,7 @@ end;
 procedure CurStepChanged(Step: TSetupStep);
 var
   Votes: array[0..1] of THandle;
+  Verdict, WaitError: Cardinal;
   Accepted: Boolean;
   DesktopPin, UpdaterPin: THandle;
 begin
@@ -546,8 +547,19 @@ begin
     if ReadyEvent <> 0 then begin
       Votes[0] := AcceptEvent;
       Votes[1] := RejectEvent;
-      if not SignalEvent(ReadyEvent) or (WaitEvents(2, Votes[0], False, 120000) <> 0) then
-        RaiseException('RCRemote did not confirm desktop startup. Restoring the previous installation.');
+      if not SignalEvent(ReadyEvent) then
+        RaiseException(Format('Could not signal RCRemote desktop startup readiness (Windows error %d).', [DLLGetLastError]));
+      Log('RCRemote is waiting for a desktop startup vote.');
+      Verdict := WaitEvents(2, Votes[0], False, 120000);
+      WaitError := DLLGetLastError;
+      case Verdict of
+        0: Log('RCRemote desktop startup vote accepted.');
+        1: RaiseException('RCRemote desktop startup vote rejected. Restoring the previous installation.');
+        258: RaiseException('Timed out waiting for the RCRemote desktop startup vote. Restoring the previous installation.');
+        $FFFFFFFF: RaiseException(Format('The RCRemote desktop startup vote wait failed (Windows error %d).', [WaitError]));
+      else
+        RaiseException(Format('Unexpected RCRemote desktop startup vote wait result (%d).', [Verdict]));
+      end;
       Accepted := True;
     end;
     if not RunBridge('Commit', ScriptPath) then RaiseException('RCRemote could not commit the installation.');
@@ -556,6 +568,8 @@ begin
     InstallFailed := True;
     if Accepted and SignalEvent(RollbackEvent) then WaitEvent(RejectEvent, 20000);
     PendingRollback := not RunBridge('Rollback', ScriptPath);
+    if PendingRollback then Log('RCRemote rollback is pending.')
+    else Log('RCRemote rollback completed.');
     RaiseException(GetExceptionMessage);
   end;
 end;
