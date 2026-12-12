@@ -29,11 +29,11 @@ impl DecoderDrain {
 }
 
 #[derive(Default)]
-struct CaptureOutput {
+struct PendingOutput {
     pending: Option<(i64, u8)>,
 }
 
-impl CaptureOutput {
+impl PendingOutput {
     fn track(&mut self, pts: i64) {
         // An encoder may emit older samples as well as empty outputs.
         self.pending = Some((pts, 2 * MAX_BUFFERED_INPUTS + 1));
@@ -142,18 +142,30 @@ struct ActiveEncoder {
     encoder: Encoder,
     format: (u32, u32, u32),
     bitrate: u32,
-    bitrate_change_pts: Option<i64>,
+    bitrate_change: PendingOutput,
 }
 
 #[derive(Default)]
 pub(super) struct HardwareStream {
     encoder: Option<ActiveEncoder>,
     progress: EncodeProgress,
-    capture: CaptureOutput,
+    capture: PendingOutput,
     trailing: DecoderDrain,
 }
 
 impl HardwareStream {
+    /// A same-display backend swap changes the prediction boundary, not the
+    /// encoder's CPU BGRA input contract. Keep its monotonic PTS but forget any
+    /// in-flight recovery. encode() will force a fresh IDR or rebuild on error.
+    pub(super) fn restart_prediction_chain(&mut self) {
+        self.progress = EncodeProgress::default();
+        self.capture = PendingOutput::default();
+        self.trailing = DecoderDrain::default();
+        if let Some(active) = &mut self.encoder {
+            active.bitrate_change = PendingOutput::default();
+        }
+    }
+
     pub(super) fn needs_input(&self) -> bool {
         self.progress.buffered != 0
             || self.progress.recovery.is_some()
@@ -162,7 +174,7 @@ impl HardwareStream {
             || self
                 .encoder
                 .as_ref()
-                .is_some_and(|active| active.bitrate_change_pts.is_some())
+                .is_some_and(|active| active.bitrate_change.pending.is_some())
     }
 
     fn encode(
@@ -192,12 +204,17 @@ impl HardwareStream {
             let reused_encoder = self.encoder.is_some();
             let active = match &mut self.encoder {
                 Some(active) => active,
-                slot @ None => slot.insert(ActiveEncoder {
-                    encoder: Encoder::new(format.0, format.1, fps, target).map_err(EncodeError::Encoder)?,
-                    format,
-                    bitrate: target,
-                    bitrate_change_pts: None,
-                }),
+                slot @ None => {
+                    let started = std::time::Instant::now();
+                    let encoder = Encoder::new(format.0, format.1, fps, target).map_err(EncodeError::Encoder)?;
+                    rcremote::info!("h264_init size={}x{} fps={fps} target_kbps={target} elapsed_ms={}", format.0, format.1, started.elapsed().as_millis());
+                    slot.insert(ActiveEncoder {
+                        encoder,
+                        format,
+                        bitrate: target,
+                        bitrate_change: PendingOutput::default(),
+                    })
+                }
             };
             let starting_recovery =
                 (keyframe || !reused_encoder) && self.progress.start_recovery(reused_encoder);
@@ -207,7 +224,7 @@ impl HardwareStream {
             let applying_bitrate = std::mem::take(&mut retuned);
             let retry_with_new_encoder = reused_encoder
                 && (applying_bitrate
-                    || active.bitrate_change_pts.is_some()
+                    || active.bitrate_change.pending.is_some()
                     || self
                         .progress
                         .recovery
@@ -220,15 +237,14 @@ impl HardwareStream {
                 // A transform can accept SetValue and fail later when it
                 // produces the first sample submitted at the new rate.
                 if applying_bitrate {
-                    active.bitrate_change_pts = Some(input_pts);
+                    active.bitrate_change.track(input_pts);
                 }
-                if active
-                    .bitrate_change_pts
-                    .zip(unit.as_ref())
-                    .is_some_and(|(pts, unit)| unit.pts >= pts)
-                {
-                    active.bitrate_change_pts = None;
-                }
+                // Older samples can keep arriving without advancing past the
+                // bitrate change. Bound that wait so the encoder can be replaced.
+                active
+                    .bitrate_change
+                    .accept(unit.as_ref().map(|unit| unit.pts))
+                    .map_err(EncodeError::Recovery)?;
                 if fresh_capture || starting_recovery {
                     self.capture.track(input_pts);
                 }
@@ -509,7 +525,7 @@ mod tests {
 
     #[test]
     fn static_capture_wait_is_bounded_even_if_encoder_returns_only_old_samples() {
-        let mut capture = CaptureOutput::default();
+        let mut capture = PendingOutput::default();
         capture.track(100);
         for _ in 0..2 * MAX_BUFFERED_INPUTS {
             assert_eq!(capture.accept(Some(99)), Ok(false));
@@ -521,6 +537,25 @@ mod tests {
         assert_eq!(capture.accept(Some(199)), Ok(false));
         assert_eq!(capture.accept(Some(200)), Ok(true));
         assert!(capture.pending.is_none());
+    }
+
+    #[test]
+    fn bitrate_change_wait_is_bounded_with_continuous_old_output() {
+        let mut bitrate_change = PendingOutput::default();
+        let mut progress = EncodeProgress::default();
+        bitrate_change.track(100);
+        for pts in 1..=2 * MAX_BUFFERED_INPUTS {
+            let pts = i64::from(pts);
+            assert_eq!(progress.accept_output(100, Some((pts, false))), Ok(true));
+            assert_eq!(bitrate_change.accept(Some(pts)), Ok(false));
+        }
+        assert_eq!(
+            bitrate_change.accept(Some(99)),
+            Err(RecoveryError::BufferedTooLong)
+        );
+        bitrate_change.track(100);
+        assert_eq!(bitrate_change.accept(Some(100)), Ok(true));
+        assert!(bitrate_change.pending.is_none());
     }
 
     #[test]
@@ -632,6 +667,21 @@ mod tests {
     }
 
     #[test]
+    fn backend_swap_rejects_old_inflight_keyframes() {
+        let mut stream = HardwareStream::default();
+        assert!(stream.progress.start_recovery(true));
+        assert!(!stream.progress.accept_output(10, None).unwrap());
+        stream.capture.track(10);
+        stream.trailing.refresh();
+        stream.restart_prediction_chain();
+        assert!(!stream.needs_input());
+        assert!(stream.progress.start_recovery(true));
+        assert!(!stream.progress.accept_output(11, Some((10, true))).unwrap());
+        assert!(!stream.progress.accept_output(12, Some((11, false))).unwrap());
+        assert!(stream.progress.accept_output(13, Some((12, true))).unwrap());
+    }
+
+    #[test]
     #[ignore = "requires a Windows hardware H.264 encoder"]
     fn native_full_hd_fps_changes_and_keyframe_retry() {
         let picture = Picture { width: 1920, height: 1080, format: codec::FMT_BGRA };
@@ -652,6 +702,7 @@ mod tests {
                 if frames >= 4 { break; }
             }
             assert!(frames >= 4, "insufficient output at {fps} fps");
+            stream.restart_prediction_chain();
             let mut recovered = false;
             for _ in 0..12 {
                 if let Some(frame) = stream.prepare(picture, data.clone(), (fps, 0), frame_id, 0, true, true)

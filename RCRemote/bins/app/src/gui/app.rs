@@ -957,9 +957,6 @@ impl Controller {
                     if ui.is_enabled() {
                         view::unsupported_setting_hints(ui, &layout, &snapshot);
                     }
-                    if let Err(error) = theme::style_picker(ui, &layout, !snapshot.status.is_empty()) {
-                        self.status = tr!(format!("无法保存界面风格 / {error}"), format!("Could not save the interface style / {error}"));
-                    }
                 }
                 if matches!(layout.page, Page::Organization | Page::Account) {
                     let side = ((width - 760) / 2).max(28);

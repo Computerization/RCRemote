@@ -5,7 +5,7 @@
 
 mod apple;
 mod selection;
-pub(super) use selection::{style_picker, NativeStyles};
+pub(super) use selection::NativeStyles;
 pub use selection::{theme_style, ThemeStyle};
 
 use crate::tr;

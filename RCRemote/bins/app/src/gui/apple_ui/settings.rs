@@ -1,6 +1,5 @@
 use super::*;
 use crate::gui::diagnostic_settings;
-use crate::gui::layout::Layout;
 use crate::gui::state::{CloseChoice, SettingsPlatform, Startup, UpdateStatus};
 use crate::locale::{language, Language};
 
@@ -189,13 +188,6 @@ impl Controller {
                     }
                 }
             });
-            ui.separator();
-            if let Err(error) = style_row(ui) {
-                self.status = tr!(
-                    format!("无法保存界面风格 / {error}"),
-                    format!("Could not save interface style / {error}"),
-                );
-            }
         });
         if let Some(index) = next_language {
             self.run_choice(ui.ctx(), Action::Language, index, None);
@@ -219,22 +211,4 @@ pub(super) fn language_row(ui: &mut Ui) -> Option<u8> {
         });
     });
     choice
-}
-
-// The shared style picker owns both persistence and live switching. Its public
-// entry point takes a canvas row. Adapt just that row to the form's allocated
-// rectangle; the surrounding Apple form uses egui flow layout.
-fn style_row(ui: &mut Ui) -> std::io::Result<()> {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), TOUCH), egui::Sense::hover());
-    let window = theme::rc(0, 0, r.right().ceil() as i32, r.bottom().round() as i32);
-    let mut slot = Layout::new(window, 96, &Default::default());
-    // The scroll area already measures in logical points at the current zoom.
-    slot.dpi = 96;
-    *slot.settings_rows.last_mut().expect("settings rows") = theme::rc(
-        r.left().round() as i32 - 20,
-        0,
-        r.right().round() as i32 + 20,
-        r.top().round() as i32 - 8,
-    );
-    theme::style_picker(ui, &slot, false)
 }

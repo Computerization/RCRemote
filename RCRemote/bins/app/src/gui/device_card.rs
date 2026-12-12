@@ -133,6 +133,47 @@ pub(in crate::gui) fn device_button(
     response
 }
 
+fn device_heading(ui: &mut Ui, name: &str, available: bool) {
+    let p = theme::palette();
+    ui.horizontal(|ui| {
+        let icon_width = 32.0;
+        let gap = 6.0;
+        let width = ui.available_width();
+        if width - icon_width - gap > 300.0 {
+            // Set the trailing inset before placing widgets so the cursor stays after the icon.
+            ui.set_max_width(width - 48.0);
+        }
+        ui.spacing_mut().item_spacing.x = gap;
+        // The online dot and its stroke extend beyond the monitor outline.
+        let (slot, _) = ui.allocate_exact_size(egui::vec2(icon_width, 24.0), egui::Sense::hover());
+        let r = egui::Rect::from_min_size(slot.min, egui::vec2(26.0, 24.0));
+        let pen = egui::Stroke::new(1.6_f32, theme::color(p.ink));
+        let screen =
+            egui::Rect::from_min_size(r.min + egui::vec2(1.0, 1.0), egui::vec2(23.0, 16.0));
+        ui.painter()
+            .rect_stroke(screen, 3, pen, egui::StrokeKind::Inside);
+        ui.painter().line_segment(
+            [
+                screen.center_bottom(),
+                screen.center_bottom() + egui::vec2(0.0, 4.0),
+            ],
+            pen,
+        );
+        ui.painter()
+            .hline(r.left() + 7.0..=r.right() - 7.0, r.bottom() - 3.0, pen);
+        if available {
+            ui.painter().circle(
+                screen.right_bottom(),
+                4.0,
+                Color32::from_rgb(34, 173, 112),
+                egui::Stroke::new(1.5_f32, theme::color(p.panel)),
+            );
+        }
+        ui.add(egui::Label::new(text(name, 17, true)).truncate())
+            .on_hover_text(name);
+    });
+}
+
 pub(in crate::gui) fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, s: &State) -> Option<Action> {
     let (availability, available) = row.availability(s.online);
     let controlled = s.controlled_devices.iter().any(|id| id == row.id);
@@ -145,36 +186,7 @@ pub(in crate::gui) fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, s: &State)
         .fill(theme::color(p.panel))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(26.0, 24.0), egui::Sense::hover());
-                let pen = egui::Stroke::new(1.6_f32, theme::color(p.ink));
-                let screen =
-                    egui::Rect::from_min_size(r.min + egui::vec2(1.0, 1.0), egui::vec2(23.0, 16.0));
-                ui.painter()
-                    .rect_stroke(screen, 3, pen, egui::StrokeKind::Inside);
-                ui.painter().line_segment(
-                    [
-                        screen.center_bottom(),
-                        screen.center_bottom() + egui::vec2(0.0, 4.0),
-                    ],
-                    pen,
-                );
-                ui.painter()
-                    .hline(r.left() + 7.0..=r.right() - 7.0, r.bottom() - 3.0, pen);
-                if available {
-                    ui.painter().circle(
-                        screen.right_bottom(),
-                        4.0,
-                        Color32::from_rgb(34, 173, 112),
-                        egui::Stroke::new(1.5_f32, theme::color(p.panel)),
-                    );
-                }
-                if ui.available_width() > 300.0 {
-                    ui.set_max_width(ui.available_width() - 48.0);
-                }
-                ui.add(egui::Label::new(text(row.name, 17, true)).truncate())
-                    .on_hover_text(row.name);
-            });
+            device_heading(ui, row.name, available);
             let detail = row.details(availability);
             let line = row
                 .device
@@ -224,6 +236,80 @@ pub(in crate::gui) fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, s: &State)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_row_keeps_painted_name_clear_of_online_monitor_and_pane_edge() {
+        for (short, long) in [
+            ("Desk", "Living room workstation".repeat(8)),
+            ("电脑", "客厅远程工作站".repeat(16)),
+        ] {
+            for (width, trailing_inset) in [(164.0, 0.0), (280.0, 0.0), (560.0, 48.0)] {
+                for (name, should_elide) in [(short, false), (long.as_str(), true)] {
+                    let ctx = egui::Context::default();
+                    theme::load_fonts(&ctx);
+                    let mut agent = Agent::isolated();
+                    agent.state.online = true;
+                    let device = Device {
+                        host_epoch: None,
+                        id: "desk".into(),
+                        name: name.into(),
+                        account: "user".into(),
+                        version: "1.0".into(),
+                        protocol: rcremote::quic::VERSION,
+                        can_host: true,
+                    };
+                    let row = ListedDevice {
+                        id: &device.id,
+                        name: &device.name,
+                        device: Some(&device),
+                        waiting_for_login: false,
+                        session: DeviceSession::Idle,
+                    };
+                    let mut pane_right = 0.0;
+                    let output = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(width, 180.0),
+                            )),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default()
+                                .frame(egui::Frame::NONE)
+                                .show(ctx, |ui| {
+                                    let pane = ui.available_rect_before_wrap().shrink(16.0);
+                                    column(ui, pane, "organization-devices", |ui| {
+                                        pane_right = ui.available_rect_before_wrap().right();
+                                        ui.push_id(row.id, |ui| device_row(ui, &row, &agent.state));
+                                    });
+                                });
+                        },
+                    );
+                    let mut icon = egui::Rect::NOTHING;
+                    let mut title = None;
+                    for clipped in &output.shapes {
+                        match &clipped.shape {
+                            egui::Shape::Circle(dot) if dot.fill == Color32::from_rgb(34, 173, 112) => {
+                                icon = icon.union(clipped.shape.visual_bounding_rect());
+                            }
+                            egui::Shape::Text(text) if text.galley.text() == name => {
+                                assert_eq!(text.galley.elided, should_elide, "{name} at {width}");
+                                title = Some(clipped.shape.visual_bounding_rect());
+                            }
+                            _ => {}
+                        }
+                    }
+                    let title = title.expect("device name should paint text");
+                    assert!(icon.is_positive(), "the monitor online dot should paint");
+                    assert!(title.is_positive(), "{name} at {width}");
+                    assert!(icon.right() < title.left(), "{name} at {width}");
+                    // The device frame contributes a 12-point margin and a 1-point stroke.
+                    assert!(title.right() <= pane_right - 13.0 - trailing_inset, "{name} at {width}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn remote_update_confirmation_is_bound_to_account_hub_and_target() {

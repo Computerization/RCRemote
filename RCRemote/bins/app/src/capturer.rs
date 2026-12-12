@@ -17,6 +17,10 @@ use std::time::{Duration, Instant};
 const DXGI_RETRY: u32 = 8;
 const GDI_REPROBE_ATTEMPTS: u8 = 3;
 const GDI_REPROBE_INTERVAL: Duration = Duration::from_millis(125);
+// Overlapping sessions can temporarily exhaust Desktop Duplication. The
+// older owner may leave long after the short display-change probe burst.
+const REPROBE_INITIAL: Duration = Duration::from_secs(1);
+const REPROBE_MAX: Duration = Duration::from_secs(30);
 const LOG_INTERVAL: Duration = Duration::from_secs(2);
 
 enum Backend {
@@ -42,6 +46,7 @@ pub struct Capturer {
     dxgi_failures: u32,
     force_gdi: bool,
     gdi_reprobe: Option<(Instant, u8)>,
+    fallback_retry: Option<(Instant, Duration)>,
     /// 供调用方识别本轮无画面是故障还是空闲。空闲轮显示 0。
     pub consecutive_failures: u32,
     failure_streak: u32,
@@ -76,6 +81,7 @@ impl Capturer {
             dxgi_failures: 0,
             force_gdi,
             gdi_reprobe: None,
+            fallback_retry: None,
             consecutive_failures: 0,
             failure_streak: 0,
             grab_timeout_ms: 30,
@@ -147,6 +153,7 @@ impl Capturer {
         self.inner = Backend::Dxgi(Some(d));
         self.needs_keyframe = true;
         self.gdi_reprobe = None;
+        self.fallback_retry = None;
     }
 
     fn set_gdi(&mut self, g: GdiCapturer) {
@@ -160,6 +167,7 @@ impl Capturer {
         self.inner = Backend::Gdi(Some(g));
         self.needs_keyframe = true;
         self.gdi_reprobe = None;
+        self.start_fallback_retry(Instant::now());
     }
 
     pub fn poll_desktop(&mut self) -> bool {
@@ -214,6 +222,7 @@ impl Capturer {
         self.needs_keyframe = false;
         self.dxgi_failures = 0;
         self.gdi_reprobe = None;
+        self.fallback_retry = None;
         self.consecutive_failures = 0;
         self.failure_streak = 0;
     }
@@ -229,12 +238,35 @@ impl Capturer {
         }
     }
 
+    fn start_fallback_retry(&mut self, now: Instant) {
+        self.fallback_retry = self
+            .is_gdi_fallback()
+            .then_some((now + REPROBE_INITIAL, REPROBE_INITIAL));
+    }
+
     fn take_due_gdi_reprobe(&mut self, now: Instant) -> bool {
+        if !self.is_gdi_fallback() {
+            return false;
+        }
+        if self.gdi_reprobe.is_none() {
+            let Some((due, delay)) = self.fallback_retry else {
+                return false;
+            };
+            if now < due {
+                return false;
+            }
+            let delay = (delay * 2).min(REPROBE_MAX);
+            self.fallback_retry = Some((now + delay, delay));
+            return true;
+        }
         let Some((due, attempts)) = self.gdi_reprobe else {
             return false;
         };
-        if now < due || !self.is_gdi_fallback() {
+        if now < due {
             return false;
+        }
+        if attempts == 1 && self.fallback_retry.is_some() {
+            self.start_fallback_retry(now);
         }
         self.gdi_reprobe = (attempts > 1).then_some((now + GDI_REPROBE_INTERVAL, attempts - 1));
         true
@@ -588,6 +620,64 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an unlocked Windows desktop and an available DXGI output"]
+    fn live_gdi_fallback_recovers_after_duplicate_owner_exits() {
+        // Keep all pixels in memory; this does not start a network listener.
+        let owner = DxgiCapturer::new(0).unwrap();
+        let mut cap = Capturer::uninitialized(0, false);
+        cap.set_gdi(GdiCapturer::new(0).unwrap());
+        cap.set_target_fps(60);
+        let start = Instant::now();
+        let mut owner = Some(owner);
+        let mut gdi_calls = 0;
+        let mut gdi_elapsed = Duration::ZERO;
+        while start.elapsed() < Duration::from_secs(10) {
+            if start.elapsed() >= Duration::from_millis(1500) {
+                drop(owner.take());
+            }
+            let tick = Instant::now();
+            let frame = cap.grab_with_damage(false).unwrap();
+            if cap.backend_name() == "DXGI" {
+                assert!(cap.needs_keyframe);
+                assert!(cap.fallback_retry.is_none());
+                assert_eq!(frame.unwrap().len(), cap.stride * cap.height as usize);
+                println!(
+                    "DXGI restored at {}ms, {}x{}, GDI calls={gdi_calls} total_ms={}",
+                    start.elapsed().as_millis(),
+                    cap.width,
+                    cap.height,
+                    gdi_elapsed.as_millis()
+                );
+                return;
+            }
+            gdi_elapsed += tick.elapsed();
+            gdi_calls += 1;
+            if let Some(data) = frame {
+                cap.recycle(data);
+                cap.needs_keyframe = false;
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        panic!("DXGI did not deliver a recovery frame");
+    }
+
+    #[test]
+    fn overlapping_session_fallback_retries_without_a_display_change() {
+        let mut cap = Capturer::uninitialized(0, false);
+        cap.inner = Backend::Gdi(None);
+        let start = Instant::now();
+        cap.start_fallback_retry(start);
+        for seconds in [1, 3, 7, 15, 31, 61, 91] {
+            let due = start + Duration::from_secs(seconds);
+            assert!(!cap.take_due_gdi_reprobe(due - Duration::from_millis(1)));
+            assert!(cap.take_due_gdi_reprobe(due));
+            assert!(!cap.take_due_gdi_reprobe(due));
+        }
+        cap.interrupt_capture();
+        assert!(cap.fallback_retry.is_none());
+    }
+
+    #[test]
     fn forced_gdi_and_all_monitors_skip_dxgi_probes() {
         for (monitor, force_gdi) in [
             (0, true),
@@ -595,6 +685,8 @@ mod tests {
         ] {
             let mut cap = Capturer::uninitialized(monitor, force_gdi);
             assert!(matches!(cap.inner, Backend::Gdi(None)));
+            cap.start_fallback_retry(Instant::now());
+            assert!(cap.fallback_retry.is_none());
             cap.display_changed();
             cap.schedule_gdi_reprobe(Instant::now());
             assert!(cap.gdi_reprobe.is_none());

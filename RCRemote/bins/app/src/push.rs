@@ -644,6 +644,9 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                     .as_ref()
                     .zip(latest.as_ref())
                     .is_some_and(|((_, sent), captured)| Arc::ptr_eq(sent, captured));
+            let gdi_source = (hardware_video && !desktop_waiting && display_change.is_none()
+                && !cap.needs_keyframe && cap.backend_name() == "GDI")
+                .then_some((cap.monitor_index, cap.origin, cap.width, cap.height));
             let capture_started = Instant::now();
             let grabbed = cap.grab_with_damage(damage_matches_baseline);
             let capture_time = capture_started.elapsed();
@@ -663,7 +666,12 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 pending = None;
                 recovery_ack = None;
                 last_partial_tile = None;
-                hardware = h264::HardwareStream::default();
+                let same_source = gdi_source == Some((cap.monitor_index, cap.origin, cap.width, cap.height));
+                if same_source && cap.backend_name() == "DXGI" && matches!(&grabbed, Ok(Some(_))) {
+                    hardware.restart_prediction_chain();
+                } else {
+                    hardware = h264::HardwareStream::default();
+                }
                 need_keyframe = true;
                 cap.needs_keyframe = false;
                 {

@@ -22,6 +22,22 @@ permissions:
   contents: write
 
 jobs:
+  windows-updater:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - name: Verify Windows updater, restart, rollback and remote requests
+        shell: pwsh
+        run: cargo test --locked -p rcr --lib -- updater:: gui::windows::remote_updates:: gui::windows::update_checks:: --test-threads=1
+
   windows-x64:
     runs-on: windows-latest
     env:
@@ -335,7 +351,7 @@ jobs:
 
   publish:
     runs-on: ubuntu-latest
-    needs: [windows-x64, linux-hub, linux-relay, windows-relay, desktop-client]
+    needs: [windows-updater, windows-x64, linux-hub, linux-relay, windows-relay, desktop-client]
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       GH_TOKEN: ${{ github.token }}

@@ -1,24 +1,13 @@
 use super::*;
-use crate::gui::{layout::Page, state::Snapshot, theme};
+use super::super::{color, DARK, LIGHT};
+use egui::vec2;
 
 #[test]
-fn style_round_trips_without_changing_existing_appearance() {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!("rcr-theme-{}-{nonce}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
-    std::fs::write(root.join("appearance"), b"dark").unwrap();
-    assert_eq!(ThemeStyle::load(&root), ThemeStyle::Endfield);
-    for choice in [ThemeStyle::Apple, ThemeStyle::Endfield] {
-        choice.save(&root).unwrap();
-        assert_eq!(ThemeStyle::load(&root), choice);
-        assert_eq!(std::fs::read(root.join("appearance")).unwrap(), b"dark");
-    }
-    std::fs::write(root.join(STYLE_FILE), b"unrecognized").unwrap();
-    assert_eq!(ThemeStyle::load(&root), ThemeStyle::Endfield);
-    std::fs::remove_dir_all(root).unwrap();
+fn client_uses_endfield_in_both_color_modes() {
+    let style = theme_style();
+    assert_eq!(style, ThemeStyle::Endfield);
+    assert_eq!(style.palette(false).paper, LIGHT.paper);
+    assert_eq!(style.palette(true).paper, DARK.paper);
 }
 
 fn contrast(first: u32, second: u32) -> f64 {
@@ -90,71 +79,4 @@ fn native_widgets_switch_in_both_appearances_and_restore_the_original_styles() {
     let mut style = egui::Style::default();
     apple::configure(&mut style, false, true);
     assert_eq!(style.animation_time, 0.0);
-}
-
-#[test]
-fn settings_picker_is_reachable_and_clickable_at_minimum_window_size() {
-    let ctx = egui::Context::default();
-    theme::load_fonts(&ctx);
-    let screen = theme::rc(0, 0, 560, 400);
-    let settings = Snapshot {
-        page: Page::Settings,
-        ..Default::default()
-    };
-    let layout = Layout::new(screen, 96, &settings);
-    let rect = picker_rect(&layout, true);
-    assert!(screen.rect().contains_rect(rect.expand(4.0)));
-    for width in [560, 880, 1440] {
-        for height in [400, 450, 600] {
-            let bounds = theme::rc(0, 0, width, height);
-            let layout = Layout::new(bounds, 96, &settings);
-            let row = picker_rect(&layout, true);
-            assert!(bounds.rect().contains_rect(row));
-            let status_bottom = layout.settings_rows.last().unwrap().bottom
-                + scale(12, layout.dpi)
-                + scale(36, layout.dpi);
-            assert!(row.top() >= status_bottom as f32);
-        }
-    }
-    assert!(layout
-        .buttons
-        .iter()
-        .all(|b| !b.rect.rect().intersects(rect)));
-    // Exercise the edge of each 44-point target, well outside the label.
-    for (current, target, x) in [
-        (
-            ThemeStyle::Apple,
-            ThemeStyle::Endfield,
-            rect.right() - 180.0,
-        ),
-        (ThemeStyle::Endfield, ThemeStyle::Apple, rect.right() - 4.0),
-    ] {
-        let at = pos2(x, rect.top() + 2.0);
-        let frame = |events| {
-            let mut action = None;
-            let input = egui::RawInput {
-                screen_rect: Some(screen.rect()),
-                events,
-                ..Default::default()
-            };
-            let _ = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    action = choices(ui, rect, current);
-                });
-            });
-            action
-        };
-        frame(vec![]);
-        let click = |pressed| egui::Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        assert_eq!(
-            frame(vec![egui::Event::PointerMoved(at), click(true)]),
-            None
-        );
-        assert_eq!(frame(vec![click(false)]), Some(target));
-    }
 }

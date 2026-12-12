@@ -122,9 +122,9 @@ On Raspberry Pi OS, run `getconf LONG_BIT` and select ARMv7 for 32-bit or ARM64 
 
 **从托盘返回 / Restore from the tray**
 
-Windows 选择「缩到托盘」后，点击通知区域里的 RCRemote 图标即可恢复主窗口。终末地与 Apple 主页左上角使用同一个应用图标。
+Windows 选择「缩到托盘」后，点击通知区域里的 RCRemote 图标即可恢复主窗口。主页左上角也会显示应用图标。
 
-On Windows, choose the tray option when closing the main window. Click the RCRemote icon in the notification area to reopen it. Both the Endfield and Apple home screens show the same app icon at the top left.
+On Windows, choose the tray option when closing the main window. Click the RCRemote icon in the notification area to reopen it. The home screen shows the same app icon at the top left.
 
 **在会话中换线路 / Switch routes during a session**
 
@@ -142,12 +142,6 @@ After connecting to an organization device from My Devices, open Control Center 
 
 Keep using the original connection while the new route is being set up, or choose Cancel Switch. Once authenticated, the new route takes over the same window with the selected display, frame rate, quality and clipboard settings. Cancelling or a failed attempt leaves the original route active. Standalone code sessions and older organization servers use automatic routing.
 
-**使用 Apple 主页 / Navigate the Apple home screen**
-
-在右上角账号菜单打开「设置 → 界面风格」，选择 Apple。宽窗口用左侧栏导航，宽度小于 744 逻辑点时改用底部标签栏。设置表单分为「外观」「启动与关闭」「软件更新」「中继节点」四组。
-
-Choose Apple in the top-right account menu under Settings → Interface Style. Wide windows use a sidebar. Below 744 logical points, navigation moves to a bottom tab bar. Settings groups the controls under Appearance, Startup and Closing, Software Updates, and Relay Nodes.
-
 | 页面 / Page | 用途 / What you can do |
 | --- | --- |
 | 我的设备 / My Devices | 查看组织内同账号设备，连接设备或返回已打开的会话。 Find your devices in the organization, connect to one or return to its open session. |
@@ -158,9 +152,7 @@ Choose Apple in the top-right account menu under Settings → Interface Style. W
 
 ## v1.8.1 新功能 / What is new in v1.8.1
 
-**选择界面 / Choose an interface.** 在「设置 → 界面风格」选择「终末地」或「Apple」。默认是终末地。Apple 支持浅色、深色和跟随系统。重启后保留所选风格和外观。
-
-Open Settings → Interface Style and choose Endfield (default) or Apple. For Apple, use light, dark or system appearance. Both choices are saved across restarts.
+**外观 / Appearance.** 桌面客户端统一使用终末地界面，可在设置中切换浅色、深色或跟随系统。 Desktop clients use Endfield with light, dark or system appearance.
 
 **查看菜单说明 / Read menu help.** 打开远程窗口的「控制中心」，把鼠标停在任一分类或选项上即可查看用途。禁用项也会说明原因。「画质」里的前三项同时只能选一种。
 

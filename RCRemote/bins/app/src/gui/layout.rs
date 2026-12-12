@@ -124,8 +124,7 @@ pub struct Layout {
     pub crumb_width: i32,
     /// Home: the two panels. Settings and relay: the content column.
     pub panels: [RECT; 2],
-    /// Settings: six shared row slots in visual order. Apple also uses the
-    /// final slot as an anchor for the style picker in its native form.
+    /// Settings: six shared row slots in visual order.
     pub settings_rows: [RECT; 6],
     /// Endfield's extra row, before appearance.
     language_row: RECT,
@@ -265,16 +264,16 @@ impl Layout {
             crumb = tr!("设置", "Settings");
             crumb_width = p(tr!(56, 80));
             let mut y = bar_h + if apple {
-                // Fit six targets, the style picker, its gap, status and a bottom inset.
-                (h - bar_h - 7 * TOUCH - 8 - p(48) - 4).clamp(1, 6)
+                // Fit six targets, status and a bottom inset.
+                (h - bar_h - 6 * TOUCH - p(48) - 4).clamp(1, 6)
             } else {
                 p(32)
             };
             let row_height = if apple {
-                // Reserve a status line and the independent 44 pt style picker.
-                ((h - y - TOUCH - 8 - p(48) - 4) / 6).clamp(TOUCH, ROW_H)
+                // Reserve space for the status line.
+                ((h - y - p(48) - 4) / 6).clamp(TOUCH, ROW_H)
             } else {
-                ((h - y - TOUCH - 8 - p(48) - 4) / 8).clamp(button_h, p(ROW_H))
+                ((h - y - p(48) - 4) / 8).clamp(button_h, p(ROW_H))
             };
             add(
                 Back,
@@ -924,7 +923,7 @@ mod tests {
                 }
                 if l.settings() {
                     let end = l.settings_rows.last().unwrap().bottom + scale(48, l.dpi);
-                    assert!(end + TOUCH <= window.bottom);
+                    assert!(end <= window.bottom);
                     for (setting, row) in l.settings_entries() {
                         let help = l
                             .buttons

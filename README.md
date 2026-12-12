@@ -35,6 +35,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.42
+
+- Windows 单屏采集临时退回 GDI 后，定期重试 DXGI，无需用户重新连接。强制 GDI 和全部显示器模式不变。修复 H.264 调码率时可能一直等待旧帧的问题，改进组织诊断采样。
+- 桌面端统一使用终末地界面，保留深浅色和跟随系统。修复设备名与在线图标重叠。
+- Windows single-display capture now retries DXGI after a temporary fallback. H.264 bitrate changes no longer wait indefinitely for stale output. Desktop clients use Endfield with light, dark and system appearance; device names no longer overlap status icons.
+
 ### v1.8.41
 
 - 在「我的设备」中从任意桌面客户端发起远程更新。组织服务和目标 Windows 安装版均需升级到 1.8.41 或更高版本，并登录同一 GitHub 账号。只有发现新版并校验通过后才会重启目标 RCRemote，当前连接会断开，电脑不会重启。
@@ -253,9 +259,8 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 | 变更 / Change | 中文 | English |
 | --- | --- | --- |
-| 应用图标 / App icon | 终末地和 Apple 主页左上角均显示 RCRemote 图标。Windows 缩到托盘时显示同一图标，点击可恢复主窗口。 | Both home screens show the RCRemote icon at the top left. On Windows, click the same icon in the system tray to restore the main window. |
+| 应用图标 / App icon | 主页左上角显示 RCRemote 图标。Windows 缩到托盘时显示同一图标，点击可恢复主窗口。 | The home screen shows the RCRemote icon at the top left. On Windows, click the same icon in the system tray to restore the main window. |
 | 连接方式 / Connection method | 在支持切换的组织设备会话中，打开「控制中心 → 高级 → 连接方式」，可选自动、直连或中继。组织服务端根据两端的探测和节点余量分配中继。新线路通过鉴权后才接替原连接，沿用窗口和会话设置。 | In a managed device session with a compatible organization server, open Control Center → Advanced → Connection Method and choose Auto, Direct or Relay. The server selects a relay using endpoint measurements and available capacity. The original connection stays active until the new route authenticates. The window and session settings carry over. |
-| Apple 导航 / Apple navigation | 「我的设备」「连接」「本机」在宽窗口使用左侧栏，在窄窗口使用底部标签栏。设置按外观、启动与关闭、软件更新、中继节点分组。 | My Devices, Connect and This Device appear in a sidebar in wide windows and in a bottom tab bar in narrow windows. Settings groups appearance, startup and closing, software updates, and relay nodes. |
 
 普通连接码会话继续自动选路。补丁的双机、公网 NAT、macOS 真机和完整跨版本升级验收待完成。 Standalone connection codes continue to use automatic routing. Two-device sessions, public NAT traversal, testing on Mac hardware and a full cross-version upgrade are pending for this patch.
 
@@ -263,7 +268,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 | 功能 / Feature | 中文 | English |
 | --- | --- | --- |
-| 外观 / Appearance | 在「设置 → 界面风格」切换终末地（默认）或 Apple。Apple 支持浅色、深色和跟随系统。 | Choose Endfield (default) or Apple under Settings → Interface Style. Apple supports light, dark and system appearance. |
+| 外观 / Appearance | 终末地界面支持浅色、深色和跟随系统。 | Endfield supports light, dark and system appearance. |
 | 会话菜单 / Session menu | 将鼠标停在远程控制菜单的任一分类或选项上可看说明。不可用的操作也会解释原因。 | Hover over any category or option in the session menu for help. Disabled actions explain why they are unavailable. |
 | 截图粘贴 / Screenshot paste | Windows 可读取 PNG、DIB、DIBV5 和 BMP。两端都支持时，大图分片传输；被控端收齐并写入剪贴板后才执行粘贴。后台会话不会覆盖主控当前的剪贴板。 | Windows reads PNG, DIB, DIBV5 and BMP. When both ends support it, large images travel in chunks. The host pastes after the complete image reaches its clipboard. Background sessions leave the controller’s current clipboard intact. |
 | 输入 / Input | Windows 主窗口的关闭确认框独占输入。输入法提交后紧接着键入的字符会按顺序发往远端。 | The Windows close confirmation handles input exclusively. Characters typed immediately after an IME commit reach the host in order. |

@@ -1223,9 +1223,6 @@ mod tests {
                         let canvas = Canvas::for_page(ui.painter().clone(), ctx, &layout, false);
                         let motion = super::super::motion::Motion::new(false).sample();
                         chrome(&canvas, &layout, &state, hover, None, motion, 420);
-                        if layout.settings() {
-                            style_picker(ui, &layout, false).unwrap();
-                        }
                     });
                 });
                 let mut saw_title = false;
@@ -1236,6 +1233,7 @@ mod tests {
                         if label_text.trim().is_empty() {
                             continue;
                         }
+                        assert!(!matches!(label_text, "Interface Style" | "Endfield" | "Apple"));
                         saw_title |= label_text == label;
                         saw_diagnostics_help |= label_text.contains("retains them for 7 days");
                         let bounds = text.visual_bounding_rect();
