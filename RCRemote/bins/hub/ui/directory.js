@@ -230,6 +230,7 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
     const sessions = current?.overview?.sessions;
     if (kind !== "devices" || sessions === sessionsSnapshot) return;
     sessionsSnapshot = sessions;
+    const previousCounts = sessionCounts;
     sessionCounts = new Map();
     for (const connection of sessions ?? []) {
       const state = connection.state === "active" ? "active" : "connecting";
@@ -239,7 +240,17 @@ export function createDirectory({ getSession, request, openAction, onUnauthorize
         sessionCounts.set(id, totals);
       }
     }
-    for (const view of rows.values()) paintDeviceSessions(view);
+    for (const [id, totals] of sessionCounts) {
+      const previous = previousCounts.get(id);
+      if (previous?.active === totals.active && previous?.connecting === totals.connecting) continue;
+      const view = rows.get(id);
+      if (view) paintDeviceSessions(view);
+    }
+    for (const id of previousCounts.keys()) {
+      if (sessionCounts.has(id)) continue;
+      const view = rows.get(id);
+      if (view) paintDeviceSessions(view);
+    }
   }
 
   function paintRow(view, item) {

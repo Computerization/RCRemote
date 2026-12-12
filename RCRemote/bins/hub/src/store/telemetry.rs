@@ -121,42 +121,57 @@ impl Store {
     fn telemetry_rows(&self, hours: u32, now: u64) -> rusqlite::Result<(bool, Vec<Value>, bool)> {
         let minute = now - now % MINUTE_SECONDS;
         let enabled = self.telemetry_enabled()?;
-        let mut statement = self.0.prepare(
-            "SELECT minute - minute % 3600 AS hour, platform, version, role, route, codec,
+        let oldest = minute as i64 - i64::from(hours) * HOUR_SECONDS as i64;
+        let mut statement = self.0.prepare_cached(
+            "SELECT ?, platform, version, role, route, codec,
                     SUM(samples), TOTAL(fps_sum) / SUM(samples),
                     TOTAL(rtt_ms_sum) / SUM(samples), TOTAL(kbps_sum) / SUM(samples),
                     SUM(drops), target_fps
              FROM telemetry_samples
-             WHERE minute > ? AND minute <= ?
-             GROUP BY hour, platform, version, role, route, codec, target_fps
-             ORDER BY hour DESC, platform, version, role, route, codec, target_fps
+             WHERE minute >= ? AND minute <= ?
+             GROUP BY platform, version, role, route, codec, target_fps
+             ORDER BY platform, version, role, route, codec, target_fps
              LIMIT ?",
         )?;
-        let mut rows = statement
-            .query_map(
-                params![
-                    minute as i64 - i64::from(hours) * HOUR_SECONDS as i64,
-                    minute,
-                    MAX_OVERVIEW_ROWS + 1,
-                ],
-                |row| {
-                    Ok(json!({
-                        "hour": row.get::<_, i64>(0)?,
-                        "platform": row.get::<_, String>(1)?,
-                        "version": row.get::<_, String>(2)?,
-                        "role": row.get::<_, String>(3)?,
-                        "route": row.get::<_, String>(4)?,
-                        "codec": row.get::<_, String>(5)?,
-                        "samples": row.get::<_, i64>(6)?,
-                        "fps": row.get::<_, f64>(7)?,
-                        "rtt_ms": row.get::<_, f64>(8)?,
-                        "kbps": row.get::<_, f64>(9)?,
-                        "drops": row.get::<_, i64>(10)?,
-                        "target_fps": row.get::<_, u32>(11)?,
-                    }))
-                },
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut rows = Vec::new();
+        let mut end = minute as i64;
+        // Seek to the next populated hour via the leading primary-key column,
+        // skipping empty stretches without running a GROUP BY for every hour.
+        let mut latest = self.0.prepare_cached(
+            "SELECT minute FROM telemetry_samples WHERE minute > ? AND minute <= ?
+             ORDER BY minute DESC LIMIT 1",
+        )?;
+        while end > oldest && end >= 0 && rows.len() <= MAX_OVERVIEW_ROWS as usize {
+            let Some(last) = latest
+                .query_row(params![oldest, end], |row| row.get::<_, i64>(0))
+                .optional()?
+            else {
+                break;
+            };
+            let hour = last - last % HOUR_SECONDS as i64;
+            let start = hour.max(oldest + 1);
+            let remaining = MAX_OVERVIEW_ROWS as usize + 1 - rows.len();
+            let hour_rows = statement.query_map(params![hour, start, end, remaining], |row| {
+                Ok(json!({
+                    "hour": row.get::<_, i64>(0)?,
+                    "platform": row.get::<_, String>(1)?,
+                    "version": row.get::<_, String>(2)?,
+                    "role": row.get::<_, String>(3)?,
+                    "route": row.get::<_, String>(4)?,
+                    "codec": row.get::<_, String>(5)?,
+                    "samples": row.get::<_, i64>(6)?,
+                    "fps": row.get::<_, f64>(7)?,
+                    "rtt_ms": row.get::<_, f64>(8)?,
+                    "kbps": row.get::<_, f64>(9)?,
+                    "drops": row.get::<_, i64>(10)?,
+                    "target_fps": row.get::<_, u32>(11)?,
+                }))
+            })?;
+            for row in hour_rows {
+                rows.push(row?);
+            }
+            end = hour - 1;
+        }
         let truncated = rows.len() > MAX_OVERVIEW_ROWS as usize;
         rows.truncate(MAX_OVERVIEW_ROWS as usize);
         Ok((enabled, rows, truncated))
@@ -303,6 +318,12 @@ mod tests {
         let (_, week, truncated) = store.telemetry_rows(168, now).unwrap();
         assert_eq!(week.len(), MAX_OVERVIEW_ROWS as usize);
         assert!(truncated);
+        let expected_offsets: Vec<_> = (0..500).collect();
+        let versions: Vec<_> = week
+            .iter()
+            .map(|row| row["version"].as_str().unwrap().parse::<u32>().unwrap())
+            .collect();
+        assert_eq!(versions, expected_offsets);
 
         // Leave exactly 500 eligible groups and keep both out-of-window rows.
         store

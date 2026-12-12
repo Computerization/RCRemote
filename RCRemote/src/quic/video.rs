@@ -68,10 +68,10 @@ impl Packet {
         {
             return Err("画面负载超限".into());
         }
-        let tiles = bytes[header.len()..payload_offset]
-            .chunks_exact(TILE_HEADER)
-            .map(TileDesc::decode)
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut tiles = Vec::with_capacity(count);
+        for descriptor in bytes[header.len()..payload_offset].chunks_exact(TILE_HEADER) {
+            tiles.push(TileDesc::decode(descriptor)?);
+        }
         Ok(Self {
             epoch,
             begin,
@@ -634,6 +634,51 @@ mod tests {
     use super::*;
     use crate::transport::Transport;
     use std::sync::mpsc;
+
+    #[test]
+    fn tiled_packet_reserves_descriptor_capacity_and_preserves_wire_order() {
+        let begin = FrameBegin {
+            frame_id: 2,
+            width: 576,
+            height: 64,
+            stride: 2304,
+            fmt: FMT_BGRA,
+            chunks: 0,
+            comp: 0,
+            crc: 0,
+            monitor: 0,
+            ts_ms: 0,
+            mode: FrameMode::Tiles as u8,
+            tile: 64,
+            tile_count: 9,
+        };
+        let mut bytes = 7u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&begin.encode());
+        for index in 0..begin.tile_count {
+            let descriptor = TileDesc {
+                x: index * 64,
+                y: 0,
+                w: 64,
+                h: 64,
+                off: u32::from(index),
+                len: 1,
+            };
+            bytes.extend_from_slice(&descriptor.encode());
+        }
+        assert!(Packet::decode(bytes.clone(), Instant::now()).is_err());
+        let payload = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        bytes.extend_from_slice(&payload);
+
+        let packet = Packet::decode(bytes, Instant::now()).unwrap();
+        assert_eq!(packet.epoch, 7);
+        assert_eq!(packet.tiles.len(), usize::from(begin.tile_count));
+        assert_eq!(packet.tiles.capacity(), packet.tiles.len());
+        for (index, tile) in packet.tiles.iter().enumerate() {
+            assert_eq!(tile.x, index as u16 * 64);
+            assert_eq!(tile.off, index as u32);
+        }
+        assert_eq!(packet.payload(), payload);
+    }
 
     #[test]
     fn av1_packets_require_a_video_header_and_nonempty_payload() {

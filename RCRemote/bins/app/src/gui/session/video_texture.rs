@@ -167,19 +167,26 @@ fn video_damage(previous: &[u8], frame: &FrameInfo) -> Option<VideoDamage> {
 
 fn full_image(cache: &mut Option<Arc<ColorImage>>, frame: &FrameInfo, full: Region) -> ImageData {
     let [width, height] = full.size();
-    if width * 4 != frame.stride {
-        *cache = None;
-        return color_image(frame, full.origin(), full.size()).into();
-    }
     // An outstanding texture delta owns its pixels until the renderer finishes with it.
     if let Some(image) = cache
         .as_mut()
         .and_then(Arc::get_mut)
         .filter(|image| image.size == [width, height])
     {
-        let (source, _) = frame.data[..height * frame.stride].as_chunks::<4>();
-        for (&bgra, pixel) in source.iter().zip(&mut image.pixels) {
-            *pixel = opaque_bgra(bgra);
+        let source = &frame.data[..height * frame.stride];
+        if width * 4 == frame.stride {
+            for (&bgra, pixel) in source.as_chunks::<4>().0.iter().zip(&mut image.pixels) {
+                *pixel = opaque_bgra(bgra);
+            }
+        } else if width != 0 {
+            for (row, pixels) in source
+                .chunks_exact(frame.stride)
+                .zip(image.pixels.chunks_exact_mut(width))
+            {
+                for (&bgra, pixel) in row[..width * 4].as_chunks::<4>().0.iter().zip(pixels) {
+                    *pixel = opaque_bgra(bgra);
+                }
+            }
         }
     } else {
         *cache = Some(Arc::new(color_image(frame, full.origin(), full.size())));
@@ -348,6 +355,33 @@ mod tests {
         assert_eq!(third.pixels.as_ptr(), buffer);
         assert_eq!(third.pixels, [Color32::from_rgb(42, 42, 42); 48]);
         assert_eq!(first.pixels, [Color32::from_rgb(3, 2, 1); 48]);
+    }
+
+    #[test]
+    fn full_upload_reuses_padded_pixels_without_copying_row_padding() {
+        let mut frame = frame(2, 2);
+        let full = Region::full([frame.width, frame.height]);
+        let mut cache = None;
+        drop(full_image(&mut cache, &frame, full));
+        let pixels = cache.as_ref().unwrap().pixels.as_ptr();
+
+        frame.stride = 12;
+        frame.data = Arc::new(vec![
+            1, 2, 3, 0, 4, 5, 6, 0, 99, 99, 99, 99, 7, 8, 9, 0, 10, 11, 12, 0, 99, 99, 99, 99,
+        ]);
+        let ImageData::Color(image) = full_image(&mut cache, &frame, full) else {
+            panic!("expected color pixels");
+        };
+        assert_eq!(image.pixels.as_ptr(), pixels);
+        assert_eq!(
+            image.pixels,
+            [
+                Color32::from_rgb(3, 2, 1),
+                Color32::from_rgb(6, 5, 4),
+                Color32::from_rgb(9, 8, 7),
+                Color32::from_rgb(12, 11, 10),
+            ]
+        );
     }
 
     #[test]

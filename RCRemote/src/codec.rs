@@ -496,6 +496,7 @@ fn encode_tile_batch<T: Sync>(
 }
 
 struct TileCompressor {
+    solid: Option<([u8; 4], usize, Vec<u8>)>,
     level: u32,
     zlib: Option<flate2::write::ZlibEncoder<Vec<u8>>>,
     planes: Vec<u8>,
@@ -503,10 +504,27 @@ struct TileCompressor {
 
 impl TileCompressor {
     fn new(level: u32) -> Self {
-        Self { level, zlib: None, planes: Vec::new() }
+        Self { level, zlib: None, planes: Vec::new(), solid: None }
     }
 
     fn encode(&mut self, data: &[u8]) -> Vec<u8> {
+        // Cache one repeated four-byte pattern per worker, never across frames.
+        // Compare every byte before reuse; noisy tiles usually fail on the first word.
+        if data.len() >= 256 && data[4..] == data[..data.len() - 4] {
+            let pattern = [data[0], data[1], data[2], data[3]];
+            if let Some((previous, len, encoded)) = &self.solid {
+                if *len == data.len() && *previous == pattern {
+                    return encoded.clone();
+                }
+            }
+            let encoded = self.encode_uncached(data);
+            self.solid = Some((pattern, data.len(), encoded.clone()));
+            return encoded;
+        }
+        self.encode_uncached(data)
+    }
+
+    fn encode_uncached(&mut self, data: &[u8]) -> Vec<u8> {
         use std::io::Write;
 
         let fast = compress_fast_with_planes(data, &mut self.planes);
@@ -520,7 +538,11 @@ impl TileCompressor {
         match encoder.write_all(data).and_then(|()| encoder.reset(Vec::new())) {
             // A body of the uncompressed length is reserved for legacy raw tiles.
             Ok(tight) if tight.len() < data.len() && tight.len() < fast.len() => tight,
-            Ok(_) => fast,
+            Ok(mut unused) => {
+                unused.clear();
+                *encoder.get_mut() = unused;
+                fast
+            }
             Err(_) => {
                 self.zlib = None;
                 fast
@@ -690,6 +712,25 @@ mod tile_tests {
                 let previous = compress_tiles(&strips, 4, level);
                 let current = compress_desktop_tiles(&pixels, stride, &tiles, format, 4, level);
                 assert_eq!(current, previous);
+                // An uneven final chunk must stay in descriptor order.
+                let partial = &tiles[..tiles.len() - 1];
+                assert_eq!(
+                    compress_desktop_tiles(&pixels, stride, partial, format, 3, level),
+                    compress_desktop_tiles(&pixels, stride, partial, format, 1, level),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_tile_cache_checks_extent_pattern_and_last_byte() {
+        for level in [0, 1] {
+            let mut worker = TileCompressor::new(level);
+            let base = [11u8, 22, 33, 255].repeat(1024);
+            let mut changed = base.clone();
+            *changed.last_mut().unwrap() = 77;
+            for pixels in [&base[..], &base, &changed, &base[..256], &[99; 256], &base] {
+                assert_eq!(worker.encode(pixels), TileCompressor::new(level).encode_uncached(pixels));
             }
         }
     }
@@ -776,6 +817,26 @@ mod tile_tests {
                 assert_eq!(decompress_any(stream, expect), decompress(stream, expect));
             }
         }
+    }
+
+    #[test]
+    fn tile_encoder_reuses_discarded_zlib_output() {
+        let flat = [7; 512];
+        let patterned: Vec<u8> = (0..4096).map(|index| index as u8).collect();
+        let mut encoder = TileCompressor::new(1);
+        let fast = compress_fast(&flat);
+        assert_eq!(encoder.encode_uncached(&flat), fast);
+        let buffer = encoder.zlib.as_mut().unwrap().get_mut();
+        assert!(buffer.is_empty());
+        assert!(buffer.capacity() > 0);
+        let allocation = buffer.as_ptr();
+        assert_eq!(encoder.encode_uncached(&flat), fast);
+        assert_eq!(encoder.zlib.as_mut().unwrap().get_mut().as_ptr(), allocation);
+
+        let encoded = encoder.encode(&patterned);
+        assert_eq!(encoded, compress(&patterned, 1));
+        assert_eq!(decompress_any(&encoded, patterned.len()).unwrap(), patterned);
+        assert_eq!(encoder.encode_uncached(&flat), fast);
     }
 
     #[test]
