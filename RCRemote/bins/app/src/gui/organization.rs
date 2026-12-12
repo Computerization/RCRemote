@@ -33,6 +33,8 @@ pub enum Action {
     CopyHost,
     RelayAccess,
     RelayNode,
+    #[cfg(target_os = "macos")]
+    MacHost,
 }
 
 #[derive(Clone, Copy)]
@@ -653,6 +655,10 @@ pub fn dashboard(
             });
         } else {
             ui.label(text(&snapshot.host_status, 15, false));
+            #[cfg(target_os = "macos")]
+            if snapshot.macos_host && button(ui, tr!("共享 Mac", "Share Mac"), width.min(150.0), false, true) {
+                action = Some(Action::MacHost);
+            }
         }
         if let Some(message) = snapshot.host_notice {
             status(ui, message, false);

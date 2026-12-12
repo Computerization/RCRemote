@@ -496,6 +496,8 @@ impl Controller {
                 };
             }
             Org::RelayAccess => self.run(ctx, Action::RelayHostPage, None),
+            #[cfg(target_os = "macos")]
+            Org::MacHost => self.run(ctx, Action::MacHost, None),
             Org::RelayNode => self.run(ctx, Action::RelayNodePage, None),
         }
     }
@@ -714,6 +716,11 @@ impl Controller {
                 return;
             }
             RelayHostPage => {
+                #[cfg(target_os = "macos")]
+                if self.snapshot.macos_host && self.backend.action(ctx, action, group, &mut self.fields) {
+                    ctx.request_repaint();
+                    return;
+                }
                 self.backend.field_changed(FIELD_INVITATION, &self.fields[FIELD_INVITATION], ctx);
                 self.set_page(Page::RelayHost);
                 return;
@@ -1408,6 +1415,20 @@ mod tests {
             w.pointer(relay, true);
             w.pointer(relay, false);
             assert_eq!(w.app.page, Page::RelayHost);
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn macos_share_button_opens_host_controls() {
+            let mut w = Window::new(Page::Home, ThemeStyle::Endfield);
+            w.app.backend = Box::new(crate::gui::macos::MacBackend::default());
+            w.frame(vec![]);
+            let share = w.button(Action::MacHost).center();
+            w.pointer(share, true);
+            w.pointer(share, false);
+            let output = w.frame(vec![]);
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text() == tr!("开始共享", "Start Sharing"))));
         }
 
         #[test]

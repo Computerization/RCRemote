@@ -50,6 +50,17 @@ fn slash(p: &std::path::Path) -> String {
 fn main() {
     println!("cargo:rerun-if-env-changed=RCR_GITHUB_CLIENT_ID");
     println!("cargo:rerun-if-env-changed=RCR_ACCOUNT_ISSUER");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=native/macos_host.m");
+        cc::Build::new()
+            .file("native/macos_host.m")
+            .flag("-fobjc-arc")
+            .compile("rcr_macos_host");
+        for framework in ["AppKit", "CoreGraphics", "CoreMedia", "CoreVideo", "Foundation"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        return;
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

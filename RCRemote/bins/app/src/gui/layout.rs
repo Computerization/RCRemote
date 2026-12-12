@@ -40,6 +40,8 @@ pub enum Action {
     CopyInvitation,
     RegistrationToggle,
     CopyRelayCode,
+    #[cfg(target_os = "macos")]
+    MacHost,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -535,12 +537,19 @@ impl Layout {
             let hright = panels[1].right - p(28);
             let row_top = top + p(116);
             let route_w = if apple { p(124).max(116) } else { p(124) };
+            let lan_button = (Copy, tr!("复制连接码", "Copy Code"), !state.host_code.is_empty());
+            #[cfg(target_os = "macos")]
+            let lan_button = if state.macos_host {
+                (MacHost, tr!("共享 Mac", "Share Mac"), true)
+            } else {
+                lan_button
+            };
             add(
-                Copy,
+                lan_button.0,
                 rc(hright - route_w, row_top, hright, row_top + button_h),
-                tr!("复制连接码", "Copy Code"),
+                lan_button.1,
                 Kind::Quiet,
-                !state.host_code.is_empty(),
+                lan_button.2,
                 false,
             );
             add(

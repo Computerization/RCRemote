@@ -11,6 +11,18 @@ RCRemote 用于控制 Windows 电脑。Windows 便携版打开后会监听入站
 
 Windows x64 supports controller, host and relay roles. Linux x64 and macOS on Apple Silicon provide graphical controllers. Linux also has standalone relay builds. The final Intel Mac release is v1.5.0.
 
+## macOS 被控与联调
+
+含 macOS 被控功能的构建需要在已登录的 macOS 12.3 或更新版本上共享。在首页点击「共享 Mac」，选择局域网或自建中继并开始共享。首次使用时为 RCRemote 授予屏幕录制和辅助功能权限，按系统提示重新打开应用。自建中继可填独立节点的 `RCR-NODE` 接入码，或能创建私人房间的中继地址。
+
+复制连接码到 Windows、Linux 或另一台 Mac 的 RCRemote 主控端。被控端共享主显示器和键鼠，一次接受一个会话。点「停止共享」可立即撤销连接码并结束会话。中继会话断开后，重新开始共享会生成新连接码。Mac 作为主控端时，可继续粘贴 Windows 被控端的直连或中继连接码。
+
+```sh
+MACOSX_DEPLOYMENT_TARGET=12.0 cargo test --locked -p rcr --lib macos_host
+```
+
+自动测试用合成桌面验证现有主控客户端的直连、中继、鉴权、画面和键鼠协议。两机联调时，用 Windows 和 Linux 分别连接 Mac，再用 Mac 连接 Windows。每个方向确认首帧、拖拽、滚轮、按键和中英文输入。Mac 被控时再验证本地停止共享会断开主控端，以及重开后旧码无法连接。
+
 ## 局域网直连
 
 1. 被控端运行 `rcr-windows-x64.exe`，在首页「本机远程访问 → 局域网直连」复制连接码。

@@ -292,6 +292,10 @@ fn draw_home(
         };
         let lan_live = state.host_kind == HOST_KIND_LISTEN;
         let lan_status = match (lan_live, port) {
+            #[cfg(target_os = "macos")]
+            (false, _) if state.macos_host && state.relay_registration.is_some() => tr!("未开启", "Off").to_owned(),
+            #[cfg(target_os = "macos")]
+            (true, _) if state.macos_host => state.host_status.clone(),
             (true, Some(port)) => tr!(format!("正在监听 UDP {port}"), format!("Listening on UDP {port}")),
             _ => state.host_status.clone(),
         };
@@ -304,6 +308,8 @@ fn draw_home(
         let row_step = super::layout::home_row_step(layout.dpi);
         route(row_top + row_step, tr!("跨网连接", "Relay Access"), label, live);
         let (public_label, public_live) = match (state.settings_platform, &state.public_status) {
+            #[cfg(target_os = "macos")]
+            (SettingsPlatform::MacOS, _) if state.macos_host => (tr!("可使用自建中继跨网连接", "Use a relay across networks").to_owned(), false),
             (SettingsPlatform::Linux | SettingsPlatform::MacOS, _) => {
                 (tr!("此版本仅支持主控，无法接受公网直连", "Controller only · cannot host").to_owned(), false)
             }

@@ -132,6 +132,8 @@ pub struct RelayRegistration {
 #[derive(Clone)]
 pub struct Snapshot {
     // ── This machine as a host ──
+    #[cfg(target_os = "macos")]
+    pub macos_host: bool,
     pub host_code: String,
     pub host_status: String,
     pub host_notice: Option<&'static str>,
@@ -176,6 +178,8 @@ pub struct Snapshot {
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
+            #[cfg(target_os = "macos")]
+            macos_host: false,
             host_code: String::new(),
             host_status: tr!("正在启动被控服务", "Starting host service").into(),
             host_notice: None,
