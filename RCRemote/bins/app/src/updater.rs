@@ -346,6 +346,7 @@ impl Update {
             } else {
                 command.env_remove(remote_attempt::RESTART_REQUEST_ENV);
             }
+            let logs = crate::paths::logs_dir();
             let mut helper = command
                 .env("RCR_UPDATE_PID", std::process::id().to_string())
                 .env("RCR_UPDATE_CURRENT", current)
@@ -353,7 +354,8 @@ impl Update {
                 .env("RCR_UPDATE_BACKUP", &backup)
                 .env("RCR_SETUP_SHA256", self.checksums.setup)
                 .env("RCR_INSTALLED_SHA256", self.checksums.installed)
-                .env("RCR_UPDATE_LOG", crate::paths::logs_dir().join("rcr.log"))
+                .env("RCR_UPDATE_LOG", logs.join("rcr.log"))
+                .env("RCR_SETUP_LOG", logs.join("update-setup.log"))
                 .spawn()
                 .map_err(|error| error.to_string())?;
             wait_for_helper(&mut helper, &armed)
@@ -460,11 +462,12 @@ function Assert-StagedSetup {
 }
 function Start-Setup {
     $arguments = @('/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-',
-        '/NOCLOSEAPPLICATIONS', '/RESTARTEXITCODE=3010', ('/DIR="' + $appDir + '"'))
+        '/NOCLOSEAPPLICATIONS', '/RESTARTEXITCODE=3010', ('/DIR="' + $appDir + '"'),
+        ('/LOG="' + $env:RCR_SETUP_LOG + '"'))
     $setup = Start-UpdateProcess $staged ($arguments -join ' ') $true
     try {
         $setup.WaitForExit()
-        if ($setup.ExitCode -ne 0) { throw "Setup exited with code $($setup.ExitCode)" }
+        return $setup.ExitCode
     } finally { $setup.Dispose() }
 }
 function Test-StartupState($child) {
@@ -519,25 +522,25 @@ function Clear-UpdateFiles([bool]$keepBackup) {
         [IO.File]::Delete($restore)
         [IO.File]::Delete([IO.Path]::Combine($dir, 'armed'))
         [IO.Directory]::Delete($dir)
-    } catch { Write-UpdateLog "cleanup_deferred error=$_" }
+    } catch { Write-UpdateLog 'cleanup_deferred' }
 }
 function Resume-Original {
     $attempts = 0
-    while (!$env:RCR_REMOTE_UPDATE_ID -or $attempts -lt 3) {
+    while ($attempts -lt 3) {
         $attempts += 1
         $emergency = $false
         try {
             Restore-Current
             $child = Start-Rcr $current
         } catch {
-            Write-UpdateLog "restore_retry error=$_"
+            Write-UpdateLog 'restore_retry'
             try {
                 $env:RCR_RECOVERY_INSTALL_PATH = $current
                 try { $child = Start-Rcr $backup }
                 finally { Remove-Item Env:RCR_RECOVERY_INSTALL_PATH -ErrorAction SilentlyContinue }
                 $emergency = $true
             } catch {
-                Write-UpdateLog "reopen_failed retrying error=$_"
+                Write-UpdateLog 'reopen_failed retrying'
                 Start-Sleep -Seconds 5
                 continue
             }
@@ -551,25 +554,34 @@ function Resume-Original {
                     Clear-UpdateFiles $emergency
                     return
                 }
-            } catch { Write-UpdateLog "original_probe_failed error=$_" }
+            } catch { Write-UpdateLog 'original_probe_failed' }
             if (!$child.HasExited) { Start-Sleep -Seconds 1 }
         }
         Write-UpdateLog 'original_exited retrying'
         Start-Sleep -Seconds 2
     }
-    Write-UpdateLog 'remote_recovery_limit_reached backup_retained'
+    Write-UpdateLog 'recovery_limit_reached backup_retained'
     Clear-UpdateFiles $true
 }
 function Install-AfterExit {
     $candidate = $null
+    $failure = 'stage=verify_staged_setup'
     try {
         Assert-StagedSetup
-        Start-Setup
+        $failure = 'stage=run_setup setup_log=update-setup.log'
+        $exitCode = Start-Setup
+        if ($exitCode -ne 0) {
+            $failure = "stage=run_setup exit_code=$exitCode setup_log=update-setup.log"
+            throw 'Setup failed'
+        }
+        $failure = 'stage=verify_installed_executable'
         if ((Get-UpdateSha256 $current) -ne $env:RCR_INSTALLED_SHA256) { throw 'Installed executable checksum mismatch' }
+        $failure = 'stage=start_replacement'
         $candidate = Start-Rcr $current
+        $failure = 'stage=verify_replacement_startup'
         if (!(Wait-RcrStartup $candidate)) { throw 'Replacement did not finish startup' }
     } catch {
-        Write-UpdateLog "install_failed error=$_"
+        Write-UpdateLog "install_failed $failure"
         while ($candidate -and !$candidate.HasExited) {
             try { $candidate.Kill(); $null = $candidate.WaitForExit(1000) }
             catch { if (!$candidate.HasExited) { Start-Sleep -Seconds 1 } }
@@ -629,6 +641,7 @@ mod tests {
         let current = root.join("rcr.exe");
         let backup = root.join(".rcr-update-test.exe");
         let log = root.join("update.log");
+        let setup_log = root.join("update-setup.log");
         fs::create_dir(&dir).unwrap();
         fs::write(&current, "old").unwrap();
         fs::write(&backup, "old").unwrap();
@@ -640,7 +653,7 @@ $events = [Collections.Generic.List[string]]::new()
 $payload = 'new'
 function Start-UpdateProcess($path, $arguments, [bool]$hidden) {
     if ($path -cne [IO.Path]::Combine($dir, 'rcr-windows-x64-setup.exe') -or !$hidden) { exit 74 }
-    $expected = '/CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOCLOSEAPPLICATIONS /RESTARTEXITCODE=3010 /DIR="' + $appDir + '"'
+    $expected = '/CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOCLOSEAPPLICATIONS /RESTARTEXITCODE=3010 /DIR="' + $appDir + '" /LOG="' + [IO.Path]::Combine($appDir, 'update-setup.log') + '"'
     if ($arguments -cne $expected) { exit 75 }
     if ($original -and !$original.HasExited) { exit 76 }
     $events.Add('setup')
@@ -709,6 +722,7 @@ function Wait-RcrStartup($child) {
             .env("RCR_SETUP_SHA256", checksum(TEST_SETUP))
             .env("RCR_INSTALLED_SHA256", checksum("new"))
             .env("RCR_UPDATE_LOG", &log)
+            .env("RCR_SETUP_LOG", &setup_log)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -732,6 +746,17 @@ function Wait-RcrStartup($child) {
         }
         let output = helper.wait_with_output().unwrap();
         let diagnostics = fs::read_to_string(&log).unwrap_or_default();
+        assert!(!diagnostics.contains(root.to_str().unwrap()));
+        assert!(!diagnostics.contains("download_failed"));
+        if let Some(code) = setup.split("$setupExitCode = ").nth(1) {
+            let code = code.split(|c: char| !c.is_ascii_digit()).next().unwrap();
+            assert!(
+                diagnostics.contains(&format!(
+                    "[update] install_failed stage=run_setup exit_code={code} setup_log=update-setup.log"
+                )),
+                "{diagnostics}"
+            );
+        }
         assert!(
             handoff.is_ok() && !timed_out_after_handoff && output.status.success(),
             "fixture={} handoff={handoff:?} timed_out_after_handoff={timed_out_after_handoff} exit={}\n{diagnostics}\nstdout={}\nstderr={}",
@@ -766,6 +791,7 @@ function Wait-RcrStartup($child) {
             .env("RCR_SETUP_SHA256", checksum(TEST_SETUP))
             .env("RCR_INSTALLED_SHA256", checksum("next version"))
             .env("RCR_UPDATE_LOG", &log)
+            .env("RCR_SETUP_LOG", &setup_log)
             .output()
             .unwrap();
             assert!(

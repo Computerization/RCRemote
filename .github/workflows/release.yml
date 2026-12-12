@@ -82,6 +82,7 @@ jobs:
           $app = (Resolve-Path -LiteralPath target/x86_64-pc-windows-msvc/release/rcr.exe).Path
           & (Join-Path $compilerDir 'ISCC.exe') "/DAppVersion=$version" "/DAppExe=$app" "/O$($PWD.Path)" 'RCRemote/installer/windows.iss'
           if ($LASTEXITCODE) { throw 'RCRemote Setup build failed.' }
+          & ./RCRemote/installer/test-upgrade.ps1 -Compiler (Join-Path $compilerDir 'ISCC.exe')
       - name: Verify the per-user Windows installation
         shell: pwsh
         run: |

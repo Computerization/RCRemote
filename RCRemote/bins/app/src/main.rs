@@ -26,6 +26,8 @@
 mod console;
 #[cfg(windows)]
 mod boot_service;
+#[cfg(windows)]
+mod gui_instance;
 use rcr::{gui, paths, server};
 
 fn main() {
@@ -115,6 +117,44 @@ fn main() {
         1
     });
     rcremote::util::set_log_file(&paths::logs_dir().join("rcr.log"));
+
+    if hide {
+        hide_console();
+    }
+
+    // Session windows live inside the GUI. Never start a second host listener
+    // or forward sensitive connection parameters to another process.
+    #[cfg(windows)]
+    let _gui_instance = if mode.is_empty() {
+        match gui_instance::acquire() {
+            Ok(Some(instance)) => Some(instance),
+            Ok(None) if code.is_empty() && token.is_empty() => return,
+            Ok(None) => {
+                cprintln!("RCRemote 已在运行。请在现有窗口中发起连接；未应用新的启动参数。");
+                std::process::exit(2);
+            }
+            Err(error) => {
+                rcremote::warn2!("[app] GUI single-instance startup failed: {error}");
+                if !hide {
+                    cprintln!("无法启动或恢复 RCRemote 窗口: {error}");
+                    unsafe {
+                        use windows::core::w;
+                        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+                        MessageBoxW(
+                            None,
+                            w!("无法启动或恢复 RCRemote 窗口。"),
+                            w!("RCRemote"),
+                            MB_OK | MB_ICONERROR,
+                        );
+                    }
+                }
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
     rcremote::info!(
         "[app] started version={} mode={}",
         rcremote::VERSION_STR,
@@ -124,10 +164,6 @@ fn main() {
             mode.as_str()
         }
     );
-
-    if hide {
-        hide_console();
-    }
 
     match mode.as_str() {
         "relay" => {

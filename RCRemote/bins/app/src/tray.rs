@@ -30,6 +30,7 @@ struct TrayState {
     hidden: Cell<bool>,
     quit: Cell<bool>,
     taskbar_created: u32,
+    activate_gui: u32,
 }
 
 impl Tray {
@@ -39,7 +40,13 @@ impl Tray {
             hidden: Cell::new(false),
             quit: Cell::new(false),
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+            activate_gui: unsafe { RegisterWindowMessageW(w!("RCRemote.ActivateGui.v1")) },
         });
+        if state.activate_gui != 0 {
+            // Activation carries no payload. Permit a non-elevated launcher
+            // to restore an elevated window in the same interactive session.
+            let _ = unsafe { ChangeWindowMessageFilterEx(hwnd, state.activate_gui, MSGFLT_ALLOW, None) };
+        }
         let reference = &*state as *const TrayState as usize;
         unsafe { SetWindowSubclass(hwnd, Some(window_event), SUBCLASS, reference) }
             .as_bool()
@@ -112,6 +119,9 @@ unsafe extern "system" fn window_event(
         if let Some(position) = (lp.0 as *mut WINDOWPOS).as_mut() {
             position.flags &= !SWP_SHOWWINDOW;
         }
+    } else if msg != 0 && msg == state.activate_gui {
+        restore(hwnd, state);
+        return LRESULT(1);
     } else if msg == EVENT && state.hidden.get() {
         match lp.0 as u32 & 0xffff {
             0x400 | 0x401 | WM_LBUTTONUP | WM_LBUTTONDBLCLK => restore(hwnd, state),
@@ -133,9 +143,11 @@ unsafe extern "system" fn window_event(
 }
 
 unsafe fn restore(hwnd: HWND, state: &TrayState) {
-    state.hidden.set(false);
-    remove(hwnd);
-    let _ = ShowWindow(hwnd, SW_RESTORE);
+    if state.hidden.replace(false) {
+        remove(hwnd);
+    }
+    let command = if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW };
+    let _ = ShowWindow(hwnd, command);
     let _ = SetForegroundWindow(hwnd);
     let _ = InvalidateRect(hwnd, None, false);
     state.ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
@@ -363,6 +375,29 @@ mod tests {
             }
             assert!(assigned.is_none());
             assert!(icon.is_some(), "the tray needs an icon to register");
+        }
+    }
+
+    #[test]
+    fn activation_restores_a_tray_hidden_window() {
+        unsafe {
+            // Message-only HWNDs cannot be shown. Use a real off-screen root window.
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW, w!("STATIC"), w!("RCRemote activation test"),
+                WS_OVERLAPPEDWINDOW, -16000, -16000, 100, 100,
+                None, None, None, None,
+            ).unwrap();
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let tray = Tray::attach(hwnd, Context::default()).unwrap();
+            // Exercise the subclass with a hidden window without depending on Explorer.
+            tray.state.hidden.set(true);
+            assert_ne!(tray.state.activate_gui, 0);
+            let result = SendMessageW(hwnd, tray.state.activate_gui, WPARAM(0), LPARAM(0));
+            assert_eq!(result, LRESULT(1));
+            assert!(!tray.state.hidden.get());
+            assert!(IsWindowVisible(hwnd).as_bool());
+            drop(tray);
+            DestroyWindow(hwnd).unwrap();
         }
     }
 

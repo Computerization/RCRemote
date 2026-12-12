@@ -35,6 +35,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.43
+
+- Windows 重复启动会唤回当前主窗口，包括已隐藏到托盘的窗口。可在主窗口中同时连接多台设备。已有窗口时，命令行不会另开客户端，也不会转交新的连接码或令牌。
+- 修复旧版自动更新时同一安装目录的多余窗口占用程序文件、导致回滚的问题。更新会关闭这些窗口并中断相关会话。新增安装日志和恢复重试上限。
+- Windows reopens the existing desktop window, including from the tray. Use that window for concurrent connections. Additional launches do not forward connection codes or tokens. Updates now close duplicate GUI instances in the same installation, interrupting their sessions, and include setup diagnostics and bounded recovery retries.
+
 ### v1.8.42
 
 - Windows 单屏采集临时退回 GDI 后，定期重试 DXGI，无需用户重新连接。强制 GDI 和全部显示器模式不变。修复 H.264 调码率时可能一直等待旧帧的问题，改进组织诊断采样。
