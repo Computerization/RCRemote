@@ -4,6 +4,9 @@ use rcremote::{assembler::FrameAssembler, codec, quic::video::Packet};
 use std::{sync::Arc, time::Instant};
 
 #[cfg(windows)]
+mod gpu;
+
+#[cfg(windows)]
 use std::{
     ffi::c_void,
     ptr::{self, NonNull},
@@ -37,10 +40,16 @@ extern "C" {
 }
 
 pub(super) enum Decoded {
-    Frame(Arc<Vec<u8>>),
+    Frame(FramePixels),
     Buffered,
     NeedsKeyframe,
     HardwareNeedsKeyframe,
+}
+
+pub(super) enum FramePixels {
+    Cpu(Arc<Vec<u8>>),
+    #[cfg(windows)]
+    Gpu(windows::Win32::Graphics::Direct3D11::ID3D11Texture2D),
 }
 
 pub(super) enum DecodeError {
@@ -53,6 +62,7 @@ struct H264Decoder {
     epoch: u32,
     size: [u32; 2],
     handle: NonNull<c_void>,
+    gpu: bool,
     pixels: Vec<u8>,
     input: Option<(u32, i64)>,
     readback: Option<ReadbackWake>,
@@ -85,15 +95,22 @@ enum KeyframeRecovery {
 
 #[cfg(windows)]
 impl H264Decoder {
-    fn new(epoch: u32, size: [u32; 2]) -> Option<Self> {
+    fn new(epoch: u32, size: [u32; 2], gpu: bool) -> Option<Self> {
         if !crate::hardware_video::available() {
             return None;
         }
-        let handle = NonNull::new(unsafe { rcr_mf_decoder_new(size[0], size[1]) })?;
+        let handle = NonNull::new(unsafe {
+            if gpu {
+                gpu::rcr_mf_decoder_new_gpu(size[0], size[1], ptr::null_mut())
+            } else {
+                rcr_mf_decoder_new(size[0], size[1])
+            }
+        })?;
         Some(Self {
             epoch,
             size,
             handle,
+            gpu,
             pixels: Vec::new(),
             input: None,
             readback: None,
@@ -120,6 +137,28 @@ impl H264Decoder {
             self.readback = None;
             return Ok((Decoded::Buffered, None));
         };
+        if self.gpu {
+            return match gpu::push(self.handle, input, input_pts) {
+                Ok(None) => {
+                    if unsafe { rcr_mf_decoder_has_readback(self.handle.as_ptr()) != 0 } {
+                        self.defer_readback(input.is_none());
+                    } else {
+                        self.readback = None;
+                    }
+                    Ok((Decoded::Buffered, None))
+                }
+                Ok(Some((texture, pts))) if (0..=input_pts).contains(&pts) && pts % FRAME_TICK == 0 => {
+                    self.schedule_remaining_readback();
+                    let lag = ((input_pts - pts) / FRAME_TICK) as u32;
+                    Ok((Decoded::Frame(FramePixels::Gpu(texture)), Some(frame_id.wrapping_sub(lag))))
+                }
+                Err(status) => {
+                    rcremote::warn2!("h264_gpu_decode_failed status={status:#x}");
+                    Err(DecodeError::HardwareUnavailable)
+                }
+                _ => Err(DecodeError::HardwareUnavailable),
+            };
+        }
         let bytes = (self.size[0] * self.size[1] * 4) as usize;
         // Keep the allocation when the transform or the readback has no output.
         self.pixels
@@ -147,29 +186,17 @@ impl H264Decoder {
                 Ok((Decoded::Buffered, None))
             }
             3 => {
-                if input.is_none() || self.readback.is_none() {
-                    let now = Instant::now();
-                    let wake = self.readback.get_or_insert_with(|| ReadbackWake::new(now));
-                    if now >= wake.expires {
-                        // A slow copy can still finish on the next video input.
-                        // Stop waking an idle receive loop for this batch.
-                        self.readback = None;
-                    } else {
-                        wake.at = (now + wake.backoff).min(wake.expires);
-                        wake.backoff = (wake.backoff * 2).min(READBACK_MAX_BACKOFF);
-                    }
-                }
+                self.defer_readback(input.is_none());
                 Ok((Decoded::Buffered, None))
             }
             1 if (0..=input_pts).contains(&output_pts) && output_pts % FRAME_TICK == 0 => {
-                let more = unsafe { rcr_mf_decoder_has_readback(self.handle.as_ptr()) != 0 };
-                self.readback = more.then(|| ReadbackWake::new(Instant::now()));
+                self.schedule_remaining_readback();
                 let lag = ((input_pts - output_pts) / FRAME_TICK) as u32;
                 let decoded_id = frame_id.wrapping_sub(lag);
                 // Only a successful native readback initializes every byte.
                 unsafe { self.pixels.set_len(bytes) };
                 let pixels = std::mem::take(&mut self.pixels);
-                Ok((Decoded::Frame(Arc::new(pixels)), Some(decoded_id)))
+                Ok((Decoded::Frame(FramePixels::Cpu(Arc::new(pixels))), Some(decoded_id)))
             }
             2 => {
                 self.readback = None;
@@ -177,6 +204,25 @@ impl H264Decoder {
                 Ok((Decoded::HardwareNeedsKeyframe, None))
             }
             _ => Err(DecodeError::HardwareUnavailable),
+        }
+    }
+
+    fn schedule_remaining_readback(&mut self) {
+        let more = unsafe { rcr_mf_decoder_has_readback(self.handle.as_ptr()) != 0 };
+        self.readback = more.then(|| ReadbackWake::new(Instant::now()));
+    }
+
+    fn defer_readback(&mut self, polling: bool) {
+        if polling || self.readback.is_none() {
+            let now = Instant::now();
+            let wake = self.readback.get_or_insert_with(|| ReadbackWake::new(now));
+            if now >= wake.expires {
+                // The next video input can still retrieve a delayed output.
+                self.readback = None;
+            } else {
+                wake.at = (now + wake.backoff).min(wake.expires);
+                wake.backoff = (wake.backoff * 2).min(READBACK_MAX_BACKOFF);
+            }
         }
     }
 }
@@ -193,6 +239,10 @@ pub(super) struct VideoDecoder {
     desktop: FrameAssembler,
     #[cfg(windows)]
     h264: Option<H264Decoder>,
+    #[cfg(windows)]
+    gpu_enabled: bool,
+    #[cfg(windows)]
+    gpu_failed: bool,
     pub(super) last_packet: Option<u32>,
     /// Frame ID of the output returned by the most recent decode or readback.
     /// The MFT can return an earlier access unit than `last_packet`.
@@ -200,6 +250,26 @@ pub(super) struct VideoDecoder {
 }
 
 impl VideoDecoder {
+    #[cfg(windows)]
+    pub(super) fn set_gpu_enabled(&mut self, enabled: bool) -> bool {
+        self.gpu_enabled = enabled;
+        if !enabled && self.h264.as_ref().is_some_and(|decoder| decoder.gpu) {
+            self.discard_h264();
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn reset_stream(&mut self) {
+        #[cfg(windows)]
+        let gpu_failed = self.gpu_failed;
+        *self = Self::default();
+        #[cfg(windows)]
+        {
+            self.gpu_failed = gpu_failed;
+        }
+    }
+
     /// Next idle wake for staged H.264 output. `None` means wait for input.
     pub(super) fn readback_wake_at(&self) -> Option<Instant> {
         #[cfg(windows)]
@@ -217,7 +287,13 @@ impl VideoDecoder {
         self.output_frame_id = None;
         #[cfg(windows)]
         if self.readback_wake_at().is_some_and(|wake| now >= wake) {
-            let result = self.h264.as_mut().unwrap().read(None);
+            let decoder = self.h264.as_mut().unwrap();
+            let result = decoder.read(None);
+            if decoder.gpu && result.is_err() {
+                self.h264 = None;
+                self.gpu_failed = true;
+                return Ok(Decoded::HardwareNeedsKeyframe);
+            }
             return self.finish_h264(result);
         }
         #[cfg(not(windows))]
@@ -242,7 +318,7 @@ impl VideoDecoder {
             Ok(Some(canvas)) => {
                 self.last_packet = Some(begin.frame_id);
                 self.output_frame_id = Some(begin.frame_id);
-                Ok(Decoded::Frame(canvas))
+                Ok(Decoded::Frame(FramePixels::Cpu(canvas)))
             }
             Ok(None) => Ok(Decoded::NeedsKeyframe),
             Err(error) => Err(DecodeError::BadFrame(error)),
@@ -265,10 +341,15 @@ impl VideoDecoder {
         let continuous = self
             .last_packet
             .is_some_and(|id| id.wrapping_add(1) == begin.frame_id);
+        let mut want_gpu = self.gpu_enabled && !self.gpu_failed;
         if self
             .h264
             .as_ref()
-            .is_some_and(|h264| h264.epoch != packet.epoch || h264.size != size)
+            .is_some_and(|h264| {
+                h264.epoch != packet.epoch
+                    || h264.size != size
+                    || (begin.is_keyframe() && h264.gpu != want_gpu)
+            })
         {
             self.h264 = None;
         }
@@ -281,6 +362,11 @@ impl VideoDecoder {
                 return Ok(Decoded::Buffered);
             }
             if matches!(h264.recovery.take(), Some(KeyframeRecovery::Flush)) && !h264.flush() {
+                if h264.gpu {
+                    self.gpu_failed = true;
+                    want_gpu = false;
+                    rcremote::warn2!("h264_gpu_decode_failed stage=flush");
+                }
                 // Drop the old transform before opening a replacement on drivers
                 // that limit the number of concurrent hardware decoders.
                 self.h264 = None;
@@ -290,16 +376,37 @@ impl VideoDecoder {
             if !begin.is_keyframe() {
                 return Ok(Decoded::NeedsKeyframe);
             }
-            self.h264 =
-                Some(H264Decoder::new(packet.epoch, size).ok_or(DecodeError::HardwareUnavailable)?);
+            if want_gpu {
+                self.h264 = H264Decoder::new(packet.epoch, size, true);
+                if self.h264.is_none() {
+                    self.gpu_failed = true;
+                    rcremote::warn2!("h264_gpu_decoder_unavailable stage=init");
+                }
+            }
+            if self.h264.is_none() {
+                self.h264 = Some(
+                    H264Decoder::new(packet.epoch, size, false)
+                        .ok_or(DecodeError::HardwareUnavailable)?,
+                );
+            }
             // Release a potentially large desktop canvas when changing codecs.
             self.desktop = FrameAssembler::new();
         }
-        let result = self
-            .h264
-            .as_mut()
-            .unwrap()
-            .push(begin.frame_id, packet.payload());
+        let h264 = self.h264.as_mut().unwrap();
+        let mut result = h264.push(begin.frame_id, packet.payload());
+        if h264.gpu && result.is_err() {
+            self.gpu_failed = true;
+            self.h264 = None;
+            if !begin.is_keyframe() {
+                self.last_packet = Some(begin.frame_id);
+                return Ok(Decoded::HardwareNeedsKeyframe);
+            }
+            // This access unit can start a fresh CPU-output decoder immediately.
+            let mut cpu = H264Decoder::new(packet.epoch, size, false)
+                .ok_or(DecodeError::HardwareUnavailable)?;
+            result = cpu.push(begin.frame_id, packet.payload());
+            self.h264 = Some(cpu);
+        }
         let output = self.finish_h264(result)?;
         self.last_packet = Some(begin.frame_id);
         Ok(output)

@@ -223,6 +223,8 @@ mod tests {
 
     fn frame(width: u32, height: u32) -> FrameInfo {
         FrameInfo {
+            #[cfg(windows)]
+            gpu_texture: None,
             width,
             height,
             stride: width as usize * 4,

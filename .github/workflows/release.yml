@@ -37,6 +37,8 @@ jobs:
       - name: Verify Windows updater, restart, rollback and remote requests
         shell: pwsh
         run: |
+          cargo test --locked -p rcr-updater
+          if ($LASTEXITCODE) { throw 'Native updater tests failed.' }
           cargo test --locked -p rcr --lib -- updater:: gui::windows::remote_updates:: gui::windows::update_checks:: --test-threads=1
 
   windows-x64:
@@ -59,7 +61,7 @@ jobs:
           if (!$version -or $appVersion -ne $version -or $env:RELEASE_TAG -ne "v$version") {
             throw 'The tag and both Cargo package versions must match.'
           }
-          cargo build --release --locked -p rcr --target x86_64-pc-windows-msvc
+          cargo build --release --locked -p rcr -p rcr-updater --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE) { throw 'RCRemote build failed.' }
           cargo build --release --locked -p rcrhub --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE) { throw 'RCRemote Hub build failed.' }
@@ -80,7 +82,8 @@ jobs:
           if ($process.ExitCode) { throw "Inno Setup installation failed ($($process.ExitCode))." }
           $version = $env:RELEASE_TAG.Substring(1)
           $app = (Resolve-Path -LiteralPath target/x86_64-pc-windows-msvc/release/rcr.exe).Path
-          & (Join-Path $compilerDir 'ISCC.exe') "/DAppVersion=$version" "/DAppExe=$app" "/O$($PWD.Path)" 'RCRemote/installer/windows.iss'
+          $updater = (Resolve-Path -LiteralPath target/x86_64-pc-windows-msvc/release/rcr-updater.exe).Path
+          & (Join-Path $compilerDir 'ISCC.exe') "/DUpdaterExe=$updater" "/DAppVersion=$version" "/DAppExe=$app" "/O$($PWD.Path)" 'RCRemote/installer/windows.iss'
           if ($LASTEXITCODE) { throw 'RCRemote Setup build failed.' }
           & ./RCRemote/installer/test-upgrade.ps1 -Compiler (Join-Path $compilerDir 'ISCC.exe')
       - name: Verify the per-user Windows installation
@@ -97,6 +100,10 @@ jobs:
           $appHash = (Get-FileHash -LiteralPath target/x86_64-pc-windows-msvc/release/rcr.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           if ((Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash -ne $appHash) {
             throw 'Setup did not install the desktop executable from this build.'
+          }
+          $installedHelper = Join-Path $installDir 'rcr-updater.exe'
+          if ((Get-FileHash -LiteralPath $installedHelper).Hash -ne (Get-FileHash -LiteralPath target/x86_64-pc-windows-msvc/release/rcr-updater.exe).Hash) {
+            throw 'Setup did not install the expected update helper.'
           }
           $launcher = Join-Path ([Environment]::GetFolderPath('Programs')) 'RCRemote/RCRemote.lnk'
           if (!(Test-Path -LiteralPath $launcher -PathType Leaf)) { throw 'Start menu shortcut is missing.' }

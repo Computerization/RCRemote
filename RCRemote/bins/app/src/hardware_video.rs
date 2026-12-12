@@ -27,6 +27,11 @@ extern "C" {
         input_pts: *mut i64,
         output_pts: *mut i64,
     ) -> i32;
+    fn rcr_mf_encoder_push_texture(
+        encoder: *mut c_void, texture: *mut c_void, force_idr: i32,
+        output: *mut *const u8, output_len: *mut usize, is_idr: *mut i32,
+        input_pts: *mut i64, output_pts: *mut i64,
+    ) -> i32;
     fn rcr_mf_encoder_free(encoder: *mut c_void);
 }
 
@@ -105,12 +110,25 @@ impl Encoder {
         stride: u32,
         force_idr: bool,
     ) -> Result<(i64, Option<AccessUnit>), EncoderError> {
+        self.submit(bgra, stride, None, force_idr)
+    }
+
+    pub(crate) fn submit(
+        &mut self, bgra: &[u8], stride: u32,
+        texture: Option<&windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
+        force_idr: bool,
+    ) -> Result<(i64, Option<AccessUnit>), EncoderError> {
+        use windows::core::Interface;
         let mut bytes = ptr::null();
         let mut len = 0;
         let mut idr = 0;
         let mut input_pts = -1;
         let mut output_pts = -1;
-        let status = unsafe {
+        let status = if let Some(texture) = texture {
+            // The MF worker completes its GPU handoff before returning.
+            unsafe { rcr_mf_encoder_push_texture(self.0.as_ptr(), texture.as_raw(),
+                i32::from(force_idr), &mut bytes, &mut len, &mut idr, &mut input_pts, &mut output_pts) }
+        } else { unsafe {
             rcr_mf_encoder_push(
                 self.0.as_ptr(),
                 bgra.as_ptr(),
@@ -123,7 +141,7 @@ impl Encoder {
                 &mut input_pts,
                 &mut output_pts,
             )
-        };
+        }};
         match status {
             0 if input_pts >= 0 => Ok((input_pts, None)),
             1 if !bytes.is_null()

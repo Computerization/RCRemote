@@ -1,4 +1,5 @@
 use super::{Picture, PreparedFrame};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use crate::hardware_video::{AccessUnit, Encoder, EncoderError};
 use rcremote::{
     codec::{self, FrameBegin, FrameMode},
@@ -181,6 +182,7 @@ impl HardwareStream {
         &mut self,
         picture: Picture,
         data: &[u8],
+        texture: Option<&ID3D11Texture2D>,
         fps: u32,
         target: u32,
         keyframe: bool,
@@ -231,7 +233,7 @@ impl HardwareStream {
                         .as_ref()
                         .is_some_and(|r| r.reused_encoder));
             let output = active.encoder
-                .push(data, picture.stride() as u32, force_idr)
+                .submit(data, picture.stride() as u32, texture, force_idr)
                 .map_err(EncodeError::Encoder);
             match output.and_then(|(input_pts, unit)| {
                 // A transform can accept SetValue and fail later when it
@@ -278,6 +280,7 @@ impl HardwareStream {
         &mut self,
         picture: Picture,
         data: Arc<Vec<u8>>,
+        texture: Option<&ID3D11Texture2D>,
         settings: (u32, u32),
         frame_id: u32,
         monitor: u8,
@@ -288,7 +291,7 @@ impl HardwareStream {
         let height = picture.height as u32;
         let (fps, limit) = settings;
         let target = target_bitrate(width, height, fps, limit);
-        let Some(unit) = self.encode(picture, &data, fps, target, keyframe, fresh_capture)? else {
+        let Some(unit) = self.encode(picture, &data, texture, fps, target, keyframe, fresh_capture)? else {
             return Ok(None);
         };
         if keyframe {
@@ -651,7 +654,7 @@ mod tests {
             let mut outputs = 0;
             loop {
                 let fresh = frame_id == 0;
-                if stream.prepare(picture, data.clone(), (60, limit), frame_id, 0, fresh, fresh)
+                if stream.prepare(picture, data.clone(), None, (60, limit), frame_id, 0, fresh, fresh)
                     .unwrap_or_else(|error| panic!("static bitrate change to {limit}: {error}"))
                     .is_some()
                 {
@@ -691,7 +694,7 @@ mod tests {
         for fps in [60, 120, 60] {
             let mut frames = 0;
             for _ in 0..40 {
-                let frame = stream.prepare(picture, data.clone(), (fps, 0), frame_id, 0, frames == 0, true)
+                let frame = stream.prepare(picture, data.clone(), None, (fps, 0), frame_id, 0, frames == 0, true)
                     .unwrap_or_else(|error| panic!("encoder at {fps} fps: {error}"));
                 let Some(frame) = frame else { continue };
                 if frames == 0 {
@@ -705,7 +708,7 @@ mod tests {
             stream.restart_prediction_chain();
             let mut recovered = false;
             for _ in 0..12 {
-                if let Some(frame) = stream.prepare(picture, data.clone(), (fps, 0), frame_id, 0, true, true)
+                if let Some(frame) = stream.prepare(picture, data.clone(), None, (fps, 0), frame_id, 0, true, true)
                     .unwrap_or_else(|error| panic!("keyframe recovery at {fps} fps: {error}"))
                 {
                     assert!(frame.begin.is_keyframe(), "recovery must return an IDR");
@@ -732,7 +735,7 @@ mod tests {
             let mut frames = 0;
             let mut decoded_frames = 0;
             for _ in 0..40 {
-                let frame = stream.prepare(picture, data.clone(), (fps, 0), frame_id, 0, frames == 0, true)
+                let frame = stream.prepare(picture, data.clone(), None, (fps, 0), frame_id, 0, frames == 0, true)
                     .unwrap_or_else(|error| panic!("encoder at {fps} fps: {error}"));
                 let Some(frame) = frame else { continue };
                 if frames == 0 {

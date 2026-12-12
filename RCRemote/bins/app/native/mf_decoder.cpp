@@ -20,6 +20,8 @@
 #include <memory>
 #include <utility>
 
+#include "mf_decoder_gpu.h"
+
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
 #endif
@@ -197,10 +199,12 @@ HRESULT makeInput(const BYTE* data, DWORD size, LONGLONG time, bool idr, bool di
 struct FrameLayout {
     UINT height{}, cropX{}, cropY{}, pitch{};
     ColorMatrix color{};
+    DXGI_COLOR_SPACE_TYPE colorSpace{};
 };
 
 struct FrameSlot {
     ComPtr<ID3D11Texture2D> staging;
+    ComPtr<ID3D11Texture2D> renderTarget;
     UINT textureWidth{}, textureHeight{};
     // Hold the MFT surface until the GPU copy is complete.
     ComPtr<IMFSample> sample;
@@ -212,6 +216,13 @@ struct FrameSlot {
 
 class Decoder {
     MediaFoundation mf;
+    const bool gpuOutput;
+    ComPtr<ID3D11Device> requestedDevice;
+    ComPtr<ID3D11VideoDevice> videoDevice;
+    ComPtr<ID3D11VideoContext1> videoContext;
+    ComPtr<ID3D11VideoProcessorEnumerator1> videoFormats;
+    ComPtr<ID3D11VideoProcessor> videoProcessor;
+    UINT videoWidth{}, videoHeight{};
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> immediate;
     ComPtr<IMFDXGIDeviceManager> manager;
@@ -229,6 +240,7 @@ class Decoder {
 
     void clearReadback() {
         for (auto& frame : frames) {
+            frame.renderTarget.Reset();
             frame.buffer.Reset();
             frame.sample.Reset();
         }
@@ -243,16 +255,30 @@ class Decoder {
         transform.Reset();
         for (auto& frame : frames) frame.staging.Reset();
         copiesQueued = false;
+        videoProcessor.Reset();
+        videoFormats.Reset();
+        videoContext.Reset();
+        videoDevice.Reset();
         manager.Reset();
         immediate.Reset();
         device.Reset();
     }
 
     HRESULT attachD3D() {
-        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &immediate);
-        if (FAILED(hr)) return hr;
+        HRESULT hr;
+        if (requestedDevice) {
+            device = requestedDevice;
+            device->GetImmediateContext(&immediate);
+        } else {
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &immediate);
+            if (FAILED(hr)) return hr;
+        }
+        if (gpuOutput) {
+            if (FAILED(hr = device.As(&videoDevice))) return hr;
+            if (FAILED(hr = immediate.As(&videoContext))) return hr;
+        }
         ComPtr<ID3D11Multithread> multithread;
         if (FAILED(hr = immediate.As(&multithread))) return hr;
         multithread->SetMultithreadProtected(TRUE);
@@ -293,6 +319,25 @@ class Decoder {
 
             next.pitch = MFGetAttributeUINT32(type.Get(), MF_MT_DEFAULT_STRIDE, (frameWidth + 1) & ~1u);
             next.color = colorMatrix(type.Get());
+            if (gpuOutput) {
+                const UINT32 matrix = MFGetAttributeUINT32(type.Get(), MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601);
+                const bool full = next.color.yOffset == 0;
+                switch (matrix) {
+                case MFVideoTransferMatrix_BT709:
+                    next.colorSpace = full ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
+                                           : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+                    break;
+                case MFVideoTransferMatrix_BT2020_10:
+                case MFVideoTransferMatrix_BT2020_12:
+                    next.colorSpace = full ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020
+                                           : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020;
+                    break;
+                default:
+                    next.colorSpace = full ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601
+                                           : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601;
+                    break;
+                }
+            }
             if (FAILED(hr = transform->SetOutputType(outputId, type.Get(), 0))) return hr;
             layout = next;
             return transform->GetOutputStreamInfo(outputId, &outInfo);
@@ -370,6 +415,109 @@ class Decoder {
 #endif
             for (; x < right; ++x, dst += 4) convertPixel(dst, y, chroma, x, color);
         }
+        return S_OK;
+    }
+
+    HRESULT prepareVideoProcessor(UINT inputWidth, UINT inputHeight) {
+        if (videoProcessor && videoWidth == inputWidth && videoHeight == inputHeight) return S_OK;
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
+        content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        content.InputWidth = inputWidth;
+        content.InputHeight = inputHeight;
+        content.InputFrameRate = content.OutputFrameRate = {60, 1};
+        content.OutputWidth = width;
+        content.OutputHeight = height;
+        content.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+        ComPtr<ID3D11VideoProcessorEnumerator> formats;
+        HRESULT hr = videoDevice->CreateVideoProcessorEnumerator(&content, &formats);
+        if (FAILED(hr)) return hr;
+        ComPtr<ID3D11VideoProcessorEnumerator1> conversions;
+        if (FAILED(hr = formats.As(&conversions))) return hr;
+        ComPtr<ID3D11VideoProcessor> processor;
+        if (FAILED(hr = videoDevice->CreateVideoProcessor(formats.Get(), 0, &processor))) return hr;
+        videoProcessor = std::move(processor);
+        videoFormats = std::move(conversions);
+        videoWidth = inputWidth;
+        videoHeight = inputHeight;
+        return S_OK;
+    }
+
+    HRESULT renderTexture(IMFDXGIBuffer* buffer, FrameSlot& slot) {
+        ComPtr<ID3D11Texture2D> source;
+        HRESULT hr = buffer->GetResource(IID_PPV_ARGS(&source));
+        if (FAILED(hr)) return hr;
+        UINT index = 0;
+        if (FAILED(hr = buffer->GetSubresourceIndex(&index))) return hr;
+        D3D11_TEXTURE2D_DESC src{};
+        source->GetDesc(&src);
+        if (src.Format != DXGI_FORMAT_NV12 || src.MipLevels != 1 || index >= src.ArraySize
+            || UINT64(layout.cropX) + width > src.Width || UINT64(layout.cropY) + height > src.Height)
+            return MF_E_INVALIDMEDIATYPE;
+        if (FAILED(hr = prepareVideoProcessor(src.Width, src.Height))) return hr;
+        constexpr auto rgb = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        constexpr auto bgra = DXGI_FORMAT_B8G8R8A8_UNORM;
+        BOOL supported = FALSE;
+        hr = videoFormats->CheckVideoProcessorFormatConversion(src.Format, layout.colorSpace, bgra, rgb, &supported);
+        if (FAILED(hr)) return hr;
+        if (!supported) return MF_E_UNSUPPORTED_D3D_TYPE;
+
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inView{};
+        inView.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        inView.Texture2D.ArraySlice = index;
+        ComPtr<ID3D11VideoProcessorInputView> input;
+        hr = videoDevice->CreateVideoProcessorInputView(source.Get(), videoFormats.Get(), &inView, &input);
+        if (FAILED(hr)) return hr;
+
+        // Allocate a distinct resource for each output. The renderer may hold
+        // previously exported textures after the decoder is flushed or freed.
+        D3D11_TEXTURE2D_DESC dst{};
+        dst.Width = width;
+        dst.Height = height;
+        dst.MipLevels = dst.ArraySize = dst.SampleDesc.Count = 1;
+        dst.Format = bgra;
+        dst.Usage = D3D11_USAGE_DEFAULT;
+        dst.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> texture;
+        if (FAILED(hr = device->CreateTexture2D(&dst, nullptr, &texture))) return hr;
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outView{};
+        outView.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        ComPtr<ID3D11VideoProcessorOutputView> output;
+        hr = videoDevice->CreateVideoProcessorOutputView(texture.Get(), videoFormats.Get(), &outView, &output);
+        if (FAILED(hr)) return hr;
+
+        const D3D11_QUERY_DESC query{D3D11_QUERY_EVENT, 0};
+        ComPtr<ID3D11Query> ready;
+        if (FAILED(hr = device->CreateQuery(&query, &ready))) return hr;
+        auto* processor = videoProcessor.Get();
+        const RECT crop{LONG(layout.cropX), LONG(layout.cropY),
+                        LONG(layout.cropX + width), LONG(layout.cropY + height)};
+        const RECT target{0, 0, LONG(width), LONG(height)};
+        videoContext->VideoProcessorSetStreamFrameFormat(processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+        videoContext->VideoProcessorSetStreamAutoProcessingMode(processor, 0, FALSE);
+        videoContext->VideoProcessorSetStreamSourceRect(processor, 0, TRUE, &crop);
+        videoContext->VideoProcessorSetStreamDestRect(processor, 0, TRUE, &target);
+        videoContext->VideoProcessorSetOutputTargetRect(processor, TRUE, &target);
+        videoContext->VideoProcessorSetStreamColorSpace1(processor, 0, layout.colorSpace);
+        videoContext->VideoProcessorSetOutputColorSpace1(processor, rgb);
+        videoContext->VideoProcessorSetOutputAlphaFillMode(processor, D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE, 0);
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = input.Get();
+        if (FAILED(hr = videoContext->VideoProcessorBlt(processor, output.Get(), 0, 1, &stream))) return hr;
+        immediate->End(ready.Get());
+        immediate->Flush();
+        const auto start = Clock::now();
+        for (;;) {
+            BOOL complete = FALSE;
+            hr = immediate->GetData(ready.Get(), &complete, sizeof(complete), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            if (FAILED(hr)) return hr;
+            if (hr == S_OK && complete) break;
+            const auto elapsed = Clock::now() - start;
+            if (elapsed >= std::chrono::milliseconds(maxReadbackWaitMs)) return DXGI_ERROR_WAIT_TIMEOUT;
+            if (elapsed < std::chrono::milliseconds(2)) SwitchToThread();
+            else Sleep(1);
+        }
+        slot.renderTarget = std::move(texture);
         return S_OK;
     }
 
@@ -453,7 +601,12 @@ class Decoder {
         if (FAILED(hr = sample->GetBufferByIndex(0, &buffer))) return hr;
         ComPtr<IMFDXGIBuffer> dxgi;
         slot.dxgi = SUCCEEDED(buffer.As(&dxgi));
-        if (slot.dxgi) {
+        if (gpuOutput) {
+            if (!slot.dxgi) return MF_E_UNSUPPORTED_D3D_TYPE;
+            // Retain the MF surface even on a failed wait until the context is freed.
+            slot.sample = sample;
+            if (FAILED(hr = renderTexture(dxgi.Get(), slot))) return hr;
+        } else if (slot.dxgi) {
             if (FAILED(hr = stageTexture(dxgi.Get(), slot))) return hr;
         } else {
             slot.buffer = std::move(buffer);
@@ -559,14 +712,15 @@ class Decoder {
     }
 
 public:
-    Decoder(UINT w, UINT h) : width(w), height(h) {}
+    Decoder(UINT w, UINT h, bool gpu = false, ID3D11Device* renderDevice = nullptr)
+        : gpuOutput(gpu), requestedDevice(renderDevice), width(w), height(h) {}
     ~Decoder() { stop(); }
 
     HRESULT start() {
         HRESULT hr = mf.start();
         if (FAILED(hr)) return hr;
         hr = configure(true);
-        return FAILED(hr) ? configure(false) : hr;
+        return FAILED(hr) && !gpuOutput ? configure(false) : hr;
     }
 
     bool flush() {
@@ -580,6 +734,7 @@ public:
     }
 
     int push(const BYTE* data, DWORD size, LONGLONG time, BYTE* dst, DWORD waitMs, LONGLONG* pts) {
+        if (gpuOutput) return E_INVALIDARG;
         if (!transform) return E_FAIL;
         if (!data) {
             const HRESULT hr = readback(dst, waitMs, pts);
@@ -623,6 +778,24 @@ public:
             hr = decodeAndRead(sample.Get(), dst, waitMs, pts);
         }
         return readbackResult(hr);
+    }
+
+    int pushGpu(const BYTE* data, DWORD size, LONGLONG time, void** texture, LONGLONG* pts) {
+        if (!gpuOutput || !transform) return E_INVALIDARG;
+        if (data) {
+            ComPtr<IMFSample> input;
+            HRESULT hr = makeInput(data, size, time, isIdr(data, size), discontinuity, &input);
+            if (FAILED(hr)) return hr;
+            if (FAILED(hr = decode(input.Get()))) return hr;
+        }
+        if (!pendingFrames) return NoOutput;
+        auto& slot = frames[firstFrame];
+        *pts = slot.pts;
+        *texture = slot.renderTarget.Detach();
+        slot.sample.Reset();
+        --pendingFrames;
+        firstFrame = pendingFrames ? (firstFrame + 1) % frames.size() : 0;
+        return FrameReady;
     }
 
     int pushLegacy(const BYTE* data, DWORD size, BYTE* dst) {
@@ -697,4 +870,28 @@ extern "C" void rcr_mf_decoder_free(void* ctx) {
 
 extern "C" int rcr_mf_decoder_flush(void* ctx) {
     return ctx && static_cast<Decoder*>(ctx)->flush();
+}
+
+extern "C" void* rcr_mf_decoder_new_gpu(uint32_t width, uint32_t height, void* d3d11_device) {
+    if (!width || !height || width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
+        || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) return nullptr;
+    try {
+        auto decoder = std::make_unique<Decoder>(width, height, true, static_cast<ID3D11Device*>(d3d11_device));
+        return SUCCEEDED(decoder->start()) ? decoder.release() : nullptr;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+extern "C" int rcr_mf_decoder_push_gpu(void* ctx, const uint8_t* annex_b, size_t bytes,
+                                       int64_t input_pts, void** texture, int64_t* output_pts) {
+    if (!texture) return E_INVALIDARG;
+    *texture = nullptr;
+    if (!ctx || (annex_b == nullptr) != (bytes == 0) || bytes > MAXDWORD || input_pts < 0
+        || !output_pts) return E_INVALIDARG;
+    try {
+        return static_cast<Decoder*>(ctx)->pushGpu(annex_b, static_cast<DWORD>(bytes), input_pts, texture, output_pts);
+    } catch (...) {
+        return E_FAIL;
+    }
 }

@@ -28,8 +28,15 @@ enum Backend {
     Gdi(Option<GdiCapturer>),
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum Captured {
+    Pixels(Vec<u8>),
+    // Borrow the current texture from the capturer only during synchronous encode.
+    Texture,
+}
+
 enum Grab {
-    Frame(Vec<u8>),
+    Frame(Captured),
     Idle,
     Failed,
 }
@@ -281,7 +288,7 @@ impl Capturer {
     }
 
     /// 抓一帧，`Ok(None)` 表示本轮无新内容。可请求 DXGI 提供桌面更新范围。
-    pub fn grab_with_damage(&mut self, collect_damage: bool) -> Result<Option<Vec<u8>>, String> {
+    pub(crate) fn grab_stream(&mut self, collect_damage: bool, gpu: bool) -> Result<Option<Captured>, String> {
         if !self.poll_desktop() || (self.recovering && Instant::now() < self.recover_retry_at) {
             self.consecutive_failures = 0;
             return Ok(None);
@@ -289,7 +296,7 @@ impl Capturer {
         // GDI updates the capture rectangle when it rebuilds after a layout change.
         let was_gdi_fallback = self.is_gdi_fallback();
         let old_layout = (self.origin, self.width, self.height);
-        let mut r = self.grab_inner(collect_damage);
+        let mut r = self.grab_inner(collect_damage, gpu);
         // The desktop may switch while an OS capture call is in progress.
         if !self.poll_desktop() {
             return Ok(None);
@@ -302,7 +309,7 @@ impl Capturer {
         }
         if self.take_due_gdi_reprobe(now) {
             match self.try_restore_dxgi() {
-                Ok(Some(frame)) => r = Ok(Grab::Frame(frame)),
+                Ok(Some(frame)) => r = Ok(Grab::Frame(Captured::Pixels(frame))),
                 Ok(None) => {}
                 Err(e) => Self::throttle(&mut self.last_log, format!("DXGI 恢复尝试失败: {e}")),
             }
@@ -313,7 +320,7 @@ impl Capturer {
         self.finish_grab(r)
     }
 
-    fn finish_grab(&mut self, result: Result<Grab, String>) -> Result<Option<Vec<u8>>, String> {
+    fn finish_grab(&mut self, result: Result<Grab, String>) -> Result<Option<Captured>, String> {
         match result {
             Ok(Grab::Frame(frame)) => {
                 self.recovering = false;
@@ -341,9 +348,16 @@ impl Capturer {
         }
     }
 
+    pub(crate) fn texture(&self) -> Option<&windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> {
+        match &self.inner {
+            Backend::Dxgi(Some(d)) => d.texture(),
+            _ => None,
+        }
+    }
+
     /// 本次抓帧相对前一次成功采集的更新范围，坐标为采集纹理像素。
     /// 每项为 [left, top, right, bottom]，右、下边界不包含在内。
-    /// 仅在 `grab_with_damage(true)` 返回新帧后才可能有更新范围。
+    /// 仅在 `grab_stream(true, false)` 返回新帧后才可能有更新范围。
     pub fn damage(&self) -> Option<&[[i32; 4]]> {
         match &self.inner {
             Backend::Dxgi(Some(d)) => d.damage(),
@@ -368,7 +382,7 @@ impl Capturer {
         }
     }
 
-    fn grab_inner(&mut self, collect_damage: bool) -> Result<Grab, String> {
+    fn grab_inner(&mut self, collect_damage: bool, gpu: bool) -> Result<Grab, String> {
         match self.inner {
             Backend::Dxgi(None) => match DxgiCapturer::new(self.monitor_index) {
                 Ok(d) => {
@@ -393,8 +407,9 @@ impl Capturer {
             Backend::Dxgi(Some(d)) => {
                 // 让 DXGI 的等待时间跟着当前帧率走，避免一次超时吃掉多帧
                 d.set_timeout_ms(self.grab_timeout_ms);
-                match d.grab_frame(collect_damage) {
-                    Ok(true) => Ok(Grab::Frame(d.take_frame())),
+                match d.grab_stream(collect_damage, gpu) {
+                    Ok(true) if d.texture().is_some() => Ok(Grab::Frame(Captured::Texture)),
+                    Ok(true) => Ok(Grab::Frame(Captured::Pixels(d.take_frame()))),
                     Ok(false) => Ok(Grab::Idle),
                     Err(DxgiGrabError::Capture(e)) => self.dxgi_failed("采集", e),
                     Err(DxgiGrabError::Readback(e)) => self.dxgi_failed("读回", e),
@@ -405,7 +420,7 @@ impl Capturer {
                 let force_frame =
                     self.needs_keyframe || self.recovering || self.failure_streak != 0;
                 match g.grab_changed(force_frame) {
-                    Ok(true) => Ok(Grab::Frame(std::mem::take(&mut g.buf))),
+                    Ok(true) => Ok(Grab::Frame(Captured::Pixels(std::mem::take(&mut g.buf)))),
                     Ok(false) => Ok(Grab::Idle),
                     Err(e) => {
                         Self::throttle(
@@ -424,7 +439,7 @@ impl Capturer {
                         self.origin = g.origin;
                         self.needs_keyframe = true;
                         match g.grab() {
-                            Ok(_) => Ok(Grab::Frame(std::mem::take(&mut g.buf))),
+                            Ok(_) => Ok(Grab::Frame(Captured::Pixels(std::mem::take(&mut g.buf)))),
                             Err(e2) => {
                                 Self::throttle(
                                     &mut self.last_log,
@@ -555,8 +570,8 @@ mod tests {
             assert_eq!(cap.dxgi_failures, i);
         }
         assert_eq!(
-            cap.finish_grab(Ok(Grab::Frame(vec![1]))).unwrap(),
-            Some(vec![1])
+            cap.finish_grab(Ok(Grab::Frame(Captured::Pixels(vec![1])))).unwrap(),
+            Some(Captured::Pixels(vec![1]))
         );
         assert_eq!(cap.dxgi_failures, 0);
         assert_eq!(cap.consecutive_failures, 0);
@@ -578,8 +593,8 @@ mod tests {
         assert_eq!(cap.finish_grab(Ok(Grab::Failed)).unwrap(), None);
         assert_eq!(cap.consecutive_failures, 2);
         assert_eq!(
-            cap.finish_grab(Ok(Grab::Frame(vec![1]))).unwrap(),
-            Some(vec![1])
+            cap.finish_grab(Ok(Grab::Frame(Captured::Pixels(vec![1])))).unwrap(),
+            Some(Captured::Pixels(vec![1]))
         );
         assert!(!cap.recovering);
         assert_eq!(cap.consecutive_failures, 0);
@@ -636,7 +651,10 @@ mod tests {
                 drop(owner.take());
             }
             let tick = Instant::now();
-            let frame = cap.grab_with_damage(false).unwrap();
+            let frame = cap.grab_stream(false, false).unwrap().map(|f| match f {
+                Captured::Pixels(data) => data,
+                Captured::Texture => panic!("CPU capture requested"),
+            });
             if cap.backend_name() == "DXGI" {
                 assert!(cap.needs_keyframe);
                 assert!(cap.fallback_retry.is_none());

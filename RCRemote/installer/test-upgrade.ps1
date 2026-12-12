@@ -11,7 +11,7 @@ $source = Get-Content -Raw "$PSScriptRoot/windows.iss"
 $source = $source -replace '(?m)^AppId=.*',"AppId=RCRemoteTest$([guid]::NewGuid())`nUninstallable=no`nCreateUninstallRegKey=no`nUsePreviousAppDir=no" -replace '(?m)^SetupIconFile=.*','' -replace '(?s)\[Icons\].*?\[Code\]','[Code]'
 if ($Legacy) { $source = $source -replace '(?s)\[Code\].*','' }
 Set-Content "$root\test.iss" $source -Encoding utf8
-& $Compiler /Q /DAppVersion=1.0.0 "/DAppExe=$payload" "/O$stage" "$root\test.iss"
+& $Compiler /Q /DAppVersion=1.0.0 "/DAppExe=$payload" "/DUpdaterExe=$payload" "/O$stage" "$root\test.iss"
 if ($LASTEXITCODE) { throw 'Test setup compilation failed' }
 @"
 using System;

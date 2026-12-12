@@ -1,6 +1,6 @@
 //! 采集、差分、限速和推送。
 
-use crate::capturer::Capturer;
+use crate::capturer::{Captured, Capturer};
 use crate::display::{DisplayChange, DisplayModes, Resolution};
 use crate::telemetry::{HostTimings, StallDetector, StallStage, Timing};
 use rcremote::assembler::MAX_FRAME_BYTES;
@@ -298,6 +298,8 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut adaptive = Adaptation::default();
     let mut previous = None::<(Picture, Arc<Vec<u8>>)>;
     let mut latest = None::<Arc<Vec<u8>>>;
+    let mut gpu_allowed = std::env::var_os("RCR_GPU_ENCODE").as_deref() != Some(std::ffi::OsStr::new("0"));
+    let mut gpu_reported = false;
     let mut latest_needs_encoding = false;
     let mut last_partial_tile = None;
     let mut pending: Option<PendingFrame> = None;
@@ -474,6 +476,10 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         }
         let settings_changed = encoding != Some(next_encoding);
         let expired_video = expired_video && recovery_ack.is_none();
+        if encoder_changed && !hardware_video {
+            // H.264 packets carry no desktop-delta baseline when encoded on the GPU.
+            previous = None;
+        }
         if encoder_changed {
             hardware = h264::HardwareStream::default();
         }
@@ -648,7 +654,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 && !cap.needs_keyframe && cap.backend_name() == "GDI")
                 .then_some((cap.monitor_index, cap.origin, cap.width, cap.height));
             let capture_started = Instant::now();
-            let grabbed = cap.grab_with_damage(damage_matches_baseline);
+            let grabbed = cap.grab_stream(damage_matches_baseline, hardware_video && gpu_allowed);
             let capture_time = capture_started.elapsed();
             let acquisition = cap.take_dxgi_acquisitions();
             window.dxgi_pointer_only += acquisition.pointer_only;
@@ -701,7 +707,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                         .as_ref()
                         .is_some_and(|(change, _)| size != change.target)
                     {
-                        cap.recycle(data);
+                        if let Captured::Pixels(pixels) = data { cap.recycle(pixels); }
                         continue;
                     }
                     window.captured_frames.record(capture_time);
@@ -713,7 +719,11 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                         window.replaced += 1;
                         recycle(&mut cap, frame.data);
                     }
-                    if let Some(old) = latest.replace(Arc::new(data)) {
+                    let pixels = match data {
+                        Captured::Pixels(data) => Some(Arc::new(data)),
+                        Captured::Texture => None,
+                    };
+                    if let Some(old) = std::mem::replace(&mut latest, pixels) {
                         recycle(&mut cap, old);
                     }
                     true
@@ -752,24 +762,44 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 )
             };
             let full = need_keyframe || previous.as_ref().is_none_or(|(sent, _)| *sent != picture);
-            if let Some(source) = latest
-                .as_ref()
-                .filter(|_| pending.is_none() && (latest_needs_encoding || full || bitrate_refresh || hardware.needs_input()))
+            let texture = cap.texture().filter(|_| gpu_allowed && hardware_video && latest.is_none());
+            if pending.is_none() && (latest_needs_encoding || full || bitrate_refresh || hardware.needs_input())
+                && (texture.is_some() || latest.is_some())
             {
                 let fresh_capture = latest_needs_encoding || (full && !hardware.needs_input());
                 latest_needs_encoding = false;
                 bitrate_refresh = false;
                 let start = Instant::now();
-                let data = picture.pixels(source, width, height, stride);
-                let damage = if damage_matches_baseline && changed && Arc::ptr_eq(source, &data) {
+                // GPU frames never feed the CPU scaler or delta path. Only their
+                // compressed payload and metadata survive the synchronous submit.
+                let data = latest.as_ref().map(|source| picture.pixels(source, width, height, stride))
+                    .unwrap_or_default();
+                let damage = if damage_matches_baseline && changed && latest.as_ref().is_some_and(|source| Arc::ptr_eq(source, &data)) {
                     cap.damage()
                 } else {
                     None
                 };
                 window.region_scans += u64::from(damage.is_some() && !full);
                 let frame = if let Some(settings) = hardware_settings {
-                    match hardware.prepare(picture, data, settings, frame_id, cap.monitor_index as u8, full, fresh_capture) {
-                        Ok(frame) => frame,
+                    match hardware.prepare(picture, data, texture, settings, frame_id, cap.monitor_index as u8, full, fresh_capture) {
+                        Ok(frame) => {
+                            if texture.is_some() && !gpu_reported {
+                                gpu_reported = true;
+                                rcremote::info!("[host] video_path=dxgi_gpu_nv12");
+                            }
+                            frame
+                        }
+                        Err(error) if texture.is_some() => {
+                            // A rejected D3D surface is not an H.264 failure. On
+                            // the next tick materialize the retained snapshot even
+                            // if the desktop is static. Start a new prediction chain.
+                            rcremote::warn2!("[host] video_path=bgra_h264 fallback={error}");
+                            gpu_allowed = false;
+                            hardware = h264::HardwareStream::default();
+                            previous = None;
+                            need_keyframe = true;
+                            continue;
+                        }
                         Err(error) => {
                             ctx.state.lock().unwrap().hardware_video = false;
                             ctx.writer.lock().unwrap().send(&Frame::new(

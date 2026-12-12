@@ -52,6 +52,8 @@ struct Format {
     }
 };
 
+#include "mf_encoder_texture.h"
+
 // Limited-range BT.709. Average chroma over each 2x2 block before rounding.
 #ifdef RCR_MF_ENCODER_SSE2
 __m128i dot4(__m128i lo, __m128i hi, __m128i weights) {
@@ -428,7 +430,10 @@ public:
         check(raw->SetUINT32(MF_MT_SAMPLE_SIZE, format_.nv12_bytes));
         check(raw->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, TRUE));
         check(mft_->SetInputType(input_, raw.Get(), 0));
-        if (adapter) gpu_.initialize_pool(format_, raw.Get());
+        if (adapter) {
+            gpu_.initialize_pool(format_, raw.Get());
+            raw_ = raw;
+        }
         refresh_output();
         check(mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0));
         streaming_ = true;
@@ -444,13 +449,33 @@ public:
         return 1;
     }
 
-    int push(const BYTE* bgra, UINT32 stride, bool force_idr, LONGLONG& input_pts) {
+    int push(const BYTE* bgra, UINT32 stride, ID3D11Texture2D* texture,
+             bool force_idr, LONGLONG& input_pts) {
         delivered_ = {};
+        if (texture && !raw_) return texture_fallback;
         ComPtr<IMFSample> sample;
         const auto input_deadline = Clock::now() + 60ms;
-        while (in_flight_count_ == in_flight_.size() || !input_credits_ ||
-               !prepare_input(bgra, stride, sample)) {
-            if (Clock::now() >= input_deadline) check(timed_out);
+        while (true) {
+            if (in_flight_count_ < in_flight_.size() && input_credits_) {
+                if (!texture) {
+                    if (prepare_input(bgra, stride, sample)) break;
+                } else {
+                    try {
+                        if (!texture_input_) {
+                            texture_input_ = std::make_unique<TextureInput>(
+                                gpu_.device.Get(), gpu_.context.Get(), gpu_.manager.Get(), raw_.Get(), format_);
+                        }
+                        if (texture_input_->prepare(gpu_.device.Get(), gpu_.context.Get(),
+                                                    format_, texture, sample)) break;
+                    } catch (...) {
+                        return texture_fallback;
+                    }
+                }
+            }
+            if (Clock::now() >= input_deadline) {
+                if (texture) return texture_fallback;
+                check(timed_out);
+            }
             if (!poll_event()) pause_polling();
         }
 
@@ -458,7 +483,9 @@ public:
         check(sample->SetSampleTime(pts));
         check(sample->SetSampleDuration(format_.time(frame_ + 1) - pts));
         if (force_idr) check(set_u32(CODECAPI_AVEncVideoForceKeyFrame, 1));
-        check(mft_->ProcessInput(input_, sample.Get(), 0));
+        const HRESULT submitted = mft_->ProcessInput(input_, sample.Get(), 0);
+        if (texture && FAILED(submitted)) return texture_fallback;
+        check(submitted);
         sample.Reset();
         --input_credits_;
         in_flight_[in_flight_count_++] = pts;
@@ -574,6 +601,8 @@ private:
 
     Format format_;
     GpuInput gpu_;
+    ComPtr<IMFMediaType> raw_;
+    std::unique_ptr<TextureInput> texture_input_;
     ComPtr<IMFActivate> activation_;
     ComPtr<IMFTransform> mft_;
     ComPtr<IMFMediaEventGenerator> events_;
@@ -653,6 +682,7 @@ struct Request {
     int status = 0;
     LONGLONG input_pts = no_pts;
     const Packet* packet = nullptr;
+    ID3D11Texture2D* texture = nullptr;
 };
 
 // The worker owns the COM apartment and all MF/D3D objects. The C caller waits
@@ -721,7 +751,7 @@ private:
                         if (request.bitrate) {
                             request.status = encoder->set_bitrate(request.bitrate);
                         } else {
-                            request.status = encoder->push(request.bgra, request.stride, request.force_idr,
+                            request.status = encoder->push(request.bgra, request.stride, request.texture, request.force_idr,
                                                            request.input_pts);
                             if (request.status == 1) request.packet = &encoder->delivered();
                         }
@@ -824,6 +854,39 @@ extern "C" int rcr_mf_encoder_push(void* ctx, const uint8_t* bgra, size_t bgra_l
     }
     try {
         Request request{bgra, stride, force_idr != 0};
+        encoder->submit(request);
+        if (request.status >= 0) *input_pts = request.input_pts;
+        if (request.status == 1) {
+            *data = request.packet->bytes.data();
+            *len = request.packet->bytes.size();
+            *is_idr = request.packet->idr;
+            *output_pts = request.packet->pts;
+        }
+        return request.status;
+    } catch (...) {
+        return E_FAIL;
+    }
+}
+
+// As with BGRA push, serialize calls per encoder. Submit subresource zero
+// after issuing all producer work for the frame. The worker borrows the
+// source through this call and enables immediate-context multithread protection.
+// -10 means the texture was not accepted and may be retried as CPU BGRA.
+extern "C" int rcr_mf_encoder_push_texture(void* ctx, void* texture, int force_idr,
+                                           const uint8_t** data, size_t* len, int* is_idr,
+                                           int64_t* input_pts, int64_t* output_pts) noexcept {
+    if (data) *data = nullptr;
+    if (len) *len = 0;
+    if (is_idr) *is_idr = 0;
+    if (input_pts) *input_pts = no_pts;
+    if (output_pts) *output_pts = no_pts;
+    auto* encoder = static_cast<Encoder*>(ctx);
+    if (!encoder || !data || !len || !is_idr || !input_pts || !output_pts) return E_INVALIDARG;
+    if (!texture) return texture_fallback;
+    try {
+        Request request;
+        request.texture = static_cast<ID3D11Texture2D*>(texture);
+        request.force_idr = force_idr != 0;
         encoder->submit(request);
         if (request.status >= 0) *input_pts = request.input_pts;
         if (request.status == 1) {

@@ -29,13 +29,16 @@ pub(crate) mod frame_damage;
 mod video_decode;
 mod bulk;
 use frame_damage::{DamageHistory, FrameStamp};
-use video_decode::{DecodeError, Decoded, VideoDecoder};
+use video_decode::{DecodeError, Decoded, FramePixels, VideoDecoder};
 
 pub struct FrameInfo {
     pub width: u32,
     pub height: u32,
     pub stride: usize,
     pub data: Arc<Vec<u8>>,
+    /// GPU frames own a completed BGRA texture and have empty CPU data.
+    #[cfg(windows)]
+    pub gpu_texture: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
     pub monitor: u8,
     pub true_color: bool,
     pub hardware_video: bool,
@@ -66,6 +69,9 @@ impl FrameInfo {
 }
 
 pub type LatestFrame = Arc<Mutex<Option<Arc<FrameInfo>>>>;
+
+#[cfg(windows)]
+type VideoSink = Arc<dyn Fn(Option<&FrameInfo>) + Send + Sync>;
 
 pub enum NetEvent {
     /// Verified peer identity for the following `Connected` event.
@@ -269,6 +275,10 @@ struct Outbox {
     clipboard_epoch: AtomicU64,
     cached_image_transfer: AtomicU32,
     video_codec: Mutex<VideoCodecSelection>,
+    #[cfg(windows)]
+    gpu_decode_enabled: AtomicBool,
+    #[cfg(windows)]
+    video_sink: Mutex<Option<VideoSink>>,
     target_fps: AtomicU32,
     file_credit: FileCredit,
     clipboard_ping: Mutex<Option<(u32, SyncSender<()>)>>,
@@ -595,8 +605,24 @@ impl Outbox {
         if selection.attempt() != Some(attempt) {
             return None;
         }
+        #[cfg(windows)]
+        if frame.gpu_texture.is_some() && !self.gpu_decode_enabled.load(Ordering::Acquire) {
+            return None;
+        }
         *selection = VideoCodecSelection::H264(attempt);
-        Some(presentation.submit(frame, events, wake))
+        let (replaced, _frame) = presentation.submit(frame, events, wake);
+        drop(selection);
+        #[cfg(windows)]
+        presentation.notify_sink(self, &_frame);
+        Some(replaced)
+    }
+
+    #[cfg(windows)]
+    fn notify_video_sink(&self, frame: Option<&FrameInfo>) {
+        let sink = self.video_sink.lock().unwrap().clone();
+        if let Some(sink) = sink {
+            sink(frame);
+        }
     }
 
     fn send(&self, kind: MsgType, payload: Vec<u8>) {
@@ -1115,6 +1141,30 @@ impl ClientHandle {
         self.send(MsgType::RequestKeyFrame, Vec::new());
     }
 
+    /// Installs a receive-thread callback for future frames and invalidations.
+    /// It should hand off work promptly and clone any data it needs to retain.
+    #[cfg(windows)]
+    pub(crate) fn set_video_sink(&self, sink: Option<VideoSink>) {
+        let previous = std::mem::replace(&mut *self.out.video_sink.lock().unwrap(), sink);
+        drop(previous);
+    }
+
+    /// Opt in only after the renderer can import D3D11 textures.
+    #[cfg(windows)]
+    pub fn set_gpu_decode_enabled(&self, enabled: bool) {
+        if self.out.gpu_decode_enabled.swap(enabled, Ordering::AcqRel) != enabled
+            && self.out.video_codec.lock().unwrap().attempt().is_some()
+        {
+            self.request_keyframe();
+        }
+    }
+
+    /// Keep H.264 selected and resume with CPU pixels at an IDR.
+    #[cfg(windows)]
+    pub fn gpu_decode_failed(&self) {
+        self.set_gpu_decode_enabled(false);
+    }
+
     #[cfg(windows)]
     pub(crate) fn set_hardware_video(&self, enabled: bool) {
         self.out.request_hardware_video(enabled);
@@ -1448,6 +1498,8 @@ fn start_with(
         let connection = establish(&events, &worker_pending);
         if worker_pending.is_cancelled() {
             worker_out.close();
+            #[cfg(windows)]
+            worker_out.notify_video_sink(None);
             return;
         }
         let event = match connection {
@@ -1472,6 +1524,8 @@ fn start_with(
             }
             Err(error) => {
                 worker_out.close();
+                #[cfg(windows)]
+                worker_out.notify_video_sink(None);
                 NetEvent::ConnectionFailed(error)
             }
         };
@@ -1601,11 +1655,19 @@ struct Presentation {
     latest: LatestFrame,
     damage: DamageHistory,
     frames: u64,
+    #[cfg(windows)]
+    sink_source: Option<(bool, bool)>,
 }
 
 impl Presentation {
     fn new() -> Self {
-        Self { latest: LatestFrame::default(), damage: DamageHistory::default(), frames: 0 }
+        Self {
+            latest: LatestFrame::default(),
+            damage: DamageHistory::default(),
+            frames: 0,
+            #[cfg(windows)]
+            sink_source: None,
+        }
     }
 
     fn invalidate(&mut self) {
@@ -1614,12 +1676,29 @@ impl Presentation {
         self.damage.clear();
     }
 
-    fn submit(&mut self, mut frame: FrameInfo, events: &Sender<NetEvent>, wake: Option<&(dyn Fn() + Send + Sync)>) -> bool {
+    #[cfg(windows)]
+    fn clear_sink(&mut self, out: &Outbox) {
+        self.sink_source = None;
+        out.notify_video_sink(None);
+    }
+
+    #[cfg(windows)]
+    fn notify_sink(&mut self, out: &Outbox, frame: &FrameInfo) {
+        let source = (frame.hardware_video, frame.gpu_texture.is_some());
+        if self.sink_source.is_some_and(|previous| previous != source) {
+            self.clear_sink(out);
+        }
+        self.sink_source = Some(source);
+        out.notify_video_sink(Some(frame));
+    }
+
+    fn submit(&mut self, mut frame: FrameInfo, events: &Sender<NetEvent>, wake: Option<&(dyn Fn() + Send + Sync)>) -> (bool, Arc<FrameInfo>) {
         self.frames += 1;
         frame.damage = self.damage;
         frame.record_damage(self.frames);
         self.damage = frame.damage;
-        let replaced = self.latest.lock().unwrap().replace(Arc::new(frame)).is_some();
+        let frame = Arc::new(frame);
+        let replaced = self.latest.lock().unwrap().replace(Arc::clone(&frame)).is_some();
         if !replaced {
             if let Some(wake) = wake {
                 if events.send(NetEvent::Frame(self.latest.clone())).is_ok() {
@@ -1629,23 +1708,32 @@ impl Presentation {
                 emit(events, NetEvent::Frame(self.latest.clone()));
             }
         }
-        replaced
+        (replaced, frame)
     }
 }
 
 fn ready_frame(
     begin: &codec::FrameBegin,
-    canvas: Arc<Vec<u8>>,
+    pixels: FramePixels,
     session: u64,
     epoch: u32,
     frame_id: u32,
     tiles: Vec<codec::TileDesc>,
 ) -> FrameInfo {
+    #[cfg(windows)]
+    let (data, gpu_texture) = match pixels {
+        FramePixels::Cpu(data) => (data, None),
+        FramePixels::Gpu(texture) => (Arc::default(), Some(texture)),
+    };
+    #[cfg(not(windows))]
+    let FramePixels::Cpu(data) = pixels;
     FrameInfo {
         width: begin.width.into(),
         height: begin.height.into(),
         stride: usize::from(begin.width) * 4,
-        data: canvas,
+        data,
+        #[cfg(windows)]
+        gpu_texture,
         monitor: begin.monitor,
         true_color: !begin.is_h264() && begin.fmt == codec::FMT_BGRA,
         hardware_video: begin.is_h264(),
@@ -1678,7 +1766,11 @@ fn receive(
         None => (None, None),
     };
     let (mut reader, writer) = conn.into_split();
-    let Some(mut video) = reader.video_receiver() else { return tr!("画面需要 QUIC 会话", "Video requires a QUIC session").into() };
+    let Some(mut video) = reader.video_receiver() else {
+        #[cfg(windows)]
+        out.notify_video_sink(None);
+        return tr!("画面需要 QUIC 会话", "Video requires a QUIC session").into();
+    };
     let mut video_epoch = 0;
     let mut blocked_epoch = None;
     let mut waiting_video = None;
@@ -1755,17 +1847,27 @@ fn receive(
         }
 
         let now = Instant::now();
+        #[cfg(windows)]
+        if decoder.set_gpu_enabled(out.gpu_decode_enabled.load(Ordering::Acquire)) {
+            presentation.invalidate();
+            presentation.clear_sink(&out);
+            last_h264 = None;
+        }
         if last_h264.as_ref().is_some_and(|(_, attempt)| out.video_codec.lock().unwrap().attempt() != Some(*attempt)) {
             decoder.discard_h264();
             presentation.damage.clear();
+            #[cfg(windows)]
+            if presentation.sink_source.is_some_and(|(h264, _)| h264) {
+                presentation.clear_sink(&out);
+            }
             last_h264 = None;
         }
         if let Some((begin, attempt)) = last_h264.as_ref().filter(|_| decoder.readback_wake_at().is_some_and(|at| now >= at)) {
             let attempt = *attempt;
             match decoder.poll_readback(now) {
-                Ok(Decoded::Frame(canvas)) => {
+                Ok(Decoded::Frame(pixels)) => {
                     if let Some(id) = decoder.output_frame_id {
-                        let frame = ready_frame(begin, canvas, session, video_epoch, id, Vec::new());
+                        let frame = ready_frame(begin, pixels, session, video_epoch, id, Vec::new());
                         if let Some(replaced) = out.submit_h264(attempt, &mut presentation, frame, events, frame_wake) {
                             window.frames += 1;
                             video_codec = "h264";
@@ -1775,6 +1877,8 @@ fn receive(
                 }
                 Ok(Decoded::HardwareNeedsKeyframe | Decoded::NeedsKeyframe) => {
                     presentation.damage.clear();
+                    #[cfg(windows)]
+                    presentation.clear_sink(&out);
                     last_recovery = now;
                     out.send(MsgType::RequestKeyFrame, Vec::new());
                 }
@@ -1783,6 +1887,8 @@ fn receive(
                     presentation.damage.clear();
                     last_h264 = None;
                     if out.fallback_h264(Some(attempt), true, events) {
+                        #[cfg(windows)]
+                        presentation.clear_sink(&out);
                         rcremote::warn2!("[client:{session:016x}] h264_decoder_unavailable stage=readback");
                     }
                 }
@@ -1843,6 +1949,8 @@ fn receive(
                 if last_h264.as_ref().is_some_and(|(_, previous)| *previous != attempt) {
                     decoder.discard_h264();
                     presentation.damage.clear();
+                    #[cfg(windows)]
+                    presentation.clear_sink(&out);
                 }
                 Some(attempt)
             } else {
@@ -1857,24 +1965,28 @@ fn receive(
             last_h264 = h264_attempt.map(|attempt| (b.clone(), attempt));
             let result = decoder.decode(&packet);
             window.decode.record(started.elapsed());
-            if let Ok(Decoded::Frame(canvas)) = result {
+            if let Ok(Decoded::Frame(pixels)) = result {
                 if let Some(id) = decoder.output_frame_id {
-                    let frame = ready_frame(b, canvas, session, video_epoch, id, packet.tiles);
+                    let frame = ready_frame(b, pixels, session, video_epoch, id, packet.tiles);
                     let replaced = if let Some(attempt) = h264_attempt {
                         let Some(replaced) = out.submit_h264(attempt, &mut presentation, frame, events, frame_wake) else { continue };
                         video_codec = "h264";
                         replaced
                     } else {
                         video_codec = "desktop";
-                        presentation.submit(frame, events, frame_wake)
+                        let (replaced, _frame) = presentation.submit(frame, events, frame_wake);
+                        #[cfg(windows)]
+                        presentation.notify_sink(&out, &_frame);
+                        replaced
                     };
                     window.frames += 1;
                     window.replaced_frames += u64::from(replaced);
                 }
             } else if matches!(result, Ok(Decoded::HardwareNeedsKeyframe)) {
-                // The native decoder has already switched to software. Keep it
-                // alive while it waits for a keyframe to rebuild references.
+                // A decoder output change needs an IDR to rebuild references.
                 presentation.damage.clear();
+                #[cfg(windows)]
+                presentation.clear_sink(&out);
                 last_recovery = Instant::now();
                 out.send(MsgType::RequestKeyFrame, Vec::new());
             } else if !matches!(result, Ok(Decoded::Buffered)) {
@@ -1885,6 +1997,8 @@ fn receive(
                     last_h264 = None;
                     if let Some(attempt) = h264_attempt {
                         if out.fallback_h264(Some(attempt), true, events) {
+                            #[cfg(windows)]
+                            presentation.clear_sink(&out);
                             rcremote::warn2!("[client:{session:016x}] h264_decoder_unavailable stage=packet");
                         }
                     }
@@ -1902,6 +2016,10 @@ fn receive(
             window.gap_recoveries += 1;
             decoder.reset();
             presentation.damage.clear();
+            #[cfg(windows)]
+            if presentation.sink_source.is_some() {
+                presentation.clear_sink(&out);
+            }
             last_recovery = Instant::now();
             out.send(MsgType::RequestKeyFrame, Vec::new());
         }
@@ -1919,7 +2037,9 @@ fn receive(
             Some(MsgType::VideoCodec) => match f.payload.as_slice() {
                 [VIDEO_CODEC_H264] => emit(events, NetEvent::HardwareVideoAvailable),
                 [VIDEO_CODEC_DESKTOP] => {
-                    out.fallback_h264(None, blocked_epoch != Some(video_epoch), events);
+                    if out.fallback_h264(None, blocked_epoch != Some(video_epoch), events) {
+                        presentation.clear_sink(&out);
+                    }
                 }
                 _ => {}
             },
@@ -1933,7 +2053,9 @@ fn receive(
                 if let (Ok(w), Ok(h), Ok(_), Ok(monitor)) = (r.u16(), r.u16(), r.u8(), r.u16()) {
                     video_epoch = f.seq;
                     presentation.invalidate();
-                    decoder = VideoDecoder::default();
+                    #[cfg(windows)]
+                    presentation.clear_sink(&out);
+                    decoder.reset_stream();
                     last_h264 = None;
                     video_codec = "-";
                     let monitors = r.u8().unwrap_or(1) as usize;
@@ -1987,9 +2109,11 @@ fn receive(
                 if let [available @ 0..=1] = f.payload.as_slice() {
                     if *available == 0 {
                         blocked_epoch = Some(video_epoch);
-                        decoder = VideoDecoder::default();
+                        decoder.reset_stream();
                         last_h264 = None;
                         presentation.invalidate();
+                        #[cfg(windows)]
+                        presentation.clear_sink(&out);
                     } else if blocked_epoch == Some(video_epoch) {
                         blocked_epoch = None;
                         out.send(MsgType::RequestKeyFrame, Vec::new());
@@ -2022,6 +2146,8 @@ fn receive(
 
     transfers.cancel.store(true, Ordering::Release);
     out.close();
+    #[cfg(windows)]
+    presentation.clear_sink(&out);
     reader.shutdown();
     if let Some(thread) = bulk_thread {
         let _ = thread.join();
@@ -2151,7 +2277,19 @@ mod tests {
     fn h264_fallback_and_manual_reselect_only_accept_the_current_attempt() {
         use super::{codec, Command, Outbox, Presentation, VideoCodecSelection, VIDEO_CODEC_DESKTOP, VIDEO_CODEC_H264};
 
-        let out = Outbox::default();
+        let out = std::sync::Arc::new(Outbox::default());
+        #[cfg(windows)]
+        let (sink_events, sink_frames) = mpsc::channel();
+        #[cfg(windows)]
+        {
+            let out_ref = std::sync::Arc::downgrade(&out);
+            *out.video_sink.lock().unwrap() = Some(std::sync::Arc::new(move |frame| {
+                let out = out_ref.upgrade().unwrap();
+                assert!(out.video_codec.try_lock().is_ok());
+                assert!(out.video_sink.try_lock().is_ok());
+                sink_events.send(frame.map(|frame| frame.frame_id)).unwrap();
+            }));
+        }
         let (events, incoming) = mpsc::channel();
         let commands = || {
             out.queue.lock().unwrap().drain(..).map(|command| {
@@ -2198,13 +2336,20 @@ mod tests {
                 tile: codec::TILE as u16,
                 tile_count: 0,
             },
-            std::sync::Arc::new(vec![0, 0, 0, 255]), 1, 1, 1, Vec::new(),
+            super::FramePixels::Cpu(std::sync::Arc::new(vec![0, 0, 0, 255])), 1, 1, 1, Vec::new(),
         );
         // A late decode or readback from before the reselect must never publish.
         assert_eq!(out.submit_h264(first, &mut presentation, make_frame(), &events, None), None);
         assert_eq!(out.submit_h264(retry, &mut presentation, make_frame(), &events, None), Some(false));
         assert_eq!(selection(), VideoCodecSelection::H264(retry));
         assert!(matches!(incoming.try_recv(), Ok(NetEvent::Frame(_))));
+        #[cfg(windows)]
+        {
+            assert_eq!(sink_frames.try_recv(), Ok(Some(1)));
+            assert!(sink_frames.try_recv().is_err());
+            presentation.clear_sink(&out);
+            assert_eq!(sink_frames.try_recv(), Ok(None));
+        }
 
         // The host has already switched codecs. While paused, wait for the
         // existing desktop-resume path to request an independent frame.

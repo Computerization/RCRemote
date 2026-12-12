@@ -100,6 +100,10 @@ pub struct DxgiCapturer {
     context: ID3D11DeviceContext,
     dupl: IDXGIOutputDuplication,
     staging: ID3D11Texture2D,
+    // Private GPU snapshot. DXGI duplication textures expire at ReleaseFrame;
+    // a static screen may still need several encoder inputs or another IDR.
+    retained: Option<ID3D11Texture2D>,
+    texture_mode: bool,
     scrgb: bool,
     pub width: i32,
     pub height: i32,
@@ -213,6 +217,8 @@ impl DxgiCapturer {
                 context,
                 dupl,
                 staging,
+                retained: None,
+                texture_mode: false,
                 scrgb,
                 width,
                 height,
@@ -252,9 +258,31 @@ impl DxgiCapturer {
     }
 
     pub(crate) fn grab_frame(&mut self, collect_damage: bool) -> Result<bool, GrabError> {
+        self.grab_stream(collect_damage, false)
+    }
+
+    pub(crate) fn texture(&self) -> Option<&ID3D11Texture2D> {
+        self.retained.as_ref()
+    }
+
+    pub(crate) fn grab_stream(&mut self, collect_damage: bool, gpu: bool) -> Result<bool, GrabError> {
         self.damage.clear();
         if self.lost {
             return Err(GrabError::Capture("DXGI access lost".into()));
+        }
+        self.texture_mode = gpu && !self.scrgb;
+        if !self.texture_mode {
+            if let Some(last) = self.retained.take() {
+                // Switching to desktop deltas or recovering from a driver error
+                // must also work when no new desktop present arrives.
+                self.damage_base_valid = false;
+                unsafe {
+                    self.context.CopyResource(&self.staging, &last);
+                    readback(&self.context, &self.staging, self.stride, self.height as usize,
+                        false, &CopyPlan::Full, &mut self.cpu_baseline, &mut self.buf)?;
+                }
+                return Ok(true);
+            }
         }
         acquire_desktop(self.timeout_ms, |timeout_ms| {
             self.acquire_update(timeout_ms, collect_damage)
@@ -299,7 +327,7 @@ impl DxgiCapturer {
                 self.damage.clear();
             }
             self.have_frame = true;
-            self.damage_base_valid = desktop_updated;
+            self.damage_base_valid = desktop_updated && self.retained.is_none();
             Ok(Update::Desktop)
         }
     }
@@ -318,6 +346,23 @@ impl DxgiCapturer {
             .ok_or_else(|| GrabError::Capture("AcquireNextFrame returned no resource".into()))?
             .cast()
             .map_err(|e| GrabError::Capture(format!("cast texture: {e}")))?;
+        if self.texture_mode {
+            if self.retained.is_none() {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                texture.GetDesc(&mut desc);
+                desc.Usage = D3D11_USAGE_DEFAULT;
+                desc.CPUAccessFlags = 0;
+                desc.BindFlags = 0;
+                desc.MiscFlags = 0;
+                if self._device.CreateTexture2D(&desc, None, Some(&mut self.retained)).is_err() {
+                    self.texture_mode = false;
+                }
+            }
+            if let Some(snapshot) = &self.retained {
+                self.context.CopyResource(snapshot, &texture);
+                return Ok(());
+            }
+        }
         let known_damage = self.damage_base_valid
             && desktop_updated
             && frame_info.AccumulatedFrames != 0
@@ -344,6 +389,7 @@ impl DxgiCapturer {
     }
 
     fn invalidate_frame(&mut self) {
+        self.retained = None;
         self.have_frame = false;
         self.damage.clear();
         self.damage_base_valid = false;
@@ -824,6 +870,72 @@ fn create_staging(
 #[cfg(test)]
 mod readback_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires hardware D3D11 video processor and MF H.264 encoder/decoder"]
+    fn native_texture_round_trip_preserves_red_and_blue() {
+        use std::ffi::c_void;
+        use crate::hardware_video::Encoder;
+        unsafe extern "C" {
+            fn rcr_mf_decoder_new_gpu(w: u32, h: u32, device: *mut c_void) -> *mut c_void;
+            fn rcr_mf_decoder_push_gpu(ctx: *mut c_void, input: *const u8, len: usize,
+                pts: i64, out: *mut *mut c_void, output_pts: *mut i64) -> i32;
+            fn rcr_mf_decoder_free(ctx: *mut c_void);
+        }
+        struct Decoder(*mut c_void);
+        impl Drop for Decoder {
+            fn drop(&mut self) { unsafe { rcr_mf_decoder_free(self.0) }; }
+        }
+        let (device, _) = create_device().unwrap();
+        let (w, h) = (1920, 1080);
+        let mut pixels = vec![0u8; w * h * 4];
+        for (i, px) in pixels.chunks_exact_mut(4).enumerate() {
+            px.copy_from_slice(if i % w < w / 2 { &[0,0,255,255] } else { &[255,0,0,255] });
+        }
+        let source = upload(&device, w as i32, h as i32, &pixels);
+        let mut encoder = Encoder::new(w as u32, h as u32, 60, 12000).unwrap();
+        let decoder = Decoder(unsafe { rcr_mf_decoder_new_gpu(w as u32, h as u32, std::ptr::null_mut()) });
+        assert!(!decoder.0.is_null(), "GPU decoder unavailable");
+        let mut decoded = 0;
+        let mut encoded = 0;
+        let mut last = None;
+        let mut timings = Vec::new();
+        for n in 0..72 {
+            let start = std::time::Instant::now();
+            let (_, unit) = encoder.submit(&[], 0, Some(&source), false).unwrap();
+            if n >= 12 { timings.push(start.elapsed().as_micros()); }
+            let Some(unit) = unit else { continue };
+            encoded += 1;
+            let mut raw = std::ptr::null_mut();
+            let mut pts = -1;
+            let status = unsafe { rcr_mf_decoder_push_gpu(decoder.0, unit.bytes.as_ptr(),
+                unit.bytes.len(), unit.pts, &mut raw, &mut pts) };
+            if status == 0 { continue; }
+            assert_eq!(status, 1, "GPU decoder failure {status:#x}");
+            assert!(!raw.is_null());
+            assert!((0..=unit.pts).contains(&pts));
+            last = Some(unsafe { ID3D11Texture2D::from_raw(raw) });
+            decoded += 1;
+        }
+        timings.sort_unstable();
+        println!("GPU 1080p: encoded={encoded} decoded={decoded} submit_us_p50={} p95={}", timings[29], timings[56]);
+        assert!(decoded >= 60);
+        // Only the test reads back the last image to verify color and channel order.
+        let texture = last.unwrap();
+        let device = unsafe { texture.GetDevice().unwrap() };
+        let ctx = unsafe { device.GetImmediateContext().unwrap() };
+        let staging = create_staging(&device, w as i32, h as i32, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        let mut out = Vec::new();
+        unsafe {
+            ctx.CopyResource(&staging, &texture);
+            readback(&ctx, &staging, w*4, h, false, &CopyPlan::Full, &mut Vec::new(), &mut out).unwrap();
+        }
+        for x in [w/4, w*3/4] {
+            let pos = (h/2*w+x)*4;
+            let px = &out[pos..pos+3];
+            assert!(px.iter().zip(&pixels[pos..pos+3]).all(|(a,b)| a.abs_diff(*b)<24), "BGRA at {x}: {px:?}");
+        }
+    }
 
     #[test]
     fn scrgb_full_readback_overwrites_a_recycled_buffer_with_padded_rows() {

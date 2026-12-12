@@ -5,6 +5,10 @@
   #error "Pass the desktop executable's absolute path with /DAppExe."
 #endif
 
+#ifndef UpdaterExe
+  #error "Pass the native update helper path with /DUpdaterExe."
+#endif
+
 [Setup]
 AppId={{01A24BC1-9389-71B4-AD44-5708DBE4B0CE}
 AppName=RCRemote
@@ -33,6 +37,7 @@ SetupLogging=yes
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
+Source: "{#UpdaterExe}"; DestDir: "{app}"; DestName: "rcr-updater.exe"; Flags: ignoreversion
 Source: "{#AppExe}"; DestDir: "{app}"; DestName: "rcr.exe"; Flags: ignoreversion
 
 [Icons]

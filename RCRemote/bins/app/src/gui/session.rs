@@ -8,6 +8,12 @@ mod remember;
 pub(super) use remember::code_key;
 #[path = "session/video_texture.rs"]
 mod video_texture;
+#[cfg(windows)]
+#[path = "session/gpu_video.rs"]
+mod gpu_video;
+#[cfg(windows)]
+#[path = "session/video_plane.rs"]
+mod video_plane;
 
 #[cfg(windows)]
 use crate::client::VideoCodecSelection;
@@ -379,6 +385,8 @@ pub struct Session {
     peer: Option<PeerInfo>,
     status: String,
     texture: VideoTexture,
+    #[cfg(windows)]
+    gpu_video: gpu_video::GpuVideo,
     presentation: PresentationStats,
     input: RemoteInput,
     size: [u32; 2],
@@ -530,6 +538,8 @@ impl Session {
             peer: None,
             status: String::new(),
             texture: VideoTexture::default(),
+            #[cfg(windows)]
+            gpu_video: gpu_video::GpuVideo::default(),
             presentation: PresentationStats::default(),
             input: RemoteInput::default(),
             size: [0, 0],
@@ -715,7 +725,7 @@ impl Session {
 
     fn automatic_route_allowed(&self, agent: &Agent) -> bool {
         !self.closed && self.method() == ConnectionMethod::Auto && self.route_id.is_some()
-            && self.desktop_available && self.texture.handle.is_some()
+            && self.desktop_available && (self.texture.handle.is_some() || self.has_gpu_picture())
             && (self.view_only || !self.input.awaiting_rearm())
             && self.bitrate_edit.is_none() && !self.reallocate && self.switch_requested.is_none()
             && self.pick_files_requested.is_none() && agent.state.online && agent.supports_route_switch
@@ -1290,6 +1300,10 @@ impl Session {
         self.direct_degraded_since = None;
         self.uac_pause_hint = false;
         self.texture = VideoTexture::default();
+        #[cfg(windows)]
+        {
+            self.gpu_video = gpu_video::GpuVideo::default();
+        }
         self.input = RemoteInput::default();
         self.presentation = PresentationStats::default();
         self.host_timings = HostTimings::default();
@@ -1324,6 +1338,10 @@ impl Session {
                 NetEvent::DisplayModes(modes) => self.modes = Some(modes),
                 NetEvent::ScreenInfo { w, h, monitor, monitors } => {
                     self.texture.invalidate();
+                    #[cfg(windows)]
+                    {
+                        self.gpu_video.clear();
+                    }
                     if [w, h] != self.screen_size || self.monitor != monitor {
                         self.texture.handle = None;
                         self.size = [0, 0];
@@ -1342,6 +1360,10 @@ impl Session {
                     self.desktop_available = available;
                     self.uac_pause_hint = false;
                     if !available {
+                        #[cfg(windows)]
+                        {
+                            self.gpu_video.clear();
+                        }
                         self.handover_frame = None;
                         self.pending_frame = None;
                         self.texture.invalidate();
@@ -1484,8 +1506,28 @@ impl Session {
     }
 
     fn present(&mut self, ctx: &Context, frame: &FrameInfo) {
+        #[cfg(windows)]
+        if let Some(texture) = &frame.gpu_texture {
+            if self.gpu_video.accepts_frames() && ![frame.width, frame.height].contains(&0) {
+                if self.texture.handle.is_some() || self.size != [frame.width, frame.height] || self.monitor != frame.monitor {
+                    self.texture = VideoTexture::default();
+                }
+                self.size = [frame.width, frame.height];
+                self.monitor = frame.monitor;
+                self.actual_true_color = frame.true_color;
+                self.actual_hardware_video = frame.hardware_video;
+                let start = Instant::now();
+                self.gpu_video.latest = Some(texture.clone());
+                self.presentation.record(frame, start, 0);
+            }
+            return;
+        }
         if !has_complete_pixels(frame) {
             return;
+        }
+        #[cfg(windows)]
+        {
+            self.gpu_video.clear();
         }
         let start = Instant::now();
         self.size = [frame.width, frame.height];
@@ -1543,6 +1585,10 @@ impl Session {
         }
         let previous = self.current_preferences();
         let reallocate = self.reallocate;
+        #[cfg(windows)]
+        if let Some(handle) = &self.handle {
+            self.gpu_video.sync_decoder(handle);
+        }
         self.present_pending_frame(ctx);
         let closed = if embedded {
             let mut open = true;
@@ -1720,23 +1766,39 @@ impl Session {
             });
             return;
         }
-        let Some(texture) = self.texture.handle.as_ref() else {
+        let has_gpu = self.has_gpu_picture();
+        if self.texture.handle.is_none() && !has_gpu {
+            #[cfg(windows)]
+            self.gpu_video.paint(ui, ui.max_rect(), false);
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new(tr!("正在等待画面", "Waiting for the remote screen…")).color(Color32::WHITE));
             });
             return;
-        };
+        }
         let available = ui.max_rect();
         let [width, height] = self.size.map(|value| value.max(1) as f32);
         let scale = (available.width() / width).min(available.height() / height);
         let area = egui::Rect::from_center_size(available.center(), egui::vec2(width, height) * scale);
         let response = ui.allocate_rect(area, egui::Sense::click_and_drag());
-        ui.painter().image(
-            texture.id(),
-            area,
-            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        if let Some(texture) = self.texture.handle.as_ref().filter(|_| !has_gpu) {
+            ui.painter().image(
+                texture.id(),
+                area,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        #[cfg(windows)]
+        {
+            // A top-level composition plane would cover egui popups. Return
+            // composition to the GL layer while any floating controls are up.
+            let direct = self.native_viewport.load(Ordering::Acquire)
+                && self.menu.is_none() && !self.overlay && self.status.is_empty()
+                && (self.view_only || !self.input.awaiting_rearm())
+                && self.handle.as_ref().and_then(ClientHandle::download_progress).is_none()
+                && !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false));
+            self.gpu_video.paint(ui, area, direct);
+        }
         if let Some(handle) = &self.handle {
             let size = if self.screen_size.contains(&0) { self.size } else { self.screen_size };
             let input = if self.view_only { CanvasInput::Blocked } else { input };
@@ -1755,6 +1817,13 @@ impl Session {
                 ui.put(banner, egui::Label::new(RichText::new(text).color(Color32::WHITE)).wrap());
             }
         }
+    }
+
+    fn has_gpu_picture(&self) -> bool {
+        #[cfg(windows)]
+        { self.gpu_video.latest.is_some() && self.gpu_video.accepts_frames() }
+        #[cfg(not(windows))]
+        { false }
     }
 
     fn controls(
@@ -2524,7 +2593,11 @@ impl PresentationStats {
         let since = *self.since.get_or_insert(start);
         self.wait.record(start.saturating_duration_since(frame.ready_at));
         self.upload_bytes += upload_bytes as u64;
-        self.unchanged += u64::from(upload_bytes == 0);
+        #[cfg(windows)]
+        let is_gpu = frame.gpu_texture.is_some();
+        #[cfg(not(windows))]
+        let is_gpu = false;
+        self.unchanged += u64::from(!is_gpu && upload_bytes == 0);
         let prepared = Instant::now();
         self.prepare.record(prepared - start);
         if let Some((_, _, previous)) = self.last_frame.replace((frame.session, frame.epoch, prepared)) {
@@ -2574,6 +2647,8 @@ pub(super) mod tests {
         session.events = Some(rx);
         let video_frame = |frame_id, red| {
             Arc::new(FrameInfo {
+                #[cfg(windows)]
+                gpu_texture: None,
                 width: 1,
                 height: 1,
                 stride: 4,
@@ -2649,6 +2724,8 @@ pub(super) mod tests {
 
     fn synthetic_frame(width: u32, height: u32, monitor: u8, epoch: u32, red: u8) -> Arc<FrameInfo> {
         Arc::new(FrameInfo {
+            #[cfg(windows)]
+            gpu_texture: None,
             width, height, stride: width as usize * 4,
             data: Arc::new([0, 0, red, 255].repeat((width * height) as usize)),
             monitor, true_color: true, hardware_video: false, session: 1, epoch,
