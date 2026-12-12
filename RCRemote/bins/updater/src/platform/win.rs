@@ -1,4 +1,5 @@
 use super::{invalid, Result};
+use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::{size_of, zeroed};
@@ -6,9 +7,10 @@ use std::os::windows::{
     ffi::{OsStrExt, OsStringExt},
     fs::OpenOptionsExt,
     io::AsRawHandle,
+    process::CommandExt,
 };
 use std::path::{Path, PathBuf};
-use std::process::Child;
+use std::process::{Child, Command, Stdio};
 use std::ptr::null_mut;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -16,8 +18,8 @@ use windows_sys::Win32::{
     Foundation::*,
     NetworkManagement::IpHelper::{GetExtendedUdpTable, UDP_TABLE_OWNER_PID},
     Security::{
-        EqualSid, GetTokenInformation, TokenElevation, TokenUser, TOKEN_ELEVATION, TOKEN_QUERY,
-        TOKEN_USER,
+        EqualSid, GetLengthSid, GetTokenInformation, TokenElevation, TokenSessionId, TokenUser,
+        TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
     },
     Storage::FileSystem::*,
     System::Com::CoTaskMemFree,
@@ -25,8 +27,9 @@ use windows_sys::Win32::{
     System::SystemInformation::GetSystemDirectoryW,
     System::{Diagnostics::ToolHelp::*, Threading::*},
     UI::Shell::{
-        FOLDERID_LocalAppData, FOLDERID_ProgramFilesX64, SHGetKnownFolderPath, ShellExecuteExW,
-        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+        FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_ProgramFilesX64, FOLDERID_Programs,
+        SHGetKnownFolderPath, ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
+        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
     },
     UI::WindowsAndMessaging::*,
 };
@@ -58,9 +61,106 @@ pub(super) fn machine_exe() -> Result<PathBuf> {
         .join("rcr.exe"))
 }
 
-pub(super) fn retarget_legacy_startup(legacy: &Path) -> Result<()> {
-    let key = windows_sys::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-    let name = windows_sys::w!("RCRemote");
+pub(super) fn retarget_legacy_shortcuts(images: &[PathBuf], machine: &Path) -> Result<()> {
+    if images.is_empty() {
+        return Ok(());
+    }
+    let desktop = known_folder(&FOLDERID_Desktop)?;
+    let programs = known_folder(&FOLDERID_Programs)?;
+    redirect_shortcuts(images, machine, &desktop, &programs)
+}
+
+fn system_powershell() -> Result<PathBuf> {
+    let mut system = [0u16; 32768];
+    let length = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
+    if length == 0 || length as usize >= system.len() {
+        return Err(invalid());
+    }
+    Ok(
+        PathBuf::from(std::ffi::OsString::from_wide(&system[..length as usize]))
+            .join(r"WindowsPowerShell\v1.0\powershell.exe"),
+    )
+}
+
+fn redirect_shortcuts(
+    images: &[PathBuf],
+    machine: &Path,
+    desktop: &Path,
+    programs: &Path,
+) -> Result<()> {
+    let mut targets = Vec::new();
+    for image in images {
+        let image = std::fs::canonicalize(image).and_then(super::local_path)?;
+        let name: Vec<_> = image.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut short = [0u16; 32768];
+        let size =
+            unsafe { GetShortPathNameW(name.as_ptr(), short.as_mut_ptr(), short.len() as u32) };
+        if size > 0 && (size as usize) < short.len() {
+            let path = std::ffi::OsString::from_wide(&short[..size as usize]);
+            if let Ok(alias) = super::local_path(path.into()) {
+                targets.push(alias.to_string_lossy().into_owned());
+            }
+        }
+        targets.push(image.to_string_lossy().into_owned());
+    }
+    let script = r"
+$ErrorActionPreference = 'Stop'
+$env:PSModulePath = [IO.Path]::Combine($PSHOME, 'Modules')
+$shell = New-Object -ComObject WScript.Shell
+$targets = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($target in $env:RCR_LINK_OLD.Split('|')) { [void]$targets.Add($target) }
+$paths = @(
+    [IO.Path]::Combine($env:RCR_LINK_DESKTOP, 'RCRemote.lnk')
+    [IO.Path]::Combine($env:RCR_LINK_PROGRAMS, 'RCRemote.lnk')
+    [IO.Path]::Combine($env:RCR_LINK_PROGRAMS, 'RCRemote', 'RCRemote.lnk')
+)
+$failed = $false
+foreach ($path in $paths) {
+    try {
+        if (![IO.File]::Exists($path) -or ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        $link = $shell.CreateShortcut($path)
+        if (![IO.Path]::IsPathRooted($link.TargetPath)) { continue }
+        $target = [IO.Path]::GetFullPath($link.TargetPath)
+        if ($targets.Contains($target)) {
+            $link.TargetPath = $env:RCR_LINK_MACHINE
+            $link.WorkingDirectory = [IO.Path]::GetDirectoryName($env:RCR_LINK_MACHINE)
+            $link.Save()
+        }
+    } catch {
+        [Console]::Error.WriteLine($_.Exception.Message)
+        $failed = $true
+    }
+}
+if ($failed) { exit 1 }
+";
+    let output = Command::new(system_powershell()?)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .env("RCR_LINK_OLD", targets.join("|"))
+        .env("RCR_LINK_MACHINE", machine)
+        .env("RCR_LINK_DESKTOP", desktop)
+        .env("RCR_LINK_PROGRAMS", programs)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "shortcut handoff failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+}
+
+const RUN_KEY: windows_sys::core::PCWSTR =
+    windows_sys::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_NAME: windows_sys::core::PCWSTR = windows_sys::w!("RCRemote");
+
+fn user_string(
+    key: windows_sys::core::PCWSTR,
+    name: windows_sys::core::PCWSTR,
+) -> Result<Option<String>> {
     let mut value = vec![0u16; 32768];
     let mut bytes = (value.len() * 2) as u32;
     let status = unsafe {
@@ -75,19 +175,65 @@ pub(super) fn retarget_legacy_startup(legacy: &Path) -> Result<()> {
         )
     };
     if status == ERROR_FILE_NOT_FOUND {
-        return Ok(());
+        return Ok(None);
     }
     if status != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(status as i32));
     }
-    let old_value = String::from_utf16_lossy(&value[..(bytes as usize / 2).saturating_sub(1)]);
-    let old_path = old_value
+    Ok(Some(String::from_utf16_lossy(
+        &value[..(bytes as usize / 2).saturating_sub(1)],
+    )))
+}
+
+pub(super) fn legacy_startup_exe() -> Result<Option<PathBuf>> {
+    Ok(user_string(RUN_KEY, RUN_NAME)?.and_then(|value| {
+        let path = value.strip_prefix('"')?.strip_suffix('"')?;
+        super::local_path(PathBuf::from(path)).ok()
+    }))
+}
+
+pub(super) fn registered_legacy_install() -> Result<Option<PathBuf>> {
+    const KEY: windows_sys::core::PCWSTR = windows_sys::w!(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{01A24BC1-9389-71B4-AD44-5708DBE4B0CE}_is1"
+    );
+    let Some(path) = user_string(KEY, windows_sys::w!("InstallLocation"))? else {
+        return Ok(None);
+    };
+    let Some(command) = user_string(KEY, windows_sys::w!("UninstallString"))? else {
+        return Ok(None);
+    };
+    let directory = super::local_path(PathBuf::from(path))?;
+    let Some(uninstaller) = command
         .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'));
-    let matches = old_path
-        .and_then(|s| super::local_path(PathBuf::from(s)).ok())
-        .is_some_and(|path| super::same_path(&path, legacy));
-    if !matches {
+        .and_then(|path| path.strip_suffix('"'))
+    else {
+        return Ok(None);
+    };
+    let uninstaller = super::local_path(PathBuf::from(uninstaller))?;
+    let name = uninstaller
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    let is_inno = name
+        .strip_prefix("unins")
+        .and_then(|name| name.strip_suffix(".exe"))
+        .is_some_and(|index| index.len() == 3 && index.bytes().all(|c| c.is_ascii_digit()));
+    if !is_inno
+        || !fixed_disk(&directory)
+        || !uninstaller
+            .parent()
+            .is_some_and(|parent| super::same_path(parent, &directory))
+    {
+        return Ok(None);
+    }
+    let _directory = pin_directories(&directory)?;
+    let _uninstaller = read_locked(&uninstaller)?;
+    let _record = read_locked(&uninstaller.with_extension("dat"))?;
+    Ok(Some(directory.join("rcr.exe")))
+}
+
+pub(super) fn retarget_legacy_startup(legacy: &Path) -> Result<()> {
+    if !legacy_startup_exe()?.is_some_and(|path| super::same_path(&path, legacy)) {
         return Ok(());
     }
     let target = machine_exe()?;
@@ -99,8 +245,8 @@ pub(super) fn retarget_legacy_startup(legacy: &Path) -> Result<()> {
     let status = unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
-            key,
-            name,
+            RUN_KEY,
+            RUN_NAME,
             REG_SZ,
             new_value.as_ptr().cast(),
             (new_value.len() * 2) as u32,
@@ -312,6 +458,201 @@ pub(super) fn process_image(process: &Handle) -> Result<PathBuf> {
     let mut len = buffer.len() as u32;
     checked(unsafe { QueryFullProcessImageNameW(process.0, 0, buffer.as_mut_ptr(), &mut len) })?;
     Ok(std::ffi::OsString::from_wide(&buffer[..len as usize]).into())
+}
+
+fn token_session(token: &Handle) -> Result<u32> {
+    let (mut session, mut len) = (0u32, 0);
+    checked(unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenSessionId,
+            (&mut session as *mut u32).cast(),
+            size_of::<u32>() as u32,
+            &mut len,
+        )
+    })?;
+    Ok(session)
+}
+
+struct LegacyWindow {
+    pid: u32,
+    process: HANDLE,
+    found: bool,
+}
+
+unsafe extern "system" fn close_legacy_window(window: HWND, parameter: LPARAM) -> BOOL {
+    let target = unsafe { &mut *(parameter as *mut LegacyWindow) };
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(window, &mut pid) };
+    if pid == target.pid {
+        let mut title = [0u16; 32];
+        let length = unsafe { GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32) };
+        if length == 8
+            && String::from_utf16_lossy(&title[..8]) == "RCRemote"
+            && unsafe { WaitForSingleObject(target.process, 0) } == WAIT_TIMEOUT
+        {
+            target.found = true;
+            unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+        }
+    }
+    1
+}
+
+pub(super) fn close_legacy_clients(images: &[PathBuf]) -> Result<()> {
+    if images.is_empty() {
+        return Ok(());
+    }
+    let own_token = token(unsafe { GetCurrentProcess() })?;
+    let own_session = token_session(&own_token)?;
+    let own_user = token_user(&own_token)?;
+    let own_sid = unsafe { (*own_user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    let snapshot = Handle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })?;
+    let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    checked(unsafe { Process32FirstW(snapshot.0, &mut entry) })?;
+    loop {
+        let name_len = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..name_len]);
+        if name.eq_ignore_ascii_case("rcr.exe") {
+            close_checked_legacy_client(entry.th32ProcessID, images, own_sid, own_session)?;
+        }
+        if unsafe { Process32NextW(snapshot.0, &mut entry) } == 0 {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
+    }
+}
+
+fn close_checked_legacy_client(
+    pid: u32,
+    images: &[PathBuf],
+    own_sid: *mut std::ffi::c_void,
+    own_session: u32,
+) -> Result<()> {
+    let query = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+    let Ok(process) = Handle::new(query) else {
+        return Ok(());
+    };
+    let Ok(image) = process_image(&process).and_then(super::local_path) else {
+        return Ok(());
+    };
+    let Ok(candidate) = token(process.0) else {
+        return Ok(());
+    };
+    if token_session(&candidate)? != own_session {
+        return Ok(());
+    }
+    let user = token_user(&candidate)?;
+    let sid = unsafe { (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    if unsafe { EqualSid(own_sid, sid) } == 0 {
+        return Ok(());
+    }
+    // Windows can report the original 8.3 spelling of a running image.
+    if !fixed_disk(&image) {
+        return Ok(());
+    }
+    let Ok(image) = std::fs::canonicalize(image).and_then(super::local_path) else {
+        return Ok(());
+    };
+    if !images
+        .iter()
+        .any(|expected| super::same_path(expected, &image))
+    {
+        return Ok(());
+    }
+    let marker = legacy_gui_marker(&image, pid, own_sid);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while alive(&process)? {
+        let mut window = LegacyWindow {
+            pid,
+            process: process.0,
+            found: false,
+        };
+        unsafe {
+            EnumWindows(
+                Some(close_legacy_window),
+                (&mut window as *mut LegacyWindow) as LPARAM,
+            )
+        };
+        if window.found {
+            return close_legacy_process(pid, &process);
+        }
+        if Instant::now() >= deadline {
+            // The application's per-process GUI marker also covers startup or a
+            // hidden root. A headless rcr.exe owns neither a window nor this marker.
+            if marker.as_ref().is_some_and(|name| {
+                Handle::new(unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) }).is_ok()
+            }) {
+                return close_legacy_process(pid, &process);
+            }
+            break;
+        }
+        sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+fn legacy_gui_marker(image: &Path, pid: u32, sid: *mut std::ffi::c_void) -> Option<Vec<u16>> {
+    // The v1.8.52 GUI instance contract hashes the raw SID and canonical install path.
+    let canonical = std::fs::canonicalize(image).ok()?;
+    let directory = canonical.parent()?.as_os_str().to_ascii_lowercase();
+    let sid = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize) };
+    let mut hash = Sha256::new();
+    hash.update(sid);
+    for unit in directory.encode_wide() {
+        hash.update(unit.to_le_bytes());
+    }
+    Some(
+        format!(r"Local\RCRemote.Gui.v1.{:x}.{pid}", hash.finalize())
+            .encode_utf16()
+            .chain(Some(0))
+            .collect(),
+    )
+}
+
+fn close_legacy_process(pid: u32, process: &Handle) -> Result<()> {
+    match unsafe { WaitForSingleObject(process.0, 2_000) } {
+        WAIT_OBJECT_0 => return Ok(()),
+        WAIT_TIMEOUT => {}
+        _ => return Err(io::Error::last_os_error()),
+    }
+    let close = Handle::new(unsafe {
+        OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    });
+    if !alive(process)? {
+        return Ok(());
+    }
+    let close = close?;
+    if creation_time(close.0)? != creation_time(process.0)? {
+        return Err(invalid());
+    }
+    checked(unsafe { TerminateProcess(close.0, 0) })?;
+    match unsafe { WaitForSingleObject(process.0, 5_000) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => Err(io::ErrorKind::TimedOut.into()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+pub(super) fn fixed_disk(path: &Path) -> bool {
+    path.ancestors()
+        .find(|parent| parent.has_root() && parent.parent().is_none())
+        .is_some_and(|root| {
+            let name: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
+            unsafe { GetDriveTypeW(name.as_ptr()) == 3 }
+        })
 }
 
 pub(super) fn alive(process: &Handle) -> Result<bool> {
@@ -564,6 +905,159 @@ pub(super) fn wait_startup(child: &mut Child, expect_listener: bool) -> Result<b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rehomes_only_named_shortcuts_with_the_exact_legacy_target() {
+        let salt = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp =
+            super::super::local_path(std::fs::canonicalize(std::env::temp_dir()).unwrap()).unwrap();
+        let root = temp.join(format!("rcr-shortcut-{}-{salt}", std::process::id()));
+        let desktop = root.join("Desktop");
+        let programs = root.join("Programs");
+        let legacy = root.join("old.exe");
+        let machine = root.join("installed.exe");
+        let checkout = root.join("checkout.exe");
+        std::fs::create_dir_all(&desktop).unwrap();
+        std::fs::create_dir_all(programs.join("RCRemote")).unwrap();
+        for image in [&legacy, &machine, &checkout] {
+            std::fs::write(image, b"fixture").unwrap();
+        }
+        let shell = |script| {
+            Command::new(system_powershell().unwrap())
+                .creation_flags(CREATE_NO_WINDOW)
+                .env("RCR_TEST_LINK_DESKTOP", &desktop)
+                .env("RCR_TEST_LINK_PROGRAMS", &programs)
+                .env("RCR_TEST_LINK_LEGACY", &legacy)
+                .env("RCR_TEST_LINK_MACHINE", &machine)
+                .env("RCR_TEST_LINK_CHECKOUT", &checkout)
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .output()
+                .unwrap()
+        };
+        let setup = shell(
+            r"
+$ErrorActionPreference = 'Stop'
+$shell = New-Object -ComObject WScript.Shell
+function Write-Link($base, $name, $target) {
+    $link = $shell.CreateShortcut([IO.Path]::Combine($base, $name))
+    $link.TargetPath = $target
+    $link.Save()
+}
+Write-Link $env:RCR_TEST_LINK_DESKTOP 'RCRemote.lnk' $env:RCR_TEST_LINK_LEGACY
+Write-Link $env:RCR_TEST_LINK_DESKTOP 'Unrelated.lnk' $env:RCR_TEST_LINK_LEGACY
+Write-Link $env:RCR_TEST_LINK_PROGRAMS 'RCRemote.lnk' $env:RCR_TEST_LINK_CHECKOUT
+Write-Link $env:RCR_TEST_LINK_PROGRAMS 'RCRemote\RCRemote.lnk' $env:RCR_TEST_LINK_LEGACY
+",
+        );
+        assert!(
+            setup.status.success(),
+            "{}",
+            String::from_utf8_lossy(&setup.stderr)
+        );
+        redirect_shortcuts(std::slice::from_ref(&legacy), &machine, &desktop, &programs).unwrap();
+        let verify = shell(
+            r"
+$ErrorActionPreference = 'Stop'
+$shell = New-Object -ComObject WScript.Shell
+function Assert-Link($base, $name, $target) {
+    $actual = $shell.CreateShortcut([IO.Path]::Combine($base, $name)).TargetPath
+    if ($actual -ne $target) { throw ('Wrong target for ' + $name + ': ' + $actual) }
+}
+Assert-Link $env:RCR_TEST_LINK_DESKTOP 'RCRemote.lnk' $env:RCR_TEST_LINK_MACHINE
+Assert-Link $env:RCR_TEST_LINK_DESKTOP 'Unrelated.lnk' $env:RCR_TEST_LINK_LEGACY
+Assert-Link $env:RCR_TEST_LINK_PROGRAMS 'RCRemote.lnk' $env:RCR_TEST_LINK_CHECKOUT
+Assert-Link $env:RCR_TEST_LINK_PROGRAMS 'RCRemote\RCRemote.lnk' $env:RCR_TEST_LINK_MACHINE
+",
+        );
+        let group = programs.join("RCRemote");
+        let scoped = [desktop.as_path(), programs.as_path(), group.as_path()];
+        for directory in scoped.into_iter().rev() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                std::fs::remove_file(entry.unwrap().path()).unwrap();
+            }
+            std::fs::remove_dir(directory).unwrap();
+        }
+        std::fs::remove_file(machine).unwrap();
+        std::fs::remove_file(checkout).unwrap();
+        std::fs::remove_file(root.join("old.exe")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert!(
+            verify.status.success(),
+            "{}",
+            String::from_utf8_lossy(&verify.stderr)
+        );
+    }
+
+    #[test]
+    fn closing_exact_legacy_gui_releases_its_log_and_keeps_other_checkout_running() {
+        let salt = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rcr-handoff-{}-{salt}", std::process::id()));
+        let legacy = root.join(r"Programs\RCRemote");
+        let other = root.join("Other checkout");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let exe = legacy.join("rcr.exe");
+        let other_exe = other.join("rcr.exe");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/process.rs");
+        assert!(Command::new("rustc")
+            .arg("--edition=2021")
+            .arg(fixture)
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::copy(&exe, &other_exe).unwrap();
+        let spawn = |exe: &Path, directory: &Path| {
+            Command::new(exe)
+                .arg("legacy-log-writer")
+                .arg(directory)
+                .spawn()
+                .unwrap()
+        };
+        let mut legacy_proc = spawn(&exe, &legacy);
+        let mut other_proc = spawn(&other_exe, &other);
+        let test = (|| -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !legacy.join("ready").is_file() || !other.join("ready").is_file() {
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                sleep(Duration::from_millis(20));
+            }
+            let sharing = read_locked(&legacy.join("rcr.log")).unwrap_err();
+            if sharing.raw_os_error() != Some(ERROR_SHARING_VIOLATION as i32) {
+                return Err(sharing);
+            }
+            close_legacy_clients(&[super::super::local_path(std::fs::canonicalize(&exe)?)?])?;
+            if legacy_proc.try_wait()?.is_none() {
+                return Err(io::Error::other("the legacy GUI is still running"));
+            }
+            if other_proc.try_wait()?.is_some() {
+                return Err(io::Error::other("the other checkout exited"));
+            }
+            let mut source = read_locked(&legacy.join("rcr.log"))?;
+            let mut destination = File::create_new(root.join("imported.log"))?;
+            io::copy(&mut source, &mut destination)?;
+            Ok(())
+        })();
+        let _ = super::super::stop_child(&mut legacy_proc);
+        let _ = super::super::stop_child(&mut other_proc);
+        test.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("imported.log"))
+                .unwrap()
+                .trim(),
+            "legacy log"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn listener_requires_wildcard_address_port_range_and_matching_pid() {

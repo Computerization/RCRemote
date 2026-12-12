@@ -39,6 +39,49 @@ fn wait_for(path: &Path) {
 }
 
 fn main() {
+    let mut args = env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("legacy-log-writer")) {
+        let directory = std::path::PathBuf::from(args.next().unwrap());
+        let mut writer = fs::OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .share_mode(3)
+            .open(directory.join("rcr.log"))
+            .unwrap();
+        writeln!(writer, "legacy log").unwrap();
+        writer.flush().unwrap();
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let title: Vec<u16> = "RCRemote\0".encode_utf16().collect();
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                0x00cf0000,
+                -2000,
+                -2000,
+                100,
+                80,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        assert_ne!(window, 0);
+        fs::write(directory.join("ready"), b"ready").unwrap();
+        // Keep the write handle alive even after WM_CLOSE so the launcher also
+        // exercises its bounded fallback for a desktop that does not exit.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            let mut message = [0usize; 8];
+            while unsafe { PeekMessageW(message.as_mut_ptr(), 0, 0, 0, 1) } != 0 {
+                unsafe { DispatchMessageW(message.as_ptr()) };
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        return;
+    }
     let root = std::path::PathBuf::from(env::var_os("RCR_FIXTURE_ROOT").unwrap());
     let stage = root.join(".rcr-update-ABCD-2345-MNPQ");
     let executable = env::current_exe().unwrap();

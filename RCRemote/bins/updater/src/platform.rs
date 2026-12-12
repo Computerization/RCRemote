@@ -3,7 +3,7 @@ mod win;
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -418,6 +418,13 @@ impl Config {
             if win::retarget_legacy_startup(&self.current).is_err() {
                 self.log("machine_startup_retarget_deferred");
             }
+            if let Ok(machine) = win::machine_exe() {
+                if win::retarget_legacy_shortcuts(std::slice::from_ref(&self.current), &machine)
+                    .is_err()
+                {
+                    self.log("machine_shortcut_retarget_failed");
+                }
+            }
             let _ = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -631,18 +638,145 @@ fn stop_child(child: &mut Child) -> Result<()> {
     Ok(())
 }
 
+const PROFILE_SOURCE: &str = ".machine-profile-source";
+
+fn legacy_image(path: PathBuf, machine: &Path) -> Option<PathBuf> {
+    let path = local_path(path).ok()?;
+    if !path.file_name()?.eq_ignore_ascii_case("rcr.exe") || !win::fixed_disk(&path) {
+        return None;
+    }
+    let _parents = win::pin_directories(path.parent()?).ok()?;
+    let _image = win::read_locked(&path).ok()?;
+    let path = local_path(fs::canonicalize(path).ok()?).ok()?;
+    (!same_path(&path, machine)).then_some(path)
+}
+
+fn confirmed_legacy_sources(
+    default: Option<PathBuf>,
+    registered: Option<PathBuf>,
+    source_record: Option<PathBuf>,
+    startup: Option<PathBuf>,
+) -> (Vec<PathBuf>, Option<PathBuf>) {
+    let mut images: Vec<_> = default.into_iter().collect();
+    if let Some(registered) = &registered {
+        if !images.iter().any(|path| same_path(path, registered)) {
+            images.push(registered.clone());
+        }
+    }
+    let selected = source_record
+        .into_iter()
+        .chain(startup)
+        .find(|hint| images.iter().any(|path| same_path(path, hint)))
+        .or(registered)
+        .or_else(|| images.first().cloned());
+    (images, selected)
+}
+
+fn write_profile_source(profile: &Path, source: &Path) -> Result<()> {
+    fs::create_dir_all(profile)?;
+    let _directory = win::pin_directories(profile)?;
+    let source = source.to_str().ok_or_else(invalid)?;
+    let pending = profile.join(format!(
+        ".machine-profile-source-{}.new",
+        std::process::id()
+    ));
+    let mut file = File::create_new(&pending)?;
+    let written = file
+        .write_all(source.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&pending, profile.join(PROFILE_SOURCE)));
+    if result.is_err() {
+        win::remove_owned(&pending);
+    }
+    result
+}
+
+fn handoff_legacy_install(local_app_data: &Path, machine: &Path) -> Result<()> {
+    let machine = &local_path(fs::canonicalize(machine)?)?;
+    let profile = local_app_data.join("RCRemote");
+    let default = local_app_data
+        .join("Programs")
+        .join("RCRemote")
+        .join("rcr.exe");
+    let default = legacy_image(default, machine);
+    let registered = win::registered_legacy_install()
+        .ok()
+        .flatten()
+        .and_then(|path| legacy_image(path, machine));
+    let record = win::read_locked(&profile.join(PROFILE_SOURCE))
+        .ok()
+        .and_then(|file| {
+            let mut value = String::new();
+            file.take(131073).read_to_string(&mut value).ok()?;
+            if value.len() > 131072 {
+                return None;
+            }
+            legacy_image(PathBuf::from(value), machine)
+        });
+    let startup = win::legacy_startup_exe().ok().flatten();
+    let startup_image = startup
+        .as_ref()
+        .and_then(|path| legacy_image(path.clone(), machine));
+    // A remembered source or Run entry may select a known installation, never authorize a new one.
+    let (images, source) =
+        confirmed_legacy_sources(default, registered, record, startup_image.clone());
+    win::close_legacy_clients(&images)?;
+    let legacy_startup =
+        startup_image.filter(|path| images.iter().any(|image| same_path(path, image)));
+    if let Some(source) = source {
+        let migrated = profile.join(".machine-profile-migrated").is_file();
+        if !migrated
+            || legacy_startup
+                .as_ref()
+                .is_some_and(|path| same_path(path, &source))
+        {
+            write_profile_source(&profile, &source)?;
+        }
+    }
+    if let Some((startup, _)) = startup.zip(legacy_startup) {
+        if let Err(error) = win::retarget_legacy_startup(&startup) {
+            log_setup_handoff(&profile, "Run entry", &error);
+        }
+    }
+    if let Err(error) = win::retarget_legacy_shortcuts(&images, machine) {
+        log_setup_handoff(&profile, "shortcuts", &error);
+    }
+    Ok(())
+}
+
+fn log_setup_handoff(profile: &Path, step: &str, error: &io::Error) {
+    let logs = profile.join("logs");
+    let write = || -> Result<()> {
+        fs::create_dir_all(&logs)?;
+        let _logs = win::pin_directories(&logs)?;
+        let mut options = OpenOptions::new();
+        options
+            .append(true)
+            .create(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        let mut log = win::plain_file(&logs.join("setup-handoff.log"), options)?;
+        writeln!(log, "{step}: {error}")
+    };
+    let _ = write();
+}
+
 fn launch_installed(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     win::require_unelevated()?;
     let exe = win::machine_exe()?;
     let directory = exe.parent().ok_or_else(invalid)?;
     let _directory = win::pin_directories(directory)?;
     let _image = win::read_locked(&exe)?;
+    let local_app_data = win::local_app_data()?;
+    handoff_legacy_install(&local_app_data, &exe).inspect_err(|error| {
+        log_setup_handoff(&local_app_data.join("RCRemote"), "profile", error)
+    })?;
     let mut command = Command::new(&exe);
     command.current_dir(directory).args(args);
     for variable in VARIABLES {
         command.env_remove(variable);
     }
-    let winget_links = win::local_app_data()?.join(r"Microsoft\WinGet\Links");
+    let winget_links = local_app_data.join(r"Microsoft\WinGet\Links");
     if winget_links.is_dir() {
         let path = env::var_os("PATH").unwrap_or_default();
         let dirs = env::split_paths(&path).chain(Some(winget_links));
@@ -771,6 +905,29 @@ mod tests {
     use super::*;
     use std::os::windows::process::ExitStatusExt;
     use std::process::ExitStatus;
+
+    #[test]
+    fn profile_and_startup_hints_require_a_confirmed_legacy_installation() {
+        let default = PathBuf::from(r"C:\Local\Programs\RCRemote\rcr.exe");
+        let registered = PathBuf::from(r"D:\Installed\RCRemote\rcr.exe");
+        let checkout = PathBuf::from(r"D:\Source\rcr.exe");
+        let (images, selected) = confirmed_legacy_sources(
+            Some(default.clone()),
+            None,
+            Some(checkout.clone()),
+            Some(registered.clone()),
+        );
+        assert_eq!(images, [default.clone()]);
+        assert_eq!(selected, Some(default.clone()));
+        let (images, selected) = confirmed_legacy_sources(
+            Some(default.clone()),
+            Some(registered.clone()),
+            Some(checkout),
+            Some(registered.clone()),
+        );
+        assert_eq!(images, [default, registered.clone()]);
+        assert_eq!(selected, Some(registered));
+    }
 
     #[test]
     fn ffmpeg_failure_log_keeps_exit_status_and_winget_output() {
