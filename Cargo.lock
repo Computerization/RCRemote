@@ -3054,7 +3054,7 @@ dependencies = [
 
 [[package]]
 name = "rcr"
-version = "1.8.50"
+version = "1.8.51"
 dependencies = [
  "arboard",
  "cc",
@@ -3075,7 +3075,7 @@ dependencies = [
 
 [[package]]
 name = "rcr-client"
-version = "1.8.50"
+version = "1.8.51"
 dependencies = [
  "rcr",
  "rcremote",
@@ -3083,7 +3083,7 @@ dependencies = [
 
 [[package]]
 name = "rcr-updater"
-version = "1.8.50"
+version = "1.8.51"
 dependencies = [
  "sha2",
  "windows-sys 0.59.0",
@@ -3109,7 +3109,7 @@ dependencies = [
 
 [[package]]
 name = "rcremote"
-version = "1.8.50"
+version = "1.8.51"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -3118,6 +3118,7 @@ dependencies = [
  "getrandom 0.2.17",
  "hmac",
  "image",
+ "libc",
  "quinn",
  "rand_core 0.6.4",
  "rcgen",
@@ -3134,7 +3135,7 @@ dependencies = [
 
 [[package]]
 name = "rcrhub"
-version = "1.8.50"
+version = "1.8.51"
 dependencies = [
  "axum",
  "maxminddb",

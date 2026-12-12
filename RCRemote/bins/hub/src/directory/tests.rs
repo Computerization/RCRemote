@@ -5,6 +5,7 @@ use rcremote::proto::{Frame, MsgType};
 use rcremote::quic::relay::{connect, probe_managed, Service};
 use rcremote::session::{authenticate_client, authenticate_host};
 use rcremote::transport::ConnectAttempt;
+use rcremote::udp_relay::ForwardMetrics;
 use std::sync::{mpsc, Mutex};
 
 fn node(id: &str, port: u16, key: String, egress_mbps: u32) -> Node {
@@ -1807,6 +1808,95 @@ fn forced_direct_returns_only_confirmed_addresses_and_never_falls_back() {
         }
         assert!(directory.links.is_empty());
     }
+}
+
+fn record_first_probe(dir: &mut Directory, at: Instant, metrics: Option<ForwardMetrics>) {
+    let target = relay_probes::Target::new(&dir.nodes[0]);
+    let probe = ManagedProbe {
+        health: dir.nodes[0].health.take().unwrap(),
+        rtt: Duration::from_millis(2),
+        received_at: at,
+        metrics,
+    };
+    assert!(dir.record_relay_probe(&target, Some(probe)));
+}
+
+#[test]
+fn forwarding_quality_only_ranks_eligible_automatic_candidates() {
+    let busy = ForwardMetrics {
+        queue_us: 10_000,
+        cpu_pct: 90,
+        drops_ppm: 2_000,
+        ..Default::default()
+    };
+    // East is 40 ms closer but has a 50 ms forwarding penalty. At 12 Mbps
+    // north cannot admit a 10 Mbps stream with 20% headroom under the 95% cap.
+    for (metrics, manual, north_mbps, expected) in [
+        (None, false, 100, "east"),
+        (Some(busy), false, 100, "north"),
+        (Some(busy), true, 100, "east"),
+        (Some(busy), false, 12, "east"),
+    ] {
+        let mut dir = directory(
+            vec![
+                available_node("east", 100),
+                available_node("north", north_mbps),
+            ],
+            vec![],
+        );
+        record_first_probe(&mut dir, Instant::now(), metrics);
+        let ctl = token(&mut dir, 1);
+        let (pc, target) = enroll_host(&mut dir, 1, false);
+        let mut connect = manual_relay(&target, "east", 10_000);
+        if !manual {
+            connect.relay_node = None;
+        }
+        sync(
+            &mut dir,
+            &ctl,
+            SyncRequest {
+                multi_session: true,
+                latency: BTreeMap::from([("east".into(), Some(10)), ("north".into(), Some(50))]),
+                connect_many: vec![connect],
+                ..Default::default()
+            },
+        );
+        let offer = sync(&mut dir, &pc, host(false, vec![])).offers.remove(0);
+        assert_eq!(offer.path.node_id(), expected);
+    }
+}
+
+#[test]
+fn admin_forwarding_metrics_expire_and_are_not_carried_across_probes() {
+    let mut dir = directory(vec![available_node("east", 100)], vec![]);
+    let now = Instant::now();
+    let metrics = ForwardMetrics {
+        pps: 1234,
+        queue_us: 1500,
+        cpu_pct: 85,
+        drops_ppm: 2500,
+        kernel_drops: 100,
+        send_errors: 12,
+        limited: 90,
+    };
+    let read = |dir: &Directory, at| {
+        serde_json::to_value(dir.node_status_at(at)).unwrap()[0]["probe"]["metrics"].clone()
+    };
+    record_first_probe(&mut dir, now, Some(metrics));
+    assert_eq!(
+        read(&dir, now),
+        serde_json::json!({
+            "pps": 1234, "queue_us": 1500, "cpu_pct": 85, "drops_ppm": 2500,
+            "kernel_drops": 100, "send_errors": 12, "limited": 90, "penalty_ms": 36,
+        })
+    );
+    assert!(read(&dir, now + Duration::from_secs(15)).is_null());
+    record_first_probe(&mut dir, now, None);
+    assert!(read(&dir, now).is_null());
+    record_first_probe(&mut dir, now, Some(metrics));
+    let target = relay_probes::Target::new(&dir.nodes[0]);
+    assert!(dir.record_relay_probe(&target, None));
+    assert!(read(&dir, now).is_null());
 }
 
 #[test]

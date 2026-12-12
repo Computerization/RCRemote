@@ -1,3 +1,4 @@
+use super::ForwardMetrics;
 use super::{client_socket, request, tag, CLAIM_END, CONTROL_RETRY, HEADER, HEALTH, MAGIC, STATUS};
 use crate::relay::ManagedHealth;
 use std::io;
@@ -6,8 +7,61 @@ use std::time::{Duration, Instant};
 
 const ADDRESS_TIMEOUT: Duration = Duration::from_millis(450);
 
+// Legacy relays authenticate only the nonce. Mirror the padding flag in its
+// first four bytes so flipping padding alone cannot opt a legacy probe in.
+// The remaining 96 bits are random per transmission.
+const OPT_IN: &[u8; 4] = b"FM01";
+const FLAG: usize = CLAIM_END + 32;
+const EXTENSION: &[u8; 4] = b"\xffFM\x01"; // 0xff cannot occur in a UTF-8 version.
+
+fn health_request(key: &str) -> io::Result<([u8; 16], Vec<u8>)> {
+    let mut nonce = crate::crypto::rand_salt();
+    nonce[..OPT_IN.len()].copy_from_slice(OPT_IN);
+    let mut packet = request(HEALTH, &nonce, "")?;
+    packet[CLAIM_END..FLAG].copy_from_slice(&tag(key, &[b"health check", &nonce]));
+    packet[FLAG..FLAG + OPT_IN.len()].copy_from_slice(OPT_IN);
+    Ok((nonce, packet))
+}
+
+/// Called after HEALTH authentication, before signing the entire STATUS body.
+pub(super) fn append_metrics(packet: &[u8], reply: &mut Vec<u8>, metrics: ForwardMetrics) {
+    if packet.get(FLAG..FLAG + OPT_IN.len()) != Some(OPT_IN.as_slice())
+        || !packet[MAGIC.len() + 1..HEADER].starts_with(OPT_IN)
+    {
+        return;
+    }
+    reply.extend_from_slice(EXTENSION);
+    for value in [
+        metrics.pps,
+        metrics.queue_us,
+        metrics.cpu_pct,
+        metrics.drops_ppm,
+    ] {
+        reply.extend_from_slice(&value.to_be_bytes());
+    }
+    for value in [metrics.kernel_drops, metrics.send_errors, metrics.limited] {
+        reply.extend_from_slice(&value.to_be_bytes());
+    }
+}
+
+fn decode_metrics(extension: &[u8]) -> Option<ForwardMetrics> {
+    let data: &[u8; 40] = extension.strip_prefix(EXTENSION)?.try_into().ok()?;
+    let small = |i: usize| u32::from_be_bytes(data[i..i + 4].try_into().unwrap());
+    let large = |i: usize| u64::from_be_bytes(data[i..i + 8].try_into().unwrap());
+    Some(ForwardMetrics {
+        pps: small(0),
+        queue_us: small(4),
+        cpu_pct: small(8),
+        drops_ppm: small(12),
+        kernel_drops: large(16),
+        send_errors: large(24),
+        limited: large(32),
+    })
+}
+
 pub struct ManagedProbe {
     pub health: ManagedHealth,
+    pub metrics: Option<super::ForwardMetrics>,
     pub rtt: Duration,
     pub received_at: Instant,
 }
@@ -44,9 +98,7 @@ fn probe_peer(peer: SocketAddr, key: &str, deadline: Instant) -> io::Result<Mana
     let mut previous = None;
     loop {
         // Time replies against the nonce of the datagram that produced them.
-        let nonce = crate::crypto::rand_salt();
-        let mut packet = request(HEALTH, &nonce, "")?;
-        packet[CLAIM_END..CLAIM_END + 32].copy_from_slice(&tag(key, &[b"health check", &nonce]));
+        let (nonce, packet) = health_request(key)?;
         let sent_at = Instant::now();
         if sent_at >= deadline {
             return Err(io::ErrorKind::TimedOut.into());
@@ -71,9 +123,10 @@ fn probe_peer(peer: SocketAddr, key: &str, deadline: Instant) -> io::Result<Mana
                                 .map(|health| (health, sent_at))
                         },
                     );
-                    if let Some((health, sent_at)) = response {
+                    if let Some(((health, metrics), sent_at)) = response {
                         return Ok(ManagedProbe {
                             health,
+                            metrics,
                             rtt: received_at.duration_since(sent_at),
                             received_at,
                         });
@@ -96,7 +149,11 @@ fn probe_peer(peer: SocketAddr, key: &str, deadline: Instant) -> io::Result<Mana
     }
 }
 
-fn decode_health(reply: &[u8], key: &str, nonce: &[u8; 16]) -> Option<ManagedHealth> {
+fn decode_health(
+    reply: &[u8],
+    key: &str,
+    nonce: &[u8; 16],
+) -> Option<(ManagedHealth, Option<ForwardMetrics>)> {
     let end = reply
         .len()
         .checked_sub(32)
@@ -115,14 +172,21 @@ fn decode_health(reply: &[u8], key: &str, nonce: &[u8; 16]) -> Option<ManagedHea
                 .unwrap(),
         ) as usize
     };
-    Some(ManagedHealth {
-        capacity: number(0),
-        active: number(4),
-        waiting: number(8),
-        version: std::str::from_utf8(&reply[HEADER + 12..end])
-            .ok()?
-            .to_owned(),
-    })
+    let tail = &reply[HEADER + 12..end];
+    let (version, metrics) = match tail.iter().position(|&b| b == EXTENSION[0]) {
+        Some(0) => return None,
+        Some(i) => (&tail[..i], Some(decode_metrics(&tail[i..])?)),
+        None => (tail, None),
+    };
+    Some((
+        ManagedHealth {
+            capacity: number(0),
+            active: number(4),
+            waiting: number(8),
+            version: std::str::from_utf8(version).ok()?.to_owned(),
+        },
+        metrics,
+    ))
 }
 
 #[cfg(test)]
@@ -140,6 +204,43 @@ mod tests {
         reply.extend_from_slice(b"1.8.12");
         reply.extend_from_slice(&tag(key, &[b"health result", &reply]));
         reply
+    }
+
+    #[test]
+    fn metrics_require_opt_in_and_are_covered_by_reply_mac() {
+        let key = "test";
+        let (nonce, packet) = health_request(key).unwrap();
+        assert_eq!(packet.len(), REQUEST);
+        assert_eq!(
+            &packet[CLAIM_END..FLAG],
+            &tag(key, &[b"health check", &nonce])
+        );
+        let metrics = ForwardMetrics {
+            pps: 123,
+            queue_us: 456,
+            cpu_pct: 78,
+            drops_ppm: 900,
+            kernel_drops: 1 << 40,
+            send_errors: u64::MAX,
+            limited: 3,
+        };
+        let mut reply = health_reply(&nonce, key, 200);
+        reply.truncate(reply.len() - 32);
+        let legacy = reply.clone();
+        let mut old = packet.clone();
+        old[FLAG..].fill(0);
+        append_metrics(&old, &mut reply, metrics);
+        assert_eq!(reply, legacy);
+        append_metrics(&packet, &mut reply, metrics);
+        reply.extend_from_slice(&tag(key, &[b"health result", &reply]));
+        let (health, sample) = decode_health(&reply, key, &nonce).unwrap();
+        assert_eq!(health.version, "1.8.12");
+        assert_eq!(sample, Some(metrics));
+        reply[legacy.len() + 4] ^= 1;
+        assert!(decode_health(&reply, key, &nonce).is_none());
+        reply.truncate(reply.len() - 33);
+        reply.extend_from_slice(&tag(key, &[b"health result", &reply]));
+        assert!(decode_health(&reply, key, &nonce).is_none());
     }
 
     #[test]
@@ -194,6 +295,7 @@ mod tests {
             });
             let probe = probe_peer(peer, &key, Instant::now() + Duration::from_secs(2)).unwrap();
             assert_eq!(probe.health.capacity, 200);
+            assert!(probe.metrics.is_none());
             assert!(probe.rtt >= CONTROL_RETRY);
         });
     }

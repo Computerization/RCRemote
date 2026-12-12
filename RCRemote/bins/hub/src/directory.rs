@@ -1249,13 +1249,14 @@ impl Directory {
         let Some(node) = self.nodes.iter_mut().find(|node| target.matches(node)) else {
             return false;
         };
-        let (time, rtt, health) = match result {
+        let (time, rtt, health, metrics) = match result {
             Some(probe) => (
                 ProbeTime::at(probe.received_at),
                 Some(probe.rtt),
                 Some(probe.health),
+                probe.metrics,
             ),
-            None => (ProbeTime::at(Instant::now()), None, None),
+            None => (ProbeTime::at(Instant::now()), None, None, None),
         };
         if health.is_some() != node.health.is_some() {
             println!(
@@ -1268,7 +1269,7 @@ impl Directory {
         self.relay_probes
             .entry(target.id.clone())
             .or_default()
-            .record(time, rtt);
+            .record(time, rtt, metrics);
         true
     }
 
@@ -1657,7 +1658,13 @@ impl Directory {
                     / admission.effective_room_capacity as u64;
                 let bandwidth_load = admission.reserved_kbps * weight / admission.bandwidth_kbps;
                 let load = room_load.max(bandwidth_load);
-                let score = u64::from(delay) + load;
+                // Ranking only: never change a grant or veto a manual selection.
+                let penalty = self
+                    .relay_probes
+                    .get(&relay.id)
+                    .and_then(|history| history.metrics(now))
+                    .map_or(0, |metrics| metrics.penalty_ms);
+                let score = u64::from(delay) + load + penalty;
                 let rank = (
                     requested.is_some_and(|rate| allocation.media_kbps < rate),
                     score,

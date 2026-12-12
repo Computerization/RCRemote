@@ -1,5 +1,6 @@
 use crate::directory::{Directory, Node};
 use rcremote::quic::relay::probe_managed_timed;
+use rcremote::udp_relay::ForwardMetrics;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -110,14 +111,55 @@ struct Sample {
     rtt: Option<Duration>,
 }
 
+// Score current pressure, not throughput or lifetime counters: a busy relay
+// with no backlog or loss can still be the best route.
+#[derive(Clone, Copy, Serialize)]
+pub(crate) struct ForwardQuality {
+    pps: u32,
+    queue_us: u32,
+    cpu_pct: u32,
+    drops_ppm: u32,
+    kernel_drops: u64,
+    send_errors: u64,
+    limited: u64,
+    pub(crate) penalty_ms: u64,
+}
+
+impl From<ForwardMetrics> for ForwardQuality {
+    fn from(m: ForwardMetrics) -> Self {
+        // Millisecond equivalents: queue delay, 10 ms per 0.1% loss,
+        // and 2 ms per CPU point above 80%. Bound each independently.
+        let queue = (m.queue_us / 1_000).min(100);
+        let loss = (m.drops_ppm / 100).min(200);
+        let cpu = m.cpu_pct.saturating_sub(80).min(20) * 2;
+        Self {
+            pps: m.pps,
+            queue_us: m.queue_us,
+            cpu_pct: m.cpu_pct,
+            drops_ppm: m.drops_ppm,
+            kernel_drops: m.kernel_drops,
+            send_errors: m.send_errors,
+            limited: m.limited,
+            penalty_ms: u64::from(queue + loss + cpu),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ProbeHistory {
+    latest_metrics: Option<ForwardQuality>,
     samples: VecDeque<Sample>,
     last_response: Option<ProbeTime>,
 }
 
 impl ProbeHistory {
-    pub(crate) fn record(&mut self, time: ProbeTime, rtt: Option<Duration>) {
+    pub(crate) fn record(
+        &mut self,
+        time: ProbeTime,
+        rtt: Option<Duration>,
+        metrics: Option<ForwardMetrics>,
+    ) {
+        self.latest_metrics = metrics.map(ForwardQuality::from);
         if rtt.is_some() {
             self.last_response = Some(time);
         }
@@ -125,6 +167,12 @@ impl ProbeHistory {
             self.samples.pop_front();
         }
         self.samples.push_back(Sample { time, rtt });
+    }
+
+    pub(crate) fn metrics(&self, now: Instant) -> Option<ForwardQuality> {
+        let latest = self.samples.back()?;
+        self.latest_metrics
+            .filter(|_| latest.rtt.is_some() && latest.time.age(now) < STALE_AFTER)
     }
 
     pub(crate) fn status<'a>(&self, address: &'a str, now: Instant) -> ProbeStatus<'a> {
@@ -138,6 +186,7 @@ impl ProbeHistory {
         ProbeStatus {
             address,
             state,
+            metrics: self.metrics(now),
             rtt_ms: latest
                 .filter(|_| state == ProbeState::Online)
                 .and_then(|sample| sample.rtt)
@@ -209,6 +258,7 @@ pub(crate) enum ProbeState {
 pub(crate) struct ProbeStatus<'a> {
     address: &'a str,
     pub(crate) state: ProbeState,
+    metrics: Option<ForwardQuality>,
     rtt_ms: Option<f64>,
     last_checked_at: Option<u64>,
     last_checked_age_ms: Option<u64>,
@@ -236,6 +286,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pressure_is_bounded_and_cumulative_counters_are_diagnostic_only() {
+        let traffic = ForwardMetrics {
+            pps: u32::MAX,
+            kernel_drops: u64::MAX,
+            send_errors: u64::MAX,
+            limited: u64::MAX,
+            cpu_pct: 80,
+            ..Default::default()
+        };
+        assert_eq!(ForwardQuality::from(traffic).penalty_ms, 0);
+        let extreme = ForwardMetrics {
+            queue_us: u32::MAX,
+            cpu_pct: u32::MAX,
+            drops_ppm: u32::MAX,
+            ..traffic
+        };
+        assert_eq!(ForwardQuality::from(extreme).penalty_ms, 340);
+    }
+
+    #[test]
     fn window_expires_and_failures_do_not_update_last_response() {
         let start = Instant::now();
         let mut history = ProbeHistory::default();
@@ -250,7 +320,7 @@ mod tests {
             (15, Some(40)),
             (20, None),
         ] {
-            history.record(stamp(seconds), rtt.map(Duration::from_millis));
+            history.record(stamp(seconds), rtt.map(Duration::from_millis), None);
         }
 
         let status = history.status("relay", stamp(25).at);

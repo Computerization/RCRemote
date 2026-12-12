@@ -6,9 +6,11 @@ use crate::relay::{self, RelayInspection, WaitingHost};
 use crate::transport::ConnectAttempt;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
@@ -38,8 +40,15 @@ const REVERSE_SHARE: f64 = 0.05;
 const REVERSE_BURST_BYTES: f64 = 6_000.0;
 pub const VERSION: u16 = 3;
 
+mod forwarding;
+#[cfg(target_os = "linux")]
+mod linux;
 mod managed_probe;
+mod metrics;
+#[cfg(target_os = "linux")]
+mod shards;
 pub use managed_probe::{probe_managed, probe_managed_timed, ManagedProbe};
+pub use metrics::ForwardMetrics;
 
 #[cfg(feature = "quic")]
 mod connect;
@@ -100,10 +109,18 @@ impl RoomLimiter {
         }
     }
 
+    #[cfg(test)]
     fn take(&mut self, bytes: usize, from_host: bool, now: Instant) -> bool {
+        self.take_bounded(bytes, from_host, now, 400)
+    }
+
+    fn take_bounded(&mut self, bytes: usize, from_host: bool, now: Instant, burst_ms: u32) -> bool {
         let refill = now.saturating_duration_since(self.last).as_secs_f64() * self.bytes_per_second;
         self.last = now;
-        self.budget = (self.budget + refill).min(self.capacity);
+        let capacity = self
+            .capacity
+            .min((self.bytes_per_second * f64::from(burst_ms) / 1000.0).max(256.0 * 1024.0));
+        self.budget = (self.budget + refill).min(capacity);
         // The protected bytes are part of the total. Once the reserve fills,
         // unused reverse credit stays available to either direction.
         self.protected = (self.protected + refill * REVERSE_SHARE)
@@ -132,8 +149,11 @@ struct Node {
     paused: bool,
     cookie_key: String,
     capacity: usize,
-    rooms: HashMap<String, Room>,
-    peers: HashMap<SocketAddr, String>,
+    // Both indexes reference the same object; mutation stays on the admission thread.
+    rooms: HashMap<String, Rc<RefCell<Room>>>,
+    peers: HashMap<SocketAddr, Rc<RefCell<Room>>>,
+    counters: metrics::Counters,
+    tuning: forwarding::Tuning,
 }
 
 impl Node {
@@ -151,6 +171,7 @@ impl Node {
 
     fn remove(&mut self, id: &str) {
         if let Some(room) = self.rooms.remove(id) {
+            let room = room.borrow();
             self.peers.remove(&room.host.addr);
             if let Some(guest) = room.guest {
                 self.peers.remove(&guest.addr);
@@ -162,7 +183,7 @@ impl Node {
         let expired: Vec<_> = self
             .rooms
             .iter()
-            .filter(|(_, room)| room.last.elapsed() >= ROOM_IDLE)
+            .filter(|(_, room)| room.borrow().last.elapsed() >= ROOM_IDLE)
             .map(|(id, _)| id.clone())
             .collect();
         for id in expired {
@@ -174,35 +195,31 @@ impl Node {
         if self.managed {
             self.rooms.is_empty()
         } else {
-            self.rooms.values().all(|room| room.guest.is_none())
+            self.rooms
+                .values()
+                .all(|room| room.borrow().guest.is_none())
         }
     }
 
-    fn forward(&mut self, socket: &UdpSocket, source: SocketAddr, data: &[u8]) {
-        let Some(room) = self
-            .peers
-            .get(&source)
-            .and_then(|id| self.rooms.get_mut(id))
-        else {
-            return;
-        };
-        let Some(guest) = room.guest else { return };
-        let from_host = source == room.host.addr;
-        let now = Instant::now();
-        if room
-            .limiter
-            .as_mut()
-            .is_some_and(|limiter| !limiter.take(data.len(), from_host, now))
-        {
-            return;
+    fn route(
+        &self,
+        source: SocketAddr,
+        len: usize,
+        now: Instant,
+        limited: &mut usize,
+    ) -> Option<(SocketAddr, u16)> {
+        let mut room = self.peers.get(&source)?.borrow_mut();
+        let guest = room.guest?;
+        let host = room.host.addr;
+        let from_host = source == host;
+        if let Some(limiter) = room.limiter.as_mut() {
+            if !limiter.take_bounded(len, from_host, now, self.tuning.burst_ms) {
+                *limited += 1;
+                return None;
+            }
         }
-        let target = if from_host {
-            guest.addr
-        } else {
-            room.host.addr
-        };
         room.last = now;
-        let _ = socket.send_to(data, target);
+        Some((if from_host { guest.addr } else { host }, host.port()))
     }
 
     fn control(&mut self, peer: SocketAddr, packet: &[u8]) -> Option<Vec<u8>> {
@@ -222,7 +239,7 @@ impl Node {
         let mut reply = response(STATUS, nonce);
         if command == INSPECT {
             let entry = self.rooms.get(room);
-            let waiting = entry.filter(|room| room.guest.is_none());
+            let waiting = entry.filter(|room| room.borrow().guest.is_none());
             let mut status = Writer::new();
             status.u8(if waiting.is_some() {
                 1
@@ -232,7 +249,7 @@ impl Node {
                 0
             });
             for info in std::iter::once(PeerInfo::local(VERSION))
-                .chain(waiting.map(|room| room.announcement.clone()))
+                .chain(waiting.map(|room| room.borrow().announcement.clone()))
             {
                 status
                     .u16(info.protocol)
@@ -252,7 +269,7 @@ impl Node {
             let active = self
                 .rooms
                 .values()
-                .filter(|room| room.guest.is_some())
+                .filter(|room| room.borrow().guest.is_some())
                 .count();
             for number in [
                 self.capacity,
@@ -262,6 +279,7 @@ impl Node {
                 reply.extend_from_slice(&(number as u32).to_be_bytes());
             }
             reply.extend_from_slice(crate::VERSION_STR.as_bytes());
+            managed_probe::append_metrics(packet, &mut reply, self.counters.snapshot());
             reply.extend_from_slice(&tag(key, &[b"health result", &reply]));
             return Some(reply);
         }
@@ -273,9 +291,10 @@ impl Node {
             return None;
         }
         if matches!(command, KEEPALIVE | LEAVE) {
-            let entry = self.rooms.get_mut(room)?;
+            let mut entry = self.rooms.get(room)?.borrow_mut();
             if entry.host == source {
                 if command == LEAVE {
+                    drop(entry);
                     self.remove(room);
                 } else {
                     entry.last = Instant::now();
@@ -347,7 +366,8 @@ impl Node {
             }
             None
         };
-        if let Some(room) = self.rooms.get_mut(id).filter(|room| room.host == peer) {
+        if let Some(cell) = self.rooms.get(id).filter(|room| room.borrow().host == peer) {
+            let mut room = cell.borrow_mut();
             room.last = Instant::now();
             return if room.guest.is_some() {
                 PAIRED
@@ -355,31 +375,33 @@ impl Node {
                 WAITING
             };
         }
-        if self.peers.get(&peer.addr).is_some_and(|room| room != id)
+        if self
+            .peers
+            .get(&peer.addr)
+            .is_some_and(|room| !self.rooms.get(id).is_some_and(|old| Rc::ptr_eq(room, old)))
             || (!self.rooms.contains_key(id) && self.rooms.len() >= self.capacity)
         {
             return DENIED;
         }
         self.remove(id);
-        self.peers.insert(peer.addr, id.into());
         let now = Instant::now();
-        self.rooms.insert(
-            id.into(),
-            Room {
-                host: peer,
-                announcement,
-                guest: None,
-                last: now,
-                limiter: cap.map(|kbps| RoomLimiter::new(kbps, now)),
-            },
-        );
+        let room = Rc::new(RefCell::new(Room {
+            host: peer,
+            announcement,
+            guest: None,
+            last: now,
+            limiter: cap.map(|kbps| RoomLimiter::new(kbps, now)),
+        }));
+        self.peers.insert(peer.addr, room.clone());
+        self.rooms.insert(id.into(), room);
         WAITING
     }
 
     fn join(&mut self, id: &str, peer: Peer) -> u8 {
-        let Some(room) = self.rooms.get_mut(id) else {
+        let Some(cell) = self.rooms.get(id) else {
             return DENIED;
         };
+        let mut room = cell.borrow_mut();
         if room.guest == Some(peer) {
             return PAIRED;
         }
@@ -388,7 +410,7 @@ impl Node {
         }
         room.guest = Some(peer);
         room.last = Instant::now();
-        self.peers.insert(peer.addr, id.into());
+        self.peers.insert(peer.addr, cell.clone());
         PAIRED
     }
 }
@@ -448,7 +470,13 @@ impl Service {
         capacity: usize,
         managed: bool,
     ) -> Result<Self, String> {
-        Self::start_at(std::net::Ipv4Addr::UNSPECIFIED, port, key, capacity, managed)
+        Self::start_at(
+            std::net::Ipv4Addr::UNSPECIFIED,
+            port,
+            key,
+            capacity,
+            managed,
+        )
     }
 
     /// Run an isolated managed relay for local diagnostics, never on the LAN.
@@ -456,7 +484,13 @@ impl Service {
         Self::start_at(std::net::Ipv4Addr::LOCALHOST, 0, Some(key), 1, true)
     }
 
-    fn start_at(ip: std::net::Ipv4Addr, port: u16, key: Option<String>, capacity: usize, managed: bool) -> Result<Self, String> {
+    fn start_at(
+        ip: std::net::Ipv4Addr,
+        port: u16,
+        key: Option<String>,
+        capacity: usize,
+        managed: bool,
+    ) -> Result<Self, String> {
         if key.as_ref().is_some_and(|key| !relay::valid_secret(key))
             || managed && key.is_none()
             || capacity == 0
@@ -472,7 +506,11 @@ impl Service {
             .set_read_timeout(Some(Duration::from_millis(100)))
             .map_err(|error| error.to_string())?;
         socket
-            .set_write_timeout(Some(Duration::from_millis(5)))
+            .set_write_timeout(Some(Duration::from_millis(1)))
+            .map_err(|error| error.to_string())?;
+        #[cfg(windows)]
+        socket
+            .set_nonblocking(true)
             .map_err(|error| error.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let shutdown = stop.clone();
@@ -488,15 +526,18 @@ impl Service {
                     capacity,
                     rooms: HashMap::new(),
                     peers: HashMap::new(),
+                    counters: Default::default(),
+                    tuning: forwarding::Tuning::load(),
                 };
                 let mut last_prune = Instant::now();
-                let mut data = [0; 65_536];
+                let mut io = forwarding::Io::new(&socket, &node.tuning);
                 while !shutdown.load(Ordering::Acquire) && !crate::util::is_shutdown() {
                     if last_prune.elapsed() >= Duration::from_secs(1) {
                         node.prune();
+                        node.tuning.adapt(node.counters.snapshot());
                         last_prune = Instant::now();
                     }
-                    let received = socket.recv_from(&mut data);
+                    let received = io.receive(&socket);
                     // Serialize pause decisions and admission on the room-owning worker.
                     for command in commands.try_iter() {
                         // A stop request takes precedence over resuming admission.
@@ -523,12 +564,7 @@ impl Service {
                         }
                     }
                     match received {
-                        Ok((count, peer)) if data[..count].starts_with(MAGIC) => {
-                            if let Some(reply) = node.control(peer, &data[..count]) {
-                                let _ = socket.send_to(&reply, peer);
-                            }
-                        }
-                        Ok((count, peer)) => node.forward(&socket, peer, &data[..count]),
+                        Ok(count) => io.process(&socket, &mut node, count),
                         Err(error)
                             if matches!(
                                 error.kind(),

@@ -227,6 +227,7 @@ async fn removal_drains_active_sessions_and_requires_both_room_counts_to_be_idle
     let mut dir = hub.directory.lock().unwrap();
     let late_response = rcremote::udp_relay::ManagedProbe {
         health: health(0, 0),
+        metrics: None,
         rtt: std::time::Duration::from_millis(1),
         received_at: std::time::Instant::now(),
     };

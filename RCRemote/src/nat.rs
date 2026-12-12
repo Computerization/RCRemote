@@ -907,6 +907,8 @@ mod stun_tests {
         let impostor = UdpSocket::bind("127.0.0.1:0").unwrap();
         let original_timeout = Some(Duration::from_millis(125));
         client.set_read_timeout(original_timeout).unwrap();
+        // The kernel rounds SO_RCVTIMEO to its timer tick.
+        let original_timeout = client.read_timeout().unwrap();
         let client_addr = client.local_addr().unwrap();
         let first_addr = first.local_addr().unwrap();
         let second_addr = second.local_addr().unwrap();

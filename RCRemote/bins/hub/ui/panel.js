@@ -211,6 +211,18 @@ import { createDirectory } from "./directory.js";
     return probe.state;
   }
 
+  function paintForwardQuality(fields, metrics) {
+    const ppm = metrics?.drops_ppm;
+    text(fields["forward-loss"], ppm > 0 && ppm < 10 ? `${count(ppm)} ppm` : percentage(ppm / 10_000));
+    text(fields["forward-penalty"], milliseconds(metrics?.penalty_ms));
+    text(fields["forward-pps"], count(metrics?.pps));
+    text(fields["forward-queue"], milliseconds(metrics?.queue_us / 1000));
+    text(fields["forward-cpu"], percentage(metrics?.cpu_pct));
+    text(fields["kernel-drops"], count(metrics?.kernel_drops));
+    text(fields["send-errors"], count(metrics?.send_errors));
+    text(fields["forward-limited"], count(metrics?.limited));
+  }
+
   function paintRelay({ fields }, node, admission, updates, snapshotAge) {
     text(fields.name, relayName(node));
     text(fields.location, /^[A-Z]{2}$/.test(node.country) ? countryNames.of(node.country) : node.region);
@@ -221,6 +233,7 @@ import { createDirectory } from "./directory.js";
     badge(fields["network-state"], ...(relayNetworkLabels.get(state) ?? ["状态未知", "warning"]));
     const historical = state === "stale";
     const window = probe?.window;
+    paintForwardQuality(fields, state === "online" ? probe?.metrics : null);
     text(fields.rtt, state === "online" ? milliseconds(probe?.rtt_ms) : "暂无有效读数");
     text(fields["probe-loss"], historical ? "已过期" : percentage(window?.failure_percent));
     text(fields["probe-responses"], historical || !window?.attempts ? missing : `${count(window.responses)} / ${count(window.attempts)}`);

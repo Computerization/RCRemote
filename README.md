@@ -35,6 +35,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.51
+
+- Linux 中继使用批量 UDP 收发、按带宽配置的接收缓冲区和可选多核发送分片；Windows 中继改用非阻塞发送。主控与被控无需同时升级。
+- Hub 节点详情新增转发包速率、内核排队峰值、进程 CPU、丢包与限速计数。自动选路参考新鲜的转发质量数据，旧节点继续兼容。详见[中继参数](RCRemote/bins/relay/deploy/linux/README.md)。
+- Linux relays batch UDP packets without waiting for a full batch. Hub ranks routes using recent forwarding metrics when available. Older relays remain compatible.
+
 ### v1.8.50
 
 - Linux x64 主控和 X11 只读共享接入 H.264 / HEVC 硬件编解码。保留解压目录内的 `.so` 文件；需要兼容的 FFmpeg 库、驱动和 GPU 权限，不满足时自动使用桌面差分。X11 共享支持请求最高 3840×2160、60 fps，仍需本地确认。

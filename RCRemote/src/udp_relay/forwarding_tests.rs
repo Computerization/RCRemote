@@ -101,14 +101,15 @@ fn managed_room_forwards_both_directions_on_loopback() {
         capacity: 1,
         rooms: HashMap::new(),
         peers: HashMap::new(),
+        counters: Default::default(),
+        tuning: forwarding::Tuning::load(),
     };
     assert_eq!(
         node.register(&id, host, PeerInfo::local(VERSION), &cookie, &proof),
         WAITING,
     );
     assert_eq!(node.join(&id, guest), PAIRED);
-    let limiter = node.rooms.get_mut(&id).unwrap().limiter.as_mut().unwrap();
-    limiter.last -= Duration::from_secs(1);
+    node.rooms[&id].borrow_mut().limiter.as_mut().unwrap().last -= Duration::from_secs(1);
 
     let relay_addr = relay_socket.local_addr().unwrap();
     for (source, receiver, data) in [
@@ -118,7 +119,10 @@ fn managed_room_forwards_both_directions_on_loopback() {
         receiver
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
-        node.forward(&relay_socket, source, data);
+        let (target, _) = node
+            .route(source, data.len(), Instant::now(), &mut 0)
+            .unwrap();
+        relay_socket.send_to(data, target).unwrap();
         let mut buffer = [0; 16];
         let (len, sender) = receiver.recv_from(&mut buffer).unwrap();
         assert_eq!(sender, relay_addr);

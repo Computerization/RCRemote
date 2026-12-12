@@ -348,6 +348,8 @@
       <dl class="relay-metrics probe-metrics">
         <div><dt>Hub → 节点 RTT</dt><dd data-field="rtt"></dd></div>
         <div><dt>近一分钟探测失败率</dt><dd data-field="probe-loss"></dd></div>
+        <div><dt>转发丢包率</dt><dd data-field="forward-loss"></dd></div>
+        <div><dt>自动调度惩罚值</dt><dd data-field="forward-penalty"></dd></div>
       </dl>
       <div class="load">
         <div class="load-heading">
@@ -371,6 +373,12 @@
       <details class="detail">
         <summary>运行详情</summary>
         <dl class="relay-metrics runtime">
+          <div><dt>接收速率（包/秒）</dt><dd data-field="forward-pps"></dd></div>
+          <div><dt>排队峰值</dt><dd data-field="forward-queue"></dd></div>
+          <div><dt>进程 CPU（单核 100%）</dt><dd data-field="forward-cpu"></dd></div>
+          <div><dt>累计内核丢包</dt><dd data-field="kernel-drops"></dd></div>
+          <div><dt>累计发送错误</dt><dd data-field="send-errors"></dd></div>
+          <div><dt>累计限流</dt><dd data-field="forward-limited"></dd></div>
           <div><dt>最近探测</dt><dd data-field="last-probe"></dd></div>
           <div><dt>最近响应</dt><dd data-field="last-success"></dd></div>
           <div><dt>近一分钟探测响应</dt><dd data-field="probe-responses"></dd></div>

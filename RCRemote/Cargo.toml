@@ -1,16 +1,17 @@
 [package]
 name = "rcremote"
-version = "1.8.50"
+version = "1.8.51"
 edition = "2021"
 description = "RCRemote - 低延迟自建远程控制软件"
 authors = ["RCRemote"]
 
 [features]
 hub = ["dep:base64", "dep:serde", "dep:url", "dep:x25519-dalek"]
-udp-relay = []
+udp-relay = ["dep:libc"]
 quic = ["udp-relay", "dep:quinn", "dep:rustls", "dep:rcgen", "dep:tokio"]
 
 [dependencies]
+libc = { version = "0.2", optional = true }
 ring = "0.17"
 crc32fast = "1"
 base64 = { version = "0.22", optional = true }

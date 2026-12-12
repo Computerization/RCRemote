@@ -49,7 +49,7 @@ function setup({ unlocked = true } = {}) {
   const hooks = {};
   vm.runInNewContext(source.replace(/\}\)\(\);\s*$/, `
     if (unlocked) session = current;
-    Object.assign(hooks, { refreshTelemetry, telemetryTrend, renderTelemetry, request, refresh,
+    Object.assign(hooks, { paintForwardQuality, refreshTelemetry, telemetryTrend, renderTelemetry, request, refresh,
       openAction, getSession: () => session });
   })();`), {
     document, current, unlocked, hooks, AbortSignal, AbortController, window: element(), performance,
@@ -67,6 +67,23 @@ function setup({ unlocked = true } = {}) {
   });
   return { hooks, current, requests, chart, byId: getElementById };
 }
+
+test("relay quality shows forwarding loss separately and clears missing samples", () => {
+  const { hooks } = setup();
+  const fields = Object.fromEntries([...readFileSync(join(__dirname, "index.html"), "utf8")
+    .matchAll(/data-field="([^"]+)"/g)].map(([, name]) => [name, {}]));
+  hooks.paintForwardQuality(fields, {
+    pps: 120, queue_us: 1500, cpu_pct: 85, drops_ppm: 2500,
+    kernel_drops: 0, send_errors: 3, limited: 5, penalty_ms: 36,
+  });
+  const values = () => ["forward-loss", "forward-penalty", "forward-pps", "forward-queue",
+    "forward-cpu", "kernel-drops", "send-errors", "forward-limited"].map(key => fields[key].textContent);
+  assert.deepEqual(values(), ["0.25%", "36 ms", "120", "1.5 ms", "85%", "0", "3", "5"]);
+  hooks.paintForwardQuality(fields, { drops_ppm: 1 });
+  assert.equal(fields["forward-loss"].textContent, "1 ppm");
+  hooks.paintForwardQuality(fields, null);
+  assert.deepEqual(values(), Array(8).fill("—"));
+});
 
 const first = 1_700_000_000;
 const row = {

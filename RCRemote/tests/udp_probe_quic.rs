@@ -36,8 +36,10 @@ fn session(peer: SocketAddr, role: UdpProbeRole, key: &[u8; 32]) -> UdpProbeSess
 fn assert_socket_preserved(socket: &UdpSocket, original: SocketAddr) {
     assert_eq!(socket.local_addr().unwrap(), original);
     assert!(socket.peer_addr().is_err());
-    assert_eq!(socket.read_timeout().unwrap(), READ_TIMEOUT);
-    assert_eq!(socket.write_timeout().unwrap(), WRITE_TIMEOUT);
+    // Compare effective values: Linux may round SO_*TIMEO to a kernel tick.
+    let expected = self::socket();
+    assert_eq!(socket.read_timeout().unwrap(), expected.read_timeout().unwrap());
+    assert_eq!(socket.write_timeout().unwrap(), expected.write_timeout().unwrap());
 }
 
 fn read_all(transport: &mut impl Transport, mut bytes: &mut [u8]) {

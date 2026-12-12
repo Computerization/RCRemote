@@ -54,3 +54,21 @@ RestartSec=15
 ```
 
 执行 `systemctl daemon-reload`，再执行 `systemctl enable --now rcrrelay-remove-shanghai-1.path`。按节点服务的既有流程启动中继。节点开始轮询后，面板会启用删除按钮。
+
+## v1.8.51 转发调优
+
+Linux 默认使用单线程 `recvmmsg(MSG_WAITFORONE)` 和 `sendmmsg(MSG_DONTWAIT)`，不等待凑批。按需在中继服务的 systemd override `[Service]` 中添加 `Environment=RCR_RELAY_MBPS=200` 等设置，空闲时重启生效。无需更改全局 sysctl。
+
+| 环境变量 | 默认值 | 含义 |
+| --- | ---: | --- |
+| `RCR_RELAY_MBPS` | 200 | 计算接收缓冲的带宽参考值，不改变 Hub 授权额度 |
+| `RCR_RELAY_RCVBUF` | 自动 | SO_RCVBUF 请求字节数，65536–4194304；受内核上限和双倍记账影响 |
+| `RCR_RELAY_QUEUE_MS` | 6 | 计算缓冲的目标时长、分片发送过期时间及拥塞反馈阈值，不是端到端保证 |
+| `RCR_RELAY_BATCH` | 16 | 每批最多 1–64 个包 |
+| `RCR_RELAY_WORKERS` | 1 | 1 直接发送，2–8 按会话分配发送线程；多线程存在拷贝和调度成本，先在多会话负载下对照测试 |
+| `RCR_RELAY_SHARD_PACKETS` | 256 | 每个发送分片最多 16–512 个待发包；队满或过期计入发送错误 |
+| `RCR_RELAY_BURST_MS` | 400 | 令牌桶突发上限 10–400 ms，保留 256 KiB 下限。按近期排队及丢包收缩、逐步恢复；反向保留额度计入总量 |
+
+Hub 的转发丢包率仅涵盖中继本机内核溢出和发送错误，不等于公网丢包率。限速另计。CPU 为进程用量，每个繁忙核心为 100%。队列值是近期接收排队峰值。仅新探测请求返回签名指标；老节点未上报时不加分也不扣分。Windows 暂不采集 Linux 内核和进程指标。
+
+高级路径评估：GSO/GRO 可在 Linux 回环合并等长同目的数据，但混合房间、不同长度报文仍需逐个保留鉴权与限速边界；io_uring 需要兼容不同内核和容器策略；XDP/eBPF 需要额外权限、网卡支持及状态同步。本版本不依赖这些能力，不加载内核程序。
