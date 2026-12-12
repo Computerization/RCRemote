@@ -19,32 +19,6 @@ fn device_service_status(ui: &mut Ui, state: &crate::hub::State) {
     }
 }
 
-fn device_button(
-    ui: &mut Ui,
-    row: &organization::ListedDevice<'_>,
-    can_connect: bool,
-) -> egui::Response {
-    let open = row.session.can_focus();
-    let enabled = open || (row.session == organization::DeviceSession::Idle && can_connect);
-    let label = if open {
-        tr!("打开会话", "Open Session")
-    } else {
-        tr!("连接", "Connect")
-    };
-    let response = button(ui, label, enabled, false);
-    response.ctx.accesskit_node_builder(response.id, |node| {
-        node.set_label(if open {
-            tr!(
-                format!("打开{}的会话", row.name),
-                format!("Open session with {}", row.name),
-            )
-        } else {
-            tr!(format!("连接{}", row.name), format!("Connect to {}", row.name))
-        });
-    });
-    response
-}
-
 impl Controller {
     pub(super) fn apple_devices(&mut self, ui: &mut Ui) {
         if !self.organization.state.signed_in {
@@ -56,8 +30,8 @@ impl Controller {
         }
         let state = &self.organization.state;
         device_service_status(ui, state);
-        if let Some(id) = Self::device_list(ui, state, &self.sessions) {
-            self.organization_action(ui.ctx(), Org::OpenDevice(id));
+        if let Some(action) = Self::device_list(ui, state, &self.sessions) {
+            self.organization_action(ui.ctx(), action);
         }
     }
 
@@ -65,7 +39,7 @@ impl Controller {
         ui: &mut Ui,
         state: &crate::hub::State,
         sessions: &std::collections::BTreeMap<Target, crate::gui::session::Session>,
-    ) -> Option<String> {
+    ) -> Option<Org> {
         let devices = super::super::listed_devices(&state.devices, &state.boot_devices, sessions);
         let mut open = None;
         group(ui, tr!("设备列表", "Devices"), |ui| {
@@ -76,36 +50,10 @@ impl Controller {
                     tr!("等待组织服务同步设备", "Waiting for the organization to sync devices")
                 });
             }
-            for (index, row) in devices.iter().enumerate() {
-                ui.push_id(row.id, |ui| {
-                    if index > 0 {
-                        ui.separator();
-                    }
-                    let session = row.session;
-                    let (availability, can_connect) = row.availability(state.online);
-                    let detail = row.details(session.status().unwrap_or(availability));
-                    ui.horizontal(|ui| {
-                        let width = (ui.available_width() - 120.0).max(TOUCH);
-                        ui.allocate_ui_with_layout(
-                            vec2(width, TOUCH),
-                            egui::Layout::top_down(Align::LEFT),
-                            |ui| {
-                                ui.set_width(width);
-                                let name = egui::Label::new(RichText::new(row.name).strong());
-                                if ui.ctx().screen_rect().width() < SIDEBAR_BREAKPOINT {
-                                    ui.add(name.truncate()).on_hover_text(row.name);
-                                } else {
-                                    ui.add(name.wrap());
-                                }
-                                ui.add(egui::Label::new(&detail).truncate())
-                                    .on_hover_text(detail);
-                            },
-                        );
-                        if device_button(ui, row, can_connect).clicked() {
-                            open = Some(row.id.to_owned());
-                        }
-                    });
-                });
+            for row in &devices {
+                if let Some(action) = ui.push_id(row.id, |ui| organization::device_row(ui, row, state)).inner {
+                    open = Some(action);
+                }
             }
         });
         open
@@ -159,9 +107,6 @@ impl Controller {
         let host = self.snapshot.settings_platform == SettingsPlatform::Windows;
         group(ui, tr!("远程访问", "Remote Access"), |ui| {
             ui.label(&self.snapshot.host_status);
-            if let Some(controller) = &self.snapshot.controller {
-                notice(ui, controller);
-            }
             if let Some(message) = self.snapshot.host_notice {
                 notice(ui, message);
             }
@@ -399,7 +344,7 @@ mod tests {
                 ctx.run(input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         if apple {
-                            action = Controller::device_list(ui, &hub.state, &sessions);
+                            if let Some(Org::OpenDevice(id)) = Controller::device_list(ui, &hub.state, &sessions) { action = Some(id); }
                         } else if let Some(Org::OpenDevice(id)) = organization::dashboard(
                             ui,
                             &Snapshot::default(),
@@ -414,11 +359,7 @@ mod tests {
             };
             draw(vec![]);
             let output = draw(vec![]);
-            let label = if apple {
-                "打开pc的会话"
-            } else {
-                "打开会话"
-            };
+            let label = "打开pc的会话";
             let tree = output.platform_output.accesskit_update.unwrap();
             let (_, button) = tree
                 .nodes
@@ -450,6 +391,7 @@ mod tests {
     fn device_buttons_name_the_target_and_keep_recovering_windows_actionable() {
         use organization::{DeviceSession, ListedDevice};
         let ctx = Context::default();
+        theme::load_fonts(&ctx);
         ctx.enable_accesskit();
         let output = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -466,7 +408,7 @@ mod tests {
                         device: None,
                         session,
                     };
-                    device_button(ui, &row, available);
+                    organization::device_card::device_button(ui, &row, available, false);
                 }
             });
         });
@@ -474,7 +416,7 @@ mod tests {
         for (label, enabled) in [
             ("连接书房", true),
             ("连接会议室", false),
-            ("打开办公室的会话", true),
+            ("办公室正在被控制", false),
             ("打开实验室的会话", true),
         ] {
             let (_, button) = tree

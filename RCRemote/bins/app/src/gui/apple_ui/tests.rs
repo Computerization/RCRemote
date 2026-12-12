@@ -40,6 +40,7 @@ impl Window {
             organization_page: organization::Page::default(),
             organization_from: Page::Home,
             native_styles: Default::default(),
+            pending_update: None,
             logout_account_after_organization: false,
             sessions: Default::default(),
             next_session: 0,

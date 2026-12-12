@@ -29,6 +29,7 @@ pub enum Action {
     Connect,
     Cancel,
     OpenDevice(String),
+    UpdateDevice(String),
     CopyHost,
     RelayAccess,
     RelayNode,
@@ -542,7 +543,7 @@ impl DeviceSession {
     }
 
     pub fn can_focus(self) -> bool {
-        matches!(self, Self::Connected | Self::Recovering)
+        matches!(self, Self::Recovering)
     }
 }
 
@@ -605,14 +606,14 @@ pub fn dashboard(
             ));
         }
         for row in devices {
-            let (availability, can_connect) = row.availability(state.online);
-            if ui.push_id(row.id, |ui| device_row(ui, row, availability, can_connect)).inner {
-                action = Some(Action::OpenDevice(row.id.to_owned()));
+            if let Some(next) = ui.push_id(row.id, |ui| device_row(ui, row, state)).inner {
+                action = Some(next);
             }
         }
     });
     column(ui, right, "organization-connect", |ui| {
         dashboard_title(ui, "LOCAL ACCESS", tr!("本机远程访问", "This Device’s Remote Access"));
+        control_banner(ui, snapshot);
         let width = ui.available_width();
         if cfg!(windows) {
             let can_copy = !snapshot.host_code.is_empty()
@@ -714,35 +715,9 @@ fn dashboard_title(ui: &mut Ui, eyebrow: &str, heading: &str) {
     }
 }
 
-fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, availability: &str, can_connect: bool) -> bool {
-    let pal = theme::palette();
-    egui::Frame::NONE
-        .corner_radius(if apple() { 12 } else { 0 })
-        .fill(theme::color(pal.panel))
-        .stroke(egui::Stroke::new(1.0_f32, theme::color(pal.rule)))
-        .inner_margin(10)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.add(egui::Label::new(text(row.name, 17, true)).truncate())
-                .on_hover_text(row.name);
-            let detail = row.details(availability);
-            if let Some(device) = row.device.filter(|_| ui.available_width() < 300.0) {
-                ui.add(egui::Label::new(text(format!("{availability} · v{}", device.version), 15, false)).wrap())
-                    .on_hover_text(detail);
-            } else {
-                ui.add(egui::Label::new(text(&detail, 15, false)).truncate())
-                    .on_hover_text(detail);
-            }
-            let session = row.session;
-            if let Some(message) = session.status() {
-                status(ui, message, session != DeviceSession::Connected);
-                session.can_focus() && button(ui, tr!("打开会话", "Open Session"), 96.0, false, true)
-            } else {
-                button(ui, tr!("连接", "Connect"), 84.0, false, can_connect)
-            }
-        })
-        .inner
-}
+#[path = "device_card.rs"]
+pub(super) mod device_card;
+pub(super) use device_card::{control_banner, device_row, UpdateConfirmation};
 
 fn account_name(state: &State) -> &str {
     if !state.display_name.is_empty() {
@@ -955,6 +930,7 @@ mod tests {
             legacy_login: false,
             devices: Vec::new(),
             boot_devices: Vec::new(),
+            controlled_devices: vec![], update_devices: vec![], update_status: Default::default(),
             relay_presets: None,
             multi_session: false,
             status: String::new(),
@@ -1078,51 +1054,15 @@ fn title(ui: &mut Ui, label: &str, title: &str) {
 }
 
 fn help(ui: &mut Ui, message: &str) {
-    if apple() {
-        let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(TOUCH), egui::Sense::click());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr!("组织接入码说明", "About organization join codes")));
-        let pal = theme::palette();
-        let active = response.hovered() || response.has_focus() || response.is_pointer_button_down_on();
-        let circle = egui::Rect::from_center_size(
-            rect.center(),
-            egui::Vec2::splat(if response.is_pointer_button_down_on() {
-                20.0
-            } else {
-                24.0
-            }),
-        );
-        ui.painter().circle(
-            circle.center(),
-            circle.width() / 2.0,
-            theme::color(if active { pal.accent } else { pal.panel }),
-            egui::Stroke::new(1.0_f32, theme::color(pal.trace)),
-        );
-        ui.painter().text(
-            circle.center(),
-            egui::Align2::CENTER_CENTER,
-            "?",
-            Face::Bold.id(16),
-            theme::color(if active { pal.on_accent } else { pal.trace }),
-        );
-        if response.clicked() {
-            response.request_focus();
-        }
-        if response.has_focus() {
-            ui.painter().circle_stroke(
-                circle.center(),
-                circle.width() / 2.0 + 2.0,
-                egui::Stroke::new(2.0_f32, theme::color(pal.trace)),
-            );
-            response.show_tooltip_ui(|ui| {
-                ui.label(message);
-            });
-        } else {
-            response.on_hover_text(message);
-        }
-        return;
+    let (rect, r) = ui.allocate_exact_size(egui::Vec2::splat(TOUCH), egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr!("组织接入码说明", "About organization join codes")));
+    let active = r.hovered() || r.has_focus();
+    let t = ui.ctx().animate_bool_with_time(r.id, active, ui.style().animation_time.min(0.12));
+    theme::info_icon(ui.painter(), rect.center(), 10.0 + t - f32::from(r.is_pointer_button_down_on()), active, theme::palette());
+    if r.clicked() { r.request_focus(); }
+    if active || r.clicked() {
+        r.show_tooltip_ui(|ui| { ui.set_max_width(300.0); ui.label(text(message, 15, false)); });
     }
-    let response = ui.add(egui::Label::new(text("ⓘ", 17, true)).sense(egui::Sense::hover()));
-    response.on_hover_text(message);
 }
 
 fn status(ui: &mut Ui, message: &str, highlighted: bool) {
@@ -1252,6 +1192,8 @@ fn control(
     } else {
         pal.chip
     });
+    let travel = ui.ctx().animate_bool_with_time(response.id.with("travel"), enabled && response.is_pointer_button_down_on(), ui.style().animation_time.min(0.075));
+    let rect = rect.shrink(1.2 * travel).translate(egui::vec2(0.0, travel));
     if apple {
         paint_apple_face(ui, &response, rect, fill, enabled, primary, pal);
     } else {
@@ -1263,8 +1205,8 @@ fn control(
             rect.left_bottom(),
         ];
         let shape = |color| egui::Shape::convex_polygon(points.clone(), color, egui::Stroke::NONE);
-        ui.painter().add(shape(fill));
-        let progress = ui.ctx().animate_bool_with_time(response.id, hover, 0.13);
+        ui.painter().add(shape(fill.lerp_to_gamma(theme::color(pal.ink), travel * 0.14)));
+        let progress = ui.ctx().animate_bool_with_time(response.id, hover, ui.style().animation_time.min(0.12));
         if progress > 0.0 && !primary {
             let wipe = egui::Rect::from_min_max(
                 rect.min,

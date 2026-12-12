@@ -427,7 +427,31 @@ pub struct Canvas {
     grouped_paper: Option<apple::GroupedPaper>,
 }
 
+pub(super) fn info_icon(painter: &Painter, c: Pos2, radius: f32, active: bool, pal: Palette) {
+    let ink = color_of(if active { pal.on_accent } else { pal.ink2 });
+    let tint = color_of(if active { pal.accent } else { pal.panel });
+    painter.circle(c, radius, tint, Stroke::new(1.35_f32, if active { tint } else { ink }));
+    painter.circle_filled(c - Vec2::new(0.0, radius * 0.42), radius * 0.115, ink);
+    painter.rect_filled(egui::Rect::from_center_size(c + Vec2::new(0.0, radius * 0.19), Vec2::new(radius * 0.20, radius * 0.59)), 2, ink);
+}
+
 impl Canvas {
+    pub fn info(&self, rect: RECT, active: bool, pal: Palette) {
+        info_icon(&self.painter, rect.rect().center() + self.offset, rect.width().min(rect.height()) as f32 * 0.42, active, pal);
+    }
+
+    pub fn surface(&self, rect: RECT, fill: u32, border: u32, radius: u8) {
+        self.painter.rect(rect.rect().translate(self.offset), radius, color_of(fill), Stroke::new(1.0_f32, color_of(border)), egui::StrokeKind::Inside);
+    }
+
+    pub fn popover(&self, rect: RECT, pal: Palette) {
+        let r = rect.rect().translate(self.offset);
+        for (spread, alpha) in [(6.0, 5), (3.0, 9), (1.0, 14)] {
+            self.painter.rect_filled(r.expand(spread).translate(Vec2::new(0.0, 3.0)), 15, egui::Color32::from_black_alpha(alpha));
+        }
+        self.painter.rect(r, 13, color_of(pal.panel), Stroke::new(1.0_f32, color_of(pal.rule)), egui::StrokeKind::Inside);
+    }
+
     pub fn new(painter: Painter, ctx: &egui::Context, surface_width: i32) -> Self {
         Self {
             painter,

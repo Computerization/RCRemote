@@ -5,28 +5,119 @@ fn worker() -> (Worker, Receiver<Update>) {
     let profile = Profile::default();
     let mut state = State::new(&profile, String::new());
     state.online = true;
-    let now = Instant::now();
-    let worker = Worker {
-        http: Client::new(),
+    let worker = Worker::new(
+        Client::new(),
         profile,
         state,
         output,
-        #[cfg(windows)]
-        hosting: host::Hosting::new(PlatformHost::default()),
-        sender: mpsc::channel().0,
-        addresses: Vec::new(),
-        login_at: None,
-        next_sync: now,
-        last_sync: None,
-        direct_candidates: false,
-        next_probe: now,
-        probes: None,
-        relay_samples: BTreeMap::new(),
-        reports: Vec::new(),
-        jobs: BTreeMap::new(),
-        cancels: BTreeSet::new(),
-    };
+        PlatformHost::default(),
+        mpsc::channel().0,
+    );
     (worker, updates)
+}
+
+fn update_reply(id: Option<&str>) -> SyncReply {
+    serde_json::from_value(serde_json::json!({
+        "account": "account",
+        "devices": [],
+        "relays": [],
+        "offers": [],
+        "controlled_devices": ["b", "a"],
+        "update_devices": ["d", "c"],
+        "update_status": {"d": "checking"},
+        "update_request": id,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn authenticates_and_retries_device_update_commands_in_order() {
+    let (mut worker, _) = worker();
+    let (commands, received) = mpsc::channel();
+    let mut agent = Agent::isolated();
+    agent.commands = commands;
+    agent.request_update("first".into());
+    agent.report_update("request".into(), "checking");
+    for _ in 0..2 {
+        worker.command(received.recv().unwrap());
+    }
+    assert!(worker.sync_request().update_target.is_none());
+    assert!(worker.sync_request().update_report.is_none());
+    assert!(!worker.sync_request().controlled);
+
+    worker.profile.token = Some("test-token".into());
+    agent.request_update("first".into());
+    agent.request_update("second".into());
+    agent.report_update("request".into(), "checking");
+    agent.report_update("request".into(), "updated");
+    for _ in 0..4 {
+        worker.command(received.recv().unwrap());
+    }
+    for _ in 0..2 {
+        let request = worker.sync_request();
+        assert_eq!(request.update_target.as_deref(), Some("first"));
+        let report = request.update_report.unwrap();
+        assert_eq!(
+            (report.id.as_str(), report.state.as_str()),
+            ("request", "checking")
+        );
+    }
+    worker.apply_device_update_reply(&worker.sync_request(), &mut update_reply(None));
+    let request = worker.sync_request();
+    assert_eq!(request.update_target.as_deref(), Some("second"));
+    assert_eq!(request.update_report.as_ref().unwrap().state, "updated");
+    worker.apply_device_update_reply(&request, &mut update_reply(None));
+    assert!(worker.sync_request().update_target.is_none());
+    assert!(worker.sync_request().update_report.is_none());
+}
+
+#[test]
+fn exposes_hub_update_fields_and_deduplicates_opaque_requests() {
+    let (mut worker, events) = worker();
+    worker.profile.token = Some("test-token".into());
+    let mut request = worker.sync_request();
+    request.accepts_updates = false;
+    worker.apply_device_update_reply(&request, &mut update_reply(Some("unsupported")));
+    request.accepts_updates = true;
+    for id in ["first", "second", "first", ""] {
+        worker.apply_device_update_reply(&request, &mut update_reply(Some(id)));
+    }
+    let ids: Vec<_> = events
+        .try_iter()
+        .map(|event| match event {
+            Update::Event(Event::RemoteUpdate(id)) => id,
+            _ => panic!("unexpected update"),
+        })
+        .collect();
+    assert_eq!(ids, ["first", "second"]);
+    assert_eq!(worker.state.controlled_devices, ["b", "a"]);
+    assert_eq!(worker.state.update_devices, ["d", "c"]);
+    assert_eq!(worker.state.update_status["d"], "checking");
+
+    let mut legacy: SyncReply = serde_json::from_str(
+        r#"{"account":"account","devices":[],"relays":[],"offers":[]}"#,
+    )
+    .unwrap();
+    worker.apply_device_update_reply(&request, &mut legacy);
+    assert!(worker.state.controlled_devices.is_empty());
+    assert!(worker.state.update_devices.is_empty());
+    assert!(worker.state.update_status.is_empty());
+}
+
+#[test]
+fn agent_discards_queued_remote_updates_when_sign_in_ends() {
+    let (sender, receiver) = mpsc::channel();
+    let mut agent = Agent::isolated();
+    agent.updates = receiver;
+    agent.state.signed_in = true;
+    sender
+        .send(Update::Event(Event::RemoteUpdate("old".into())))
+        .unwrap();
+    sender
+        .send(Update::State(Box::new(State::new(&Profile::default(), String::new()))))
+        .unwrap();
+    assert!(agent.poll().is_empty());
+    assert!(!agent.state.signed_in);
 }
 
 fn connect(worker: &mut Worker, target: &str) {

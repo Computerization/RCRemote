@@ -20,12 +20,13 @@ pub type PlatformHost = ();
 
 use profile::{normalize_url, Profile};
 use rcremote::hub::{
-    switch_slot, BootDevice, ConnectRequest, ConnectionMethod, Device, Dial, EgressLocation, LoginChallenge,
-    LoginPoll, LoginReply, Outgoing, Path, Phase, RelayLoad, RelayNode, RelayPresets, Report,
-    SessionKey, SyncReply, SyncRequest, API, MAX_OUTGOING_SESSIONS, MAX_SYNC_REPORTS,
+    switch_slot, BootDevice, ConnectRequest, ConnectionMethod, Device, DeviceUpdateReport, Dial,
+    EgressLocation, LoginChallenge, LoginPoll, LoginReply, Outgoing, Path, Phase, RelayLoad,
+    RelayNode, RelayPresets, Report, SessionKey, SyncReply, SyncRequest, API, MAX_OUTGOING_SESSIONS,
+    MAX_SYNC_REPORTS,
 };
 use reqwest::blocking::{Client, RequestBuilder};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddrV4;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -76,6 +77,9 @@ pub(crate) struct State {
     pub legacy_login: bool,
     pub devices: Vec<Device>,
     pub boot_devices: Vec<BootDevice>,
+    pub controlled_devices: Vec<String>,
+    pub update_devices: Vec<String>,
+    pub update_status: BTreeMap<String, String>,
     pub relay_presets: Option<RelayPresets>,
     pub multi_session: bool,
     pub status: String,
@@ -97,10 +101,19 @@ impl State {
             legacy_login: false,
             devices: Vec::new(),
             boot_devices: Vec::new(),
+            controlled_devices: Vec::new(),
+            update_devices: Vec::new(),
+            update_status: BTreeMap::new(),
             relay_presets: None,
             multi_session: false,
             status,
         }
+    }
+
+    fn clear_device_update_state(&mut self) {
+        self.controlled_devices.clear();
+        self.update_devices.clear();
+        self.update_status.clear();
     }
 }
 
@@ -110,6 +123,8 @@ enum Command {
     Login(Option<(String, Option<String>)>, Option<(PersonalSession, u64)>),
     CancelLogin,
     Logout,
+    RequestUpdate(String),
+    ReportUpdate(DeviceUpdateReport),
     Connect {
         target: String,
         kbps: u32,
@@ -162,6 +177,7 @@ pub(crate) enum Event {
     Dial(String, Dial, String),
     Stop(String, String),
     LogoutFinished(bool),
+    RemoteUpdate(String),
     PersonalSessionExpired,
 }
 
@@ -267,7 +283,12 @@ impl Agent {
                 Update::RouteSupport(supported) => self.supports_route_switch = supported,
                 Update::RelayNodes(nodes) => self.relay_nodes = nodes.map(Arc::from),
                 Update::EgressLocation(location) => self.egress_location = location,
-                Update::State(state) => self.state = *state,
+                Update::State(state) => {
+                    if !state.signed_in {
+                        events.retain(|event| !matches!(event, Event::RemoteUpdate(_)));
+                    }
+                    self.state = *state;
+                }
                 Update::Event(event) => events.push(event),
             }
         }
@@ -315,6 +336,17 @@ impl Agent {
     pub fn logout(&mut self) {
         self.state.busy = true;
         self.send(Command::Logout);
+    }
+
+    pub fn request_update(&self, target: String) {
+        self.send(Command::RequestUpdate(target));
+    }
+
+    pub fn report_update(&self, id: String, state: &str) {
+        self.send(Command::ReportUpdate(DeviceUpdateReport {
+            id,
+            state: state.into(),
+        }));
     }
 
     pub fn connect(&mut self, target: String, kbps: u32, relay_only: bool) {
@@ -515,6 +547,9 @@ struct Worker {
     reports: Vec<Report>,
     jobs: BTreeMap<String, Job>,
     cancels: BTreeSet<String>,
+    update_targets: VecDeque<String>,
+    update_reports: VecDeque<DeviceUpdateReport>,
+    seen_update_requests: BTreeSet<String>,
 }
 
 impl Worker {
@@ -547,6 +582,9 @@ impl Worker {
             reports: Vec::new(),
             jobs: BTreeMap::new(),
             cancels: BTreeSet::new(),
+            update_targets: VecDeque::new(),
+            update_reports: VecDeque::new(),
+            seen_update_requests: BTreeSet::new(),
         }
     }
 
@@ -617,6 +655,18 @@ impl Worker {
                     Err(error) => error,
                 };
                 self.emit(Event::LogoutFinished(success));
+            }
+            Command::RequestUpdate(target) => {
+                if self.profile.token.is_some() && !self.update_targets.contains(&target) {
+                    self.update_targets.push_back(target);
+                    self.next_sync = Instant::now();
+                }
+            }
+            Command::ReportUpdate(report) => {
+                if self.profile.token.is_some() {
+                    self.update_reports.push_back(report);
+                    self.next_sync = Instant::now();
+                }
             }
             Command::Connect {
                 target,
@@ -1048,6 +1098,10 @@ impl Worker {
         self.state.service_version.clear();
         self.state.devices.clear();
         self.state.boot_devices.clear();
+        self.state.clear_device_update_state();
+        self.update_targets.clear();
+        self.update_reports.clear();
+        self.seen_update_requests.clear();
         self.state.online = false;
         self.state.relay_presets = None;
         self.state.multi_session = false;
@@ -1122,6 +1176,13 @@ impl Worker {
             .collect();
         SyncRequest {
             usage: Vec::new(),
+            #[cfg(windows)]
+            controlled: self.hosting.is_controlled(),
+            #[cfg(not(windows))]
+            controlled: false,
+            accepts_updates: cfg!(all(windows, target_arch = "x86_64")),
+            update_target: self.update_targets.front().cloned(),
+            update_report: self.update_reports.front().cloned(),
             route_switches,
             direct_checks,
             can_rendezvous: self.direct_candidates && punch::enabled(),
@@ -1204,10 +1265,11 @@ impl Worker {
             _ => None,
         };
         crate::telemetry::policy(reply.as_ref().is_some_and(|r| r.telemetry_enabled));
-        let Some(reply) = reply else {
+        let Some(mut reply) = reply else {
             self.state.online = false;
             self.state.devices.clear();
             self.state.boot_devices.clear();
+            self.state.clear_device_update_state();
             let _ = self.output.send(Update::RelayNodes(None));
             let _ = self.output.send(Update::EgressLocation(None));
             self.state.status = tr!("组织服务暂不可达，正在重试", "Organization service unreachable. Retrying…").into();
@@ -1228,6 +1290,7 @@ impl Worker {
         }
         self.last_sync = Some(Instant::now());
         self.state.online = true;
+        self.apply_device_update_reply(&request, &mut reply);
         if self.profile.account != reply.account
             || self.profile.github_id != reply.github_id && reply.github_id != 0
         {
@@ -1269,6 +1332,29 @@ impl Worker {
             reply.outgoing_many,
         );
         self.sync_relays(reply.relays, reply.relay_loads);
+        if !self.update_targets.is_empty() || !self.update_reports.is_empty() {
+            self.next_sync = Instant::now();
+        }
+    }
+
+    fn apply_device_update_reply(&mut self, request: &SyncRequest, reply: &mut SyncReply) {
+        // Keep unsent messages queued until an authenticated sync returns a valid reply.
+        if request.update_target.is_some() {
+            self.update_targets.pop_front();
+        }
+        if request.update_report.is_some() {
+            self.update_reports.pop_front();
+        }
+        self.state.controlled_devices = std::mem::take(&mut reply.controlled_devices);
+        self.state.update_devices = std::mem::take(&mut reply.update_devices);
+        self.state.update_status = std::mem::take(&mut reply.update_status);
+        if request.accepts_updates && self.profile.token.is_some() {
+            if let Some(id) = reply.update_request.take().filter(|id| !id.is_empty()) {
+                if self.seen_update_requests.insert(id.clone()) {
+                    self.emit(Event::RemoteUpdate(id));
+                }
+            }
+        }
     }
 
     fn sync_routes(

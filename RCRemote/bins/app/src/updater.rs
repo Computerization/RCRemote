@@ -10,7 +10,10 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 mod github_release;
+mod remote_attempt;
 mod windows_proxy;
+
+pub(crate) use remote_attempt::{previous_remote_update, restarted_remote_update, valid_request_id};
 
 const RELEASES: &str = "https://github.com/Computerization/RCRemote/releases";
 const MANIFEST: &str = "rcr-windows-x64-setup.manifest";
@@ -41,6 +44,15 @@ pub enum UpdateEvent {
     Status(UpdateStatus),
     Available(Release),
     Ready(Update),
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_release() -> Release {
+    discover_release("1.0.0", |_, _| {
+        Ok(Some(format!("1.0.1\n{}\n{}\n", "01".repeat(32), "23".repeat(32)).into_bytes()))
+    })
+    .unwrap()
+    .unwrap()
 }
 
 /// Checks the manifest on the caller's scheduler thread.
@@ -287,7 +299,22 @@ fn installation_target(
 }
 
 impl Update {
+    pub(crate) fn install_after_exit_for_request(self, id: &str) -> Result<(), String> {
+        let version = self.version.clone();
+        remote_attempt::install_once(
+            &remote_attempt::directory(),
+            id,
+            &version,
+            rcremote::VERSION_STR,
+            || self.install_after_exit_with_request(Some(id)),
+        )
+    }
+
     pub fn install_after_exit(self) -> Result<(), String> {
+        self.install_after_exit_with_request(None)
+    }
+
+    fn install_after_exit_with_request(self, request: Option<&str>) -> Result<(), String> {
         let running = std::env::current_exe().map_err(|error| error.to_string())?;
         let current = installation_target(
             &running,
@@ -313,7 +340,13 @@ impl Update {
             std::io::copy(&mut old, &mut copy).map_err(|error| error.to_string())?;
             copy.sync_all().map_err(|error| error.to_string())?;
             drop(copy);
-            let mut helper = helper_command("Invoke-Handoff")?
+            let mut command = helper_command("Invoke-Handoff")?;
+            if let Some(id) = request {
+                command.env(remote_attempt::RESTART_REQUEST_ENV, id);
+            } else {
+                command.env_remove(remote_attempt::RESTART_REQUEST_ENV);
+            }
+            let mut helper = command
                 .env("RCR_UPDATE_PID", std::process::id().to_string())
                 .env("RCR_UPDATE_CURRENT", current)
                 .env("RCR_UPDATE_DIR", &dir)
@@ -350,7 +383,15 @@ fn helper_command(entry: &str) -> Result<Command, String> {
 // The caller only quits on Ok. A blocked PowerShell or failed preflight must
 // report failure while the original GUI and listener are still running.
 fn wait_for_helper(helper: &mut Child, armed: &std::path::Path) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    wait_for_helper_with_timeout(helper, armed, Duration::from_secs(10))
+}
+
+fn wait_for_helper_with_timeout(
+    helper: &mut Child,
+    armed: &Path,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
     let error = loop {
         match helper.try_wait() {
             Ok(Some(status)) => {
@@ -396,7 +437,10 @@ function Start-UpdateProcess($path, $arguments, [bool]$hidden) {
     $info.Arguments = $arguments
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $hidden
-    if ($hidden) { $info.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden }
+    if ($hidden) {
+        $info.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+        $info.EnvironmentVariables.Remove('RCR_REMOTE_UPDATE_ID')
+    }
     return [Diagnostics.Process]::Start($info)
 }
 function Start-Rcr($path) {
@@ -478,7 +522,9 @@ function Clear-UpdateFiles([bool]$keepBackup) {
     } catch { Write-UpdateLog "cleanup_deferred error=$_" }
 }
 function Resume-Original {
-    while ($true) {
+    $attempts = 0
+    while (!$env:RCR_REMOTE_UPDATE_ID -or $attempts -lt 3) {
+        $attempts += 1
         $emergency = $false
         try {
             Restore-Current
@@ -511,6 +557,8 @@ function Resume-Original {
         Write-UpdateLog 'original_exited retrying'
         Start-Sleep -Seconds 2
     }
+    Write-UpdateLog 'remote_recovery_limit_reached backup_retained'
+    Clear-UpdateFiles $true
 }
 function Install-AfterExit {
     $candidate = $null
@@ -549,8 +597,11 @@ function Invoke-Handoff {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, PoisonError};
 
     const TEST_SETUP: &str = "MZ Setup double";
+    const HELPER_TEST_TIMEOUT: Duration = Duration::from_secs(60);
+    static HELPER_TEST: Mutex<()> = Mutex::new(());
 
     fn checksum(bytes: &str) -> String {
         format!("{:x}", Sha256::digest(bytes.as_bytes()))
@@ -565,6 +616,10 @@ mod tests {
         keep_backup: bool,
         tamper_after_arming: bool,
     ) {
+        // Each case launches Windows PowerShell and an original-process
+        // stand-in. Avoid queuing all of those starts within the production
+        // handoff's short deadline when the test suite runs in parallel.
+        let _serial = HELPER_TEST.lock().unwrap_or_else(PoisonError::into_inner);
         let root = std::env::temp_dir().join(format!(
             "RCRemote updater test [{}]",
             rcremote::crypto::gen_token()
@@ -607,7 +662,7 @@ function Start-Rcr($path) {
     if ($kind -eq 'backup') {
         [IO.File]::WriteAllText([IO.Path]::Combine($appDir,'recovery-target'), $env:RCR_RECOVERY_INSTALL_PATH)
     }
-    $child = [pscustomobject]@{ Id = 17; Kind = $kind; HasExited = $false }
+    $child = [pscustomobject]@{ Id = 17; Kind = $kind; HasExited = ($exitOriginal -and $kind -eq 'old') }
     $child | Add-Member ScriptMethod Kill { $events.Add("stop-$($this.Kind)"); $this.HasExited = $true }
     $child | Add-Member ScriptMethod WaitForExit {
         if ($this.Kind -eq 'backup' -and $lockAfterCrash) { $script:lock.Dispose() }
@@ -658,25 +713,35 @@ function Wait-RcrStartup($child) {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let handoff = wait_for_helper(&mut helper, &dir.join("armed"));
+        let handoff = wait_for_helper_with_timeout(&mut helper, &dir.join("armed"), HELPER_TEST_TIMEOUT);
         let before_exit = fs::read_to_string(&current).unwrap();
         if tamper_after_arming {
             fs::write(&staged, "damaged").unwrap();
         }
         drop(original.stdin.take());
         original.wait().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + HELPER_TEST_TIMEOUT;
+        let mut timed_out_after_handoff = false;
         while helper.try_wait().unwrap().is_none() {
             if Instant::now() >= deadline {
+                timed_out_after_handoff = true;
                 helper.kill().unwrap();
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         let output = helper.wait_with_output().unwrap();
+        let diagnostics = fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            handoff.is_ok() && !timed_out_after_handoff && output.status.success(),
+            "fixture={} handoff={handoff:?} timed_out_after_handoff={timed_out_after_handoff} exit={}\n{diagnostics}\nstdout={}\nstderr={}",
+            root.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
         let installed = fs::read_to_string(&current);
         let retained = backup.exists();
-        let diagnostics = fs::read_to_string(&log).unwrap_or_default();
         let inherited = root.join("recovery-target");
         if expected_events.ends_with("probe-backup") {
             // Complete another Setup transaction using the exact target
@@ -724,12 +789,6 @@ function Wait-RcrStartup($child) {
         }
         let _ = fs::remove_dir(dir);
         fs::remove_dir(root).unwrap();
-        assert!(
-            output.status.success(),
-            "{diagnostics}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(handoff.is_ok(), "{handoff:?}");
         assert_eq!(before_exit, "old");
         assert_eq!(installed.unwrap(), expected_current);
         assert_eq!(
@@ -745,7 +804,19 @@ function Wait-RcrStartup($child) {
     }
 
     #[test]
+    fn remote_recovery_stops_restarting_a_crashing_original() {
+        run_helper_case(
+            "$env:RCR_REMOTE_UPDATE_ID = 'test-request'; $setupExitCode = 4; $exitOriginal = $true",
+            "old",
+            "setup,start-old,start-old,start-old",
+            true,
+            false,
+        );
+    }
+
+    #[test]
     fn failed_preflight_does_not_authorize_the_original_to_exit() {
+        let _serial = HELPER_TEST.lock().unwrap_or_else(PoisonError::into_inner);
         let root = std::env::temp_dir().join(rcremote::crypto::gen_token());
         fs::create_dir(&root).unwrap();
         let current = root.join("rcr.exe");
@@ -774,12 +845,12 @@ function Wait-RcrStartup($child) {
                 .stderr(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            let handoff = wait_for_helper(&mut helper, &armed);
+            let handoff = wait_for_helper_with_timeout(&mut helper, &armed, HELPER_TEST_TIMEOUT);
             let _ = helper.kill();
             let output = helper.wait_with_output().unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(handoff.is_err());
-            assert!(stderr.contains(error), "{stderr}");
+            assert!(stderr.contains(error), "handoff={handoff:?}\n{stderr}");
             assert!(!armed.exists());
             assert_eq!(fs::read_to_string(&current).unwrap(), "original");
         }

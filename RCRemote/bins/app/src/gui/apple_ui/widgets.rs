@@ -10,6 +10,7 @@ pub(super) fn group(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
 pub(super) fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     Frame::NONE
         .fill(ui.visuals().window_fill)
+        .stroke(Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color.gamma_multiply(0.45)))
         .inner_margin(16)
         .corner_radius(16)
         .show(ui, |ui| {
@@ -65,9 +66,14 @@ pub(super) fn feedback(ui: &Ui, r: &egui::Response) {
             egui::StrokeKind::Inside,
         );
     }
-    if r.is_pointer_button_down_on() {
-        ui.painter()
-            .rect_filled(r.rect, 10, Color32::from_black_alpha(26));
+    if r.enabled() {
+        let duration = ui.style().animation_time.min(0.12);
+        let down = ui.ctx().animate_bool_with_time(r.id.with("down"), r.is_pointer_button_down_on(), duration * 0.6);
+        let hover = ui.ctx().animate_bool_with_time(r.id.with("hover"), r.hovered(), duration);
+        if hover + down > 0.0 {
+            ui.painter().rect_filled(r.rect, 12, Color32::from_black_alpha((9.0 * hover + 26.0 * down) as u8));
+            ui.painter().rect_stroke(r.rect.shrink(down), 12, Stroke::new(1.0_f32, ui.visuals().hyperlink_color.gamma_multiply(hover * 0.6)), egui::StrokeKind::Inside);
+        }
     }
 }
 

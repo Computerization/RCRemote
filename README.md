@@ -35,6 +35,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.41
+
+- 在「我的设备」中从任意桌面客户端发起远程更新。组织服务和目标 Windows 安装版均需升级到 1.8.41 或更高版本，并登录同一 GitHub 账号。只有发现新版并校验通过后才会重启目标 RCRemote，当前连接会断开，电脑不会重启。
+- 两套界面共用设备卡片。正在被控制的设备会显示明确提示并禁用重复连接；恢复中的会话仍可打开。
+- From My Devices, any desktop client can request a stable update for a Windows installation on the same GitHub account. Requires Hub and target v1.8.41 or later. A verified upgrade restarts RCRemote and disconnects sessions, not the PC. Both layouts show control status and disable duplicate connections.
+
 ### v1.8.40
 
 - 组织直连可在普通地址不可达时通过同一个 UDP 套接字尝试 IPv4 NAT 穿透。自动模式支持在直连和中继之间切换，候选线路通过认证并收到画面后才接管。 Managed sessions can attempt authenticated IPv4 UDP hole punching and hand over between direct and relay routes.

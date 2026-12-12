@@ -91,6 +91,7 @@ impl Directory {
         }
         // As in refresh_authorizations, remove presence before ticking leases.
         self.sessions.remove(id);
+        self.forget_device_updates(id);
         self.boot_leases.remove(id);
         self.tick(now);
         Ok(true)

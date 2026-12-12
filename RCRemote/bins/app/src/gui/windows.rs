@@ -21,11 +21,12 @@ use eframe::egui::{self, Context};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::net::SocketAddrV4;
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HWND;
 
 mod update_checks;
+mod remote_updates;
 
 pub struct WindowsBackend {
     host: Arc<Mutex<HostState>>,
@@ -46,6 +47,7 @@ pub struct WindowsBackend {
     ready_update: Option<Update>,
     update_prompt: bool,
     deferred_update: String,
+    remote_updates: remote_updates::RemoteUpdates,
 }
 
 impl WindowsBackend {
@@ -70,6 +72,7 @@ impl WindowsBackend {
             ready_update: None,
             update_prompt: false,
             deferred_update: String::new(),
+            remote_updates: Default::default(),
         }
     }
 
@@ -117,6 +120,7 @@ impl WindowsBackend {
             ready_update: None,
             update_prompt: false,
             deferred_update: std::fs::read_to_string(update_reminder_path()).unwrap_or_default(),
+            remote_updates: remote_updates::RemoteUpdates::after_restart(),
         }
     }
 
@@ -129,7 +133,9 @@ impl WindowsBackend {
 
     fn poll_updates(&mut self) {
         while let Some((automatic, event)) = self.update_checks.as_ref().and_then(|checks| checks.events.try_recv().ok()) {
-            if (automatic && !self.auto_update) || self.downloads.is_some() || self.ready_update.is_some() {
+            if (automatic && !self.auto_update) || self.downloads.is_some()
+                || self.ready_update.is_some() || self.remote_updates.active()
+            {
                 continue;
             }
             match event {
@@ -149,14 +155,22 @@ impl WindowsBackend {
                 _ => {}
             }
         }
-        if let Some(event) = self.downloads.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        self.poll_remote_check(updater::download_in_background);
+        if let Some(event) = self.downloads.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(event) => Some(event),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(UpdateEvent::Status(UpdateStatus::Failed)),
+        }) {
             self.downloads = None;
             match event {
                 UpdateEvent::Ready(update) => {
                     self.update_status = UpdateStatus::Ready(update.version.clone());
                     self.ready_update = Some(update);
                 }
-                _ => self.update_status = UpdateStatus::Failed,
+                _ => {
+                    self.update_status = UpdateStatus::Failed;
+                    self.remote_updates.finish("failed");
+                }
             }
         }
     }
@@ -195,10 +209,16 @@ impl WindowsBackend {
 
     fn install_update(&mut self, ctx: &Context) {
         if let Some(update) = self.ready_update.take() {
-            if let Err(error) = update.install_after_exit() {
+            let result = match self.remote_updates.id() {
+                Some(id) => update.install_after_exit_for_request(id),
+                None => update.install_after_exit(),
+            };
+            if let Err(error) = result {
                 self.update_status = UpdateStatus::Failed;
+                self.remote_updates.finish("failed");
                 self.notice = tr!(format!("无法安装更新 / {error}"), format!("Could not install the update / {error}"));
             } else {
+                self.remote_updates.handed_off();
                 self.quit(ctx);
             }
         }
@@ -220,6 +240,52 @@ impl WindowsBackend {
 }
 
 impl Backend for WindowsBackend {
+    fn request_remote_update(&mut self, id: String) {
+        if self.remote_updates.id() == Some(id.as_str()) {
+            return;
+        }
+        if !updater::valid_request_id(&id) {
+            self.remote_updates.report(id, "failed");
+            return;
+        }
+        match updater::previous_remote_update(&id) {
+            Ok(Some(status)) => {
+                self.remote_updates.report(id, status);
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                rcremote::warn2!("[update] could not read remote attempt: {error}");
+                self.remote_updates.report(id, "failed");
+                return;
+            }
+        }
+        let Some(checks) = self.update_checks.as_ref().filter(|_| {
+            !self.closing && !self.remote_updates.active()
+                && self.downloads.is_none() && self.ready_update.is_none()
+        }) else {
+            self.remote_updates.report(id, "failed");
+            return;
+        };
+        self.available_update = None;
+        self.update_prompt = false;
+        self.update_status = UpdateStatus::Checking;
+        self.remote_updates.begin(id, checks.check_remote());
+    }
+
+    fn take_remote_update_report(&mut self) -> Option<(String, &'static str)> {
+        self.remote_updates.take_report()
+    }
+
+    fn cancel_remote_update(&mut self) {
+        if self.remote_updates.active() {
+            self.remote_updates = Default::default();
+            self.downloads = None;
+            self.ready_update = None;
+            self.update_status = UpdateStatus::Idle;
+        }
+    }
+
     fn organization_host(&self) -> crate::hub::PlatformHost {
         let state = self.host.lock().unwrap();
         crate::hub::PlatformHost {

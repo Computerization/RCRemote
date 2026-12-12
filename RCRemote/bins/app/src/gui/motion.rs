@@ -3,10 +3,10 @@
 use super::layout::Action;
 use std::time::{Duration, Instant};
 
-pub const HOME_INPUT_DELAY: u64 = 350;
+pub const HOME_INPUT_DELAY: u64 = 120;
 const SCENE_MS: u64 = 540;
-const HOVER_MS: u64 = 140;
-const PRESS_MS: u64 = 260;
+const HOVER_MS: u64 = 105;
+const PRESS_MS: u64 = 180;
 const STATUS_MS: u64 = 320;
 const NOTICE_MS: u64 = 360;
 const NOTICE_HOLD_MS: u64 = 2600;

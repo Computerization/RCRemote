@@ -67,6 +67,10 @@ impl Hosting {
         }
     }
 
+    pub(super) fn is_controlled(&self) -> bool {
+        self.host.controllers.status().is_some()
+    }
+
     pub fn reconcile(
         &mut self,
         offers: Vec<HostOffer>,

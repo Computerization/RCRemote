@@ -309,6 +309,7 @@ impl Controller {
                 _ => unreachable!(),
             };
             ui.heading(RichText::new(title).size(28.0).strong());
+            organization::control_banner(ui, &self.snapshot);
             notice(ui, &organization::localize_status(&self.snapshot.status));
             match page {
                 Page::Home => match home {

@@ -160,14 +160,9 @@ fn draw_home(
     let [guest, host] = layout.panels;
     let connecting = state.connecting;
 
-    // The two panels are split by one hairline, not by card borders.
-    dc.vline(
-        (guest.right + host.left) / 2,
-        guest.top,
-        guest.bottom,
-        pal.rule,
-    );
-
+    for panel in [guest, host] {
+        dc.surface(grow(panel, -4), pal.panel, pal.rule, 16);
+    }
     // Left panel: connect to a remote device.
     dc.reveal(guest, progress(t, 0, 360), p(24), |dc| {
         let x = guest.left + p(28);
@@ -247,7 +242,7 @@ fn draw_home(
             draw_status_line(
                 dc,
                 rc(x, host.top + p(90), end, host.top + p(114)),
-                status,
+                &format!("{} · {status}", tr!("正在被控制", "Under remote control")),
                 pal,
                 p(14),
             );
@@ -586,38 +581,16 @@ fn draw_tooltip(dc: &Canvas, anchor: RECT, title: &str, text: &str, pal: Palette
     let p = |n| if apple { n } else { scale(n, layout.dpi) };
     let width = p(340).min(surface - p(24));
     let height = p(34) + dc.block_height(text, width - p(32), p(14), Face::Body) + p(12);
-    // Left of the button, vertically centred on it, kept on screen.
-    let left = (anchor.left - p(10) - width).max(p(12));
-    let top = (anchor.top + (anchor.bottom - anchor.top) / 2 - height / 2).max(p(8));
-    let top = if apple && left + width > anchor.left && anchor.top >= height + p(12) {
-        anchor.top - height - p(4)
-    } else {
-        top
-    };
-    let top = top.min((layout.window.bottom - p(8) - height).max(p(8)));
+    let gap = p(12);
+    let fits_left = anchor.left >= width + gap * 2;
+    let fits_right = anchor.right + width + gap * 2 <= surface;
+    let left = if fits_left { anchor.left - gap - width } else if fits_right { anchor.right + gap }
+        else { ((anchor.left + anchor.right - width) / 2).clamp(gap, (surface - width - gap).max(gap)) };
+    let top = if fits_left || fits_right { (anchor.top + anchor.bottom - height) / 2 }
+        else if anchor.top >= height + gap * 2 { anchor.top - gap - height } else { anchor.bottom + gap };
+    let top = top.clamp(gap, (layout.window.bottom - gap - height).max(gap));
     let panel = rc(left, top, left + width, top + height);
-    if layout.style == ThemeStyle::Apple {
-        dc.clipped_corner(panel, 8, pal.panel);
-        dc.outline(panel, 8, pal.rule, 1);
-    } else {
-        dc.fill(panel, pal.panel);
-        dc.frame(panel, pal.ink);
-        // The accent edge on the side that faces the button.
-        dc.fill(
-            rc(panel.right - p(5), panel.top, panel.right, panel.bottom),
-            pal.accent,
-        );
-        // The stem that points at the button.
-        dc.fill(
-            rc(
-                panel.right,
-                anchor.top + (anchor.bottom - anchor.top) / 2 - p(1),
-                anchor.left,
-                anchor.top + (anchor.bottom - anchor.top) / 2 + p(1),
-            ),
-            pal.ink,
-        );
-    }
+    dc.popover(panel, pal);
     dc.type_line(
         rc(
             panel.left + p(16),
@@ -873,9 +846,7 @@ fn draw_relay(
 
 /// A text field: panel fill inside an ink frame.
 pub fn draw_input(dc: &Canvas, input: RECT, pal: Palette, dpi: u32) {
-    let _ = dpi;
-    dc.fill(grow(input, 1), pal.ink);
-    dc.fill(input, pal.panel);
+    dc.surface(grow(input, 1), pal.paper, pal.ink2, scale(10, dpi) as u8);
 }
 
 /// Pressable blocks. One function so every shape in the app agrees.
@@ -986,30 +957,7 @@ fn draw_button(
             return;
         }
         Kind::Help => {
-            // A circle with a question mark. Filled with the accent while its
-            // note is open, so the open state is obvious.
-            let colour = if hovered { pal.accent } else { pal.panel };
-            let ring = if hovered { pal.ink } else { pal.ink2 };
-            dc.disc(b.rect, colour, ring, p(2));
-            // The question mark is drawn as a polyline so it matches the ring's
-            // weight and needs no font coverage. The hook is five segments.
-            let ink = pal.ink;
-            let hook = [
-                (cx - p(4), cy - p(4)),
-                (cx - p(4), cy - p(7)),
-                (cx - p(1), cy - p(9)),
-                (cx + p(2), cy - p(9)),
-                (cx + p(4), cy - p(6)),
-                (cx + p(3), cy - p(3)),
-                (cx, cy - p(1)),
-                (cx, cy + p(2)),
-            ];
-            dc.polyline(&hook, ink, p(2));
-            // The dot.
-            dc.fill(rc(cx - p(2), cy + p(5), cx + p(2), cy + p(9)), ink);
-            if focused {
-                dc.outline(grow(b.rect, p(5)), 0, pal.trace, p(2));
-            }
+            dc.info(b.rect, hovered || focused, pal);
             return;
         }
         _ => {}
@@ -1021,7 +969,9 @@ fn draw_button(
     };
     let wiped_ink = pal.on_accent;
 
-    dc.clipped_corner(b.rect, cut, base);
+    let inset = motion.press_band(b.action).map_or(0, |t| (2.0 * (1.0 - t)).round() as i32);
+    let face = grow(b.rect, -inset);
+    dc.clipped_corner(face, cut, base);
     if !b.enabled {
         // Disabled: hatch over the shape, under the text so it stays readable.
         dc.hatch(b.rect, base, p(7));
@@ -1033,7 +983,7 @@ fn draw_button(
     }
     if hovered && b.enabled {
         dc.reveal(b.rect, motion.hover_fill(b.action, b.group), 0, |dc| {
-            dc.clipped_corner(b.rect, cut, pal.accent);
+            dc.clipped_corner(face, cut, pal.accent);
             if b.kind == Kind::Menu {
                 menu_label(wiped_ink);
             } else {
@@ -1133,20 +1083,7 @@ fn draw_apple_button(dc: &Canvas, b: &Button, hover: bool, focus: bool, pressed:
             let radius = if pressed { 10 } else { 12 };
             let circle = rc(cx - radius, cy - radius, cx + radius, cy + radius);
             let active = hover || focus || pressed;
-            dc.disc(
-                circle,
-                if active { pal.accent } else { pal.panel },
-                pal.trace,
-                weight,
-            );
-            dc.type_line(
-                circle,
-                "?",
-                if active { pal.on_accent } else { pal.trace },
-                16,
-                Face::Bold,
-                Align::Center,
-            );
+            dc.info(circle, active, pal);
             circle
         }
         _ => {

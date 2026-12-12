@@ -36,6 +36,9 @@ pub const FIELD_INVITATION: usize = 3;
 /// What a platform provides behind the shared interface. Windows answers
 /// every question; the other desktops answer the controller-only ones.
 pub trait Backend {
+    fn request_remote_update(&mut self, _id: String) {}
+    fn cancel_remote_update(&mut self) {}
+    fn take_remote_update_report(&mut self) -> Option<(String, &'static str)> { None }
     fn organization_host(&self) -> hub::PlatformHost {
         Default::default()
     }
@@ -155,6 +158,7 @@ pub struct Controller {
     organization_page: organization::Page,
     organization_from: Page,
     native_styles: theme::NativeStyles,
+    pending_update: Option<organization::UpdateConfirmation>,
     logout_account_after_organization: bool,
     sessions: BTreeMap<Target, Session>,
     next_session: u64,
@@ -187,6 +191,7 @@ impl Controller {
             organization_page,
             organization_from: Page::Home,
             native_styles: theme::NativeStyles::default(),
+            pending_update: None,
             logout_account_after_organization: false,
             sessions: BTreeMap::new(),
             next_session: 0,
@@ -316,6 +321,7 @@ impl Controller {
     }
 
     fn connect_organization(&mut self, id: String) {
+        if self.organization.state.controlled_devices.contains(&id) { return; }
         let target = Target::Organization(id.clone());
         if let Some(window) = self.sessions.get(&target) {
             window.lock().focus();
@@ -353,7 +359,18 @@ impl Controller {
     fn update_organization(&mut self, ctx: &Context) {
         let was_signed_in = self.organization.state.signed_in;
         let previous_challenge = self.organization.state.challenge.as_ref().map(|code| code.id.clone());
+        let previous_owner = self.organization.state.github_id;
         let events = self.organization.poll();
+        let state = &self.organization.state;
+        if was_signed_in && (!state.signed_in || previous_owner != state.github_id) {
+            self.backend.cancel_remote_update();
+            self.pending_update = None;
+        }
+        if state.signed_in && !state.busy {
+            while let Some((id, state)) = self.backend.take_remote_update_report() {
+                self.organization.report_update(id, state);
+            }
+        }
         if self.page == Page::Organization {
             if let Some(challenge) = self.organization.state.challenge.as_ref() {
                 if previous_challenge.as_deref() != Some(challenge.id.as_str()) {
@@ -367,6 +384,13 @@ impl Controller {
         }
         for event in events {
             match event {
+                hub::Event::RemoteUpdate(id) => {
+                    if self.organization.state.signed_in && !self.organization.state.busy {
+                        self.backend.request_remote_update(id);
+                    } else {
+                        self.organization.report_update(id, "failed");
+                    }
+                }
                 hub::Event::LogoutFinished(success) => {
                     if std::mem::take(&mut self.logout_account_after_organization) && success {
                         if let Err(error) = self.account.logout() {
@@ -440,11 +464,15 @@ impl Controller {
                     self.logout_account_after_organization = account_logout;
                     self.organization_from = Page::Home;
                     self.set_page(Page::Organization);
+                    self.backend.cancel_remote_update();
                     self.organization.logout();
                 } else if account_logout {
                     self.set_page(Page::Home);
                     self.status = self.account.logout().err().unwrap_or_default().into();
                 }
+            }
+            Org::UpdateDevice(id) => {
+                self.pending_update = organization::UpdateConfirmation::new(&self.organization.state, id);
             }
             Org::OpenDevice(id) => self.connect_organization(id),
             Org::CopyHost => {
@@ -831,6 +859,16 @@ impl Controller {
     fn frame(&mut self, ctx: &Context, style: theme::ThemeStyle) {
         self.refresh();
         let close_modal = self.backend.handle_window(ctx);
+        let update_modal = self.pending_update.is_some();
+        if close_modal || self.snapshot.update_prompt.is_some() {
+            self.pending_update = None;
+        } else if let Some(dialog) = &self.pending_update {
+            if let Some(confirm) = dialog.show(ctx, &self.organization.state) {
+                if confirm { self.organization.request_update(dialog.id.clone()); }
+                self.pending_update = None;
+            }
+        }
+        let close_modal = close_modal || update_modal;
         if close_modal {
             // The dialog has handled its buttons and Escape. A losing-focus
             // editor must not see the same Enter, paste, or IME event below.

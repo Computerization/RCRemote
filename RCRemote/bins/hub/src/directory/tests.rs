@@ -2526,3 +2526,485 @@ fn direct_candidate_host_first_allows_empty_check_but_cannot_extend_the_deadline
     f.directory.tick(expired);
     assert!(f.directory.links.is_empty());
 }
+
+fn update_device_id(directory: &Directory, token: &str) -> String {
+    directory
+        .store
+        .user(&token_hash(token))
+        .unwrap()
+        .unwrap()
+        .id
+}
+
+fn update_sync(
+    directory: &mut Directory,
+    token: &str,
+    target: Option<&str>,
+    report: Option<(&str, &str)>,
+    accepts_updates: bool,
+    now: Instant,
+) -> SyncReply {
+    directory
+        .sync(
+            token,
+            SyncRequest {
+                update_target: target.map(str::to_owned),
+                update_report: report.map(|(id, state)| rcremote::hub::DeviceUpdateReport {
+                    id: id.into(),
+                    state: state.into(),
+                }),
+                accepts_updates,
+                ..Default::default()
+            },
+            now,
+            |_| true,
+        )
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn device_update_is_same_account_opt_in_and_acknowledged_by_its_target_only() {
+    let now = Instant::now();
+    let mut dir = directory(vec![], vec![]);
+    let caller = token(&mut dir, 1);
+    let target = token(&mut dir, 1);
+    let other_owned = token(&mut dir, 1);
+    let outsider = token(&mut dir, 2);
+    let target_id = update_device_id(&dir, &target);
+    let outsider_id = update_device_id(&dir, &outsider);
+
+    for token in [&target, &outsider] {
+        update_sync(&mut dir, token, None, None, true, now);
+    }
+    update_sync(&mut dir, &other_owned, None, None, false, now);
+
+    let own = update_device_id(&dir, &caller);
+    let opted_out = update_device_id(&dir, &other_owned);
+    for denied in [&own, &outsider_id, &opted_out] {
+        let reply = update_sync(&mut dir, &caller, Some(denied), None, false, now);
+        assert_eq!(reply.update_devices, [target_id.clone()]);
+        assert!(reply.update_status.is_empty());
+    }
+    let denied = update_sync(&mut dir, &outsider, Some(&target_id), None, true, now);
+    assert!(denied.update_status.is_empty());
+    assert!(update_sync(&mut dir, &target, None, None, true, now)
+        .update_request
+        .is_none());
+
+    let ask = update_sync(&mut dir, &caller, Some(&target_id), None, false, now);
+    assert_eq!(ask.update_status[&target_id], "queued");
+    assert!(ask.update_request.is_none());
+    let id = update_sync(&mut dir, &target, None, None, true, now)
+        .update_request
+        .unwrap();
+    for token in [&caller, &other_owned, &outsider] {
+        update_sync(
+            &mut dir,
+            token,
+            Some(&target_id),
+            Some((&id, "failed")),
+            false,
+            now,
+        );
+    }
+    assert_eq!(
+        update_sync(
+            &mut dir,
+            &target,
+            None,
+            Some((&id, "https://example.com")),
+            true,
+            now
+        )
+        .update_request
+        .as_deref(),
+        Some(id.as_str())
+    );
+    let fake = random_secret();
+    assert_eq!(
+        update_sync(&mut dir, &target, None, Some((&fake, "current")), true, now)
+            .update_request
+            .as_deref(),
+        Some(id.as_str())
+    );
+    for state in ["checking", "updating", "current"] {
+        assert!(
+            update_sync(&mut dir, &target, None, Some((&id, state)), true, now)
+                .update_request
+                .is_none()
+        );
+        assert_eq!(
+            update_sync(&mut dir, &caller, Some(&target_id), None, false, now).update_status
+                [&target_id],
+            state
+        );
+    }
+    for state in ["failed", "updated", "current"] {
+        update_sync(&mut dir, &target, None, Some((&id, state)), true, now);
+        assert_eq!(
+            update_sync(&mut dir, &caller, None, None, false, now).update_status[&target_id],
+            "failed"
+        );
+    }
+    assert!(update_sync(&mut dir, &other_owned, None, None, false, now)
+        .update_status
+        .is_empty());
+}
+
+#[test]
+fn device_update_expires_without_requeueing_held_intent() {
+    let mut now = Instant::now();
+    let mut dir = directory(vec![], vec![]);
+    let caller = token(&mut dir, 1);
+    let target = token(&mut dir, 1);
+    let target_id = update_device_id(&dir, &target);
+    update_sync(&mut dir, &target, None, None, true, now);
+    update_sync(&mut dir, &caller, Some(&target_id), None, false, now);
+    let first = update_sync(&mut dir, &target, None, None, true, now)
+        .update_request
+        .unwrap();
+    for _ in 0..8 {
+        now += Duration::from_secs(10);
+        let caller_reply = update_sync(&mut dir, &caller, Some(&target_id), None, false, now);
+        assert_eq!(caller_reply.update_status[&target_id], "queued");
+        assert_eq!(
+            update_sync(&mut dir, &target, None, None, true, now)
+                .update_request
+                .as_deref(),
+            Some(first.as_str())
+        );
+    }
+    now += Duration::from_secs(10);
+    assert!(
+        update_sync(&mut dir, &caller, Some(&target_id), None, false, now)
+            .update_status
+            .is_empty()
+    );
+    assert!(update_sync(
+        &mut dir,
+        &target,
+        None,
+        Some((&first, "current")),
+        true,
+        now
+    )
+    .update_request
+    .is_none());
+
+    update_sync(&mut dir, &caller, None, None, false, now);
+    update_sync(&mut dir, &caller, Some(&target_id), None, false, now);
+    let next = update_sync(&mut dir, &target, None, None, true, now)
+        .update_request
+        .unwrap();
+    assert_ne!(next, first);
+}
+
+#[test]
+fn device_update_drops_offline_opted_out_and_revoked_participants() {
+    let now = Instant::now();
+    for invalidate in [
+        "offline_target",
+        "offline_requester",
+        "opt_out",
+        "revoke_requester",
+        "revoke_target",
+    ] {
+        let mut dir = directory(vec![], vec![]);
+        let caller = token(&mut dir, 1);
+        let target = token(&mut dir, 1);
+        let caller_id = update_device_id(&dir, &caller);
+        let target_id = update_device_id(&dir, &target);
+        update_sync(&mut dir, &target, None, None, true, now);
+        update_sync(&mut dir, &caller, Some(&target_id), None, false, now);
+        let later = now + OFFLINE_AFTER;
+        match invalidate {
+            "offline_target" => {
+                update_sync(&mut dir, &caller, Some(&target_id), None, false, later);
+                assert!(update_sync(&mut dir, &target, None, None, true, later)
+                    .update_request
+                    .is_none());
+            }
+            "offline_requester" => {
+                assert!(update_sync(&mut dir, &target, None, None, true, later)
+                    .update_request
+                    .is_none());
+            }
+            "opt_out" => {
+                assert!(update_sync(&mut dir, &target, None, None, false, now)
+                    .update_request
+                    .is_none());
+                assert!(update_sync(&mut dir, &target, None, None, true, now)
+                    .update_request
+                    .is_none());
+            }
+            "revoke_requester" => {
+                assert!(dir.store.revoke(&caller_id, "device_revoked").unwrap());
+                assert!(update_sync(&mut dir, &target, None, None, true, now)
+                    .update_request
+                    .is_none());
+            }
+            "revoke_target" => {
+                assert!(dir.store.revoke(&target_id, "device_revoked").unwrap());
+                let reply = update_sync(&mut dir, &caller, None, None, false, now);
+                assert!(reply.update_status.is_empty() && reply.update_devices.is_empty());
+                assert!(dir
+                    .sync(&target, SyncRequest::default(), now, |_| true)
+                    .unwrap()
+                    .is_none());
+            }
+            _ => unreachable!(),
+        }
+        assert!(dir.device_updates.is_empty(), "{invalidate}");
+    }
+}
+
+#[test]
+fn controlled_devices_combines_active_links_and_online_host_reports() {
+    let mut dir = directory(vec![], vec![]);
+    let controller = token(&mut dir, 1);
+    let (host_token, host_id) = enroll_host(&mut dir, 1, true);
+    let (reported, reported_id) = enroll_host(&mut dir, 1, true);
+    let hidden = token(&mut dir, 2);
+    for token in [&reported, &hidden] {
+        sync(
+            &mut dir,
+            token,
+            SyncRequest {
+                controlled: true,
+                ..host(true, vec![])
+            },
+        );
+    }
+
+    let reply = sync(
+        &mut dir,
+        &controller,
+        SyncRequest {
+            connect_to: Some(request(host_id.clone(), &SessionKey::new(), 20000)),
+            ..Default::default()
+        },
+    );
+    assert_eq!(reply.controlled_devices, [reported_id.clone()]);
+    let offer = sync(&mut dir, &host_token, host(true, vec![]))
+        .offers
+        .remove(0);
+    let report = |phase| Report {
+        offer_id: offer.id.clone(),
+        phase,
+        public_key: Some(SessionKey::new().public_key()),
+    };
+    sync(
+        &mut dir,
+        &host_token,
+        host(true, vec![report(Phase::Ready)]),
+    );
+    let reply = sync(&mut dir, &controller, SyncRequest::default());
+    assert_eq!(reply.controlled_devices, [reported_id.clone()]);
+
+    sync(
+        &mut dir,
+        &host_token,
+        host(true, vec![report(Phase::Active)]),
+    );
+    let reply = sync(&mut dir, &controller, SyncRequest::default());
+    assert_eq!(reply.controlled_devices.len(), 2);
+    assert!(reply.controlled_devices.contains(&host_id));
+    assert!(reply.controlled_devices.contains(&reported_id));
+
+    sync(
+        &mut dir,
+        &host_token,
+        host(true, vec![report(Phase::Finished)]),
+    );
+    assert_eq!(
+        sync(&mut dir, &controller, SyncRequest::default()).controlled_devices,
+        [reported_id]
+    );
+    sync(&mut dir, &reported, host(true, vec![]));
+    assert!(sync(&mut dir, &controller, SyncRequest::default())
+        .controlled_devices
+        .is_empty());
+}
+
+#[test]
+fn device_update_retry_requires_fresh_intent_and_a_failed_attempt() {
+    let now = Instant::now();
+    let mut dir = directory(vec![], vec![]);
+    let caller = token(&mut dir, 1);
+    let target = token(&mut dir, 1);
+    let target_id = update_device_id(&dir, &target);
+    update_sync(&mut dir, &target, None, None, true, now);
+    update_sync(&mut dir, &caller, Some(&target_id), None, false, now);
+    let first = update_sync(&mut dir, &target, None, None, true, now)
+        .update_request
+        .unwrap();
+    update_sync(&mut dir, &target, None, Some((&first, "failed")), true, now);
+
+    let held = update_sync(&mut dir, &caller, Some(&target_id), None, false, now);
+    assert_eq!(held.update_status[&target_id], "failed");
+    assert!(update_sync(&mut dir, &target, None, None, true, now)
+        .update_request
+        .is_none());
+
+    let retry_at = now + Duration::from_secs(1);
+    update_sync(&mut dir, &caller, None, None, false, retry_at);
+    let retry = update_sync(&mut dir, &caller, Some(&target_id), None, false, retry_at);
+    assert_eq!(retry.update_status[&target_id], "queued");
+    let new_id = update_sync(
+        &mut dir,
+        &target,
+        None,
+        Some((&first, "failed")),
+        true,
+        retry_at,
+    )
+    .update_request
+    .unwrap();
+    assert_ne!(new_id, first);
+
+    update_sync(
+        &mut dir,
+        &target,
+        None,
+        Some((&new_id, "updated")),
+        true,
+        retry_at,
+    );
+    update_sync(&mut dir, &caller, None, None, false, retry_at);
+    let denied = update_sync(&mut dir, &caller, Some(&target_id), None, false, retry_at);
+    assert_eq!(denied.update_status[&target_id], "updated");
+    assert!(update_sync(&mut dir, &target, None, None, true, retry_at)
+        .update_request
+        .is_none());
+    update_sync(
+        &mut dir,
+        &target,
+        None,
+        Some((&new_id, "failed")),
+        true,
+        retry_at,
+    );
+    assert_eq!(
+        update_sync(&mut dir, &caller, None, None, false, retry_at).update_status[&target_id],
+        "failed"
+    );
+}
+
+#[test]
+fn device_update_restart_waits_only_for_acknowledged_tasks_until_the_original_deadline() {
+    for (state, elapsed, expected) in [
+        (None, 20, None),
+        (Some("checking"), 20, Some("current")),
+        (Some("updating"), 89, Some("current")),
+        (Some("updating"), 90, None),
+        (Some("current"), 20, None),
+    ] {
+        let now = Instant::now();
+        let mut dir = directory(vec![], vec![]);
+        let caller = token(&mut dir, 1);
+        let target = token(&mut dir, 1);
+        let target_id = update_device_id(&dir, &target);
+        update_sync(&mut dir, &target, None, None, true, now);
+        update_sync(&mut dir, &caller, Some(&target_id), None, false, now);
+        let id = update_sync(&mut dir, &target, None, None, true, now)
+            .update_request
+            .unwrap();
+        if let Some(state) = state {
+            update_sync(&mut dir, &target, None, Some((&id, state)), true, now);
+        }
+
+        // Keep the requester online while the target process is absent.
+        for seconds in (10..elapsed).step_by(10) {
+            let time = now + Duration::from_secs(seconds);
+            dir.refresh_authorizations(time, |_| true);
+            let reply = update_sync(&mut dir, &caller, None, None, false, time);
+            if seconds >= OFFLINE_AFTER.as_secs() {
+                assert!(!dir.sessions.contains_key(&target_id));
+                assert!(!reply.update_devices.contains(&target_id));
+                if matches!(state, Some("checking" | "updating")) {
+                    assert_eq!(
+                        reply.update_status.get(&target_id).map(String::as_str),
+                        state
+                    );
+                }
+            }
+        }
+
+        let returned = now + Duration::from_secs(elapsed);
+        assert!(update_sync(&mut dir, &target, None, None, true, returned)
+            .update_request
+            .is_none());
+        let receipt = update_sync(
+            &mut dir,
+            &target,
+            None,
+            Some((&id, "current")),
+            true,
+            returned,
+        );
+        assert!(receipt.update_request.is_none());
+        let status = update_sync(&mut dir, &caller, None, None, false, returned).update_status;
+        assert_eq!(status.get(&target_id).map(String::as_str), expected);
+    }
+}
+
+#[test]
+fn device_update_offline_receipt_is_removed_on_logout_or_revocation() {
+    for revoke in ["logout", "admin", "store", "rotation"] {
+        let now = Instant::now();
+        let mut dir = directory(vec![], vec![]);
+        let caller = token(&mut dir, 1);
+        let target = token(&mut dir, 1);
+        let target_id = update_device_id(&dir, &target);
+        update_sync(&mut dir, &target, None, None, true, now);
+        update_sync(&mut dir, &caller, Some(&target_id), None, false, now);
+        let id = update_sync(&mut dir, &target, None, None, true, now)
+            .update_request
+            .unwrap();
+        update_sync(&mut dir, &target, None, Some((&id, "updating")), true, now);
+
+        update_sync(
+            &mut dir,
+            &caller,
+            None,
+            None,
+            false,
+            now + Duration::from_secs(10),
+        );
+        let offline = now + OFFLINE_AFTER;
+        dir.tick(offline);
+        assert!(!dir.sessions.contains_key(&target_id));
+        assert!(dir.device_updates.contains_key(&target_id));
+        match revoke {
+            "logout" => dir.logout(&target).unwrap(),
+            "admin" => assert!(dir.revoke_device(&target_id, offline).unwrap()),
+            "store" => {
+                assert!(dir.store.revoke(&target_id, "device_revoked").unwrap());
+                dir.refresh_authorizations(offline, |_| true);
+            }
+            "rotation" => {
+                let replacement = random_secret();
+                assert_eq!(
+                    dir.rotate_token(&target, &replacement, |_| true).unwrap(),
+                    RotateStatus::Success
+                );
+                assert!(update_sync(
+                    &mut dir,
+                    &replacement,
+                    None,
+                    Some((&id, "current")),
+                    true,
+                    offline
+                )
+                .update_request
+                .is_none());
+            }
+            _ => unreachable!(),
+        }
+        assert!(dir.device_updates.is_empty(), "{revoke}");
+        assert!(update_sync(&mut dir, &caller, None, None, false, offline)
+            .update_status
+            .is_empty());
+    }
+}

@@ -156,6 +156,7 @@ impl Directory {
                 devices.contains(&link.controller) || devices.contains(&link.host)
             });
             self.sessions.retain(|id, _| !devices.contains(id));
+            self.forget_account_device_updates(account);
             self.boot_leases.retain(|_, lease| lease.device.account != account);
             self.tick(now);
         }

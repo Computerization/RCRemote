@@ -216,8 +216,25 @@ pub struct UsageSample {
     pub drops: u32,
 }
 
+/// Progress reported by the device that received the opaque update request ID.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceUpdateReport {
+    pub id: String,
+    pub state: String,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 pub struct SyncRequest {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub controlled: bool,
+    /// An explicit request for this device to check the official stable release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_report: Option<DeviceUpdateReport>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepts_updates: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usage: Vec<UsageSample>,
     pub name: String,
@@ -298,6 +315,15 @@ pub struct ConnectRequest {
 
 #[derive(Deserialize, Serialize)]
 pub struct SyncReply {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controlled_devices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub update_devices: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub update_status: BTreeMap<String, String>,
+    /// Opaque ID for a local check of the official stable release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_request: Option<String>,
     #[serde(default)]
     pub telemetry_enabled: bool,
     pub account: String,

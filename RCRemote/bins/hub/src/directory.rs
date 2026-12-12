@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 mod accounts;
 mod direct_candidate;
+mod device_updates;
 pub(crate) use direct_candidate::exchange_direct_candidate;
 mod usage;
 mod admin;
@@ -90,6 +91,9 @@ impl Node {
 
 struct Session {
     owner: u64,
+    controlled: bool,
+    accepts_updates: bool,
+    requested_update: Option<String>,
     device: Device,
     updated: Instant,
     seen_at: u64,
@@ -350,6 +354,7 @@ pub struct Directory {
     sessions: HashMap<String, Session>,
     pub(crate) boot_registrations: Registrations,
     boot_leases: HashMap<String, BootLease>,
+    device_updates: HashMap<String, device_updates::DeviceUpdate>,
     links: Vec<Link>,
     notices: HashMap<String, BTreeMap<String, Notice>>,
     // Terminal notices are temporary; the persisted target epoch enforces isolation.
@@ -405,6 +410,7 @@ impl Directory {
             sessions: HashMap::new(),
             boot_registrations: Registrations::default(),
             boot_leases: HashMap::new(),
+            device_updates: HashMap::new(),
             links: Vec::new(),
             notices: HashMap::new(),
             rotation_notices: HashMap::new(),
@@ -491,6 +497,7 @@ impl Directory {
         if let Some(user) = self.store.logout_identity(&token_hash(token))? {
             self.store.revoke(&user.id, "device_logged_out")?;
             self.sessions.remove(&user.id);
+            self.forget_device_updates(&user.id);
             self.boot_leases.remove(&user.id);
             self.rotation_notices.remove(&user.id);
             self.tick(Instant::now());
@@ -517,6 +524,7 @@ impl Directory {
             TokenRotation::Unchanged => Ok(RotateStatus::Success),
             TokenRotation::Rotated(id) => {
                 self.sessions.remove(&id);
+                self.forget_device_updates(&id);
                 self.notices.remove(&id);
                 self.rotation_notices.remove(&id);
                 let mut terminated = Vec::new();
@@ -610,10 +618,25 @@ impl Directory {
             }
         };
         let can_host = request.can_host && request.protocol == rcremote::quic::VERSION;
+        // Remove requests whose owner or target went offline before refreshing this lease.
+        self.prune_device_updates(now);
+        let requested_update = request
+            .update_target
+            .filter(|target| target != &id && rcremote::relay::valid_secret(target));
+        let previous_update = self
+            .sessions
+            .get(&id)
+            .and_then(|session| session.requested_update.clone());
+        let fresh_update = requested_update
+            .as_deref()
+            .filter(|target| previous_update.as_deref() != Some(*target));
         self.sessions.insert(
             id.clone(),
             Session {
                 owner: user.account,
+                controlled: request.controlled,
+                accepts_updates: request.accepts_updates,
+                requested_update: previous_update,
                 device: Device {
                     id: id.clone(),
                     host_epoch: user.host_epoch,
@@ -651,6 +674,9 @@ impl Directory {
         );
 
         self.tick(now);
+        let updates =
+            self.sync_device_updates(&id, fresh_update, request.update_report.as_ref(), now)?;
+        self.sessions.get_mut(&id).unwrap().requested_update = requested_update;
         // Attribute the final window before processing cancellations and route retirement.
         let telemetry_enabled = self.store.telemetry_enabled().unwrap_or(false);
         if telemetry_enabled {
@@ -719,6 +745,7 @@ impl Directory {
             .map(|session| session.device.clone())
             .collect();
         devices.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        let controlled_devices = self.controlled_devices(&devices);
         let offers = self
             .links
             .iter()
@@ -783,6 +810,10 @@ impl Directory {
             })
             .unzip();
         Ok(Some(SyncReply {
+            controlled_devices,
+            update_devices: updates.devices,
+            update_status: updates.status,
+            update_request: updates.request,
             telemetry_enabled,
             account: user.login,
             github_id: user.account,
@@ -983,7 +1014,12 @@ impl Directory {
     }
 
     pub fn refresh_authorizations(&mut self, now: Instant, allow: impl Fn(u64) -> bool) {
-        let ids: Vec<_> = self.sessions.keys().chain(self.boot_leases.keys()).collect();
+        let ids: Vec<_> = self
+            .sessions
+            .keys()
+            .chain(self.boot_leases.keys())
+            .chain(self.device_updates.keys())
+            .collect();
         let ids = serde_json::to_string(&ids).expect("device IDs serialize as strings");
         match self.store.active_devices(&ids) {
             Ok(devices) => {
@@ -992,6 +1028,7 @@ impl Directory {
                     .filter(|(_, account)| allow(*account))
                     .map(|(id, _)| id)
                     .collect();
+                self.retain_authorized_device_updates(&allowed);
                 self.sessions.retain(|id, _| allowed.contains(id));
                 self.boot_leases.retain(|id, _| allowed.contains(id));
             }
@@ -1013,6 +1050,7 @@ impl Directory {
             }
             false
         });
+        self.prune_device_updates(now);
         let unix_now = unix_time();
         self.boot_leases
             .retain(|_, lease| lease.live(now, unix_now));
