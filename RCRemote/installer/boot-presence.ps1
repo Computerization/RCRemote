@@ -14,6 +14,8 @@ The Hub URL is an HTTPS origin, such as https://hub.example.com or
 https://hub.example.com:8443. Use lowercase ASCII (punycode for IDNs) and
 omit the trailing slash and default port.
 
+Repeating Install with the same executable and Hub configuration ensures the
+service is running. Omit -Token on a retry to reuse the protected configuration.
 Upgrade replaces the binary and retains the Hub configuration and the
 service's running or stopped state. Uninstall removes the service and its
 files from Program Files. The per-user setup and settings are independent.
@@ -71,6 +73,7 @@ if (-not $programFilesItem.PSIsContainer -or
 $serviceDir = Join-Path $programFiles $serviceName
 $installedExe = Join-Path $serviceDir 'rcr.exe'
 $configPath = Join-Path $serviceDir 'boot-presence.json'
+$stagedConfig = Join-Path $serviceDir 'boot-presence.json.new'
 $stagedExe = Join-Path $serviceDir 'rcr.exe.new'
 $previousExe = Join-Path $serviceDir 'rcr.exe.previous'
 $imagePath = '"{0}" --boot-presence-service' -f $installedExe
@@ -123,11 +126,11 @@ function Get-ManagedDirectory {
     }
     Assert-ProvisioningAcl $directory $directoryAcl
     foreach ($item in Get-ChildItem -LiteralPath $serviceDir -Force) {
-        if ($item.PSIsContainer -or $item.Name -notin @('rcr.exe', 'boot-presence.json', 'rcr.exe.new', 'rcr.exe.previous')) {
+        if ($item.PSIsContainer -or $item.Name -notin @('rcr.exe', 'boot-presence.json', 'boot-presence.json.new', 'rcr.exe.new', 'rcr.exe.previous')) {
             throw "Unexpected item at '$($item.FullName)'."
         }
         $expected = $exeAcl
-        if ($item.Name -eq 'boot-presence.json') {
+        if ($item.Name -in @('boot-presence.json', 'boot-presence.json.new')) {
             $expected = $configAcl
         }
         Assert-ProvisioningAcl $item $expected
@@ -195,7 +198,7 @@ function Write-BootConfig([SecureString] $BootToken) {
         # The validated origin and token alphabets contain no JSON escape characters.
         $json = '{{"hub_url":"{0}","token":"{1}"}}' -f $HubUrl, $plain
         $bytes = [Text.Encoding]::UTF8.GetBytes($json)
-        $file = New-ProtectedFile $configPath $configAcl
+        $file = New-ProtectedFile $stagedConfig $configAcl
         try {
             $file.Write($bytes, 0, $bytes.Length)
             $file.Flush($true)
@@ -203,6 +206,7 @@ function Write-BootConfig([SecureString] $BootToken) {
         finally {
             $file.Dispose()
         }
+        [IO.File]::Move($stagedConfig, $configPath)
     }
     finally {
         if ($null -ne $bytes) {
@@ -263,11 +267,35 @@ function Start-BootService {
         throw "Service '$serviceName' is missing."
     }
     Assert-BootService $current
-    Invoke-BootServiceMethod $current 'StartService' @(0, 10)
+    if ($current.State -eq 'Stop Pending') {
+        Wait-BootServiceState 'Stopped'
+        $current = Get-BootService
+        Assert-BootService $current
+    }
+    if ($current.State -eq 'Running') {
+        return
+    }
+    if ($current.State -ne 'Start Pending') {
+        Invoke-BootServiceMethod $current 'StartService' @(0, 10)
+    }
     Wait-BootServiceState 'Running'
 }
 
 function Stop-BootService($Service) {
+    if ($Service.State -eq 'Start Pending') {
+        try {
+            Wait-BootServiceState 'Running'
+        }
+        catch {
+            $Service = Get-BootService
+            Assert-BootService $Service
+            if ($Service.State -ne 'Stopped') {
+                throw
+            }
+        }
+        $Service = Get-BootService
+        Assert-BootService $Service
+    }
     if ($Service.State -ne 'Stopped') {
         if ($Service.State -ne 'Stop Pending') {
             Invoke-BootServiceMethod $Service 'StopService' @(0, 6)
@@ -276,32 +304,83 @@ function Stop-BootService($Service) {
     }
 }
 
+function Assert-ExistingBootConfig {
+    if ((Get-Item -LiteralPath $configPath).Length -gt 4096) {
+        throw 'Existing boot presence configuration is too large.'
+    }
+    try {
+        $config = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($configPath)) -ErrorAction Stop
+    }
+    catch {
+        throw 'Existing boot presence configuration could not be read as JSON.'
+    }
+    if ($config.hub_url -cne $HubUrl -or $config.token -cnotmatch '\Arcr-boot-[0-9a-fA-F]{32}\z') {
+        throw 'Existing boot presence configuration does not match the requested Hub.'
+    }
+    if ($null -ne $Token) {
+        $secret = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Token)
+        try {
+            if ($config.token -cne [Runtime.InteropServices.Marshal]::PtrToStringBSTR($secret)) {
+                throw 'Existing boot presence configuration uses a different token.'
+            }
+        }
+        finally {
+            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($secret)
+        }
+    }
+}
+
 function Install-BootPresence {
-    if ($service -or (Test-Path -LiteralPath $serviceKey)) {
-        throw "Service '$serviceName' already exists or is pending deletion."
-    }
-    if ($directory -and (Get-ChildItem -LiteralPath $serviceDir -Force)) {
-        throw 'Existing boot presence files were found. Run Uninstall before a new installation.'
-    }
     Assert-HubOrigin
+    $hasConfig = [IO.File]::Exists($configPath)
+    $hasExe = [IO.File]::Exists($installedExe)
+    if ($hasConfig) {
+        Assert-ExistingBootConfig
+    }
+    if ($hasExe -and (Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash -ne $Sha256) {
+        throw 'Existing boot presence executable differs. Use Upgrade to replace it.'
+    }
+    if ($service) {
+        if ($service.StartMode -ne 'Auto' -or -not $hasConfig -or -not $hasExe) {
+            throw 'The existing service is incomplete or is not configured for automatic start.'
+        }
+        Start-BootService
+        Write-Output "$serviceName is installed and running."
+        return
+    }
+    if (Test-Path -LiteralPath $serviceKey) {
+        Wait-BootServiceState 'Removed'
+    }
+    if ([IO.File]::Exists($previousExe)) {
+        throw "A rollback binary exists at '$previousExe'. Resolve it before installing."
+    }
     $bootToken = $Token
-    if ($null -eq $bootToken) {
+    if (-not $hasConfig -and $null -eq $bootToken) {
         $bootToken = Read-Host -Prompt 'Boot presence token' -AsSecureString
     }
 
-    if (-not $directory) {
-        if ($PSVersionTable.PSEdition -eq 'Desktop') {
-            [void] [IO.Directory]::CreateDirectory($serviceDir, $directoryAcl)
-        }
-        else {
-            [void] [IO.FileSystemAclExtensions]::CreateDirectory($directoryAcl, $serviceDir)
-        }
-        [void] (Get-ManagedDirectory)
-    }
+    $createdService = $false
     try {
-        Copy-VerifiedExecutable $sourceExe
-        Write-BootConfig $bootToken
-        [IO.File]::Move($stagedExe, $installedExe)
+        if (-not $directory) {
+            if ($PSVersionTable.PSEdition -eq 'Desktop') {
+                [void] [IO.Directory]::CreateDirectory($serviceDir, $directoryAcl)
+            }
+            else {
+                [void] [IO.FileSystemAclExtensions]::CreateDirectory($directoryAcl, $serviceDir)
+            }
+            [void] (Get-ManagedDirectory)
+        }
+        [IO.File]::Delete($stagedExe)
+        [IO.File]::Delete($stagedConfig)
+        if (-not $hasExe) {
+            Copy-VerifiedExecutable $sourceExe
+        }
+        if (-not $hasConfig) {
+            Write-BootConfig $bootToken
+        }
+        if (-not $hasExe) {
+            [IO.File]::Move($stagedExe, $installedExe)
+        }
         [void] (Get-ManagedDirectory)
         $result = Invoke-CimMethod -ClassName Win32_Service -MethodName Create -Arguments @{
             Name = $serviceName
@@ -317,6 +396,7 @@ function Install-BootPresence {
         if ($result.ReturnValue -ne 0) {
             throw "Windows service creation failed with Win32_Service code $($result.ReturnValue)."
         }
+        $createdService = $true
         $created = Get-BootService
         Assert-BootService $created
         if ($created.StartMode -ne 'Auto') {
@@ -325,10 +405,30 @@ function Install-BootPresence {
         Start-BootService
     }
     catch {
-        if (-not (Test-Path -LiteralPath $serviceKey) -and -not (Get-BootService)) {
-            [IO.File]::Delete($stagedExe)
-            [IO.File]::Delete($installedExe)
-            [IO.File]::Delete($configPath)
+        try {
+            if ($createdService) {
+                $created = Get-BootService
+                if ($created) {
+                    Assert-BootService $created
+                    Stop-BootService $created
+                    $created = Get-BootService
+                    if ($created) {
+                        Assert-BootService $created
+                        Invoke-BootServiceMethod $created 'Delete' @(0, 16)
+                    }
+                }
+                Wait-BootServiceState 'Removed'
+            }
+            if (-not (Test-Path -LiteralPath $serviceKey) -and -not (Get-BootService)) {
+                [void] (Get-ManagedDirectory)
+                [IO.File]::Delete($stagedExe)
+                [IO.File]::Delete($stagedConfig)
+                if (-not $hasExe) { [IO.File]::Delete($installedExe) }
+                if (-not $hasConfig) { [IO.File]::Delete($configPath) }
+            }
+        }
+        catch {
+            Write-Warning "Install rollback could not complete. Check '$serviceDir' and the service status. $($_.Exception.Message)"
         }
         throw
     }
@@ -352,12 +452,16 @@ function Update-BootPresence {
         throw "A previous upgrade left a rollback binary at '$previousExe'. Resolve it before retrying."
     }
     [IO.File]::Delete($stagedExe)
+    if ((Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash -eq $Sha256) {
+        Write-Output "$serviceName already uses the requested executable."
+        return
+    }
     $wasRunning = $service.State -eq 'Running'
     $stoppedForUpgrade = $false
     try {
         Copy-VerifiedExecutable $sourceExe
-        Stop-BootService $service
         $stoppedForUpgrade = $true
+        Stop-BootService $service
         [IO.File]::Replace($stagedExe, $installedExe, $previousExe)
         [void] (Get-ManagedDirectory)
         if ($wasRunning) {
@@ -407,10 +511,12 @@ function Uninstall-BootPresence {
     }
     Wait-BootServiceState 'Removed'
     if ($directory) {
-        foreach ($path in @($stagedExe, $previousExe, $installedExe, $configPath)) {
+        foreach ($path in @($stagedExe, $previousExe, $installedExe, $stagedConfig, $configPath)) {
             [IO.File]::Delete($path)
         }
-        [IO.Directory]::Delete($serviceDir)
+        if ([IO.Directory]::Exists($serviceDir)) {
+            [IO.Directory]::Delete($serviceDir)
+        }
     }
     Write-Output "$serviceName is uninstalled."
 }

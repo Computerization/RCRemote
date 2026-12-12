@@ -448,13 +448,22 @@ impl Service {
         capacity: usize,
         managed: bool,
     ) -> Result<Self, String> {
+        Self::start_at(std::net::Ipv4Addr::UNSPECIFIED, port, key, capacity, managed)
+    }
+
+    /// Run an isolated managed relay for local diagnostics, never on the LAN.
+    pub fn loopback(key: String) -> Result<Self, String> {
+        Self::start_at(std::net::Ipv4Addr::LOCALHOST, 0, Some(key), 1, true)
+    }
+
+    fn start_at(ip: std::net::Ipv4Addr, port: u16, key: Option<String>, capacity: usize, managed: bool) -> Result<Self, String> {
         if key.as_ref().is_some_and(|key| !relay::valid_secret(key))
             || managed && key.is_none()
             || capacity == 0
         {
             return Err("UDP 中继密钥或容量无效".into());
         }
-        let socket = UdpSocket::bind(("0.0.0.0", port)).map_err(|error| error.to_string())?;
+        let socket = UdpSocket::bind((ip, port)).map_err(|error| error.to_string())?;
         let port = socket
             .local_addr()
             .map_err(|error| error.to_string())?

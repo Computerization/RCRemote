@@ -38,6 +38,7 @@ struct Config {
     github_client_id: String,
     database: PathBuf,
     admin_key_file: Option<PathBuf>,
+    diagnostics_reader_key_file: Option<PathBuf>,
     join_key_file: Option<PathBuf>,
     #[serde(default = "directory::enabled")]
     same_account_connections: bool,
@@ -68,6 +69,7 @@ struct App {
     github_users: Arc<HashSet<u64>>,
     allow_any_github_user: bool,
     admin_hash: Option<[u8; 32]>,
+    diagnostics_reader: Option<[u8; 32]>,
     join_hash: Option<[u8; 32]>,
     geoip: Option<Arc<location::GeoIp>>,
 }
@@ -107,6 +109,19 @@ async fn main() -> Result<(), String> {
         .map(|path| read_key(&root.join(path))).transpose()?;
     let admin_key = config.admin_key_file.as_ref()
         .map(|path| read_key(&root.join(path))).transpose()?;
+    let reader = config.diagnostics_reader_key_file.as_ref()
+        .map(|path| read_key(&root.join(path))).transpose()?;
+    if let Some(key) = &reader {
+        if admin_key.is_none() || [admin_key.as_ref(), join_key.as_ref()].into_iter().flatten()
+            .any(|other| other.eq_ignore_ascii_case(key)) {
+            return Err("只读诊断需要独立密钥并启用管理员接口".into());
+        }
+        for relay in &config.relays {
+            if read_key(&root.join(&relay.key_file))?.eq_ignore_ascii_case(key) {
+                return Err("诊断密钥不能与中继密钥相同".into());
+            }
+        }
+    }
     if let Some(key) = &join_key {
         if admin_key.as_ref().is_some_and(|admin| admin.eq_ignore_ascii_case(key))
             || config.relays.iter().any(|node| {
@@ -243,6 +258,7 @@ async fn main() -> Result<(), String> {
         github_users: Arc::new(config.github_users),
         allow_any_github_user: config.allow_any_github_user,
         admin_hash,
+        diagnostics_reader: reader.as_deref().map(store::token_hash),
         join_hash,
         geoip,
     };

@@ -326,6 +326,127 @@ pub(super) fn target_bitrate(width: u32, height: u32, fps: u32, relay_limit: u32
 mod tests {
     use super::*;
 
+    use std::ffi::c_void;
+
+    extern "C" {
+        fn rcr_mf_decoder_new(width: u32, height: u32) -> *mut c_void;
+        fn rcr_mf_decoder_push(
+            decoder: *mut c_void,
+            data: *const u8,
+            bytes: usize,
+            bgra: *mut u8,
+            bgra_len: usize,
+        ) -> i32;
+        fn rcr_mf_decoder_free(decoder: *mut c_void);
+    }
+
+    struct Decoder(*mut c_void);
+    impl Drop for Decoder {
+        fn drop(&mut self) {
+            unsafe { rcr_mf_decoder_free(self.0) };
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows hardware H.264 encoder"]
+    fn native_dynamic_full_hd_60fps_codec_timings() {
+        use std::collections::HashSet;
+        use std::time::Instant;
+
+        const WIDTH: u32 = 1920;
+        const HEIGHT: u32 = 1080;
+        const FPS: u32 = 60;
+        const KBPS: u32 = 12_000;
+        const WARMUP: usize = 32;
+        const FRAMES: usize = 240;
+
+        let stride = WIDTH * 4;
+        let mut source = vec![0u8; (stride * HEIGHT) as usize];
+        let mut decoded = vec![0u8; source.len()];
+        let mut encoder = Encoder::new(WIDTH, HEIGHT, FPS, KBPS).expect("hardware encoder");
+        let decoder = Decoder(unsafe { rcr_mf_decoder_new(WIDTH, HEIGHT) });
+        assert!(!decoder.0.is_null(), "cannot create decoder");
+
+        let mut encode_us = Vec::with_capacity(FRAMES);
+        let mut decode_us = Vec::with_capacity(FRAMES);
+        let mut output_pts = HashSet::new();
+        let mut outputs = 0;
+        let mut decoded_frames = 0;
+        let mut bytes = 0;
+        let mut first_pixels = HashSet::new();
+
+        for frame in 0..WARMUP + FRAMES {
+            // Scroll a full-screen colored grid and move a high-contrast overlay.
+            // Generate pixels outside both timed sections.
+            let overlay_x = frame * 41 % (WIDTH as usize - 240);
+            let overlay_y = frame * 31 % (HEIGHT as usize - 120);
+            for (y, row) in source.chunks_exact_mut(stride as usize).enumerate() {
+                let sy = y + frame * 13;
+                for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                    let sx = x + frame * 19;
+                    let shade = if ((sx / 24) ^ (sy / 24)) & 1 == 0 { 24 } else { 112 };
+                    let color = if (overlay_x..overlay_x + 240).contains(&x)
+                        && (overlay_y..overlay_y + 120).contains(&y)
+                    {
+                        let ink = if (x / 4 + y / 9) % 5 == 0 { 32 } else { 232 };
+                        [ink, ink, ink, 255]
+                    } else {
+                        [shade, ((sx / 3 + sy) & 255) as u8, 240 - shade, 255]
+                    };
+                    pixel.copy_from_slice(&color);
+                }
+            }
+
+            let measure = frame >= WARMUP;
+            let started = Instant::now();
+            let (input_pts, unit) = encoder.push(&source, stride, false).expect("encode input");
+            if measure {
+                encode_us.push(started.elapsed().as_micros() as u64);
+            }
+            let Some(unit) = unit else { continue };
+            assert!(unit.pts <= input_pts);
+            assert!(output_pts.insert(unit.pts), "duplicate encoder output PTS");
+            if output_pts.len() == 1 {
+                assert!(unit.idr, "first access unit must be an IDR");
+            }
+            let started = Instant::now();
+            let status = unsafe {
+                rcr_mf_decoder_push(
+                    decoder.0, unit.bytes.as_ptr(), unit.bytes.len(),
+                    decoded.as_mut_ptr(), decoded.len(),
+                )
+            };
+            let elapsed = started.elapsed();
+            assert!(matches!(status, 0 | 1), "decoder status {status:#x}");
+            if measure {
+                outputs += 1;
+                bytes += unit.bytes.len();
+                decode_us.push(elapsed.as_micros() as u64);
+                if status == 1 {
+                    decoded_frames += 1;
+                    first_pixels.insert([decoded[0], decoded[1], decoded[2]]);
+                }
+            }
+        }
+
+        assert!(outputs >= FRAMES - 8, "only {outputs} of {FRAMES} measured inputs produced output");
+        assert!(decoded_frames > 1 && first_pixels.len() > 1, "no changing decoded output");
+        println!(
+            "1920x1080@60 target_kbps={KBPS} measured_inputs={FRAMES} encoded={outputs} decoded={decoded_frames} bytes={bytes} nominal_kbps={:.1}",
+            bytes as f64 * 0.008 * f64::from(FPS) / FRAMES as f64,
+        );
+        for (stage, samples) in [("encode", &mut encode_us), ("decode", &mut decode_us)] {
+            samples.sort_unstable();
+            let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1];
+            let mean = samples.iter().sum::<u64>() as f64 / samples.len() as f64;
+            let over_budget = samples.iter().filter(|&&us| us * u64::from(FPS) > 1_000_000).count();
+            println!(
+                "{stage}: calls={} mean_us={mean:.1} p50_us={} p95_us={} p99_us={} max_us={} over_60fps_budget={over_budget}",
+                samples.len(), percentile(50), percentile(95), percentile(99), percentile(100),
+            );
+        }
+    }
+
     #[test]
     fn static_screen_feeds_delayed_decoder_a_bounded_number_of_outputs() {
         let mut drain = DecoderDrain::default();
@@ -549,27 +670,6 @@ mod tests {
     #[test]
     #[ignore = "requires a Windows hardware H.264 encoder"]
     fn native_encoder_fps_change_starts_a_decodable_new_chain() {
-        use std::ffi::c_void;
-
-        extern "C" {
-            fn rcr_mf_decoder_new(width: u32, height: u32) -> *mut c_void;
-            fn rcr_mf_decoder_push(
-                decoder: *mut c_void,
-                data: *const u8,
-                bytes: usize,
-                bgra: *mut u8,
-                bgra_len: usize,
-            ) -> i32;
-            fn rcr_mf_decoder_free(decoder: *mut c_void);
-        }
-
-        struct Decoder(*mut c_void);
-        impl Drop for Decoder {
-            fn drop(&mut self) {
-                unsafe { rcr_mf_decoder_free(self.0) };
-            }
-        }
-
         let picture = Picture { width: 640, height: 360, format: codec::FMT_BGRA };
         let data = Arc::new(vec![128; picture.stride() * picture.height]);
         let mut stream = HardwareStream::default();

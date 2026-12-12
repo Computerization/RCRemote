@@ -102,6 +102,7 @@ impl TestHub {
             github_client_id: "test".into(),
             github_users: Arc::new([OWNER_ID, VIP_ID].into_iter().collect()),
             allow_any_github_user: false,
+            diagnostics_reader: admin_enabled.then(|| token_hash("cccccccccccccccccccccccccccccccc")),
             admin_hash: admin_enabled.then(|| token_hash(ADMIN_KEY)),
             join_hash: Some(token_hash(OTHER_KEY)),
             geoip: None,

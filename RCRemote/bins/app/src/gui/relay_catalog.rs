@@ -539,6 +539,7 @@ mod tests {
                 accepting: true,
             },
             latency: rtt.map_or(RelayLatency::Unmeasured, RelayLatency::Measured),
+            measured_at: None,
         }
     }
 

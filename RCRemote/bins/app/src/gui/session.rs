@@ -1,6 +1,8 @@
 //! A controller connection and its native window. Each window owns its
 //! input focus, video texture, and stream preferences.
 
+#[path = "session/auto_relay.rs"]
+mod auto_relay;
 #[path = "session/remember.rs"]
 mod remember;
 pub(super) use remember::code_key;
@@ -290,6 +292,8 @@ struct Handover {
     choice: RouteChoice,
     bitrate: u32,
     refresh_reservation: bool,
+    automatic: Option<auto_relay::Target>,
+    pending_dial: Option<(Dial, String)>,
     progress: String,
     dial_error: Option<String>,
     candidate: Option<Candidate>,
@@ -308,6 +312,8 @@ pub struct Session {
     switch_unavailable: Option<&'static str>,
     reservation_refresh: ReservationRefresh,
     handover: Option<Handover>,
+    auto_relay: auto_relay::Selection,
+    rtt_observed: Option<Instant>,
     switch_requested: Option<RouteChoice>,
     cancel_requested: bool,
     switch_result: String,
@@ -453,6 +459,8 @@ impl Session {
             switch_unavailable: Some(tr!("连接码会话使用自动选路，无法手动切换。", "Connection-code sessions use automatic routing.")),
             reservation_refresh: ReservationRefresh::Unavailable,
             handover: None,
+            auto_relay: auto_relay::Selection::default(),
+            rtt_observed: None,
             switch_requested: None,
             cancel_requested: false,
             switch_result: String::new(),
@@ -667,6 +675,51 @@ impl Session {
             .map_or_else(|| method.into(), |name| format!("{method} · {name}"))
     }
 
+    fn automatic_relay_evidence<'a, 'b>(&'a self, agent: &'b Agent, now: Instant)
+        -> Option<(&'b [RelayStatus], &'a RelayNode, u32)>
+    {
+        if self.closed || self.method() != ConnectionMethod::Auto
+            || self.route != Some(TransportKind::Relay) || self.route_id.is_none()
+            || self.allocated_cap.is_none() || self.bitrate_edit.is_some()
+            || !self.desktop_available || self.texture.handle.is_none()
+            || (!self.view_only && self.input.awaiting_rearm())
+            || self.reallocate || self.switch_requested.is_some() || self.pick_files_requested.is_some()
+            || !agent.state.online || !agent.supports_route_switch
+            || self.handle.as_ref()?.transferring()
+        {
+            return None;
+        }
+        let observed = self.rtt_observed?;
+        if now.saturating_duration_since(observed) > Duration::from_secs(5) {
+            return None;
+        }
+        Some((agent.relay_nodes.as_deref()?, self.current_relay.as_ref()?, self.rtt?))
+    }
+
+    pub(super) fn automatic_switch_pending(&self) -> bool {
+        self.handover.as_ref().is_some_and(|h| h.automatic.is_some())
+    }
+
+    pub(super) fn update_automatic_relay(&mut self, agent: &Agent, target: &str) {
+        let now = Instant::now();
+        if self.handover.is_some() || self.cancel_requested {
+            self.auto_relay.reset();
+            return;
+        }
+        let Some((nodes, current, rtt)) = self.automatic_relay_evidence(agent, now) else {
+            self.auto_relay.reset();
+            return;
+        };
+        let current = current.clone();
+        let Some(preferred) = self.auto_relay.observe(now, nodes, &current, rtt) else { return };
+        let relay_node = Some(preferred.id.clone());
+        let choice = RouteChoice { method: ConnectionMethod::Relay, relay_node: relay_node.clone() };
+        if let Some(switch) = self.start_handover(choice, false) {
+            self.handover.as_mut().unwrap().automatic = Some(preferred);
+            agent.switch_route_via(switch, target, self.bitrate, ConnectionMethod::Relay, relay_node);
+        }
+    }
+
     fn begin_switch(&mut self, choice: RouteChoice) -> Option<Switch> {
         if self.handover.is_some() || self.switch_unavailable.is_some() || self.choice == choice {
             return None;
@@ -727,6 +780,8 @@ impl Session {
             choice,
             bitrate: self.bitrate,
             refresh_reservation,
+            automatic: None,
+            pending_dial: None,
             progress,
             dial_error: None,
             candidate: None,
@@ -761,6 +816,14 @@ impl Session {
     }
 
     pub fn dial_switch(&mut self, switch: &Switch, route: Dial, token: String) {
+        if let Some(h) = self.handover.as_mut().filter(|h| &h.switch == switch && h.automatic.is_some()) {
+            h.pending_dial = Some((route, token));
+            return;
+        }
+        self.start_switch_candidate(switch, route, token);
+    }
+
+    fn start_switch_candidate(&mut self, switch: &Switch, route: Dial, token: String) {
         let frame_wake = self.frame_wake();
         let Some(h) = self.handover.as_mut().filter(|h| &h.switch == switch) else {
             return;
@@ -801,10 +864,46 @@ impl Session {
         }
     }
 
+    fn prepare_automatic_handover(&mut self, agent: &Agent) {
+        let Some(h) = self.handover.as_ref() else { return };
+        let Some(preferred) = &h.automatic else { return };
+        let now = Instant::now();
+        let valid = self.automatic_relay_evidence(agent, now).is_some_and(|(nodes, current, rtt)| {
+            nodes.iter().find(|node| preferred.matches(&node.node)).is_some_and(|node| {
+                auto_relay::eligible(now, nodes, current, rtt, node).is_some()
+            })
+        });
+        if !valid {
+            self.cancel_switch(agent);
+            return;
+        }
+
+        let switch = h.switch.clone();
+        if now.saturating_duration_since(h.started) >= auto_relay::SWITCH_TIMEOUT {
+            self.switch_failed(&switch, tr!("自动切换等待超时", "Automatic route change timed out").into());
+            agent.cancel_switch(switch);
+            return;
+        }
+        let Some((route, _)) = &h.pending_dial else { return };
+        let matches = matches!(&route.path, Path::Relay { relay, .. } if preferred.matches(relay));
+        let preserves_cap = self.allocated_cap.is_some_and(|cap| {
+            route.bitrate_kbps == 0 || (cap != 0 && route.bitrate_kbps >= cap)
+        });
+        if !matches || !preserves_cap {
+            self.switch_failed(&switch, tr!("候选线路未满足自动切换条件", "The proposed route did not meet the automatic switch requirements").into());
+            agent.cancel_switch(switch);
+            return;
+        }
+        if let Some((route, token)) = self.handover.as_mut().and_then(|h| h.pending_dial.take()) {
+            self.start_switch_candidate(&switch, route, token);
+        }
+    }
+
     pub fn update_handover(&mut self, agent: &Agent, target: &str) -> bool {
         if std::mem::take(&mut self.cancel_requested) {
             self.cancel_switch(agent);
         }
+        self.prepare_automatic_handover(agent);
         if let Some(choice) = self.switch_requested.take() {
             self.repaint = true;
             let previous = self.choice.clone();
@@ -823,6 +922,12 @@ impl Session {
             Ok(Some(ready)) => ready,
             Ok(None) => return false,
             Err(message) => {
+                if h.automatic.is_some() {
+                    let switch = h.switch.clone();
+                    self.switch_failed(&switch, message);
+                    agent.cancel_switch(switch);
+                    return false;
+                }
                 self.repaint = true;
                 h.progress = tr!("正在等待组织服务确认可用线路", "Waiting for the organization service to confirm the route…").into();
                 h.dial_error = Some(message);
@@ -836,6 +941,14 @@ impl Session {
                 return false;
             }
         };
+        if h.automatic.is_some()
+            && !candidate.video.peer.as_ref().is_some_and(|(route, _)| *route == TransportKind::Relay)
+        {
+            let switch = h.switch.clone();
+            self.switch_failed(&switch, tr!("候选连接不是中继线路", "The candidate connection is not a relay route").into());
+            agent.cancel_switch(switch);
+            return false;
+        }
         let mut next = h.candidate.take().unwrap();
         let video = std::mem::take(&mut next.video);
         let (route, peer) = video.peer.unwrap();
@@ -858,7 +971,9 @@ impl Session {
         self.kbps = 0;
         self.fps = 0;
         self.limited = false;
-        self.choice = handover.choice.clone();
+        if handover.automatic.is_none() {
+            self.choice = handover.choice.clone();
+        }
         self.pending_device = video.device;
         self.on_connected(route, peer);
         self.screen_size = screen.size;
@@ -883,14 +998,23 @@ impl Session {
             }
         };
         agent.accept_switch(handover.switch.clone(), id.clone());
-        if handover.refresh_reservation && self.method() != ConnectionMethod::Relay {
+        if handover.automatic.is_some()
+            || (handover.refresh_reservation && self.method() != ConnectionMethod::Relay)
+        {
             agent.set_route_method(target, &id, self.method(), None);
         }
         true
     }
 
     pub(super) fn handover_deadline(&self) -> Option<Instant> {
-        self.handover.as_ref()?.candidate.as_ref()?.video.deadline
+        let handover = self.handover.as_ref()?;
+        let frame_deadline = handover.candidate.as_ref().and_then(|c| c.video.deadline);
+        if handover.automatic.is_some() {
+            let deadline = handover.started + auto_relay::SWITCH_TIMEOUT;
+            Some(frame_deadline.map_or(deadline, |frame| frame.min(deadline)))
+        } else {
+            frame_deadline
+        }
     }
 
     pub fn reconnect(&mut self, agent: &Agent, target: &str) {
@@ -1039,6 +1163,8 @@ impl Session {
         self.pending_frame = None;
         self.handover_frame = None;
         self.desktop_available = true;
+        self.auto_relay.reset();
+        self.rtt_observed = None;
         self.uac_pause_hint = false;
         self.texture = VideoTexture::default();
         self.input = RemoteInput::default();
@@ -1097,8 +1223,11 @@ impl Session {
                         self.pending_frame = None;
                         self.texture.invalidate();
                         self.texture.handle = None;
-                        if let Some(handle) = &self.handle {
-                            self.input.release(handle);
+                        self.input.suspend(self.handle.as_ref());
+                        self.auto_relay.reset();
+                        self.rtt_observed = None;
+                        if self.automatic_switch_pending() {
+                            self.cancel_requested = true;
                         }
                     }
                 }
@@ -1120,6 +1249,7 @@ impl Session {
                     self.fps = fps;
                     self.kbps = kbps;
                     self.rtt = rtt;
+                    self.rtt_observed = rtt.map(|_| Instant::now());
                     self.quic_read_us = quic_read_us;
                     self.decode_us = decode_us;
                     if !self.closed {
@@ -1308,6 +1438,7 @@ impl Session {
         track_menu_navigation(ctx);
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let menu_was_open = self.menu.is_some();
+        let input_was_suspended = self.input.awaiting_rearm();
         let escape = ctx.input_mut(|i| {
             menu_was_open && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
         });
@@ -1405,7 +1536,10 @@ impl Session {
                     });
                 });
         }
-        if !self.view_only && self.handover.is_none() {
+        if !self.view_only && self.handover.is_none()
+            && self.desktop_available
+            && !input_was_suspended && !self.input.awaiting_rearm()
+        {
             let paths =
                 ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>());
             if let Some(handle) = self.handle.as_ref().filter(|_| !paths.is_empty()) {
@@ -1420,16 +1554,16 @@ impl Session {
             ui.centered_and_justified(|ui| {
                 let notice = if self.uac_pause_hint {
                     tr!(
-                        "被控设备可能正在等待 UAC 确认。确认后会自动恢复远程画面。",
-                        "The remote device may be waiting for a UAC response. The remote picture will resume automatically once it is handled."
+                        "远程画面和输入已暂停。被控设备可能正在等待 UAC 确认，请在被控设备上处理。",
+                        "Remote video and input are paused. The remote device may be showing a UAC prompt. Respond on that device."
                     )
                 } else {
                     tr!(
-                        "远程桌面已暂停。在被控设备上完成系统确认或解锁后，会自动恢复。",
-                        "Remote desktop paused. It resumes automatically after the remote device is unlocked or the system prompt is handled there."
+                        "远程画面和输入已暂停。请检查被控设备是否需要解锁或处理系统提示。",
+                        "Remote video and input are paused. Check the remote device for a lock screen or system prompt."
                     )
                 };
-                ui.label(RichText::new(notice).size(18.0).color(Color32::WHITE));
+                ui.add(egui::Label::new(RichText::new(notice).size(18.0).color(Color32::WHITE)).wrap());
             });
             return;
         }
@@ -1457,6 +1591,15 @@ impl Session {
                 && input == CanvasInput::PressToFocus
             {
                 self.menu = None;
+            }
+            if !self.view_only && self.input.awaiting_rearm() {
+                let text = tr!("单击画面以启用远程输入。", "Click the picture to re-enable remote input.");
+                let banner = egui::Rect::from_min_max(
+                    available.min + egui::vec2(8.0, 8.0),
+                    egui::pos2(available.right() - 8.0, available.top() + 50.0),
+                ).intersect(available);
+                ui.painter().rect_filled(banner, 4.0, Color32::from_black_alpha(220));
+                ui.put(banner, egui::Label::new(RichText::new(text).color(Color32::WHITE)).wrap());
             }
         }
     }
@@ -1618,7 +1761,7 @@ impl Session {
     }
 
     fn relay_row(&mut self, ui: &mut Ui, status: &RelayStatus, name: &str) {
-        let RelayStatus { node, load, latency } = status;
+        let RelayStatus { node, load, latency, .. } = status;
         let current = self.current_relay.as_ref().is_some_and(|relay| relay.id == node.id);
         let selected = self.choice.relay_node.as_deref() == Some(node.id.as_str());
         let marker = match (current, selected) {
@@ -2506,6 +2649,7 @@ pub(super) mod tests {
         assert!(session.poll().is_none());
         session.present_pending_frame(&ctx);
         assert!(session.texture.handle.is_none());
+        assert!(session.input.awaiting_rearm());
         assert!(recovery.lock().unwrap().is_some());
         assert!(ctx.tex_manager().write().take_delta().set.is_empty());
 
@@ -2515,6 +2659,7 @@ pub(super) mod tests {
         assert!(session.repaint);
         session.present_pending_frame(&ctx);
         assert!(recovery.lock().unwrap().is_none());
+        assert!(session.input.awaiting_rearm(), "a recovered frame cannot re-enable input");
         let delta = ctx.tex_manager().write().take_delta().set.pop().unwrap().1;
         let egui::ImageData::Color(image) = delta.image else { panic!("expected video pixels") };
         assert_eq!(image.pixels, [Color32::from_rgb(57, 0, 0); 4]);
@@ -2632,6 +2777,134 @@ pub(super) mod tests {
             },
             load: RelayLoad { percent, online, accepting },
             latency,
+            measured_at: None,
+        }
+    }
+
+    #[test]
+    fn automatic_relay_requires_fresh_distinct_probes_and_keeps_attempt_cooldown() {
+        let start = Instant::now();
+        let mut nodes = [
+            relay_node("current", 70, true, true, RelayLatency::Measured(80)),
+            relay_node("candidate", 25, true, true, RelayLatency::Measured(30)),
+        ];
+        let current = nodes[0].node.clone();
+        let mut selection = auto_relay::Selection::default();
+        for step in 0..3 {
+            let at = start + Duration::from_secs(step * 25);
+            for node in &mut nodes {
+                node.measured_at = Some(at);
+            }
+            let result = selection.observe(at, &nodes, &current, 100);
+            assert_eq!(result.as_ref().map(|node| node.id.as_str()), (step == 2).then_some("candidate"));
+            assert!(selection.observe(at, &nodes, &current, 100).is_none());
+        }
+
+        // A failed or cancelled attempt can clear the streak, but keeps cooldown.
+        selection.reset();
+        for elapsed in [75, 100, 125] {
+            let at = start + Duration::from_secs(elapsed);
+            for node in &mut nodes {
+                node.measured_at = Some(at);
+            }
+            assert!(selection.observe(at, &nodes, &current, 100).is_none());
+        }
+        for elapsed in [350, 375, 400] {
+            let at = start + Duration::from_secs(elapsed);
+            for node in &mut nodes {
+                node.measured_at = Some(at);
+            }
+            assert_eq!(selection.observe(at, &nodes, &current, 100).is_some(), elapsed == 400);
+        }
+    }
+
+    #[test]
+    fn automatic_relay_checks_both_probe_ages_live_rtt_and_target_health() {
+        let at = Instant::now();
+        let stale_at = at + crate::hub::RELAY_SAMPLE_MAX_AGE + Duration::from_millis(1);
+        let mut nodes = [
+            relay_node("current", 90, true, true, RelayLatency::Measured(80)),
+            relay_node("candidate", 25, true, true, RelayLatency::Measured(30)),
+        ];
+        let current = nodes[0].node.clone();
+        for node in &mut nodes {
+            node.measured_at = Some(at);
+        }
+        assert!(auto_relay::eligible(at, &nodes, &current, 40, &nodes[1]).is_none());
+        assert!(auto_relay::eligible(at, &nodes, &current, 100, &nodes[1]).is_some());
+        nodes[0].measured_at = Some(stale_at);
+        assert!(auto_relay::eligible(stale_at, &nodes, &current, 100, &nodes[1]).is_none());
+        nodes[0].measured_at = Some(at);
+        nodes[1].measured_at = Some(stale_at);
+        assert!(auto_relay::eligible(stale_at, &nodes, &current, 100, &nodes[1]).is_none());
+        nodes[0].measured_at = Some(stale_at);
+        nodes[1].load.accepting = false;
+        assert!(auto_relay::eligible(stale_at, &nodes, &current, 100, &nodes[1]).is_none());
+        nodes[1].load.accepting = true;
+        nodes[1].load.percent = 76;
+        assert!(auto_relay::eligible(stale_at, &nodes, &current, 100, &nodes[1]).is_none());
+    }
+
+    #[test]
+    fn automatic_handover_keeps_auto_after_first_frame_and_keeps_old_route_on_pause_or_failure() {
+        for blocked in ["", "pause", "failure"] {
+            let (mut session, mut agent, old_events, _unused_candidate_events) = synthetic_handover();
+            session.cancel_switch(&agent);
+            let now = Instant::now();
+            let ctx = Context::default();
+            session.present(&ctx, &synthetic_frame(2, 2, 0, 1, 31));
+            session.allocated_cap = Some(30_000);
+            session.rtt = Some(100);
+            session.rtt_observed = Some(now);
+            session.current_relay = Some(relay_node("current", 50, true, true, RelayLatency::Measured(80)).node);
+            for step in (0..3).rev() {
+                let mut nodes = [
+                    relay_node("current", 50, true, true, RelayLatency::Measured(80)),
+                    relay_node("candidate", 20, true, true, RelayLatency::Measured(30)),
+                ];
+                for node in &mut nodes {
+                    node.measured_at = Some(now - Duration::from_millis(step));
+                }
+                agent.relay_nodes = Some(Vec::from(nodes).into());
+                if step == 2 {
+                    session.choice = ConnectionMethod::Relay.into();
+                    assert!(session.automatic_relay_evidence(&agent, Instant::now()).is_none());
+                    session.choice = ConnectionMethod::Auto.into();
+                    session.route = Some(TransportKind::Direct);
+                    assert!(session.automatic_relay_evidence(&agent, Instant::now()).is_none());
+                    session.route = Some(TransportKind::Relay);
+                    session.pick_files_requested = Some(session.handle.as_ref().unwrap().session);
+                    assert!(session.automatic_relay_evidence(&agent, Instant::now()).is_none());
+                    session.pick_files_requested = None;
+                }
+                session.update_automatic_relay(&agent, "viewer");
+            }
+            assert!(session.automatic_switch_pending());
+            assert_eq!(session.method(), ConnectionMethod::Auto);
+
+            let (mut candidate, events) = synthetic_candidate("new");
+            candidate.relay_node = Some(agent.relay_nodes.as_ref().unwrap()[1].node.clone());
+            candidate.cap = Some(30_000);
+            session.handover.as_mut().unwrap().candidate = Some(candidate);
+            events.send(NetEvent::Connected(TransportKind::Relay, PeerInfo::local(rcremote::quic::VERSION))).unwrap();
+            events.send(NetEvent::ScreenInfo { w: 2, h: 2, monitor: 0, monitors: 1 }).unwrap();
+            assert!(!session.update_handover(&agent, "viewer"));
+            assert_eq!(session.route_id.as_deref(), Some("old"));
+            queue_frame(&events, synthetic_frame(2, 2, 0, 2, 42));
+
+            if blocked == "pause" {
+                old_events.send(NetEvent::DesktopAvailable(false)).unwrap();
+                old_events.send(NetEvent::DesktopAvailable(true)).unwrap();
+                session.poll();
+            } else if blocked == "failure" {
+                events.send(NetEvent::ConnectionFailed("candidate failed".into())).unwrap();
+            }
+
+            assert_eq!(session.update_handover(&agent, "viewer"), blocked.is_empty());
+            assert_eq!(session.route_id.as_deref(), Some(if blocked.is_empty() { "new" } else { "old" }));
+            assert_eq!(session.method(), ConnectionMethod::Auto);
+            assert!(session.choice.relay_node.is_none());
+            assert!(!session.automatic_switch_pending());
         }
     }
 
@@ -3289,7 +3562,7 @@ pub(super) mod tests {
         let (mut session, mut peer, _relay) = live_relay_session();
         let ctx = Context::default();
         theme::load_fonts(&ctx);
-        let paused = "远程桌面已暂停。在被控设备上完成系统确认或解锁后，会自动恢复。";
+        let paused = "远程画面和输入已暂停。请检查被控设备是否需要解锁或处理系统提示。";
         for available in [false, true, false, true] {
             peer.send(&Frame::new(MsgType::DesktopAvailable, 0, vec![u8::from(available)])).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -3313,7 +3586,7 @@ pub(super) mod tests {
         let (mut session, mut peer, _relay) = live_relay_session();
         let ctx = Context::default();
         theme::load_fonts(&ctx);
-        let uac_notice = "被控设备可能正在等待 UAC 确认。确认后会自动恢复远程画面。";
+        let uac_notice = "远程画面和输入已暂停。被控设备可能正在等待 UAC 确认，请在被控设备上处理。";
         for (messages, available, show_hint) in [
             (vec![(MsgType::DesktopPauseHint, vec![1]), (MsgType::DesktopAvailable, vec![0])], false, false),
             (vec![(MsgType::DesktopPauseHint, vec![1])], false, true),
@@ -3480,6 +3753,35 @@ pub(super) mod tests {
             .commands
             .contains(&egui::ViewportCommand::Fullscreen(true)));
         assert!(read_input(&session).is_empty(), "full screen is a local button");
+
+        session.input.suspend(session.handle.as_ref());
+        let stale = || vec![
+            Event::Paste("old clipboard input".into()),
+            Event::Ime(egui::ImeEvent::Commit("旧".into())),
+            Event::Key {
+                key: egui::Key::A,
+                physical_key: Some(egui::Key::A),
+                pressed: true,
+                repeat: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        for (time, gesture) in [
+            (1.5, click(target)),
+            (1.6, vec![]),
+            (1.7, click(target)),
+            (1.8, vec![]),
+        ] {
+            let mut events = stale();
+            events.extend(gesture);
+            draw(&mut session, time, events);
+        }
+        assert!(read_input(&session).is_empty(), "the recovery passes and rearm click are local");
+        draw(&mut session, 1.9, click(target));
+        assert_eq!(
+            read_input(&session),
+            [Move(1200, 450), Button(true), Move(1200, 450), Button(false)]
+        );
     }
 
     #[test]

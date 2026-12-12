@@ -101,3 +101,63 @@ async fn usage_requires_admin_opt_in_and_a_matching_active_offer() {
         .unwrap();
     assert_eq!(cleared["rows"], json!([]));
 }
+
+#[tokio::test]
+async fn diagnostics_history_is_bounded_by_retention() {
+    let hub = TestHub::start(true).await;
+    for hours in [0, 1, 24, 72, 168, 169] {
+        let response = hub
+            .request(
+                Method::GET,
+                &format!("telemetry?hours={hours}"),
+                Some(ADMIN_KEY),
+            )
+            .send()
+            .await
+            .unwrap();
+        if (1..=168).contains(&hours) {
+            assert_eq!(response.status(), StatusCode::OK);
+            let result: Value = response.json().await.unwrap();
+            assert_eq!(result["hours"], hours);
+            assert_eq!(result["truncated"], false);
+        } else {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+}
+
+#[tokio::test]
+async fn monitoring_key_can_only_read_aggregate_diagnostics() {
+    let hub = TestHub::start(true).await;
+    let reader = Some("rcr-metrics-cccccccccccccccccccccccccccccccc");
+    let get = |path| hub.request(Method::GET, path, reader);
+    assert_eq!(
+        get("telemetry?hours=6").send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    for path in ["overview", "devices", "users", "relays"] {
+        assert_eq!(
+            get(path).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    for change in [json!({"clear":true}), json!({"enabled":true})] {
+        let rejected = hub
+            .request(Method::POST, "telemetry", reader)
+            .json(&change)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+    }
+    let bad = hub
+        .request(
+            Method::GET,
+            "telemetry",
+            Some("rcr-metrics-00000000000000000000000000000000"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+}

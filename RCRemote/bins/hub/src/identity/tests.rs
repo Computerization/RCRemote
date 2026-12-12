@@ -258,6 +258,7 @@ async fn ticket_login_enforces_join_and_target_account_policy() {
         github_client_id: "legacyOAuthApp".into(),
         github_users: Arc::new([42, 43].into_iter().collect()),
         allow_any_github_user: false,
+        diagnostics_reader: None,
         admin_hash: None,
         join_hash: Some(token_hash(&join)),
         geoip: None,

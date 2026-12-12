@@ -6,7 +6,9 @@ use super::{unix_time, Store};
 
 const RETENTION_DAYS: u64 = 7;
 const MINUTE_SECONDS: u64 = 60;
-const DAY_SECONDS: u64 = 24 * 60 * MINUTE_SECONDS;
+const HOUR_SECONDS: u64 = 60 * MINUTE_SECONDS;
+const DAY_SECONDS: u64 = 24 * HOUR_SECONDS;
+const MAX_OVERVIEW_HOURS: u32 = 168;
 const MAX_OVERVIEW_ROWS: u32 = 500;
 
 impl Store {
@@ -96,7 +98,27 @@ impl Store {
     }
 
     pub(crate) fn telemetry_overview(&self) -> rusqlite::Result<Value> {
-        let now = unix_time();
+        let (enabled, rows, _) = self.telemetry_rows(24, unix_time())?;
+        Ok(json!({
+            "enabled": enabled,
+            "retention_days": RETENTION_DAYS,
+            "rows": rows,
+        }))
+    }
+
+    pub(crate) fn telemetry_overview_hours(&self, hours: u32) -> rusqlite::Result<Value> {
+        let hours = hours.clamp(1, MAX_OVERVIEW_HOURS);
+        let (enabled, rows, truncated) = self.telemetry_rows(hours, unix_time())?;
+        Ok(json!({
+            "enabled": enabled,
+            "retention_days": RETENTION_DAYS,
+            "hours": hours,
+            "truncated": truncated,
+            "rows": rows,
+        }))
+    }
+
+    fn telemetry_rows(&self, hours: u32, now: u64) -> rusqlite::Result<(bool, Vec<Value>, bool)> {
         let minute = now - now % MINUTE_SECONDS;
         let enabled = self.telemetry_enabled()?;
         let mut statement = self.0.prepare(
@@ -110,12 +132,12 @@ impl Store {
              ORDER BY hour DESC, platform, version, role, route, codec, target_fps
              LIMIT ?",
         )?;
-        let rows = statement
+        let mut rows = statement
             .query_map(
                 params![
-                    minute as i64 - DAY_SECONDS as i64,
+                    minute as i64 - i64::from(hours) * HOUR_SECONDS as i64,
                     minute,
-                    MAX_OVERVIEW_ROWS,
+                    MAX_OVERVIEW_ROWS + 1,
                 ],
                 |row| {
                     Ok(json!({
@@ -135,11 +157,9 @@ impl Store {
                 },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(json!({
-            "enabled": enabled,
-            "retention_days": RETENTION_DAYS,
-            "rows": rows,
-        }))
+        let truncated = rows.len() > MAX_OVERVIEW_ROWS as usize;
+        rows.truncate(MAX_OVERVIEW_ROWS as usize);
+        Ok((enabled, rows, truncated))
     }
 
     pub(crate) fn prune_telemetry(&self, now: u64) -> rusqlite::Result<()> {
@@ -248,5 +268,70 @@ mod tests {
                 "fps": 51.0, "rtt_ms": 14.0, "kbps": 1100.0, "drops": 7, "target_fps": 60,
             })
         );
+    }
+
+    #[test]
+    fn telemetry_window_filters_large_sql_dataset_and_reports_truncation() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store.init_telemetry().unwrap();
+        let now = 1_800_000_000;
+        let minute = now - now % MINUTE_SECONDS;
+        store
+            .0
+            .execute(
+                "WITH RECURSIVE offsets(n) AS (
+                 SELECT -1 UNION ALL SELECT n + 1 FROM offsets WHERE n < 10080
+             )
+             INSERT INTO telemetry_samples
+                (minute, platform, version, role, route, codec, samples,
+                 fps_sum, rtt_ms_sum, kbps_sum, drops, target_fps)
+             SELECT ? - n * 60, 'windows', printf('%05d', n), 'host', 'direct', 'h264',
+                    1, 50, 10, 1000, 2, 60
+             FROM offsets",
+                [minute],
+            )
+            .unwrap();
+
+        let (_, short, truncated) = store.telemetry_rows(1, now).unwrap();
+        assert_eq!(short.len(), 60);
+        assert!(!truncated);
+        assert!(short.iter().all(|row| {
+            let offset = row["version"].as_str().unwrap().parse::<u32>().unwrap();
+            offset < 60
+        }));
+
+        let (_, week, truncated) = store.telemetry_rows(168, now).unwrap();
+        assert_eq!(week.len(), MAX_OVERVIEW_ROWS as usize);
+        assert!(truncated);
+
+        // Leave exactly 500 eligible groups and keep both out-of-window rows.
+        store
+            .0
+            .execute(
+                "DELETE FROM telemetry_samples WHERE minute <= ? AND minute > ?",
+                params![minute - 500 * MINUTE_SECONDS, minute - 7 * DAY_SECONDS],
+            )
+            .unwrap();
+        let (_, week, truncated) = store.telemetry_rows(168, now).unwrap();
+        assert_eq!(week.len(), MAX_OVERVIEW_ROWS as usize);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn telemetry_overview_hours_exposes_effective_window() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store.init_telemetry().unwrap();
+        for (requested, effective) in [(0, 1), (24, 24), (169, 168)] {
+            assert_eq!(
+                store.telemetry_overview_hours(requested).unwrap(),
+                json!({
+                    "enabled": false,
+                    "retention_days": 7,
+                    "hours": effective,
+                    "truncated": false,
+                    "rows": [],
+                })
+            );
+        }
     }
 }

@@ -35,6 +35,13 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.39
+
+- 组织会话在自动模式下可根据持续多次的延迟探测更换中继；手动选点不受影响。 Automatic managed sessions can move to a better relay after repeated latency measurements. Manual selections stay pinned.
+- 组织性能诊断支持查看最近 1–168 小时的历史数据，并可单独授权只读监控。 Organization diagnostics support 1–168 hours of history and separate read-only monitoring credentials.
+- 桌面暂停后，画面恢复时单击一次重新启用输入。该次点击不会发给被控端。改进跨会话剪贴板隔离与 Windows 登录前在线服务的重试。 After a desktop interruption, click once to resume input locally. That click is not forwarded. Clipboard isolation and Windows pre-sign-in presence retries have been improved.
+- 改进 STUN 映射查询及响应校验。映射检测本身不保证能在不同 NAT 之间直连。 Improved STUN mapping discovery and validation. Mapping discovery alone does not establish connectivity across NATs.
+
 ### v1.8.38
 
 - **组织性能诊断 / Organization diagnostics** — 管理员可在 Hub 控制台开启性能统计，默认关闭。新版主控和被控端自动汇总组织会话指标，可在设置中拒绝上传。诊断数据只发往接入的 Hub，保留 7 天。[字段与管理说明](RCRemote/bins/hub/README.md#组织性能诊断)。 Admins can enable performance reporting in the Hub console. It is off by default. Updated controllers and hosts report managed sessions to their own Hub only. Users can opt out in Settings. Summaries expire after seven days.

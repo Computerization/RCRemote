@@ -52,6 +52,15 @@ import { createDirectory } from "./directory.js";
   const telemetryRoles = new Map([["controller", "主控端"], ["host", "被控端"]]);
   const telemetryRoutes = new Map([["direct", "直连"], ["relay", "中继"]]);
   const telemetryCodecs = new Map([["h264", "H.264 视频"], ["delta", "增量编码"]]);
+  const telemetryGroups = new Map([
+    ["platform", new Map()], ["version", new Map()], ["role", telemetryRoles],
+    ["route", telemetryRoutes], ["codec", telemetryCodecs], ["target_fps", new Map()],
+  ]);
+  const telemetryMetrics = new Map([["fps", "帧率（FPS）"], ["rtt_ms", "往返时延（ms）"], ["kbps", "码率（kbps）"]]);
+  const telemetryHours = new Set([1, 6, 24, 72, 168]);
+  const chartTime = new Intl.DateTimeFormat("zh-CN", {
+    month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  });
 
   function text(element, value) {
     const content = value == null || value === "" ? missing : String(value);
@@ -360,7 +369,22 @@ import { createDirectory } from "./directory.js";
       data?.enabled ? "ok" : "");
     text(byId("telemetry-retention"), data?.retention_days ?? 7);
 
-    const rows = data?.rows ?? [];
+    const allRows = data?.rows ?? [];
+    const filters = new Map();
+    for (const [field, labels] of telemetryGroups) {
+      const select = byId(`telemetry-${field}`);
+      const selected = select.value;
+      const values = new Set(allRows.map((row) => String(row[field] ?? "")).filter(Boolean));
+      if (selected) values.add(selected);
+      const options = [...values].sort((left, right) => left.localeCompare(right, "zh-CN", { numeric: true }))
+        .map((value) => new Option(labels.get(value) ?? value, value));
+      select.replaceChildren(new Option("全部", ""), ...options);
+      select.value = selected;
+      select.disabled = !data;
+      if (selected) filters.set(field, selected);
+    }
+    const rows = allRows.filter((row) =>
+      [...filters].every(([field, value]) => String(row[field] ?? "") === value));
     const fragment = document.createDocumentFragment();
     for (const row of rows) {
       const element = document.createElement("tr");
@@ -377,14 +401,120 @@ import { createDirectory } from "./directory.js";
     byId("telemetry-body").replaceChildren(fragment);
     byId("telemetry-table").hidden = !rows.length;
     byId("telemetry-empty").hidden = !data || Boolean(rows.length);
+    text(byId("telemetry-empty"), allRows.length ? "当前筛选条件下暂无诊断数据。" : "此时间范围暂无诊断数据。");
+    const result = byId("telemetry-result");
+    result.hidden = !data;
+    const limit = data?.truncated === true ? " 已截断至 500 行。"
+      : data?.truncated !== false && allRows.length >= 500 ? " 已达到 500 行上限，结果可能有截断。" : "";
+    text(result, `匹配 ${count(rows.length)} 行，共返回 ${count(allRows.length)} 行。${limit}`);
+    renderTelemetryTrend(rows, allRows);
   }
 
-  function applyTelemetry(current, data) {
+  function telemetryTrend(rows, metric) {
+    const hours = new Map();
+    for (const row of rows) {
+      if (!Number.isFinite(row[metric]) || !Number.isFinite(row.samples) || row.samples <= 0) continue;
+      const bucket = hours.get(row.hour) ?? { sum: 0, samples: 0 };
+      bucket.sum += row[metric] * row.samples;
+      bucket.samples += row.samples;
+      hours.set(row.hour, bucket);
+    }
+    return [...hours].sort(([left], [right]) => left - right)
+      .map(([hour, bucket]) => ({ hour, value: bucket.sum / bucket.samples }));
+  }
+
+  function renderTelemetryTrend(rows, allRows) {
+    const metric = byId("telemetry-metric").value;
+    const label = telemetryMetrics.get(metric);
+    const points = telemetryTrend(rows, metric);
+    byId("telemetry-trend").hidden = !rows.length;
+    byId("telemetry-chart-scroll").hidden = !points.length;
+    byId("telemetry-trend-values").hidden = !points.length;
+    text(byId("telemetry-trend-metric"), label);
+    text(byId("telemetry-trend-summary"), points.length
+      ? `按样本数加权的每小时${label}，共 ${points.length} 个小时有可绘制的数据。缺失小时留空。`
+      : "当前筛选结果中，此指标暂无测量值。");
+    const fragment = document.createDocumentFragment();
+    for (const { hour, value } of points) {
+      const row = document.createElement("tr");
+      appendText(row, "td", timestamp(hour));
+      appendText(row, "td", count(value));
+      fragment.append(row);
+    }
+    byId("telemetry-trend-body").replaceChildren(fragment);
+    if (!points.length) return;
+    const hours = allRows.map((row) => row.hour);
+    drawTelemetryTrend(points, Math.min(...hours), Math.max(...hours));
+  }
+
+  function drawTelemetryTrend(points, firstHour, lastHour) {
+    const canvas = byId("telemetry-chart");
+    const context = canvas.getContext("2d");
+    if (!context) {
+      byId("telemetry-chart-scroll").hidden = true;
+      byId("telemetry-trend-values").open = true;
+      return;
+    }
+    const colors = getComputedStyle(canvas);
+    const left = 100;
+    const right = canvas.width - 66;
+    const top = 16;
+    const bottom = canvas.height - 42;
+    const peak = Math.max(1, ...points.map(({ value }) => value));
+    const step = 10 ** Math.floor(Math.log10(peak / 4));
+    const ceiling = Math.ceil(peak / (4 * step)) * 4 * step;
+    const x = (hour) => firstHour === lastHour ? (left + right) / 2
+      : left + (hour - firstHour) / (lastHour - firstHour) * (right - left);
+    const y = (value) => bottom - value / ceiling * (bottom - top);
+    context.clearRect(0, 0, canvas.width, canvas.height);
+    context.font = "16px system-ui, sans-serif";
+    context.fillStyle = colors.getPropertyValue("--muted").trim();
+    context.strokeStyle = colors.getPropertyValue("--rule").trim();
+    context.lineWidth = 1;
+    context.textAlign = "right";
+    for (let tick = 0; tick <= 4; tick++) {
+      const value = ceiling * tick / 4;
+      const position = y(value);
+      context.beginPath();
+      context.moveTo(left, position);
+      context.lineTo(right, position);
+      context.stroke();
+      context.fillText(count(value), left - 10, position + 5);
+    }
+    context.textAlign = "center";
+    const spanHours = (lastHour - firstHour) / 3600;
+    const intervals = Math.min(5, Math.floor(spanHours));
+    for (let tick = 0; tick <= intervals; tick++) {
+      const hour = intervals ? firstHour + Math.round(tick * spanHours / intervals) * 3600 : firstHour;
+      context.fillText(chartTime.format(hour * 1000), x(hour), bottom + 26);
+    }
+    context.fillStyle = colors.getPropertyValue("--accent").trim();
+    context.strokeStyle = context.fillStyle;
+    context.lineWidth = 2;
+    let previous;
+    for (const point of points) {
+      if (previous && point.hour - previous.hour === 3600) {
+        context.beginPath();
+        context.moveTo(x(previous.hour), y(previous.value));
+        context.lineTo(x(point.hour), y(point.value));
+        context.stroke();
+      }
+      context.beginPath();
+      context.arc(x(point.hour), y(point.value), 3, 0, 2 * Math.PI);
+      context.fill();
+      previous = point;
+    }
+  }
+
+  function validateTelemetry(data) {
     if (typeof data?.enabled !== "boolean" || !Number.isInteger(data.retention_days)
       || data.retention_days < 1 || !Array.isArray(data.rows)
       || !data.rows.every((row) => Number.isFinite(row?.hour) && Math.abs(row.hour) <= 8.64e12)) {
       throw new Error("Hub 返回的性能诊断格式无效。");
     }
+  }
+
+  function applyTelemetry(current, data) {
     current.telemetry = data;
     current.telemetryRefreshAt = performance.now();
     renderTelemetry(data);
@@ -393,16 +523,23 @@ import { createDirectory } from "./directory.js";
 
   async function refreshTelemetry(current, manual = false) {
     const now = performance.now();
-    if (current !== session || current.mutating || current.telemetryRefreshing
+    if (current !== session || current.mutating || current.telemetryRequest
       || (!manual && now - (current.telemetryRefreshAt ?? -Infinity) < telemetryRefreshInterval)) return;
-    current.telemetryRefreshing = true;
+    const pending = {};
+    current.telemetryRequest = pending;
     current.telemetryRefreshAt = now;
     const revision = current.revision;
+    const hours = current.telemetryHours;
+    const isCurrent = () => current === session && current.telemetryRequest === pending
+      && revision === current.revision;
     try {
-      const data = await request(current, telemetryPath);
-      if (current === session && revision === current.revision) applyTelemetry(current, data);
+      const data = await request(current, `${telemetryPath}?hours=${hours}`);
+      if (!isCurrent()) return;
+      validateTelemetry(data);
+      if ((data.hours ?? 24) !== hours) throw new Error("Hub 未返回所选时间范围的数据。");
+      applyTelemetry(current, data);
     } catch (error) {
-      if (current !== session || revision !== current.revision) return;
+      if (!isCurrent()) return;
       if (error.status === 401) {
         lock("管理员密钥无效或访问已被撤销，请重新解锁。", "error");
         return;
@@ -415,7 +552,7 @@ import { createDirectory } from "./directory.js";
         : `性能诊断读取失败。 ${errorMessage(error)}`;
       feedback("telemetry-feedback", message, "error");
     } finally {
-      current.telemetryRefreshing = false;
+      if (current.telemetryRequest === pending) current.telemetryRequest = null;
     }
   }
 
@@ -433,7 +570,16 @@ import { createDirectory } from "./directory.js";
       path: telemetryPath,
       method: "POST",
       body: clear ? { clear: true } : { enabled },
-      apply: applyTelemetry,
+      apply: (current, data) => {
+        validateTelemetry(data);
+        const hours = current.telemetryHours;
+        const history = current.telemetry;
+        const rows = clear ? [] : hours === 24 ? data.rows : history?.rows ?? [];
+        const truncated = clear ? false : hours === 24 ? data.truncated : history?.truncated;
+        applyTelemetry(current, { ...data, hours, rows, truncated });
+        current.telemetryRequest = null;
+        current.telemetryRefreshAt = -Infinity;
+      },
       successStatus: "telemetry-operation-status",
       success: clear ? "已清空组织性能诊断数据。" : `已${verb}组织性能诊断。`,
     });
@@ -454,6 +600,10 @@ import { createDirectory } from "./directory.js";
     key.disabled = false;
     unlock.disabled = false;
     directory.reset();
+    byId("telemetry-hours").value = "24";
+    byId("telemetry-metric").value = "fps";
+    byId("telemetry-trend-values").open = false;
+    for (const field of telemetryGroups.keys()) byId(`telemetry-${field}`).value = "";
     renderTelemetry(null);
     feedback("telemetry-feedback");
     feedback("telemetry-operation-status");
@@ -915,6 +1065,7 @@ import { createDirectory } from "./directory.js";
       revision: 0,
       overview: null,
       updates: null,
+      telemetryHours: 24,
     };
     void refresh(session, true);
   });
@@ -933,6 +1084,20 @@ import { createDirectory } from "./directory.js";
   byId("edit-policy").addEventListener("click", openPolicyEditor);
   byId("telemetry-toggle").addEventListener("click", () => openTelemetryAction());
   byId("telemetry-clear").addEventListener("click", () => openTelemetryAction(true));
+  byId("telemetry-hours").addEventListener("change", (event) => {
+    const hours = Number(event.target.value);
+    if (!session || !telemetryHours.has(hours) || session.telemetryHours === hours) return;
+    session.telemetryHours = hours;
+    session.telemetry = null;
+    session.telemetryRequest = null;
+    renderTelemetry(null);
+    feedback("telemetry-feedback", "正在读取所选时间范围的诊断数据…");
+    void refreshTelemetry(session, true);
+  });
+  for (const field of telemetryGroups.keys()) {
+    byId(`telemetry-${field}`).addEventListener("change", () => renderTelemetry(session?.telemetry));
+  }
+  byId("telemetry-metric").addEventListener("change", () => renderTelemetry(session?.telemetry));
   window.addEventListener("pagehide", () => lock("", "", false));
   byId("action-form").addEventListener("submit", submitAction);
   cancelAction.addEventListener("click", () => dialog.close());

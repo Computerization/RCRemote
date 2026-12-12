@@ -21,11 +21,53 @@ pub struct RemoteInput {
     cursor: Option<Pos2>,
     paste: paste::Shortcut,
     offered_focus: bool,
+    recovery: InputRecovery,
+    coordinate_space: Option<(egui::ViewportId, f32)>,
     #[cfg(windows)]
     window: windows::CanvasWindow,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum InputRecovery {
+    #[default]
+    Ready,
+    DiscardFirstPass,
+    AwaitPress,
+    AwaitRelease,
+}
+
+impl InputRecovery {
+    /// A new, unmodified canvas gesture rearms input. Its entire press and
+    /// release passes are local, including clipboard, IME and native key events.
+    fn discard(&mut self, clean_press: bool, neutral: bool) -> bool {
+        *self = match *self {
+            Self::Ready => return false,
+            Self::DiscardFirstPass => Self::AwaitPress,
+            Self::AwaitPress if clean_press => Self::AwaitRelease,
+            Self::AwaitRelease if neutral => Self::Ready,
+            _ => return true,
+        };
+        true
+    }
+}
+
 impl RemoteInput {
+    pub(super) fn suspend(&mut self, handle: Option<&ClientHandle>) {
+        if let Some(handle) = handle {
+            self.release(handle);
+        }
+        self.recovery = InputRecovery::DiscardFirstPass;
+    }
+
+    pub(super) fn awaiting_rearm(&self) -> bool {
+        self.recovery != InputRecovery::Ready
+    }
+
+    fn coordinate_space_changed(&mut self, ctx: &egui::Context) -> bool {
+        let current = (ctx.viewport_id(), ctx.pixels_per_point());
+        self.coordinate_space.replace(current).is_some_and(|previous| previous != current)
+    }
+
     pub fn release(&mut self, handle: &ClientHandle) {
         handle.set_clipboard_active(false);
         self.paste = paste::Shortcut::default();
@@ -51,6 +93,9 @@ impl RemoteInput {
         mode: CanvasInput,
     ) -> bool {
         let ctx = ui.ctx();
+        if self.coordinate_space_changed(ctx) {
+            self.suspend(Some(handle));
+        }
         let to_viewport = ctx
             .layer_transform_to_global(canvas.layer_id)
             .unwrap_or_default();
@@ -69,8 +114,12 @@ impl RemoteInput {
             ui.input(|i| (i.focused, i.modifiers, i.events.clone()));
         if !focused {
             self.release(handle);
+            if self.recovery == InputRecovery::AwaitRelease {
+                self.recovery = InputRecovery::AwaitPress;
+            }
             return false;
         }
+
         #[cfg(windows)]
         let mut strokes = self.window.take_strokes(&events);
         if let Some(index) = events
@@ -80,6 +129,9 @@ impl RemoteInput {
             self.release(handle);
             #[cfg(windows)]
             strokes.clear();
+            if self.recovery == InputRecovery::AwaitRelease {
+                self.recovery = InputRecovery::AwaitPress;
+            }
             events.drain(..=index);
         }
         let canvas_hit =
@@ -87,6 +139,33 @@ impl RemoteInput {
         let on_canvas = |pos: Pos2| {
             canvas_hit && visible.contains(pos) && ctx.layer_id_at(pos) == Some(canvas.layer_id)
         };
+        if self.awaiting_rearm() {
+            let clean_press = modifiers == Modifiers::NONE && events.iter().rev().find_map(|event| {
+                match event {
+                    Event::PointerButton { pos, button, pressed: true, modifiers } => {
+                        Some(*button == egui::PointerButton::Primary
+                            && *modifiers == Modifiers::NONE
+                            && on_canvas(*pos))
+                    }
+                    _ => None,
+                }
+            }).unwrap_or(false);
+            let neutral = modifiers == Modifiers::NONE && !ui.input(|i| i.pointer.any_down());
+            let previous = self.recovery;
+            if self.recovery.discard(clean_press, neutral) {
+                if previous == InputRecovery::AwaitPress && self.recovery == InputRecovery::AwaitRelease {
+                    canvas.request_focus();
+                    self.offered_focus = true;
+                    ctx.output_mut(|output| output.ime = None);
+                } else if self.recovery == InputRecovery::AwaitPress {
+                    canvas.surrender_focus();
+                }
+                if previous != self.recovery {
+                    ctx.request_repaint();
+                }
+                return false;
+            }
+        }
         let offer_focus = !std::mem::replace(&mut self.offered_focus, true)
             && mode == CanvasInput::Enabled;
         if !focus_canvas(canvas, &mut events, mode == CanvasInput::PressToFocus, offer_focus, on_canvas) {
@@ -117,10 +196,14 @@ impl RemoteInput {
             );
         });
         let mut input = keyboard::InputPass::default();
+        let mut discard_repeat_text = false;
         #[cfg(windows)]
         let routed_shortcut = !strokes.is_empty();
         for (index, event) in events.iter().enumerate() {
             let forward = input.accepts(event, events.get(index + 1));
+            if std::mem::take(&mut discard_repeat_text) && matches!(event, Event::Text(_)) {
+                continue;
+            }
             match *event {
                 Event::PointerMoved(pos) => {
                     self.cursor = Some(pos);
@@ -166,7 +249,21 @@ impl RemoteInput {
                     modifiers,
                 } => {
                     #[cfg(windows)]
-                    let (key, physical_key, repeat) = match windows::decode(key, physical_key) {
+                    let native = windows::decode(key, physical_key);
+                    #[cfg(windows)]
+                    let is_native = native.is_some();
+                    #[cfg(not(windows))]
+                    let is_native = false;
+                    if repeat && pressed && !is_native {
+                        let tracked = keyboard::virtual_key(physical_key.unwrap_or(key))
+                            .is_some_and(|vk| self.keys.contains(&vk));
+                        if !tracked {
+                            discard_repeat_text = true;
+                            continue;
+                        }
+                    }
+                    #[cfg(windows)]
+                    let (key, physical_key, repeat) = match native {
                         Some(windows::NativeKey::Modifiers) => {
                             self.modifiers(handle, modifiers);
                             continue;
@@ -311,13 +408,18 @@ fn focus_canvas(
     focused
 }
 
-fn send_position(handle: &ClientHandle, pos: Pos2, area: Rect, [w, h]: [u32; 2]) {
+fn send_position(handle: &ClientHandle, pos: Pos2, area: Rect, size: [u32; 2]) {
+    let [x, y] = remote_position(pos, area, size);
+    handle.send_mouse_move(x, y);
+}
+
+fn remote_position(pos: Pos2, area: Rect, [w, h]: [u32; 2]) -> [i32; 2] {
     let x = ((pos.x - area.left()) / area.width()).clamp(0.0, 1.0);
     let y = ((pos.y - area.top()) / area.height()).clamp(0.0, 1.0);
-    handle.send_mouse_move(
+    [
         (x * w.saturating_sub(1) as f32).round() as i32,
         (y * h.saturating_sub(1) as f32).round() as i32,
-    );
+    ]
 }
 
 fn send_text(handle: &ClientHandle, text: &str) {
@@ -338,6 +440,37 @@ mod tests {
             pressed: true,
             modifiers: Modifiers::NONE,
         }
+    }
+
+    #[test]
+    fn dpi_transitions_keep_remote_coordinates_in_points() {
+        let ctx = egui::Context::default();
+        let mut input = RemoteInput::default();
+        for (dpi, changed) in [(1.0, false), (1.25, true), (2.0, true), (2.0, false), (1.0, true)] {
+            let mut raw = egui::RawInput::default();
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
+            let _ = ctx.run(raw, |ctx| {
+                assert_eq!(ctx.pixels_per_point(), dpi);
+                assert_eq!(input.coordinate_space_changed(ctx), changed);
+                // A window with the same physical size has a different logical
+                // canvas and cursor at each scale. Both belong to the same space.
+                let area = Rect::from_min_size(pos2(80.0 / dpi, 40.0 / dpi), vec2(800.0, 400.0) / dpi);
+                let pointer = pos2(680.0 / dpi, 240.0 / dpi);
+                assert_eq!(remote_position(pointer, area, [1601, 901]), [1200, 450]);
+                assert_eq!(remote_position(area.max + vec2(8.0, 8.0), area, [1601, 901]), [1600, 900]);
+            });
+        }
+    }
+
+    #[test]
+    fn recovery_consumes_the_first_pass_and_entire_rearm_gesture() {
+        let mut recovery = InputRecovery::DiscardFirstPass;
+        assert!(recovery.discard(true, true));
+        assert!(recovery.discard(false, true));
+        assert!(recovery.discard(true, false));
+        assert!(recovery.discard(false, false));
+        assert!(recovery.discard(false, true));
+        assert!(!recovery.discard(false, true));
     }
 
     #[test]

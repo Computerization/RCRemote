@@ -166,7 +166,7 @@
         <div class="section-heading">
           <h2 id="telemetry-heading">组织性能诊断</h2>
         </div>
-        <p id="telemetry-scope">默认关闭。开启后，Hub 会收集本组织远程会话的性能样本，按小时及平台、版本、角色、线路和编解码器汇总。诊断表仅显示性能指标和上述维度。数据保留 <span id="telemetry-retention">7</span> 天，表格显示最近 24 小时（本地时间）。</p>
+        <p id="telemetry-scope">默认关闭。开启后，Hub 会收集本组织远程会话的性能样本，按小时及平台、版本、角色、线路和编解码器汇总。数据保留 <span id="telemetry-retention">7</span> 天，时间以本地时区显示。</p>
         <div class="toolbar">
           <button id="telemetry-toggle" type="button" role="switch" aria-checked="false" aria-describedby="telemetry-scope" disabled>收集性能诊断</button>
           <span id="telemetry-state" class="badge" role="status">待读取</span>
@@ -174,6 +174,50 @@
         </div>
         <p id="telemetry-feedback" class="feedback" role="status" hidden></p>
         <p id="telemetry-operation-status" class="feedback" role="status" hidden></p>
+        <div class="telemetry-controls">
+          <label>时间范围
+            <select id="telemetry-hours" aria-describedby="telemetry-limit">
+              <option value="1">最近 1 小时</option>
+              <option value="6">最近 6 小时</option>
+              <option value="24" selected>最近 24 小时</option>
+              <option value="72">最近 72 小时</option>
+              <option value="168">最近 168 小时</option>
+            </select>
+          </label>
+          <label>平台<select id="telemetry-platform"><option value="">全部</option></select></label>
+          <label>版本<select id="telemetry-version"><option value="">全部</option></select></label>
+          <label>角色<select id="telemetry-role"><option value="">全部</option></select></label>
+          <label>传输线路<select id="telemetry-route"><option value="">全部</option></select></label>
+          <label>编码<select id="telemetry-codec"><option value="">全部</option></select></label>
+          <label>目标帧率<select id="telemetry-target_fps"><option value="">全部</option></select></label>
+        </div>
+        <p id="telemetry-limit" class="telemetry-note">每次最多返回 500 行小时聚合，结果可能不完整。筛选和趋势图仅使用本次返回的数据。</p>
+        <p id="telemetry-result" class="telemetry-note" role="status" hidden></p>
+        <div id="telemetry-trend" class="surface telemetry-trend" hidden>
+          <div class="section-heading">
+            <h3 id="telemetry-trend-heading">每小时趋势</h3>
+            <label>指标
+              <select id="telemetry-metric">
+                <option value="fps">帧率（FPS）</option>
+                <option value="rtt_ms">往返时延（ms）</option>
+                <option value="kbps">码率（kbps）</option>
+              </select>
+            </label>
+          </div>
+          <p id="telemetry-trend-summary" class="telemetry-note"></p>
+          <div id="telemetry-chart-scroll" class="table-scroll" tabindex="0" role="region" aria-labelledby="telemetry-trend-heading">
+            <canvas id="telemetry-chart" width="900" height="280" role="img" aria-labelledby="telemetry-trend-heading" aria-describedby="telemetry-trend-summary"></canvas>
+          </div>
+          <details id="telemetry-trend-values">
+            <summary>查看每小时数值</summary>
+            <div class="table-scroll">
+              <table>
+                <thead><tr><th scope="col">小时</th><th scope="col" id="telemetry-trend-metric">数值</th></tr></thead>
+                <tbody id="telemetry-trend-body"></tbody>
+              </table>
+            </div>
+          </details>
+        </div>
         <div id="telemetry-table" class="table-scroll surface" tabindex="0" role="region" aria-labelledby="telemetry-heading" hidden>
           <table>
             <thead>
@@ -187,7 +231,7 @@
             <tbody id="telemetry-body"></tbody>
           </table>
         </div>
-        <p id="telemetry-empty" class="empty surface" hidden>最近 24 小时暂无诊断数据。</p>
+        <p id="telemetry-empty" class="empty surface" hidden></p>
       </section>
 
       <section id="audit" class="section" aria-labelledby="audit-heading">

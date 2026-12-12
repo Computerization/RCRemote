@@ -347,7 +347,10 @@ pub(crate) struct ControllerClipboard {
 #[allow(private_bounds)]
 impl ControllerClipboard {
     pub(crate) fn confirm(&mut self, session: u64, observed: Self) -> bool {
-        if self.active != Some(session) || self.focus_epoch != observed.focus_epoch {
+        if self.active != Some(session)
+            || observed.active != Some(session)
+            || self.focus_epoch != observed.focus_epoch
+        {
             return false;
         }
         self.forwarded = observed.forwarded;
@@ -382,7 +385,7 @@ impl ControllerClipboard {
         requested: u32,
         sent_image: Option<u32>,
     ) -> Option<Option<(MsgType, Vec<u8>)>> {
-        if self.active != Some(session) {
+        if self.active != Some(session) || !sync.belongs_to_controller(session) {
             return None;
         }
         let packet = sync.explicit_paste(requested, sent_image)?;
@@ -401,6 +404,9 @@ impl ControllerClipboard {
         session: u64,
         sync: &mut ClipboardSync<C>,
     ) -> Option<(MsgType, Vec<u8>)> {
+        if !sync.belongs_to_controller(session) {
+            return None;
+        }
         let (sequence, kind, bytes) =
             sync.poll_outbound(false, self.active == Some(session), self.forwarded)?;
         self.forwarded = Some(sequence);
@@ -450,6 +456,10 @@ impl<C: Clipboard> ClipboardSync<C> {
     ) -> Self {
         self.controller = Some((session, route));
         self
+    }
+
+    fn belongs_to_controller(&self, session: u64) -> bool {
+        self.controller.as_ref().is_none_or(|(owner, _)| *owner == session)
     }
 
     fn incoming_revision(&self, transfer: u32) -> ClipboardRevision {
@@ -529,11 +539,27 @@ impl<C: Clipboard> ClipboardSync<C> {
             return;
         }
         if part == 0 || part == FIRST {
+            if let Delivery::Unwritten { transfer: current } = &self.delivery {
+                if transfer != 0 && *current != 0 {
+                    if transfer == *current {
+                        if self.pending.is_some() || self.incoming.is_some() {
+                            return;
+                        }
+                    } else if !follows_transfer(transfer, *current) {
+                        return;
+                    }
+                }
+            }
             self.delivery = Delivery::Unwritten { transfer };
             self.pending = None;
             self.incoming = None;
         }
         if part != 0 && kind == MsgType::ClipboardImage {
+            if part != FIRST && !self.incoming.as_ref().is_some_and(|assembly| {
+                assembly.revision.transfer == transfer
+            }) {
+                return;
+            }
             if !self.multipart || payload.is_empty() || payload.len() > PART_SIZE {
                 self.incoming = None;
                 return;
@@ -541,7 +567,7 @@ impl<C: Clipboard> ClipboardSync<C> {
             if part == FIRST {
                 self.incoming = ImageAssembly::start(self.incoming_revision(transfer), payload);
             } else if let Some(mut assembly) = self.incoming.take() {
-                if assembly.revision.transfer != transfer || !assembly.append(part, payload) {
+                if !assembly.append(part, payload) {
                     return;
                 }
                 if part == LAST {
@@ -603,7 +629,7 @@ impl<C: Clipboard> ClipboardSync<C> {
         .unwrap_or(Err("粘贴已取消：被控端剪贴板正被占用，请重试。"));
         // The same verified image may be pasted repeatedly while that native revision is current.
         if transfer != 0 && result.is_err() {
-            self.delivery = Delivery::Idle;
+            self.delivery = Delivery::Unwritten { transfer };
             self.pending = None;
             self.incoming = None;
         }
@@ -1000,9 +1026,12 @@ mod tests {
         })
     }
 
+    fn multipart_screenshot() -> RgbaImage {
+        noisy_screenshot(512, 256)
+    }
+
     fn screenshot_parts() -> Vec<(u32, Vec<u8>)> {
-        let image = noisy_screenshot(512, 256);
-        let bytes = encode_image_for_peer(&image, true).unwrap();
+        let bytes = encode_image_for_peer(&multipart_screenshot(), true).unwrap();
         let mut parts = Vec::new();
         send_scheduled_parts(MsgType::ClipboardImage, bytes, true, |part, bytes| {
             parts.push((part, bytes));
@@ -1531,6 +1560,106 @@ mod tests {
         assert!(follows_transfer(1, MAX_BOUND_TRANSFER));
         assert!(!follows_transfer(MAX_BOUND_TRANSFER, 1));
         assert!(!follows_transfer(1, 1));
+    }
+
+    #[test]
+    fn delayed_text_and_screenshot_parts_do_not_interrupt_a_newer_screenshot() {
+        let parts = screenshot_parts();
+        let clipboard = MemoryClipboard::default();
+        let mut host = ClipboardSync::with_clipboard(true, clipboard.clone());
+        host.accept_image_capability(BOUND_PASTE_CAPABILITY);
+        let (_, stale_text) = host.encode(&text("old device text"), true).unwrap();
+
+        receive_screenshot_parts(&mut host, 10, &parts[..1]);
+        receive_screenshot_parts(&mut host, 11, &parts[..1]);
+        host.receive_part(MsgType::ClipboardSync, 9 << 2, &stale_text);
+        receive_screenshot_parts(&mut host, 10, &parts[1..]);
+        assert_eq!(clipboard.sequence(true), 0);
+
+        receive_screenshot_parts(&mut host, 11, &parts[1..]);
+        assert!(host.ready_to_paste(11).is_ok());
+        let current = clipboard.0.borrow();
+        let Some(Contents::Image(received)) = current.value.as_deref() else {
+            panic!("transfer 11 did not write a screenshot");
+        };
+        let expected = multipart_screenshot();
+        assert_eq!(received.dimensions(), expected.dimensions());
+        assert!(
+            received == &expected,
+            "transfer 11 screenshot pixels differ from the multipart fixture"
+        );
+    }
+
+    #[test]
+    fn duplicate_first_part_cannot_rebase_a_screenshot_over_a_new_local_copy() {
+        let parts = screenshot_parts();
+        let clipboard = MemoryClipboard::default();
+        let mut host = ClipboardSync::with_clipboard(true, clipboard.clone());
+        host.accept_image_capability(BOUND_PASTE_CAPABILITY);
+
+        receive_screenshot_parts(&mut host, 1, &parts[..1]);
+        clipboard.copy(text("new local text"));
+        receive_screenshot_parts(&mut host, 1, &parts);
+        assert!(host.ready_to_paste(1).is_err());
+        assert!(host.ready_to_paste(0).is_err());
+        assert_eq!(
+            clipboard.0.borrow().value.as_deref(),
+            Some(&text("new local text"))
+        );
+    }
+
+    #[test]
+    fn reconnect_starts_with_no_paste_receipt_or_partial_screenshot() {
+        let parts = screenshot_parts();
+        let clipboard = MemoryClipboard::default();
+        let mut old = ClipboardSync::with_clipboard(true, clipboard.clone());
+        old.accept_image_capability(BOUND_PASTE_CAPABILITY);
+        receive_screenshot_parts(&mut old, 1, &parts);
+        assert!(old.ready_to_paste(1).is_ok());
+        receive_screenshot_parts(&mut old, 2, &parts[..1]);
+        drop(old);
+
+        let mut reconnected = ClipboardSync::with_clipboard(true, clipboard.clone());
+        reconnected.accept_image_capability(BOUND_PASTE_CAPABILITY);
+        let revision = clipboard.sequence(true);
+        receive_screenshot_parts(&mut reconnected, 2, &parts[1..]);
+        assert!(reconnected.ready_to_paste(1).is_err());
+        assert!(reconnected.ready_to_paste(2).is_err());
+        assert_eq!(clipboard.sequence(true), revision);
+
+        let (kind, payload) = reconnected.encode(&text("new connection"), true).unwrap();
+        reconnected.receive_part(kind, 1 << 2, &payload);
+        assert!(reconnected.ready_to_paste(1).is_ok());
+        assert_eq!(
+            clipboard.0.borrow().value.as_deref(),
+            Some(&text("new connection"))
+        );
+    }
+
+    #[test]
+    fn focus_change_and_reconnect_reject_stale_or_mismatched_clipboard_work() {
+        let clipboard = MemoryClipboard::default();
+        let shared_focus = Arc::new(Mutex::new(ControllerClipboard::default()));
+        let mut old = ClipboardSync::with_clipboard(true, clipboard.clone())
+            .for_controller(1, shared_focus.clone());
+        let mut new = ClipboardSync::with_clipboard(true, clipboard.clone())
+            .for_controller(2, shared_focus.clone());
+        let mut focus = ControllerClipboard::default();
+        focus.set_active(1, true);
+        clipboard.copy(text("local text"));
+        let mut observed = focus;
+        assert!(observed.poll(1, &mut old).is_some());
+
+        focus.set_active(1, false);
+        focus.set_active(2, true);
+        focus.set_active(1, false);
+        assert!(!focus.confirm(1, observed));
+        assert!(!focus.confirm(2, observed));
+        assert!(focus.poll(2, &mut old).is_none());
+        assert!(focus.paste(2, &mut old).is_none());
+        let (kind, bytes) = focus.poll(2, &mut new).unwrap();
+        assert_eq!(kind, MsgType::ClipboardSync);
+        assert_eq!(decode_text(&bytes).as_deref(), Some("local text"));
     }
 
     #[test]

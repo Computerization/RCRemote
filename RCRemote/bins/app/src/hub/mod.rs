@@ -37,7 +37,7 @@ const ACTIVE_HOST_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const LEASE: Duration = Duration::from_secs(15);
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(48);
 const PROBE_INTERVAL: Duration = Duration::from_secs(25);
-const RELAY_SAMPLE_MAX_AGE: Duration = PROBE_INTERVAL.saturating_mul(2);
+pub(crate) const RELAY_SAMPLE_MAX_AGE: Duration = PROBE_INTERVAL.saturating_mul(2);
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Settings {
@@ -174,6 +174,7 @@ pub(crate) struct RelayStatus {
     pub node: RelayNode,
     pub load: RelayLoad,
     pub latency: RelayLatency,
+    pub measured_at: Option<Instant>,
 }
 
 enum Update {
@@ -1438,20 +1439,23 @@ impl Worker {
                 .iter()
                 .filter_map(|node| {
                     let load = loads.remove(&node.id)?;
-                    let latency = if load.online {
-                        self.relay_samples
-                            .get(&node.id)
-                            .filter(|sample| {
-                                sample.address == node.address
-                                    && sample.measured_at.elapsed() < RELAY_SAMPLE_MAX_AGE
-                            })
-                            .map_or(RelayLatency::Unmeasured, |sample| {
-                                sample.rtt_ms.map_or(RelayLatency::Unavailable, RelayLatency::Measured)
-                            })
-                    } else {
+                    let sample = self.relay_samples.get(&node.id).filter(|sample| {
+                        load.online && sample.address == node.address
+                            && sample.measured_at.elapsed() <= RELAY_SAMPLE_MAX_AGE
+                    });
+                    let latency = if !load.online {
                         RelayLatency::Unavailable
+                    } else {
+                        sample.map_or(RelayLatency::Unmeasured, |sample| {
+                            sample.rtt_ms.map_or(RelayLatency::Unavailable, RelayLatency::Measured)
+                        })
                     };
-                    Some(RelayStatus { node: node.clone(), load, latency })
+                    Some(RelayStatus {
+                        node: node.clone(),
+                        load,
+                        latency,
+                        measured_at: sample.map(|sample| sample.measured_at),
+                    })
                 })
                 .collect()
         });

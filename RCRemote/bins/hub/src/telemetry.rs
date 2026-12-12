@@ -16,12 +16,34 @@ pub(crate) struct Change {
     clear: Option<bool>,
 }
 
-pub async fn overview(State(app): State<App>, headers: HeaderMap) -> Response {
-    require_admin(&app, &headers)?;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Period {
+    hours: Option<u32>,
+}
+
+pub async fn overview(
+    State(app): State<App>,
+    headers: HeaderMap,
+    axum::extract::Query(period): axum::extract::Query<Period>,
+) -> Response {
+    // A prefixed monitor token is never accepted by management or device routes.
+    if let Some(reader) = bearer_value(&headers).and_then(|v| v.strip_prefix("rcr-metrics-")) {
+        let expected = app.diagnostics_reader.ok_or(StatusCode::UNAUTHORIZED)?;
+        if !rcremote::crypto::ct_eq(&expected, &store::token_hash(reader)) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+    } else {
+        require_admin(&app, &headers)?;
+    }
+    let hours = period.hours.unwrap_or(24);
+    if !(1..=168).contains(&hours) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let directory = app.directory.lock().unwrap();
     directory
         .store
-        .telemetry_overview()
+        .telemetry_overview_hours(hours)
         .map(|v| ([(header::CACHE_CONTROL, "no-store")], Json(v)))
         .map_err(database_error)
 }

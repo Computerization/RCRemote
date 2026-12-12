@@ -310,6 +310,24 @@ td { border-top: 1px solid var(--rule); font-size: 14px; overflow-wrap: anywhere
 td:first-child { white-space: nowrap; }
 td:nth-child(2) { min-width: 120px; }
 
+.telemetry-controls { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.telemetry-controls label { display: grid; gap: 4px; min-width: 0; max-width: 100%; }
+.telemetry-controls select, .telemetry-trend select {
+  max-width: 100%;
+  padding: 5px 8px;
+  border: 1px solid var(--control-rule);
+  border-radius: var(--small-radius);
+  color: var(--ink);
+  background: var(--surface);
+  font: inherit;
+}
+.telemetry-note { color: var(--muted); font-size: 14px; }
+.telemetry-trend { padding: 12px 16px; }
+.telemetry-trend .section-heading { flex-wrap: wrap; }
+.telemetry-trend canvas { display: block; width: 100%; min-width: 660px; max-width: 900px; height: auto; }
+.telemetry-trend details { margin-top: 8px; }
+.telemetry-trend table { min-width: 280px; }
+
 dialog {
   max-width: 560px;
   width: calc(100% - 32px);

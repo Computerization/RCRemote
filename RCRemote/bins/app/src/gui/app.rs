@@ -537,18 +537,26 @@ impl Controller {
                 return false;
             }
             let mut lifecycle = session.take_viewport_lifecycle();
+            // Automatic candidates must see queued pause/exit events on the
+            // active route before they are allowed to dial or take over.
+            let mut active_polled = false;
             if let Some(id) = managed {
                 session.update_switch_availability(organization);
+                if session.automatic_switch_pending() {
+                    lifecycle = session.poll().or(lifecycle);
+                    active_polled = true;
+                    if lifecycle.is_some() {
+                        session.cancel_switch(organization);
+                    }
+                }
                 if session.update_handover(organization, id) {
                     // A deferred draw may already have observed the old route's
                     // exit. The replacement has its own authenticated picture.
                     lifecycle = None;
                 }
-                if let Some(deadline) = session.handover_deadline() {
-                    ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
-                }
             }
-            match session.poll().or(lifecycle) {
+            let lifecycle = if active_polled { lifecycle } else { session.poll().or(lifecycle) };
+            match lifecycle {
                 Some(Lifecycle::Connected) => {
                     if let Some(id) = managed {
                         session.report(organization, id, rcremote::hub::Phase::Active);
@@ -583,6 +591,10 @@ impl Controller {
             if session.opened() {
                 if let Some(id) = managed {
                     session.update_reallocation(organization, id);
+                    session.update_automatic_relay(organization, id);
+                    if let Some(deadline) = session.handover_deadline() {
+                        ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+                    }
                 }
                 let pick_files = session.take_file_picker();
                 drop(session);
