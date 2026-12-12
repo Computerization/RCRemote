@@ -164,6 +164,7 @@ impl ReceiveQueue {
             || next.fmt != last.fmt
             || next.monitor != last.monitor
             || next.is_h264() != last.is_h264()
+            || next.is_hevc() != last.is_hevc()
         {
             self.recover(RecoveryReason::IncompatibleDelta, next.frame_id);
         } else if self.ready.len() == BUFFER_LIMIT {
@@ -217,7 +218,7 @@ impl ReceiveQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::FrameMode::{self, Full, H264Delta, H264Key, Tiles};
+    use crate::codec::FrameMode::{self, Full, H264Delta, H264Key, HevcDelta, HevcKey, Tiles};
 
     fn packet(epoch: u32, frame_id: u32, mode: FrameMode) -> Packet {
         Packet {
@@ -456,7 +457,7 @@ mod tests {
     #[test]
     fn a_consecutive_keyframe_replaces_an_older_ready_picture() {
         let now = Instant::now();
-        for (key, delta) in [(Full, Tiles), (H264Key, H264Delta)] {
+        for (key, delta) in [(Full, Tiles), (H264Key, H264Delta), (HevcKey, HevcDelta)] {
             let mut queue = ReceiveQueue::default();
             queue.push(packet(1, 1, key), now);
             queue.push(packet(1, 3, delta), now);

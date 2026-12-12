@@ -80,6 +80,7 @@ mod tests {
     use super::*;
     use rcremote::assembler::FrameAssembler;
     use rcremote::codec;
+    use rcremote::proto::VIDEO_CODEC_DESKTOP;
     use rcremote::rate::adaptive::{Policy, Stage};
     use std::sync::Arc;
 
@@ -104,7 +105,7 @@ mod tests {
         let source = Arc::new(source);
         let policy = Policy::default();
         let make_frame = |data, previous, id| {
-            prepare_frame(picture, data, previous, stage, 80, &policy, 1, id, 0, 96 * 1024, MAX_FRAME_BYTES)
+            prepare_frame(picture, data, previous, stage, 80, &policy, 1, id, 0, 96 * 1024, MAX_FRAME_BYTES, VIDEO_CODEC_DESKTOP)
                 .unwrap()
         };
         let initial = make_frame(original, None, 1);
@@ -176,7 +177,7 @@ mod tests {
         let encode = |data, pixels: &[u8], last_partial_tile| {
             prepare_frame(
                 picture, data, Some(Baseline { pixels, damage: None, last_partial_tile }),
-                stage, 80, &policy, 1, 2, 0, 96 * 1024, MAX_FRAME_BYTES,
+                stage, 80, &policy, 1, 2, 0, 96 * 1024, MAX_FRAME_BYTES, VIDEO_CODEC_DESKTOP,
             ).unwrap()
         };
         let mut pending = encode(Arc::new(source.clone()), &baseline, None);

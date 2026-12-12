@@ -10,8 +10,13 @@ use std::time::Instant;
 const WIDTH: u16 = 192;
 const HEIGHT: u16 = 128;
 const TIMEOUT: Duration = Duration::from_secs(8);
+const ORIGINAL_PIXEL: [u8; 4] = [17, 42, 231, 255];
+const CHANGED_PIXEL: [u8; 4] = [203, 77, 29, 255];
+const ORIGINAL_RGB565_PIXEL: [u8; 4] = [16, 40, 231, 255];
+const CHANGED_RGB565_PIXEL: [u8; 4] = [206, 77, 24, 255];
 
 struct TestDesktop {
+    dimensions: (u16, u16),
     inputs: Sender<Input>,
     changed: Arc<AtomicBool>,
 }
@@ -20,7 +25,7 @@ impl Desktop for TestDesktop {
     type Input = Sender<Input>;
 
     fn dimensions(&self) -> (u16, u16) {
-        (WIDTH, HEIGHT)
+        self.dimensions
     }
 
     fn input(&self) -> Self::Input {
@@ -30,10 +35,10 @@ impl Desktop for TestDesktop {
     fn read(&mut self, pixels: &mut [u8]) -> Result<bool, String> {
         thread::sleep(Duration::from_millis(15));
         for pixel in pixels.chunks_exact_mut(4) {
-            pixel.copy_from_slice(&[0, 0, 255, 255]);
+            pixel.copy_from_slice(&ORIGINAL_PIXEL);
         }
         if self.changed.load(Ordering::Acquire) {
-            pixels[..4].copy_from_slice(&[255, 0, 0, 255]);
+            pixels[..4].copy_from_slice(&CHANGED_PIXEL);
         }
         Ok(true)
     }
@@ -60,6 +65,47 @@ fn event(events: &Receiver<NetEvent>, mut expect: impl FnMut(NetEvent) -> bool) 
     }
 }
 
+fn codec_reply(reader: &mut rcremote::net::ConnReader, seq: u32) -> Vec<u8> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "control reply timed out");
+        if let Some(frame) = reader.recv_timeout(remaining).unwrap() {
+            if frame.msg_type == MsgType::VideoCodec as u16 && frame.seq == seq {
+                return frame.payload;
+            }
+        }
+    }
+}
+
+fn video_packet(
+    video: &mut quic::video::Receiver,
+    mut select: impl FnMut(&quic::video::Packet) -> bool,
+) -> quic::video::Packet {
+    let deadline = Instant::now() + TIMEOUT;
+    while Instant::now() < deadline {
+        if let Some(packet) = video.try_recv() {
+            if select(&packet) {
+                return packet;
+            }
+        } else {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    panic!("expected video packet timed out");
+}
+
+fn assert_compressed(packet: &quic::video::Packet, width: u16, height: u16) {
+    assert_eq!(
+        (packet.begin.width, packet.begin.height, packet.begin.stride),
+        (width, height, u32::from(width) * 2)
+    );
+    assert_eq!(
+        (packet.begin.fmt, packet.begin.comp),
+        (codec::FMT_RGB565, 1)
+    );
+}
+
 fn check_controller(
     code: &str,
     route: TransportKind,
@@ -80,20 +126,20 @@ fn check_controller(
     });
     event(&events, |event| {
         matches!(event, NetEvent::Frame(frame)
-        if frame.lock().unwrap().take().is_some_and(|frame| frame.data[..4] == [0, 0, 255, 255]))
+        if frame.lock().unwrap().take().is_some_and(|frame| !frame.true_color && frame.data[..4] == ORIGINAL_RGB565_PIXEL))
     });
     changed.store(true, Ordering::Release);
     event(&events, |event| {
         matches!(event, NetEvent::Frame(frame)
         if frame.lock().unwrap().take().is_some_and(|frame| {
-            frame.data[..4] == [255, 0, 0, 255] && frame.tiles.len() == 1
+            !frame.true_color && frame.data[..4] == CHANGED_RGB565_PIXEL && frame.tiles.len() == 1
         }))
     });
     controller.request_keyframe();
     event(&events, |event| {
         matches!(event, NetEvent::Frame(frame)
         if frame.lock().unwrap().take().is_some_and(|frame| {
-            frame.data[..4] == [255, 0, 0, 255] && frame.tiles.is_empty()
+            !frame.true_color && frame.data[..4] == CHANGED_RGB565_PIXEL && frame.tiles.is_empty()
         }))
     });
 
@@ -140,6 +186,7 @@ fn mac_host_accepts_existing_lan_controller_and_stops_active_session() {
         move || {
             captured.fetch_add(1, Ordering::Relaxed);
             Ok(TestDesktop {
+                dimensions: (WIDTH, HEIGHT),
                 inputs: inputs.clone(),
                 changed: Arc::clone(&pixels_changed),
             })
@@ -204,23 +251,12 @@ fn mac_host_streams_to_existing_controller_over_private_relay() {
     let (inputs, received) = mpsc::channel();
     let changed = Arc::new(AtomicBool::new(false));
     let desktop = TestDesktop {
+        dimensions: (WIDTH, HEIGHT),
         inputs,
         changed: Arc::clone(&changed),
     };
     let host = Host::register_relay(address, Some(key), || Ok(desktop), || true).unwrap();
-    let deadline = Instant::now() + TIMEOUT;
-    let code = loop {
-        let status = host.status();
-        if let Some(code) = status.code {
-            break code;
-        }
-        assert!(
-            !status.stopped && Instant::now() < deadline,
-            "{:?}",
-            status.error
-        );
-        thread::sleep(Duration::from_millis(15));
-    };
+    let code = relay_code(&host);
     check_controller(
         &code,
         TransportKind::Relay,
@@ -228,6 +264,288 @@ fn mac_host_streams_to_existing_controller_over_private_relay() {
         changed,
         |controller| controller.disconnect(),
     );
+}
+
+fn relay_code(host: &Host) -> String {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let status = host.status();
+        if let Some(code) = status.code {
+            return code;
+        }
+        assert!(
+            !status.stopped && Instant::now() < deadline,
+            "{:?}",
+            status.error
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[test]
+fn mac_host_keeps_compressed_video_when_relay_requests_raw() {
+    let key = relay::random_secret();
+    let node = quic::relay::Service::start(0, key.clone()).unwrap();
+    let (inputs, _received) = mpsc::channel();
+    let changed = Arc::new(AtomicBool::new(false));
+    let desktop = TestDesktop {
+        dimensions: (WIDTH, HEIGHT),
+        inputs,
+        changed: Arc::clone(&changed),
+    };
+    let host = Host::register_relay(
+        format!("127.0.0.1:{}", node.port()),
+        Some(key),
+        || Ok(desktop),
+        || true,
+    )
+    .unwrap();
+    let (address, token) = client::parse_target(&relay_code(&host)).unwrap();
+    let endpoints = crate::connection::build_endpoints(&address).unwrap();
+    assert_eq!(endpoints.len(), 1);
+    let attempt = ConnectAttempt::default();
+    let transport = quic::connect_endpoint(&endpoints[0], TIMEOUT, &attempt).unwrap();
+    let mut conn = Conn::new(transport).unwrap();
+    assert_eq!(conn.kind, TransportKind::Relay);
+    session::authenticate_client(&mut conn, "relay codec test", &token, true).unwrap();
+    let (mut reader, mut writer) = conn.into_split();
+    let mut video = reader.video_receiver().unwrap();
+    let initial = video_packet(&mut video, |_| true);
+    assert!(initial.begin.is_keyframe());
+    assert_compressed(&initial, WIDTH, HEIGHT);
+
+    writer
+        .send(&Frame::new(MsgType::VideoCodec, 1, vec![2]))
+        .unwrap();
+    assert_eq!(codec_reply(&mut reader, 1), [0]);
+
+    // Any raw output, including a keyframe emitted at codec negotiation,
+    // must fail before we accept a newer compressed keyframe.
+    changed.store(true, Ordering::Release);
+    writer
+        .send(&Frame::new(MsgType::RequestKeyFrame, 3, Vec::new()))
+        .unwrap();
+    let mut packed = Vec::new();
+    codec::bgra_to_rgb565(&CHANGED_PIXEL, 1, &mut packed);
+    video_packet(&mut video, |packet| {
+        assert_compressed(packet, WIDTH, HEIGHT);
+        if !packet.begin.is_keyframe() || packet.begin.frame_id == initial.begin.frame_id {
+            return false;
+        }
+        let unpacked = codec::decompress_any(
+            packet.payload(),
+            usize::from(WIDTH) * usize::from(HEIGHT) * 2,
+        )
+        .unwrap();
+        unpacked.starts_with(&packed)
+    });
+    host.stop();
+}
+
+#[test]
+fn mac_host_negotiates_lossless_on_direct_and_relay_and_rejects_unsupported_hevc() {
+    for route in [TransportKind::Direct, TransportKind::Relay] {
+        let key = relay::random_secret();
+        let relay_node = (route == TransportKind::Relay)
+            .then(|| quic::relay::Service::start(0, key.clone()).unwrap());
+        let (inputs, _received) = mpsc::channel();
+        let changed = Arc::new(AtomicBool::new(false));
+        let desktop = TestDesktop {
+            dimensions: (WIDTH, HEIGHT),
+            inputs,
+            changed: Arc::clone(&changed),
+        };
+        let host = if let Some(node) = &relay_node {
+            Host::register_relay(
+                format!("127.0.0.1:{}", node.port()),
+                Some(key),
+                || Ok(desktop),
+                || true,
+            )
+        } else {
+            let listener = Listener::bind(("127.0.0.1", 0)).unwrap();
+            let desktop = Mutex::new(Some(desktop));
+            Host::listen(
+                listener,
+                move || {
+                    desktop
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .ok_or("desktop already used".into())
+                },
+                || true,
+            )
+        }
+        .unwrap();
+        let code = if route == TransportKind::Relay {
+            relay_code(&host)
+        } else {
+            host.status().code.unwrap()
+        };
+        let (address, token) = client::parse_target(&code).unwrap();
+        let endpoints = crate::connection::build_endpoints(&address).unwrap();
+        assert_eq!(endpoints.len(), 1);
+        let attempt = ConnectAttempt::default();
+        let transport = quic::connect_endpoint(&endpoints[0], TIMEOUT, &attempt).unwrap();
+        let mut conn = Conn::new(transport).unwrap();
+        assert_eq!(conn.kind, route);
+        session::authenticate_client(&mut conn, "lossless codec test", &token, true).unwrap();
+        let (mut reader, mut writer) = conn.into_split();
+        let mut video = reader.video_receiver().unwrap();
+        assert_compressed(&video_packet(&mut video, |_| true), WIDTH, HEIGHT);
+
+        const HEVC_REQUEST: u32 = 37;
+        writer
+            .send(&Frame::new(MsgType::VideoCodec, HEVC_REQUEST, vec![3]))
+            .unwrap();
+        assert_eq!(codec_reply(&mut reader, HEVC_REQUEST), [0], "{route:?}");
+
+        writer
+            .send(&Frame::new(MsgType::VideoCodec, 38, vec![4]))
+            .unwrap();
+        let full = video_packet(&mut video, |packet| packet.begin.fmt == codec::FMT_BGRA);
+        assert!(full.begin.is_keyframe(), "{route:?}");
+        assert_eq!(
+            (
+                full.begin.width,
+                full.begin.height,
+                full.begin.stride,
+                full.begin.comp
+            ),
+            (WIDTH, HEIGHT, u32::from(WIDTH) * 4, 1),
+            "{route:?}"
+        );
+        let pixels = usize::from(WIDTH) * usize::from(HEIGHT);
+        assert!(full.payload().len() < pixels * 4, "{route:?}");
+        let mut assembler = rcremote::assembler::FrameAssembler::new();
+        let canvas = assembler
+            .assemble(&full.begin, &full.tiles, full.payload())
+            .unwrap()
+            .unwrap();
+        assert_eq!(canvas.len(), pixels * 4, "{route:?}");
+        assert!(
+            canvas.chunks_exact(4).all(|pixel| pixel == ORIGINAL_PIXEL),
+            "{route:?}"
+        );
+        drop(canvas);
+
+        changed.store(true, Ordering::Release);
+        let delta = video_packet(&mut video, |packet| !packet.begin.is_keyframe());
+        assert_eq!(
+            (delta.begin.fmt, delta.begin.comp),
+            (codec::FMT_BGRA, 1),
+            "{route:?}"
+        );
+        assert_eq!(delta.tiles.len(), 1, "{route:?}");
+        let canvas = assembler
+            .assemble(&delta.begin, &delta.tiles, delta.payload())
+            .unwrap()
+            .unwrap();
+        assert_eq!(&canvas[..4], &CHANGED_PIXEL, "{route:?}");
+        assert!(
+            canvas[4..]
+                .chunks_exact(4)
+                .all(|pixel| pixel == ORIGINAL_PIXEL),
+            "{route:?}"
+        );
+        host.stop();
+    }
+}
+
+#[test]
+fn mac_host_sends_raw_4k_frames_and_updates_over_existing_quic() {
+    let listener = Listener::bind(("127.0.0.1", 0)).unwrap();
+    let (inputs, _received) = mpsc::channel();
+    let changed = Arc::new(AtomicBool::new(false));
+    let desktop = Mutex::new(Some(TestDesktop {
+        dimensions: (3840, 2160),
+        inputs,
+        changed: Arc::clone(&changed),
+    }));
+    let host = Host::listen(
+        listener,
+        move || {
+            desktop
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or("desktop was already used".into())
+        },
+        || true,
+    )
+    .unwrap();
+    let (address, token) = client::parse_target(&host.status().code.unwrap()).unwrap();
+    let attempt = ConnectAttempt::default();
+    let transport = QuicTransport::connect(&address, TIMEOUT, &attempt).unwrap();
+    let mut conn = Conn::new(Box::new(transport)).unwrap();
+    session::authenticate_client(&mut conn, "raw 4K test", &token, true).unwrap();
+    let info = conn.recv_timeout(TIMEOUT).unwrap().unwrap();
+    assert_eq!(info.msg_type, MsgType::ScreenInfo as u16);
+    let mut screen = Reader::new(&info.payload);
+    assert_eq!(
+        (
+            screen.u16().unwrap(),
+            screen.u16().unwrap(),
+            screen.u8().unwrap()
+        ),
+        (3840, 2160, codec::FMT_RGB565)
+    );
+    let mut quality = Writer::new();
+    quality.u32(75).u32(120);
+    conn.send(&Frame::new(MsgType::SetQuality, 0, quality.finish()))
+        .unwrap();
+    assert_eq!(conn.kind, TransportKind::Direct);
+    let (mut reader, mut writer) = conn.into_split();
+    let mut video = reader.video_receiver().unwrap();
+    let initial = video_packet(&mut video, |_| true);
+    assert!(initial.begin.is_keyframe());
+    assert_compressed(&initial, 3840, 2160);
+    assert!(initial.payload().len() < 3840 * 2160 * 2);
+    drop(initial);
+
+    // Consume the direct route's capability announcement before testing the reply.
+    let caps = [codec_reply(&mut reader, 0), codec_reply(&mut reader, 0)];
+    assert!(caps.contains(&vec![2]) && caps.contains(&vec![4]));
+
+    // Synthetic capture has no VideoToolbox encoder.
+    writer
+        .send(&Frame::new(MsgType::VideoCodec, 1, vec![1]))
+        .unwrap();
+    assert_eq!(codec_reply(&mut reader, 1), [0]);
+
+    writer
+        .send(&Frame::new(MsgType::VideoCodec, 2, vec![2]))
+        .unwrap();
+    let full = video_packet(&mut video, |packet| packet.begin.fmt == codec::FMT_BGRA);
+    assert!(full.begin.is_keyframe());
+    assert_eq!(
+        (full.begin.width, full.begin.height, full.begin.stride),
+        (3840, 2160, 3840 * 4)
+    );
+    assert_eq!((full.begin.fmt, full.begin.comp), (codec::FMT_BGRA, 0));
+    assert_eq!(full.payload().len(), 3840 * 2160 * 4);
+    assert!(full
+        .payload()
+        .chunks_exact(4)
+        .all(|pixel| pixel == ORIGINAL_PIXEL));
+    drop(full);
+
+    changed.store(true, Ordering::Release);
+    let update = video_packet(&mut video, |packet| packet.begin.fmt == codec::FMT_BGRA);
+    assert_eq!(
+        (update.begin.mode, update.begin.comp),
+        (codec::FrameMode::Tiles as u8, 0)
+    );
+    assert_eq!(update.tiles.len(), 1);
+    let tile = &update.tiles[0];
+    assert_eq!((tile.x, tile.y, tile.w, tile.h), (0, 0, 64, 64));
+    assert_eq!(update.payload().len(), 64 * 64 * 4);
+    assert_eq!(&update.payload()[..4], &CHANGED_PIXEL);
+    assert!(update.payload()[4..]
+        .chunks_exact(4)
+        .all(|pixel| pixel == ORIGINAL_PIXEL));
+    host.stop();
 }
 
 #[test]
@@ -427,4 +745,113 @@ fn mac_host_rejects_malformed_input_payloads() {
         decode_input(MsgType::MouseWheel, Reader::new(&[120, 0])).unwrap(),
         Some(Input::Wheel(120, false))
     );
+}
+
+// Exercises the real negotiation, hardware codecs and QUIC without requiring
+// Screen Recording or Accessibility. VMs may have no VideoToolbox hardware.
+#[test]
+fn videotoolbox_round_trip_if_available() {
+    use crate::client::VideoMode;
+    use std::ffi::c_void;
+    extern "C" {
+        fn CVPixelBufferCreate(
+            allocator: *const c_void,
+            w: usize,
+            h: usize,
+            fmt: u32,
+            attrs: *const c_void,
+            buffer: *mut *mut c_void,
+        ) -> i32;
+        fn CVPixelBufferLockBaseAddress(buffer: *mut c_void, flags: u64) -> i32;
+        fn CVPixelBufferGetBaseAddress(buffer: *mut c_void) -> *mut u8;
+        fn CVPixelBufferGetBytesPerRow(buffer: *mut c_void) -> usize;
+        fn CVPixelBufferUnlockBaseAddress(buffer: *mut c_void, flags: u64) -> i32;
+    }
+    struct Bars;
+    impl Desktop for Bars {
+        type Input = Sender<Input>;
+        fn dimensions(&self) -> (u16, u16) {
+            (320, 240)
+        }
+        fn supports_vt(&self) -> bool {
+            true
+        }
+        fn input(&self) -> Self::Input {
+            mpsc::channel().0
+        }
+        fn read(&mut self, pixels: &mut [u8]) -> Result<bool, String> {
+            thread::sleep(Duration::from_millis(16));
+            pixels.fill(127);
+            Ok(true)
+        }
+        fn read_surface(&mut self) -> Result<Option<Surface>, String> {
+            thread::sleep(Duration::from_millis(16));
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                assert_eq!(
+                    CVPixelBufferCreate(
+                        std::ptr::null(),
+                        320,
+                        240,
+                        u32::from_be_bytes(*b"BGRA"),
+                        std::ptr::null(),
+                        &mut ptr
+                    ),
+                    0
+                );
+                let surface = Surface(ptr);
+                assert_eq!(CVPixelBufferLockBaseAddress(ptr, 0), 0);
+                let base = CVPixelBufferGetBaseAddress(ptr);
+                let stride = CVPixelBufferGetBytesPerRow(ptr);
+                assert!(!base.is_null() && stride >= 1280);
+                for row in 0..240 {
+                    let line = std::slice::from_raw_parts_mut(base.add(row * stride), 1280);
+                    for (x, pixel) in line.chunks_exact_mut(4).enumerate() {
+                        pixel.copy_from_slice(if x < 160 {
+                            &[0, 0, 255, 255]
+                        } else {
+                            &[255, 0, 0, 255]
+                        });
+                    }
+                }
+                assert_eq!(CVPixelBufferUnlockBaseAddress(ptr, 0), 0);
+                Ok(Some(surface))
+            }
+        }
+    }
+    for (mode, label) in [(VideoMode::H264, "h264"), (VideoMode::Hevc, "hevc")] {
+        let hevc = mode == VideoMode::Hevc;
+        let available = client::hardware_test_available(hevc);
+        if !available || vt::Encoder::new(320, 240, hevc).is_err() {
+            eprintln!("VT {label} roundtrip: hardware unavailable");
+            assert!(std::env::var_os("RCR_REQUIRE_VT").is_none());
+            continue;
+        }
+        let listener = Listener::bind(("127.0.0.1", 0)).unwrap();
+        let host = Host::listen(listener, || Ok(Bars), || true).unwrap();
+        let (address, token) = client::parse_target(&host.status().code.unwrap()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let controller = client::start(address, token, true, tx);
+        event(&rx, |_| controller.supports_mode(mode));
+        controller.set_video_mode(mode);
+        event(&rx, |ev| match ev {
+            NetEvent::HardwareVideoFallback => panic!("{label} unexpectedly fell back"),
+            NetEvent::Frame(slot) => slot.lock().unwrap().take().is_some_and(|frame| {
+                if frame.codec_label != label {
+                    return false;
+                }
+                assert_eq!(frame.data.len(), 320 * 240 * 4);
+                for (x, channel) in [(80, 2), (240, 0)] {
+                    let offset = 120 * frame.stride + x * 4;
+                    assert!(
+                        frame.data[offset + channel] > 190 && frame.data[offset + 2 - channel] < 60
+                    );
+                }
+                true
+            }),
+            _ => false,
+        });
+        eprintln!("VT {label} roundtrip: hardware passed");
+        host.stop();
+    }
 }

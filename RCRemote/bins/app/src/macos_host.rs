@@ -1,10 +1,12 @@
 //! Opt-in macOS host for the existing encrypted QUIC desktop protocol.
 
 mod control;
+mod desktop;
 mod native;
 #[cfg(test)]
 mod tests;
 mod video;
+mod vt;
 
 pub(crate) use native::{permissions, privacy_settings, Permission};
 
@@ -281,7 +283,25 @@ fn accept<D: Desktop>(
     Ok(SessionEnd::Finished)
 }
 
+/// Owned +1 Core Video reference, scoped to the capture/encode thread.
+struct Surface(*mut std::ffi::c_void);
+impl Drop for Surface {
+    fn drop(&mut self) {
+        extern "C" {
+            fn CVPixelBufferRelease(pixel: *mut std::ffi::c_void);
+        }
+        unsafe { CVPixelBufferRelease(self.0) };
+    }
+}
+
 trait Desktop {
+    fn supports_vt(&self) -> bool {
+        false
+    }
+    fn read_surface(&mut self) -> Result<Option<Surface>, String> {
+        Ok(None)
+    }
+    fn refresh(&mut self) {}
     type Input: InputSink;
 
     fn dimensions(&self) -> (u16, u16);
@@ -336,12 +356,28 @@ fn stream(
     authorized: fn() -> bool,
 ) -> Result<(), String> {
     let (width, height) = desktop.dimensions();
+    let direct = conn.kind == TransportKind::Direct;
     let (reader, writer) = conn.into_split();
     let video = writer.video_sender().ok_or("QUIC video is unavailable")?;
     let writer = Mutex::new(writer);
     publish_display(&writer, &desktop, 1)?;
     let encoder = Encoder::new(width, height);
-    let state = Controls::default();
+    let state = Controls {
+        direct,
+        vt: desktop.supports_vt() && vt::supports_h264(),
+        hevc: desktop.supports_vt() && vt::supports_hevc(),
+        ..Controls::default()
+    };
+    control::announce(&writer, rcremote::proto::VIDEO_CODEC_LOSSLESS)?;
+    if direct {
+        control::announce(&writer, rcremote::proto::VIDEO_CODEC_RAW)?;
+    }
+    if state.vt {
+        control::announce(&writer, rcremote::proto::VIDEO_CODEC_H264)?;
+    }
+    if state.hevc {
+        control::announce(&writer, rcremote::proto::VIDEO_CODEC_HEVC)?;
+    }
     let input = desktop.input();
     thread::scope(|scope| {
         let controls =

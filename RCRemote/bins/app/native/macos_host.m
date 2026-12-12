@@ -21,6 +21,7 @@ API_AVAILABLE(macos(12.3))
     NSCondition *condition;
     SCStream *stream;
     CVPixelBufferRef latest;
+    BOOL framePending;
     NSString *statusKey;
     CGDirectDisplayID displayID;
     CGRect bounds;
@@ -30,14 +31,25 @@ API_AVAILABLE(macos(12.3))
 }
 @end
 
+// The caller holds condition, or owns the capture during deallocation.
+API_AVAILABLE(macos(12.3))
+static void clear_frame(RCRCapture *capture) {
+    if (capture->latest) {
+        CVPixelBufferRelease(capture->latest);
+        capture->latest = NULL;
+    }
+    capture->framePending = NO;
+}
+
 @implementation RCRCapture
 - (void)dealloc {
-    if (latest) CVPixelBufferRelease(latest);
+    clear_frame(self);
 }
 
 - (void)stream:(SCStream *)sender didStopWithError:(NSError *)error {
     [condition lock];
     stopped = YES;
+    clear_frame(self);
     [condition broadcast];
     [condition unlock];
 }
@@ -58,6 +70,7 @@ API_AVAILABLE(macos(12.3))
         CVPixelBufferGetHeight(buffer) == outputHeight) {
         if (latest) CVPixelBufferRelease(latest);
         latest = CVPixelBufferRetain(buffer);
+        framePending = YES;
         [condition signal];
     }
     [condition unlock];
@@ -221,6 +234,7 @@ static BOOL session_active(RCRCapture *capture) {
          capture->displayID != CGMainDisplayID() ||
          !CGRectEqualToRect(capture->bounds, CGDisplayBounds(capture->displayID)))) {
         capture->stopped = YES;
+        clear_frame(capture);
         [capture->condition broadcast];
     }
     return !capture->stopped;
@@ -248,10 +262,7 @@ bool rcr_macos_capture_resize(void *handle, uint16_t width, uint16_t height) {
             if (!error && session_active(capture)) {
                 capture->outputWidth = width;
                 capture->outputHeight = height;
-                if (capture->latest) {
-                    CVPixelBufferRelease(capture->latest);
-                    capture->latest = NULL;
-                }
+                clear_frame(capture);
                 applied = YES;
             }
             dispatch_semaphore_signal(updated);
@@ -264,6 +275,7 @@ bool rcr_macos_capture_resize(void *handle, uint16_t width, uint16_t height) {
         // received a failure. End the session if its dimensions are uncertain.
         if (!signalled) {
             capture->stopped = YES;
+            clear_frame(capture);
             [capture->condition broadcast];
         }
         BOOL usable = signalled && applied && session_active(capture);
@@ -290,44 +302,65 @@ void rcr_macos_input_end(void *handle) {
     }
 }
 
+void rcr_macos_capture_refresh(void *handle) {
+    if (!handle || !rcr_macos_capture_available()) return;
+    @autoreleasepool {
+        RCRCapture *capture = (__bridge RCRCapture *)handle;
+        [capture->condition lock];
+        if (session_active(capture) && capture->latest) {
+            capture->framePending = YES;
+            [capture->condition signal];
+        }
+        [capture->condition unlock];
+    }
+}
+
+// Both consumers share one pending slot. The capture keeps its own reference
+// for refresh, and each successful read transfers one independent reference.
+int rcr_macos_capture_read_surface(void *handle, CVPixelBufferRef *surface) {
+    if (!surface) return -1;
+    *surface = NULL;
+    if (!handle || !rcr_macos_capture_available()) return -1;
+    @autoreleasepool {
+        RCRCapture *capture = (__bridge RCRCapture *)handle;
+        [capture->condition lock];
+        BOOL active = session_active(capture);
+        if (active && !capture->framePending) {
+            [capture->condition waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+            active = session_active(capture);
+        }
+        if (active && capture->framePending && capture->latest) {
+            *surface = CVPixelBufferRetain(capture->latest);
+            capture->framePending = NO;
+        }
+        [capture->condition unlock];
+        return *surface ? 1 : (active ? 0 : -1);
+    }
+}
+
 int rcr_macos_capture_read(void *handle, uint8_t *pixels, size_t capacity, size_t width, size_t height) {
     if (!handle || !pixels || !width || !height || width > SIZE_MAX / 4) return -1;
     const size_t row_bytes = width * 4;
     if (height > capacity / row_bytes) return -1;
-    @autoreleasepool {
-        if (rcr_macos_capture_available()) {
-            RCRCapture *capture = (__bridge RCRCapture *)handle;
-            [capture->condition lock];
-            if (session_active(capture) && !capture->latest) {
-                [capture->condition waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
-                session_active(capture);
-            }
-            CVPixelBufferRef buffer = capture->latest;
-            capture->latest = NULL;
-            BOOL stopped = capture->stopped;
-            [capture->condition unlock];
+    CVPixelBufferRef buffer;
+    int status = rcr_macos_capture_read_surface(handle, &buffer);
+    if (status != 1) return status;
 
-            int result = stopped ? -1 : 0;
-            if (buffer) {
-                if (!stopped && CVPixelBufferGetWidth(buffer) == width &&
-                    CVPixelBufferGetHeight(buffer) == height &&
-                    CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
-                    const uint8_t *source = CVPixelBufferGetBaseAddress(buffer);
-                    size_t stride = CVPixelBufferGetBytesPerRow(buffer);
-                    if (source && stride >= row_bytes && height <= SIZE_MAX / stride) {
-                        for (size_t row = 0; row < height; row++) {
-                            memcpy(pixels + row * row_bytes, source + row * stride, row_bytes);
-                        }
-                        result = 1;
-                    }
-                    CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
-                }
-                CVPixelBufferRelease(buffer);
+    int result = 0;
+    if (CVPixelBufferGetWidth(buffer) == width && CVPixelBufferGetHeight(buffer) == height &&
+        CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+        const uint8_t *source = CVPixelBufferGetBaseAddress(buffer);
+        size_t stride = CVPixelBufferGetBytesPerRow(buffer);
+        if (source && stride >= row_bytes && height <= SIZE_MAX / stride) {
+            for (size_t row = 0; row < height; row++) {
+                memcpy(pixels + row * row_bytes, source + row * stride, row_bytes);
             }
-            return result;
+            result = 1;
         }
-        return -1;
+        CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
     }
+    CVPixelBufferRelease(buffer);
+    return result;
 }
 
 void rcr_macos_capture_stop(void *handle) {
@@ -337,6 +370,7 @@ void rcr_macos_capture_stop(void *handle) {
             RCRCapture *capture = (__bridge RCRCapture *)handle;
             [capture->condition lock];
             capture->stopped = YES;
+            clear_frame(capture);
             [capture->condition broadcast];
             [capture->condition unlock];
             [capture->stream stopCaptureWithCompletionHandler:nil];

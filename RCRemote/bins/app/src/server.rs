@@ -212,6 +212,43 @@ fn release_held_input(input: HeldInput) -> bool {
     submit_held_input(input, false)
 }
 
+#[derive(Clone, Copy)]
+struct VideoCodecs {
+    raw: bool,
+    h264: bool,
+    hevc: bool,
+}
+
+impl VideoCodecs {
+    fn for_transport(kind: TransportKind, h264: bool, hevc: bool) -> Self {
+        Self { raw: kind == TransportKind::Direct, h264, hevc }
+    }
+
+    fn supports(self, mode: u8) -> bool {
+        match mode {
+            VIDEO_CODEC_DESKTOP | VIDEO_CODEC_LOSSLESS => true,
+            VIDEO_CODEC_RAW => self.raw,
+            VIDEO_CODEC_H264 => self.h264,
+            VIDEO_CODEC_HEVC => self.hevc,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn host_video_codecs_gate_raw_by_transport_and_hardware_by_capability() {
+    for kind in [TransportKind::Direct, TransportKind::Relay, TransportKind::UdpPunch] {
+        let codecs = VideoCodecs::for_transport(kind, false, true);
+        assert_eq!(codecs.supports(VIDEO_CODEC_RAW), kind == TransportKind::Direct);
+        assert!(codecs.supports(VIDEO_CODEC_DESKTOP));
+        assert!(codecs.supports(VIDEO_CODEC_LOSSLESS));
+        assert!(codecs.supports(VIDEO_CODEC_HEVC));
+        assert!(!codecs.supports(VIDEO_CODEC_H264));
+        assert!(!codecs.supports(u8::MAX));
+    }
+}
+
 pub struct SessionState {
     pub quality: u32,
     pub fps: u32,
@@ -222,6 +259,9 @@ pub struct SessionState {
     pub display_request: Option<(u8, crate::display::Resolution)>,
     pub true_color: bool,
     pub hardware_video: bool,
+    pub(crate) hevc: bool,
+    pub(crate) desktop_codec: u8,
+    video_codecs: VideoCodecs,
     pub stream_profile: Option<Profile>,
     lock_after_disconnect: bool,
     pub want_keyframe: bool,
@@ -401,6 +441,11 @@ pub(crate) fn handle_client_with_offer(
     on_authenticated(&peer);
     let session = conn.session_id;
     let relay = conn.kind == rcremote::transport::TransportKind::Relay;
+    let video_codecs = VideoCodecs::for_transport(
+        conn.kind,
+        crate::hardware_video::available(),
+        crate::hardware_video::hevc_available(),
+    );
     let peer_version = peer.version.as_deref().unwrap_or("unknown");
     info!("[host:{session:016x}] controller_version={peer_version} protocol={}", peer.protocol);
     let _controller = cfg.controllers.as_ref().map(|controllers| controllers.connected(session, peer));
@@ -410,9 +455,11 @@ pub(crate) fn handle_client_with_offer(
         Vec::new(),
     ))
     .map_err(|error| error.to_string())?;
-    if crate::hardware_video::available() {
-        conn.send(&Frame::new(MsgType::VideoCodec, 0, vec![VIDEO_CODEC_H264]))
-            .map_err(|error| error.to_string())?;
+    for mode in [VIDEO_CODEC_H264, VIDEO_CODEC_RAW, VIDEO_CODEC_HEVC, VIDEO_CODEC_LOSSLESS] {
+        if video_codecs.supports(mode) {
+            conn.send(&Frame::new(MsgType::VideoCodec, 0, vec![mode]))
+                .map_err(|error| error.to_string())?;
+        }
     }
     info!("[host:{session:016x}] connected transport={:?} encrypted={} auth_ms={} fps={} bitrate_kbps={}",
         conn.kind, cfg.encrypt, started.elapsed().as_millis(), cfg.fps, cfg.bitrate_kbps);
@@ -428,6 +475,9 @@ pub(crate) fn handle_client_with_offer(
         display_request: None,
         true_color: false,
         hardware_video: false,
+        hevc: false,
+        desktop_codec: VIDEO_CODEC_DESKTOP,
+        video_codecs,
         stream_profile: conn.adaptive_viewport.then_some(Profile::Balanced),
         lock_after_disconnect: false,
         want_keyframe: true,
@@ -776,11 +826,18 @@ fn handle_control(
             state.lock().unwrap().want_keyframe = true;
         }
         MsgType::VideoCodec => {
-            if let [mode @ (VIDEO_CODEC_DESKTOP | VIDEO_CODEC_H264)] = f.payload.as_slice() {
+            if let [mode] = f.payload.as_slice() {
                 let mut state = state.lock().unwrap();
-                let enabled = *mode == VIDEO_CODEC_H264;
-                state.want_keyframe |= enabled != state.hardware_video;
-                state.hardware_video = enabled;
+                if state.video_codecs.supports(*mode) {
+                    let hardware = matches!(*mode, VIDEO_CODEC_H264 | VIDEO_CODEC_HEVC);
+                    let hevc = *mode == VIDEO_CODEC_HEVC;
+                    let desktop = if hardware { VIDEO_CODEC_DESKTOP } else { *mode };
+                    state.want_keyframe |= (hardware, hevc, desktop)
+                        != (state.hardware_video, state.hevc, state.desktop_codec);
+                    state.hardware_video = hardware;
+                    state.hevc = hevc;
+                    state.desktop_codec = desktop;
+                }
             }
         }
         MsgType::SetDisplayMode if f.payload.len() == 5 => {

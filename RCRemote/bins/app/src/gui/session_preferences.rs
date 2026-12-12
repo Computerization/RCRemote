@@ -1,5 +1,6 @@
 //! Local session preferences keyed by the remote device's public identity.
 
+use crate::client::VideoMode;
 use crate::hub::profile::{read_private, write_private};
 use rcremote::session::DeviceId;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -11,6 +12,25 @@ const DIRECTORY: &str = "session-preferences";
 const MAX_RECORD_BYTES: usize = 4 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SavedVideoMode {
+    H264,
+    Hevc,
+    Lossless,
+}
+
+impl SavedVideoMode {
+    pub(super) fn from_mode(mode: VideoMode) -> Option<Self> {
+        match mode {
+            VideoMode::Auto | VideoMode::Raw => None,
+            VideoMode::H264 => Some(Self::H264),
+            VideoMode::Hevc => Some(Self::Hevc),
+            VideoMode::Lossless => Some(Self::Lossless),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Preferences {
     pub fps: u32,
@@ -18,6 +38,8 @@ pub(super) struct Preferences {
     pub quality: u8,
     pub true_color: bool,
     pub hardware_video: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_mode: Option<SavedVideoMode>,
     pub monitor: u8,
     pub resolution: Option<(u16, u16)>,
     pub clipboard: bool,
@@ -35,6 +57,7 @@ impl Default for Preferences {
             quality: 0, // Balanced
             true_color: false,
             hardware_video: true,
+            video_mode: None,
             monitor: 0,
             resolution: None,
             clipboard: true,
@@ -42,6 +65,18 @@ impl Default for Preferences {
             lock_after_disconnect: false,
             audio: false,
             overlay: false,
+        }
+    }
+}
+
+impl Preferences {
+    pub(super) fn preferred_video_mode(self) -> VideoMode {
+        match self.video_mode {
+            Some(SavedVideoMode::H264) => VideoMode::H264,
+            Some(SavedVideoMode::Hevc) => VideoMode::Hevc,
+            Some(SavedVideoMode::Lossless) => VideoMode::Lossless,
+            None if self.hardware_video => VideoMode::Auto,
+            None => VideoMode::Lossless,
         }
     }
 }
@@ -151,9 +186,16 @@ mod tests {
         assert_eq!(defaults.bitrate, 20_000);
         assert!(defaults.clipboard);
         assert!(defaults.hardware_video);
+        assert_eq!(defaults.preferred_video_mode(), VideoMode::Auto);
 
         write_record(path.clone(), &serde_json::json!({"hardware_video": false})).unwrap();
-        assert_eq!(read_record(&path), Some(Preferences { hardware_video: false, ..defaults }));
+        let legacy: Preferences = read_record(&path).unwrap();
+        assert_eq!(legacy, Preferences { hardware_video: false, ..defaults });
+        assert_eq!(legacy.preferred_video_mode(), VideoMode::Lossless);
+
+        write_record(path.clone(), &serde_json::json!({"hardware_video": false, "video_mode": "hevc"})).unwrap();
+        assert_eq!(read_record::<Preferences>(&path).unwrap().preferred_video_mode(), VideoMode::Hevc);
+        assert_eq!(SavedVideoMode::from_mode(VideoMode::Raw), None);
 
         write_record(path.clone(), &serde_json::json!({"fps": 60})).unwrap();
         assert_eq!(
@@ -176,6 +218,7 @@ mod tests {
             quality: 2,
             true_color: true,
             hardware_video: true,
+            video_mode: Some(SavedVideoMode::Hevc),
             monitor: 1,
             resolution: Some((1920, 1080)),
             clipboard: false,

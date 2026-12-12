@@ -108,6 +108,10 @@ pub enum MsgType {
 
 pub const VIDEO_CODEC_DESKTOP: u8 = 0;
 pub const VIDEO_CODEC_H264: u8 = 1;
+/// Explicit, direct-only uncompressed BGRA tiles. Never selected automatically.
+pub const VIDEO_CODEC_RAW: u8 = 2;
+pub const VIDEO_CODEC_HEVC: u8 = 3;
+pub const VIDEO_CODEC_LOSSLESS: u8 = 4;
 
 impl MsgType {
     pub fn from_u16(v: u16) -> Option<MsgType> {

@@ -232,6 +232,7 @@ mod tests {
             monitor: 0,
             true_color: true,
             hardware_video: false,
+            codec_label: "desktop",
             session: 1,
             epoch: 1,
             frame_id: 1,

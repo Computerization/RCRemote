@@ -48,6 +48,8 @@ extern "C" {
     fn rcr_macos_privacy_settings(input: bool);
     fn rcr_macos_capture_start(display: *mut Display, long_edge: u32, fps: u32) -> *mut c_void;
     fn rcr_macos_capture_resize(handle: *mut c_void, width: u16, height: u16) -> bool;
+    fn rcr_macos_capture_refresh(handle: *mut c_void);
+    fn rcr_macos_capture_read_surface(handle: *mut c_void, surface: *mut *mut c_void) -> i32;
     fn rcr_macos_capture_read(
         handle: *mut c_void,
         pixels: *mut u8,
@@ -199,6 +201,27 @@ impl Desktop for Capture {
             keys: HeldKeys::default(),
             double_click: Duration::try_from_secs_f64(unsafe { rcr_macos_double_click_interval() })
                 .unwrap_or(Duration::from_millis(500)),
+        }
+    }
+
+    fn supports_vt(&self) -> bool {
+        true
+    }
+
+    fn refresh(&mut self) {
+        unsafe { rcr_macos_capture_refresh(self.handle.0.as_ptr()) };
+    }
+
+    fn read_surface(&mut self) -> Result<Option<super::Surface>, String> {
+        let mut surface = std::ptr::null_mut();
+        match unsafe { rcr_macos_capture_read_surface(self.handle.0.as_ptr(), &mut surface) } {
+            // A successful native read transfers one reference to Surface.
+            1 if !surface.is_null() => Ok(Some(super::Surface(surface))),
+            0 => Ok(None),
+            _ => Err(tr!(
+                "Mac 主显示器的采集已停止。请检查显示器和系统权限后重新共享。",
+                "Capture of the Mac primary display stopped. Check the display and permissions, then share again."
+            ).into()),
         }
     }
 

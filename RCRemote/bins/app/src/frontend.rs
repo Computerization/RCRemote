@@ -42,7 +42,7 @@ pub struct SessionStats<'a> {
     pub monitor: u8,
     pub monitors: usize,
     pub true_color: bool,
-    pub h264: bool,
+    pub codec: &'static str,
     pub view_only: bool,
     pub clipboard: bool,
 }
@@ -67,7 +67,13 @@ impl SessionStats<'_> {
             let count = self.monitors.max(1);
             tr!(format!("屏幕 {index}/{count}"), format!("Display {index}/{count}"))
         };
-        let color = if self.h264 {
+        let color = if self.codec == "hevc" {
+            "HEVC · 4:2:0"
+        } else if self.codec == "raw" {
+            tr!("原始 BGRA", "Raw BGRA")
+        } else if self.codec == "lossless" {
+            tr!("无损 BGRA", "Lossless BGRA")
+        } else if self.codec == "h264" {
             "H.264 · 4:2:0"
         } else if self.true_color {
             tr!("RGB 24 位", "24-bit RGB")
@@ -185,7 +191,7 @@ mod tests {
             monitor: 0,
             monitors: 1,
             true_color: false,
-            h264: false,
+            codec: "desktop",
             view_only: false,
             clipboard: true,
         }

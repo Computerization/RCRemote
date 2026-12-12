@@ -123,6 +123,18 @@ impl Picture {
         }
         Arc::new(output)
     }
+
+    pub fn encode_lossless(
+        self,
+        bgra: &[u8],
+        level: u32,
+        max_payload_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        if self.format != codec::FMT_BGRA || bgra.len() != self.stride() * self.height {
+            return None;
+        }
+        full_payload(Cow::Borrowed(bgra), level, max_payload_bytes.min(MAX_FRAME_BYTES))
+    }
 }
 
 fn full_payload(source: Cow<'_, [u8]>, level: u32, limit: usize) -> Option<Vec<u8>> {

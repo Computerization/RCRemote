@@ -7,11 +7,23 @@
 // decoder retains its own device reference. Null means use the CPU decoder.
 extern "C" void* rcr_mf_decoder_new_gpu(uint32_t width, uint32_t height, void* d3d11_device);
 
+// HEVC with NV12 D3D11 decoder output, converted to the same BGRA texture as
+// H.264. Tries hardware MFTs, then the Windows HEVC extension on a device
+// with a matching DXVA profile. Input is Annex B with in-band VPS/SPS/PPS at
+// random access. A null device selects the default hardware device. A null
+// result or a negative GPU push result asks the caller to renegotiate.
+extern "C" void* rcr_mf_decoder_new_hevc_gpu(uint32_t width, uint32_t height, void* device);
+
+// Returns 1 if a supported transform negotiates 1080p NV12 on the default
+// device, otherwise 0. The requested device and size must still be opened.
+extern "C" int rcr_mf_hevc_decode_available();
+
 // Calls on a decoder must be serialized. Submit one Annex B access unit or
 // poll with null/zero input. PTS is in 100 ns units. Returns 0 for no output,
 // 1 for a completed texture and its PTS, or a negative HRESULT. On failure,
-// recreate the CPU decoder at an IDR. Use the existing has_readback to check
-// for queued GPU work and the existing flush/free functions for this context.
+// recreate the CPU decoder at an IDR for H.264, or renegotiate for HEVC.
+// Use the existing has_readback to check for queued GPU work and the existing
+// flush/free functions for this context.
 //
 // On success the caller owns one ID3D11Texture2D reference. The texture is a
 // unique, single-sample BGRA render target, with GPU writes complete before

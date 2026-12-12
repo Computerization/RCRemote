@@ -27,6 +27,12 @@ use std::time::{Duration, Instant};
 mod caret;
 pub(crate) mod frame_damage;
 mod video_decode;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn hardware_test_available(hevc: bool) -> bool {
+    if hevc { video_decode::hevc_decode_available() } else { video_decode::vt_decode_available() }
+}
+mod video_mode;
+pub(crate) use video_mode::VideoMode;
 mod bulk;
 use frame_damage::{DamageHistory, FrameStamp};
 use video_decode::{DecodeError, Decoded, FramePixels, VideoDecoder};
@@ -42,6 +48,7 @@ pub struct FrameInfo {
     pub monitor: u8,
     pub true_color: bool,
     pub hardware_video: bool,
+    pub codec_label: &'static str,
     pub session: u64,
     pub epoch: u32,
     pub frame_id: u32,
@@ -275,6 +282,7 @@ struct Outbox {
     clipboard_epoch: AtomicU64,
     cached_image_transfer: AtomicU32,
     video_codec: Mutex<VideoCodecSelection>,
+    modes: video_mode::Modes,
     #[cfg(windows)]
     gpu_decode_enabled: AtomicBool,
     #[cfg(windows)]
@@ -553,23 +561,6 @@ impl Outbox {
         self.send(MsgType::RequestKeyFrame, Vec::new());
     }
 
-    #[cfg(any(windows, test))]
-    fn request_hardware_video(&self, enabled: bool) {
-        let mut selection = self.video_codec.lock().unwrap();
-        match (enabled, selection.attempt()) {
-            (true, None) => {
-                *selection = VideoCodecSelection::Starting(Instant::now());
-                self.select_video_codec(VIDEO_CODEC_H264);
-            }
-            (false, Some(_)) => {
-                *selection = VideoCodecSelection::Desktop;
-                self.select_video_codec(VIDEO_CODEC_DESKTOP);
-            }
-            (false, None) => *selection = VideoCodecSelection::Desktop,
-            (true, Some(_)) => {}
-        }
-    }
-
     // A decode failure belongs to one selection. The host's downgrade notice
     // carries no attempt ID and applies to the current selection.
     fn fallback_h264(
@@ -584,6 +575,7 @@ impl Outbox {
             return false;
         }
         *selection = VideoCodecSelection::Fallback;
+        self.modes.fallback();
         if failed_attempt.is_some() {
             self.select_video_codec(VIDEO_CODEC_DESKTOP);
         } else if request_keyframe {
@@ -1152,9 +1144,12 @@ impl ClientHandle {
     /// Opt in only after the renderer can import D3D11 textures.
     #[cfg(windows)]
     pub fn set_gpu_decode_enabled(&self, enabled: bool) {
-        if self.out.gpu_decode_enabled.swap(enabled, Ordering::AcqRel) != enabled
-            && self.out.video_codec.lock().unwrap().attempt().is_some()
-        {
+        if self.out.gpu_decode_enabled.swap(enabled, Ordering::AcqRel) == enabled { return; }
+        if enabled && self.supports_mode(VideoMode::Hevc) {
+            // The capability may have arrived before the session window was ready.
+            emit(&self.events, NetEvent::HardwareVideoAvailable);
+        }
+        if self.out.video_codec.lock().unwrap().attempt().is_some() {
             self.request_keyframe();
         }
     }
@@ -1165,19 +1160,8 @@ impl ClientHandle {
         self.set_gpu_decode_enabled(false);
     }
 
-    #[cfg(windows)]
-    pub(crate) fn set_hardware_video(&self, enabled: bool) {
-        self.out.request_hardware_video(enabled);
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn video_codec_selection(&self) -> VideoCodecSelection {
-        *self.out.video_codec.lock().unwrap()
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn accepts_h264_frame(&self, ready_at: Instant) -> bool {
-        self.video_codec_selection().attempt_at(ready_at).is_some()
+    pub(crate) fn accepts_video_frame(&self, ready_at: Instant) -> bool {
+        self.out.video_codec.lock().unwrap().attempt_at(ready_at).is_some()
     }
 
     pub fn set_clipboard_sync(&self, enabled: bool) {
@@ -1712,6 +1696,14 @@ impl Presentation {
     }
 }
 
+fn codec_label(begin: &codec::FrameBegin) -> &'static str {
+    if begin.is_hevc() { "hevc" }
+    else if begin.is_h264() { "h264" }
+    else if begin.fmt == codec::FMT_BGRA && begin.comp == 0 { "raw" }
+    else if begin.fmt == codec::FMT_BGRA { "lossless" }
+    else { "desktop" }
+}
+
 fn ready_frame(
     begin: &codec::FrameBegin,
     pixels: FramePixels,
@@ -1735,8 +1727,9 @@ fn ready_frame(
         #[cfg(windows)]
         gpu_texture,
         monitor: begin.monitor,
-        true_color: !begin.is_h264() && begin.fmt == codec::FMT_BGRA,
-        hardware_video: begin.is_h264(),
+        true_color: !begin.is_video() && begin.fmt == codec::FMT_BGRA,
+        hardware_video: begin.is_video(),
+        codec_label: codec_label(begin),
         session,
         epoch,
         frame_id,
@@ -1758,6 +1751,7 @@ fn receive(
     audio: &Mutex<Option<Playback>>,
     frame_wake: Option<&(dyn Fn() + Send + Sync)>,
 ) -> String {
+    let direct = conn.kind == rcremote::transport::TransportKind::Direct;
     let session = conn.session_id;
     let bulk_stream = conn.take_bulk();
     let separated = bulk_stream.is_some();
@@ -1790,7 +1784,7 @@ fn receive(
     let mut decoder = VideoDecoder::default();
     let mut presentation = Presentation::new();
     let mut last_h264 = None::<(codec::FrameBegin, Instant)>;
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let mut last_unsupported_h264 = None::<Instant>;
     let mut last_rx = start;
     let mut report = start;
@@ -1870,7 +1864,7 @@ fn receive(
                         let frame = ready_frame(begin, pixels, session, video_epoch, id, Vec::new());
                         if let Some(replaced) = out.submit_h264(attempt, &mut presentation, frame, events, frame_wake) {
                             window.frames += 1;
-                            video_codec = "h264";
+                            video_codec = if begin.is_hevc() { "hevc" } else { "h264" };
                             window.replaced_frames += u64::from(replaced);
                         }
                     }
@@ -1931,8 +1925,8 @@ fn receive(
             }) {
                 continue;
             }
-            #[cfg(not(windows))]
-            if b.is_h264() {
+            #[cfg(not(any(windows, target_os = "macos")))]
+            if b.is_video() {
                 // Recover even if a peer sends H.264 without a codec request.
                 let now = Instant::now();
                 if last_unsupported_h264.is_none_or(|last| now - last >= Duration::from_secs(1)) {
@@ -1941,10 +1935,11 @@ fn receive(
                 }
                 continue;
             }
-            let h264_attempt = if b.is_h264() {
+            let h264_attempt = if b.is_video() {
                 // Reject streams whose receive began before the new selection.
                 let received_at = packet.assembled_at - packet.assembled_in;
                 let selection = *out.video_codec.lock().unwrap();
+                if b.is_hevc() != (out.modes.wire.load(Ordering::Acquire) == VIDEO_CODEC_HEVC) { continue; }
                 let Some(attempt) = selection.attempt_at(received_at) else { continue };
                 if last_h264.as_ref().is_some_and(|(_, previous)| *previous != attempt) {
                     decoder.discard_h264();
@@ -1970,10 +1965,10 @@ fn receive(
                     let frame = ready_frame(b, pixels, session, video_epoch, id, packet.tiles);
                     let replaced = if let Some(attempt) = h264_attempt {
                         let Some(replaced) = out.submit_h264(attempt, &mut presentation, frame, events, frame_wake) else { continue };
-                        video_codec = "h264";
+                        video_codec = if b.is_hevc() { "hevc" } else { "h264" };
                         replaced
                     } else {
-                        video_codec = "desktop";
+                        video_codec = codec_label(b);
                         let (replaced, _frame) = presentation.submit(frame, events, frame_wake);
                         #[cfg(windows)]
                         presentation.notify_sink(&out, &_frame);
@@ -2033,11 +2028,12 @@ fn receive(
             continue;
         }
         match MsgType::from_u16(f.msg_type) {
-            #[cfg(windows)]
             Some(MsgType::VideoCodec) => match f.payload.as_slice() {
-                [VIDEO_CODEC_H264] => emit(events, NetEvent::HardwareVideoAvailable),
+                [id] if out.modes.advertise(*id,direct) => emit(events,NetEvent::HardwareVideoAvailable),
                 [VIDEO_CODEC_DESKTOP] => {
+                    if out.modes.wire.load(Ordering::Acquire) == VIDEO_CODEC_RAW { out.modes.fallback(); }
                     if out.fallback_h264(None, blocked_epoch != Some(video_epoch), events) {
+                        #[cfg(windows)]
                         presentation.clear_sink(&out);
                     }
                 }
@@ -2302,7 +2298,8 @@ mod tests {
         };
         let selection = || *out.video_codec.lock().unwrap();
 
-        out.request_hardware_video(true);
+        out.modes.test_caps(1 << VIDEO_CODEC_H264);
+        out.choose(super::VideoMode::H264);
         let first = selection().attempt().unwrap();
         assert_eq!(commands(), codec_commands(VIDEO_CODEC_H264));
         assert!(out.fallback_h264(Some(first), true, &events));
@@ -2312,7 +2309,7 @@ mod tests {
         assert!(matches!(incoming.try_recv(), Ok(NetEvent::HardwareVideoFallback)));
         assert!(incoming.try_recv().is_err());
 
-        out.request_hardware_video(true);
+        out.choose(super::VideoMode::H264);
         let retry = selection().attempt().unwrap();
         assert_eq!(selection(), VideoCodecSelection::Starting(retry));
         assert_eq!(commands(), codec_commands(VIDEO_CODEC_H264));
@@ -2356,9 +2353,10 @@ mod tests {
         assert!(out.fallback_h264(None, false, &events));
         assert!(commands().is_empty());
         assert!(matches!(incoming.try_recv(), Ok(NetEvent::HardwareVideoFallback)));
-        out.request_hardware_video(true);
+        out.choose(super::VideoMode::H264);
         assert_eq!(commands(), codec_commands(VIDEO_CODEC_H264));
-        out.request_hardware_video(false);
+        out.modes.test_caps(0);
+        out.choose(super::VideoMode::Auto);
         assert_eq!(selection(), VideoCodecSelection::Desktop);
         assert_eq!(commands(), codec_commands(VIDEO_CODEC_DESKTOP));
     }

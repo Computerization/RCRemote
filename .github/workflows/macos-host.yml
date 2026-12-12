@@ -20,6 +20,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify synthetic Mac desktop and controller interoperability
-        run: cargo test --locked -p rcr --lib -- macos_host macos_share_button --test-threads=1
+        run: >-
+          cargo test --locked -p rcr --lib -- macos_host macos_share_button video_decode::vt video_mode:: video_codec_menu h264_fallback_and_manual --test-threads=1 --show-output
       - name: Verify Apple Silicon release linkage
         run: cargo build --release --locked -p rcr-client --target aarch64-apple-darwin

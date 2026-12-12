@@ -1,13 +1,17 @@
 use crate::display::Resolution;
 use rcremote::net::{ConnReader, ConnWriter};
 use rcremote::proto::{Frame, MsgType, Reader, Writer};
+use rcremote::proto::{
+    VIDEO_CODEC_DESKTOP, VIDEO_CODEC_H264, VIDEO_CODEC_HEVC, VIDEO_CODEC_LOSSLESS, VIDEO_CODEC_RAW,
+};
 use rcremote::transport::ConnectAttempt;
 use rcremote::util;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-pub(super) const MAX_FPS: u32 = 60;
+pub(super) const MAX_FPS: u32 = 120;
+const DEFAULT_FPS: u32 = 60;
 
 pub(super) trait InputSink: Send {
     fn send(&mut self, input: Input);
@@ -23,7 +27,20 @@ pub(super) enum Input {
     Text(Vec<u16>),
 }
 
+pub(super) fn announce(writer: &Mutex<ConnWriter>, codec: u8) -> Result<(), String> {
+    writer
+        .lock()
+        .unwrap()
+        .send(&Frame::new(MsgType::VideoCodec, 0, vec![codec]))
+        .map_err(|e| e.to_string())
+}
+
 pub(super) struct Controls {
+    pub(super) direct: bool,
+    pub(super) vt: bool,
+    pub(super) hevc: bool,
+    pub(super) codec: AtomicU8,
+    pub(super) kbps: AtomicU32,
     pub(super) done: AtomicBool,
     pub(super) keyframe: AtomicBool,
     pub(super) fps: AtomicU32,
@@ -35,9 +52,14 @@ pub(super) struct Controls {
 impl Default for Controls {
     fn default() -> Self {
         Self {
+            direct: false,
+            vt: false,
+            hevc: false,
+            codec: AtomicU8::new(VIDEO_CODEC_DESKTOP),
+            kbps: AtomicU32::new(20_000),
             done: AtomicBool::new(false),
             keyframe: AtomicBool::new(true),
-            fps: AtomicU32::new(MAX_FPS),
+            fps: AtomicU32::new(DEFAULT_FPS),
             requested: Mutex::default(),
             applied: Mutex::default(),
         }
@@ -85,12 +107,43 @@ pub(super) fn receive_controls(
                     }
                 }
             }
+            Some(MsgType::VideoCodec) => {
+                let mode = match frame.payload.as_slice() {
+                    [VIDEO_CODEC_DESKTOP] => VIDEO_CODEC_DESKTOP,
+                    [VIDEO_CODEC_H264] if state.vt => VIDEO_CODEC_H264,
+                    [VIDEO_CODEC_RAW] if state.direct => VIDEO_CODEC_RAW,
+                    [VIDEO_CODEC_HEVC] if state.hevc => VIDEO_CODEC_HEVC,
+                    [VIDEO_CODEC_LOSSLESS] => VIDEO_CODEC_LOSSLESS,
+                    [VIDEO_CODEC_H264] | [VIDEO_CODEC_HEVC] | [VIDEO_CODEC_RAW] => {
+                        if writer
+                            .lock()
+                            .unwrap()
+                            .send(&Frame::new(
+                                MsgType::VideoCodec,
+                                frame.seq,
+                                vec![VIDEO_CODEC_DESKTOP],
+                            ))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        VIDEO_CODEC_DESKTOP
+                    }
+                    _ => continue,
+                };
+                if state.codec.swap(mode, Ordering::AcqRel) != mode {
+                    state.keyframe.store(true, Ordering::Release);
+                }
+            }
             Some(MsgType::SetQuality) => {
                 if payload.u32().is_ok() {
                     state.fps.store(
-                        payload.u32().unwrap_or(MAX_FPS).clamp(1, MAX_FPS),
+                        payload.u32().unwrap_or(DEFAULT_FPS).clamp(1, MAX_FPS),
                         Ordering::Relaxed,
                     );
+                    if let Ok(kbps) = payload.u32() {
+                        state.kbps.store(kbps, Ordering::Relaxed);
+                    }
                 }
             }
             Some(MsgType::AudioMode) if frame.payload == [1] => {
@@ -116,6 +169,8 @@ pub(super) fn receive_controls(
         }
     }
     state.done.store(true, Ordering::Release);
+    // Interrupt an in-flight raw frame as soon as the control session ends.
+    reader.shutdown();
 }
 
 pub(super) fn decode_input(

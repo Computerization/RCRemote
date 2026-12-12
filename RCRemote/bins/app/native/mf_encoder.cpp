@@ -44,8 +44,15 @@ void check(HRESULT hr) {
     if (FAILED(hr)) throw hr;
 }
 
+enum class VideoCodec { H264, Hevc };
+
 struct Format {
     UINT32 width, height, fps, bitrate, nv12_bytes;
+    VideoCodec codec;
+
+    const GUID& subtype() const {
+        return codec == VideoCodec::Hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264;
+    }
 
     LONGLONG time(uint64_t frame) const {
         return static_cast<LONGLONG>(frame * 10'000'000 / fps);
@@ -268,6 +275,8 @@ private:
     unsigned length_bytes_ = 0;
 };
 
+#include "mf_encoder_hevc.h"
+
 struct Activations {
     IMFActivate** entries = nullptr;
     UINT32 count = 0;
@@ -414,16 +423,21 @@ public:
         codec_->SetValue(&CODECAPI_AVEncCommonLowLatency, &enabled);
         set_u32(CODECAPI_AVEncCommonQualityVsSpeed, 0);
 
-        auto compressed = media_type(format_, MFVideoFormat_H264);
+        auto compressed = media_type(format_, format_.subtype());
         check(compressed->SetUINT32(MF_MT_AVG_BITRATE, format_.bitrate));
-        HRESULT high_profile = E_FAIL;
-        if (set_no_b_frames) {
-            check(compressed->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High));
-            high_profile = mft_->SetOutputType(output_, compressed.Get(), 0);
-        }
-        if (FAILED(high_profile)) {
-            check(compressed->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base));
+        if (format_.codec == VideoCodec::Hevc) {
+            check(compressed->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8));
             check(mft_->SetOutputType(output_, compressed.Get(), 0));
+        } else {
+            HRESULT high_profile = E_FAIL;
+            if (set_no_b_frames) {
+                check(compressed->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High));
+                high_profile = mft_->SetOutputType(output_, compressed.Get(), 0);
+            }
+            if (FAILED(high_profile)) {
+                check(compressed->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base));
+                check(mft_->SetOutputType(output_, compressed.Get(), 0));
+            }
         }
         auto raw = media_type(format_, MFVideoFormat_NV12);
         check(raw->SetUINT32(MF_MT_DEFAULT_STRIDE, format_.width));
@@ -561,7 +575,8 @@ private:
         check(mft_->GetOutputStreamInfo(output_, &output_info_));
         ComPtr<IMFMediaType> current;
         check(mft_->GetOutputCurrentType(output_, &current));
-        h264_.read_header(current.Get());
+        if (format_.codec == VideoCodec::Hevc) hevc_.read_header(current.Get());
+        else h264_.read_header(current.Get());
     }
 
     void take_output() {
@@ -588,7 +603,9 @@ private:
         check(sample->ConvertToContiguousBuffer(&buffer));
         BufferLock lock(buffer.Get());
         if (!lock.length) return;
-        auto packet = h264_.normalize(lock.bytes, lock.length, mft_.Get(), output_);
+        auto packet = format_.codec == VideoCodec::Hevc
+            ? hevc_.normalize(lock.bytes, lock.length, mft_.Get(), output_)
+            : h264_.normalize(lock.bytes, lock.length, mft_.Get(), output_);
         if (packet.bytes.empty()) return;
         check(sample->GetSampleTime(&packet.pts));
         auto end = in_flight_.begin() + in_flight_count_;
@@ -614,6 +631,7 @@ private:
     unsigned input_credits_ = 0, in_flight_count_ = 0;
     bool streaming_ = false;
     H264 h264_;
+    Hevc hevc_;
     std::array<LONGLONG, max_pending> in_flight_{};
     std::deque<Packet> pending_;
     Packet delivered_;
@@ -622,7 +640,7 @@ private:
 std::unique_ptr<Transform> try_encoders(const Format& f, const LUID* luid, IDXGIAdapter1* adapter,
                                         HRESULT& failure) {
     const MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_NV12};
-    const MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, MFVideoFormat_H264};
+    const MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, f.subtype()};
     constexpr UINT32 flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
     Activations matches;
     if (luid) {
@@ -797,10 +815,8 @@ private:
     bool started_ = false, ready_ = false, stop_ = false;
     std::thread worker_;
 };
-}  // namespace
-
-extern "C" void* rcr_mf_encoder_new_v2(uint32_t width, uint32_t height, uint32_t fps,
-                                    uint32_t bitrate_kbps, int32_t* status) noexcept {
+void* new_encoder(VideoCodec codec, uint32_t width, uint32_t height, uint32_t fps,
+                  uint32_t bitrate_kbps, int32_t* status) noexcept {
     if (status) *status = E_INVALIDARG;
     const uint64_t pixels = uint64_t{width} * height;
     if (!width || !height || ((width | height) & 1) || !fps || fps > 10'000'000 ||
@@ -808,7 +824,7 @@ extern "C" void* rcr_mf_encoder_new_v2(uint32_t width, uint32_t height, uint32_t
         pixels > uint64_t{UINT32_MAX} * 2 / 3) return nullptr;
     try {
         auto encoder = std::make_unique<Encoder>(Format{width, height, fps, bitrate_kbps * 1000,
-                                                        static_cast<UINT32>(pixels * 3 / 2)});
+                                                        static_cast<UINT32>(pixels * 3 / 2), codec});
         HRESULT hr = encoder->startup_status();
         if (status) *status = hr;
         return SUCCEEDED(hr) ? encoder.release() : nullptr;
@@ -818,6 +834,45 @@ extern "C" void* rcr_mf_encoder_new_v2(uint32_t width, uint32_t height, uint32_t
         if (status) *status = E_FAIL;
     }
     return nullptr;
+}
+
+}  // namespace
+
+extern "C" void* rcr_mf_encoder_new_v2(uint32_t width, uint32_t height, uint32_t fps,
+                                      uint32_t bitrate_kbps, int32_t* status) noexcept {
+    return new_encoder(VideoCodec::H264, width, height, fps, bitrate_kbps, status);
+}
+
+extern "C" void* rcr_mf_encoder_new_hevc(uint32_t width, uint32_t height, uint32_t fps,
+                                        uint32_t bitrate_kbps, int32_t* status) noexcept {
+    return new_encoder(VideoCodec::Hevc, width, height, fps, bitrate_kbps, status);
+}
+
+// Enumeration is a capability hint. The constructor validates the requested
+// profile, dimensions and input mode against a concrete hardware transform.
+extern "C" int rcr_mf_hevc_encode_available() noexcept {
+    int available = 0;
+    try {
+        // The caller may be running in an STA. Keep the probe on its own MTA.
+        std::thread worker([&available] {
+            try {
+                ComRuntime com;
+                MfRuntime mf;
+                const MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_NV12};
+                const MFT_REGISTER_TYPE_INFO output{MFMediaType_Video, MFVideoFormat_HEVC};
+                constexpr UINT32 flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+                Activations matches;
+                available = SUCCEEDED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, &input, &output,
+                                                &matches.entries, &matches.count)) && matches.count != 0;
+            } catch (...) {
+                available = 0;
+            }
+        });
+        worker.join();
+    } catch (...) {
+        return 0;
+    }
+    return available;
 }
 
 // Serialize calls for each handle, including free. Status 1 applies the CBR

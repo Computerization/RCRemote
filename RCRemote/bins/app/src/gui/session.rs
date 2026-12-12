@@ -15,15 +15,13 @@ mod gpu_video;
 #[path = "session/video_plane.rs"]
 mod video_plane;
 
-#[cfg(windows)]
-use crate::client::VideoCodecSelection;
 use crate::tr;
 use super::{
     input::{CanvasInput, RemoteInput},
-    relay_catalog, session_preferences::Preferences, theme,
+    relay_catalog, theme,
 };
 use crate::{
-    client::{ClientHandle, FrameInfo, LatestFrame, NetEvent},
+    client::{ClientHandle, FrameInfo, LatestFrame, NetEvent, VideoMode},
     display::DisplayModes,
     frontend::{preset_label, route_label, SessionStats, FRAME_RATES},
     hub::{Agent, RelayLatency, RelayStatus, Switch},
@@ -86,6 +84,7 @@ enum Section {
     Display,
     FrameRate,
     Quality,
+    VideoCodec,
     Bitrate,
     Controls,
     Files,
@@ -93,11 +92,12 @@ enum Section {
 }
 
 impl Section {
-    fn menu() -> [(Self, &'static str, &'static str); 7] {
+    fn menu() -> [(Self, &'static str, &'static str); 8] {
         [
             (Self::Display, tr!("屏幕与分辨率", "Displays"), tr!("选择要查看的远端屏幕，或更改该屏幕的分辨率。", "Select a remote display or change its resolution.")),
             (Self::FrameRate, tr!("帧率", "Frame rate"), tr!("设置被控端每秒最多发送多少帧。", "Set the maximum remote frame rate.")),
-            (Self::Quality, tr!("画质", "Quality"), tr!("选择画质策略、视频编码和桌面色深，或请求关键帧。", "Set the quality profile, video codec, and desktop color depth, or request a keyframe.")),
+            (Self::Quality, tr!("画质", "Quality"), tr!("选择画质策略和桌面色深，或请求关键帧。", "Set the quality profile and desktop color depth, or request a keyframe.")),
+            (Self::VideoCodec, tr!("视频编码", "Video codec"), tr!("选择远端画面使用的编码方式。", "Choose how the remote desktop is encoded.")),
             (Self::Bitrate, tr!("码率", "Bitrate"), tr!("查看直连状态，或设置中继传输的码率上限。", "View direct connection status or set the relay bitrate limit.")),
             (Self::Controls, tr!("操作", "Input"), tr!("管理剪贴板、仅观看模式和传输统计。", "Manage clipboard sync, view-only mode, and transmission stats.")),
             (Self::Advanced, tr!("连接方式", "Routing"), tr!("查看当前线路，或通过组织服务切换直连与中继。", "View the current route or switch between direct and relay connections through the organization service.")),
@@ -412,10 +412,8 @@ pub struct Session {
     profile: Profile,
     true_color: bool,
     actual_true_color: bool,
-    hardware_video_requested: bool,
-    #[cfg(windows)]
-    hardware_video_available: bool,
-    actual_hardware_video: bool,
+    preferred_video_mode: VideoMode,
+    actual_codec: &'static str,
     clipboard: bool,
     view_only: bool,
     lock_after_disconnect: bool,
@@ -565,10 +563,8 @@ impl Session {
             profile: Profile::Balanced,
             true_color: false,
             actual_true_color: false,
-            hardware_video_requested: Preferences::default().hardware_video,
-            #[cfg(windows)]
-            hardware_video_available: false,
-            actual_hardware_video: false,
+            preferred_video_mode: VideoMode::default(),
+            actual_codec: "desktop",
             clipboard: true,
             view_only: false,
             lock_after_disconnect: false,
@@ -1115,9 +1111,8 @@ impl Session {
         self.modes = video.modes.filter(|modes| modes.monitor == screen.monitor);
         self.pending_frame = video.latest;
         self.handover_frame = Some(frame);
-        #[cfg(windows)]
         if video.hardware_video_available {
-            self.on_hardware_video_available();
+            self.apply_video_preference(true);
         }
         self.switch_result = match self.allocated_cap.filter(|_| handover.refresh_reservation) {
             Some(cap) => {
@@ -1309,11 +1304,7 @@ impl Session {
         self.host_timings = HostTimings::default();
         self.quic_read_us = None;
         self.decode_us = None;
-        self.actual_hardware_video = false;
-        #[cfg(windows)]
-        {
-            self.hardware_video_available = false;
-        }
+        self.actual_codec = "desktop";
     }
 
     pub fn poll(&mut self) -> Option<Lifecycle> {
@@ -1384,8 +1375,7 @@ impl Session {
                     }
                 }
                 NetEvent::HardwareVideoAvailable => {
-                    #[cfg(windows)]
-                    self.on_hardware_video_available();
+                    self.apply_video_preference(true);
                 }
                 // A repaint reads the current codec selection from the handle.
                 NetEvent::HardwareVideoFallback => {}
@@ -1421,7 +1411,7 @@ impl Session {
                                 TransportKind::Relay => "relay",
                             };
                             let codec = match sample_codec {
-                                "h264" => "h264",
+                                "h264" | "hevc" | "raw" | "lossless" => sample_codec,
                                 "desktop" => "delta",
                                 _ => continue,
                             };
@@ -1458,14 +1448,15 @@ impl Session {
         lifecycle
     }
 
-    #[cfg(windows)]
-    fn on_hardware_video_available(&mut self) {
-        if self.hardware_video_available || !crate::hardware_video::available() {
+    fn apply_video_preference(&self, negotiate_auto: bool) {
+        let Some(handle) = self.handle.as_ref().filter(|handle| handle.video_mode() == VideoMode::Auto) else {
             return;
-        }
-        self.hardware_video_available = true;
-        if let Some(handle) = self.handle.as_ref().filter(|_| self.hardware_video_requested) {
-            handle.set_hardware_video(true);
+        };
+        let preferred = self.preferred_video_mode;
+        if preferred != VideoMode::Auto && handle.supports_mode(preferred) {
+            handle.set_video_mode(preferred);
+        } else if preferred != VideoMode::Lossless && negotiate_auto && handle.supports_mode(VideoMode::Auto) {
+            handle.set_video_mode(VideoMode::Auto);
         }
     }
 
@@ -1490,6 +1481,7 @@ impl Session {
             self.restore_preferences(device);
         }
         self.tune();
+        self.apply_video_preference(false);
         if let Some(handle) = &self.handle {
             if self.remembered.is_none() && self.monitor != 0 {
                 handle.select_monitor(self.monitor);
@@ -1515,7 +1507,7 @@ impl Session {
                 self.size = [frame.width, frame.height];
                 self.monitor = frame.monitor;
                 self.actual_true_color = frame.true_color;
-                self.actual_hardware_video = frame.hardware_video;
+                self.actual_codec = frame.codec_label;
                 let start = Instant::now();
                 self.gpu_video.latest = Some(texture.clone());
                 self.presentation.record(frame, start, 0);
@@ -1533,7 +1525,7 @@ impl Session {
         self.size = [frame.width, frame.height];
         self.monitor = frame.monitor;
         self.actual_true_color = frame.true_color;
-        self.actual_hardware_video = frame.hardware_video;
+        self.actual_codec = frame.codec_label;
         let bytes = self.texture.submit(ctx, frame);
         self.presentation.record(frame, start, bytes);
     }
@@ -1555,11 +1547,9 @@ impl Session {
             frame
         };
         if let Some(frame) = frame {
-            #[cfg(windows)]
             let current = !frame.hardware_video
-                || self.handle.as_ref().is_some_and(|handle| handle.accepts_h264_frame(frame.ready_at));
-            #[cfg(not(windows))]
-            let current = true;
+                || self.handle.as_ref().is_some_and(|handle| handle.accepts_video_frame(frame.ready_at));
+
             if current {
                 self.present(ctx, &frame);
             }
@@ -1857,6 +1847,7 @@ impl Session {
                             Section::Display => self.display_controls(ui),
                             Section::FrameRate => self.fps_controls(ui),
                             Section::Quality => self.quality_controls(ui),
+                            Section::VideoCodec => self.video_codec_controls(ui),
                             Section::Bitrate => self.bitrate_controls(ui, rates),
                             Section::Controls => self.operation_controls(ui),
                             Section::Advanced => self.route_controls(ui),
@@ -2139,8 +2130,6 @@ impl Session {
             self.true_color = !self.true_color;
             self.tune();
         }
-        #[cfg(windows)]
-        self.hardware_video_control(ui);
         if row(ui, tr!("请求关键帧", "Request keyframe"), tr!("请求被控端发送一张可独立解码的画面，用于恢复残影或画面缺块。", "Request an independently decodable frame to clear stale or missing regions."), false, true)
         {
             if let Some(handle) = &self.handle {
@@ -2149,34 +2138,56 @@ impl Session {
         }
     }
 
-    #[cfg(windows)]
-    fn hardware_video_control(&mut self, ui: &mut Ui) {
-        let Some(handle) = self.handle.as_ref().filter(|_| self.hardware_video_available) else { return };
-        let switching_hint = tr!(
-            "使用 Windows 硬件编码器，保留所选分辨率，减少滚动和视频等动态画面的码率。细小文字和彩色边缘可能变软。关闭后使用桌面差分编码。",
-            "Use the Windows hardware encoder at the selected resolution to reduce bitrate in motion. Fine text and colored edges may soften. Turn off to use desktop delta encoding."
-        );
-        let (label, hint, selected, enable) = match handle.video_codec_selection() {
-            VideoCodecSelection::Desktop => (
-                tr!("使用 H.264 编码 · 关", "H.264 encoding · Off"), switching_hint, false, true,
+    fn video_codec_controls(&mut self, ui: &mut Ui) {
+        let selected = self.handle.as_ref().map(|handle| handle.video_mode());
+        let direct = matches!(self.route, Some(TransportKind::Direct | TransportKind::UdpPunch));
+        for (mode, label, description) in [
+            (
+                VideoMode::Auto,
+                tr!("自动选择", "Automatic"),
+                tr!("根据双方支持的编码自动选择。", "Choose automatically from the codecs supported by both devices."),
             ),
-            VideoCodecSelection::H264(_) => (
-                tr!("使用 H.264 编码 · 开", "H.264 encoding · On"), switching_hint, true, false,
+            (
+                VideoMode::H264,
+                tr!("H.264 硬件编码", "H.264 hardware encoding"),
+                tr!("使用被控端的 H.264 硬件编码，减少动态画面的带宽用量。", "Use the remote host's H.264 hardware encoder to reduce bandwidth for motion."),
             ),
-            VideoCodecSelection::Starting(_) => (
-                tr!("正在尝试 H.264 · 取消", "Trying H.264 · Cancel"),
-                tr!("正在等待 H.264 画面。点击切回桌面差分编码。", "Waiting for an H.264 frame. Click to switch to desktop delta encoding."),
-                false, false,
+            (
+                VideoMode::Hevc,
+                tr!("HEVC 硬件编码", "HEVC hardware encoding"),
+                tr!("使用被控端的 HEVC（H.265）硬件编码。双方均需支持 HEVC。", "Use the remote host's HEVC (H.265) hardware encoder. Both devices must support HEVC."),
             ),
-            VideoCodecSelection::Fallback => (
-                tr!("重试 H.264 编码", "Retry H.264 encoding"),
-                tr!("连接已回退到桌面差分编码。点击重新尝试 H.264。", "The connection fell back to desktop delta encoding. Click to retry H.264."),
-                false, true,
+            (
+                VideoMode::Lossless,
+                tr!("无损差分压缩", "Lossless delta compression"),
+                tr!("无损压缩变化的画面区域，适合文字和静态桌面。", "Compress changed screen regions without loss, suited to text and static desktops."),
             ),
-        };
-        if row(ui, label, hint, selected, self.connected()) {
-            self.hardware_video_requested = enable;
-            handle.set_hardware_video(enable);
+            (
+                VideoMode::Raw,
+                tr!("原始像素传输", "Raw pixel streaming"),
+                tr!("实验功能。通过直连传输未压缩像素，可能显著增加带宽用量。仅本次连接生效。", "Experimental. Send uncompressed pixels over a direct connection. This can use substantially more bandwidth and applies only to this connection."),
+            ),
+        ] {
+            let handle = self.handle.as_ref().filter(|handle| {
+                self.connected() && (mode != VideoMode::Raw || direct) && handle.supports_mode(mode)
+            });
+            let hint = if handle.is_some() {
+                description
+            } else if !self.connected() {
+                tr!("连接后才能选择编码。", "Connect before choosing a codec.")
+            } else if mode == VideoMode::Raw && !direct {
+                tr!("原始像素传输需要直连。", "Raw pixel streaming requires a direct connection.")
+            } else {
+                tr!("当前连接不支持此编码。", "This connection does not support this mode.")
+            };
+            if row(ui, label, hint, selected == Some(mode), handle.is_some()) {
+                if let Some(handle) = handle {
+                    handle.set_video_mode(mode);
+                    if mode != VideoMode::Raw {
+                        self.preferred_video_mode = mode;
+                    }
+                }
+            }
         }
     }
 
@@ -2396,7 +2407,7 @@ impl Session {
             monitor: self.monitor,
             monitors: self.monitors,
             true_color: self.actual_true_color,
-            h264: self.actual_hardware_video,
+            codec: self.actual_codec,
             view_only: self.view_only,
             clipboard: self.clipboard,
         }.rows();
@@ -2655,7 +2666,7 @@ pub(super) mod tests {
                 data: Arc::new(vec![0, 0, red, 255]),
                 monitor: 0,
                 true_color: true,
-                hardware_video: false,
+                hardware_video: false, codec_label: "desktop",
                 session: 1,
                 epoch: 1,
                 frame_id,
@@ -2728,7 +2739,7 @@ pub(super) mod tests {
             gpu_texture: None,
             width, height, stride: width as usize * 4,
             data: Arc::new([0, 0, red, 255].repeat((width * height) as usize)),
-            monitor, true_color: true, hardware_video: false, session: 1, epoch,
+            monitor, true_color: true, hardware_video: false, codec_label: "desktop", session: 1, epoch,
             frame_id: u32::from(red), tiles: Vec::new(), damage: Default::default(), ready_at: Instant::now(),
         })
     }
@@ -4174,6 +4185,35 @@ pub(super) mod tests {
             read_input(&session),
             [Move(1200, 450), Button(true), Move(1200, 450), Button(false)]
         );
+    }
+
+    #[test]
+    fn video_codec_menu_lists_all_modes_and_rejects_selection_without_a_handle() {
+        let ctx = Context::default();
+        theme::load_fonts(&ctx);
+        let mut session = Session::new(1, "test".into());
+        session.route = Some(TransportKind::Direct);
+        session.menu = Some(Section::VideoCodec);
+        let draw = |session: &mut Session, time, events| {
+            frame(&ctx, time, events, |ctx| {
+                assert!(!session.draw(ctx, None));
+            })
+        };
+        draw(&mut session, 0.0, vec![]);
+        let output = draw(&mut session, 0.2, vec![]);
+        for label in [
+            "自动选择",
+            "H.264 硬件编码",
+            "HEVC 硬件编码",
+            "无损差分压缩",
+            "原始像素传输",
+        ] {
+            assert!(visible_text(&output, label).is_some(), "{label}");
+        }
+        let position = visible_text(&output, "HEVC 硬件编码").unwrap().center();
+        draw(&mut session, 0.3, vec![Event::PointerMoved(position), pointer(position, true)]);
+        draw(&mut session, 0.4, vec![pointer(position, false)]);
+        assert_eq!(session.preferred_video_mode, VideoMode::Auto);
     }
 
     #[test]

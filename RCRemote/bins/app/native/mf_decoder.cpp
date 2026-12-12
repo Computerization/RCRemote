@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -34,6 +35,9 @@ constexpr LONGLONG frameTick = 166667;
 constexpr DWORD maxReadbackWaitMs = 30;
 constexpr size_t stagingSlots = 2;
 constexpr HRESULT mapPending = MAKE_HRESULT(SEVERITY_SUCCESS, FACILITY_ITF, 0x201);
+constexpr auto hevcInputWait = std::chrono::milliseconds(30);
+constexpr auto hevcOutputWait = std::chrono::milliseconds(750);
+constexpr unsigned maxHevcInFlight = 16;
 
 enum DecodeResult : int { NoOutput, FrameReady, NeedsIdr, ReadbackPending };
 
@@ -172,6 +176,15 @@ bool isIdr(const BYTE* data, size_t size) {
     return false;
 }
 
+bool isHevcRandomAccess(const BYTE* data, size_t size) {
+    for (size_t i = 3; i + 1 < size; ++i) {
+        if (data[i - 3] || data[i - 2] || data[i - 1] != 1) continue;
+        const unsigned nal = (data[i] >> 1) & 63;
+        if (nal < 32) return nal >= 16 && nal <= 21;
+    }
+    return false;
+}
+
 HRESULT makeInput(const BYTE* data, DWORD size, LONGLONG time, bool idr, bool discontinuity,
                   IMFSample** result) {
     ComPtr<IMFMediaBuffer> buffer;
@@ -214,9 +227,26 @@ struct FrameSlot {
     bool dxgi{};
 };
 
+struct HevcActivations {
+    IMFActivate** items{};
+    UINT32 count{};
+
+    HRESULT enumerate(UINT32 flags) {
+        const MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_HEVC};
+        return MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
+            flags | MFT_ENUM_FLAG_SORTANDFILTER, &input, nullptr, &items, &count);
+    }
+
+    ~HevcActivations() {
+        for (UINT32 i = 0; i < count; ++i) items[i]->Release();
+        CoTaskMemFree(items);
+    }
+};
+
 class Decoder {
     MediaFoundation mf;
     const bool gpuOutput;
+    const bool hevc;
     ComPtr<ID3D11Device> requestedDevice;
     ComPtr<ID3D11VideoDevice> videoDevice;
     ComPtr<ID3D11VideoContext1> videoContext;
@@ -226,7 +256,11 @@ class Decoder {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> immediate;
     ComPtr<IMFDXGIDeviceManager> manager;
+    ComPtr<IMFActivate> activation;
     ComPtr<IMFTransform> transform;
+    ComPtr<IMFMediaEventGenerator> events;
+    unsigned inputCredits{}, inFlight{};
+    Clock::time_point outputProgress{};
     ComPtr<IMFSample> unusedOutput;
     std::array<FrameSlot, stagingSlots> frames;
     size_t firstFrame{}, pendingFrames{};
@@ -252,7 +286,12 @@ class Decoder {
         unusedOutput.Reset();
         if (streaming) transform->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
         streaming = false;
+        events.Reset();
         transform.Reset();
+        if (activation) activation->ShutdownObject();
+        activation.Reset();
+        inputCredits = inFlight = 0;
+        outputProgress = {};
         for (auto& frame : frames) frame.staging.Reset();
         copiesQueued = false;
         videoProcessor.Reset();
@@ -291,7 +330,7 @@ class Decoder {
 
     HRESULT selectNv12() {
         unusedOutput.Reset();
-        for (DWORD i = 0; ; ++i) {
+        for (DWORD i = 0; !hevc || i < 64; ++i) {
             ComPtr<IMFMediaType> type;
             HRESULT hr = transform->GetOutputAvailableType(outputId, i, &type);
             if (FAILED(hr)) return hr;
@@ -340,25 +379,52 @@ class Decoder {
             }
             if (FAILED(hr = transform->SetOutputType(outputId, type.Get(), 0))) return hr;
             layout = next;
-            return transform->GetOutputStreamInfo(outputId, &outInfo);
+            if (FAILED(hr = transform->GetOutputStreamInfo(outputId, &outInfo))) return hr;
+            if (hevc && !(outInfo.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES |
+                                            MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)))
+                return MF_E_UNSUPPORTED_D3D_TYPE;
+            return S_OK;
         }
+        return MF_E_INVALIDMEDIATYPE;
     }
 
-    HRESULT configure(bool useHardware) {
+    HRESULT configure(bool useHardware, IMFActivate* candidate = nullptr, bool requireDxva = false) {
         stop();
         hardware = useHardware;
         discontinuity = true;
         softwareOnIdr = false;
         inputId = outputId = 0;
-        HRESULT hr = CoCreateInstance(__uuidof(CMSH264DecoderMFT), nullptr, CLSCTX_INPROC_SERVER,
-                                      IID_PPV_ARGS(&transform));
+        HRESULT hr;
+        if (hevc) {
+            if (!candidate || !useHardware || !gpuOutput) return E_INVALIDARG;
+            activation = candidate;
+            hr = activation->ActivateObject(IID_PPV_ARGS(&transform));
+        } else {
+            hr = CoCreateInstance(__uuidof(CMSH264DecoderMFT), nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&transform));
+        }
         if (FAILED(hr)) return hr;
         ComPtr<IMFAttributes> attributes;
         if (FAILED(hr = transform->GetAttributes(&attributes))) return hr;
         attributes->SetUINT32(MF_LOW_LATENCY, TRUE);
+        if (hevc && MFGetAttributeUINT32(attributes.Get(), MF_TRANSFORM_ASYNC, FALSE)) {
+            if (FAILED(hr = attributes->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE))) return hr;
+            if (FAILED(hr = transform.As(&events))) return hr;
+        }
         if (useHardware) {
             if (!MFGetAttributeUINT32(attributes.Get(), MF_SA_D3D11_AWARE, FALSE)) return MF_E_UNSUPPORTED_D3D_TYPE;
             if (FAILED(hr = attachD3D())) return hr;
+            if (requireDxva) {
+                const D3D11_VIDEO_DECODER_DESC desc{
+                    D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, width, height, DXGI_FORMAT_NV12};
+                BOOL supported = FALSE;
+                UINT configs = 0;
+                if (FAILED(hr = videoDevice->CheckVideoDecoderFormat(&desc.Guid, desc.OutputFormat, &supported)))
+                    return hr;
+                if (!supported) return MF_E_UNSUPPORTED_D3D_TYPE;
+                if (FAILED(hr = videoDevice->GetVideoDecoderConfigCount(&desc, &configs))) return hr;
+                if (!configs) return MF_E_UNSUPPORTED_D3D_TYPE;
+            }
         }
         ComPtr<ICodecAPI> codec;
         if (SUCCEEDED(transform.As(&codec))) {
@@ -367,7 +433,7 @@ class Decoder {
             value.ulVal = TRUE;
             codec->SetValue(&CODECAPI_AVLowLatencyMode, &value);
             value.ulVal = useHardware;
-            codec->SetValue(&CODECAPI_AVDecVideoAcceleration_H264, &value);
+            if (!hevc) codec->SetValue(&CODECAPI_AVDecVideoAcceleration_H264, &value);
         }
 
         hr = transform->GetStreamIDs(1, &inputId, 1, &outputId);
@@ -375,7 +441,7 @@ class Decoder {
         ComPtr<IMFMediaType> type;
         if (FAILED(hr = MFCreateMediaType(&type))) return hr;
         if (FAILED(hr = type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video))) return hr;
-        if (FAILED(hr = type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264))) return hr;
+        if (FAILED(hr = type->SetGUID(MF_MT_SUBTYPE, hevc ? MFVideoFormat_HEVC : MFVideoFormat_H264))) return hr;
         if (FAILED(hr = type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive))) return hr;
         if (FAILED(hr = MFSetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, width, height))) return hr;
         if (FAILED(hr = transform->SetInputType(inputId, type.Get(), 0))) return hr;
@@ -383,6 +449,33 @@ class Decoder {
         if (FAILED(hr = transform->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0))) return hr;
         streaming = true;
         return transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    }
+
+    HRESULT configureHevc() {
+        HevcActivations candidates;
+        HRESULT hr = candidates.enumerate(MFT_ENUM_FLAG_HARDWARE);
+        if (SUCCEEDED(hr)) {
+            hr = MF_E_TOPO_CODEC_NOT_FOUND;
+            for (UINT32 i = 0; i < std::min<UINT32>(candidates.count, 8); ++i) {
+                hr = configure(true, candidates.items[i]);
+                if (SUCCEEDED(hr)) return hr;
+            }
+        }
+        // The packaged Windows HEVC decoder registers as a synchronous MFT
+        // even when it can use DXVA. Try only that extension in this pass.
+        HevcActivations extensions;
+        if (SUCCEEDED(extensions.enumerate(MFT_ENUM_FLAG_SYNCMFT))) {
+            for (UINT32 i = 0; i < std::min<UINT32>(extensions.count, 8); ++i) {
+                wchar_t name[64]{};
+                auto* candidate = extensions.items[i];
+                if (FAILED(candidate->GetString(MFT_FRIENDLY_NAME_Attribute, name, ARRAYSIZE(name), nullptr))
+                    || std::wcscmp(name, L"HEVCVideoExtension") != 0) continue;
+                hr = configure(true, candidate, true);
+                if (SUCCEEDED(hr)) return hr;
+            }
+        }
+        stop();
+        return hr;
     }
 
     HRESULT convertNv12(const BYTE* top, UINT pitch, UINT surfaceHeight, const FrameLayout& format, BYTE* dst) {
@@ -446,6 +539,14 @@ class Decoder {
         ComPtr<ID3D11Texture2D> source;
         HRESULT hr = buffer->GetResource(IID_PPV_ARGS(&source));
         if (FAILED(hr)) return hr;
+        if (hevc) {
+            ComPtr<ID3D11Device> sourceDevice;
+            source->GetDevice(&sourceDevice);
+            ComPtr<IUnknown> sourceIdentity, expectedIdentity;
+            if (!sourceDevice || FAILED(sourceDevice.As(&sourceIdentity))
+                || FAILED(device.As(&expectedIdentity)) || sourceIdentity.Get() != expectedIdentity.Get())
+                return MF_E_UNSUPPORTED_D3D_TYPE;
+        }
         UINT index = 0;
         if (FAILED(hr = buffer->GetSubresourceIndex(&index))) return hr;
         D3D11_TEXTURE2D_DESC src{};
@@ -697,6 +798,69 @@ class Decoder {
         return MF_E_NOTACCEPTING;
     }
 
+    void noteHevcOutput() {
+        if (inFlight) --inFlight;
+        outputProgress = Clock::now();
+    }
+
+    HRESULT pumpHevcEvents() {
+        for (unsigned i = 0; i < 32; ++i) {
+            ComPtr<IMFMediaEvent> event;
+            HRESULT hr = events->GetEvent(MF_EVENT_FLAG_NO_WAIT, &event);
+            if (hr == MF_E_NO_EVENTS_AVAILABLE) return S_OK;
+            if (FAILED(hr)) return hr;
+            HRESULT status;
+            if (FAILED(hr = event->GetStatus(&status))) return hr;
+            if (FAILED(status)) return status;
+            MediaEventType type;
+            if (FAILED(hr = event->GetType(&type))) return hr;
+            if (type == METransformNeedInput) {
+                if (inputCredits == std::numeric_limits<unsigned>::max()) return E_UNEXPECTED;
+                ++inputCredits;
+            } else if (type == METransformHaveOutput) {
+                if (FAILED(hr = pull())) return hr;
+                if (hr == S_OK) noteHevcOutput();
+            } else if (type == MEError) {
+                return E_FAIL;
+            }
+        }
+        return S_OK;
+    }
+
+    HRESULT decodeHevc(IMFSample* input) {
+        HRESULT hr = S_OK;
+        if (events) {
+            const auto deadline = Clock::now() + hevcInputWait;
+            for (;;) {
+                if (FAILED(hr = pumpHevcEvents())) return hr;
+                if (!input || (inputCredits && inFlight < maxHevcInFlight)) break;
+                if (Clock::now() >= deadline) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+                Sleep(1);
+            }
+        } else if (input && inFlight >= maxHevcInFlight) {
+            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        }
+
+        if (input) {
+            if (events) {
+                if (FAILED(hr = transform->ProcessInput(inputId, input, 0))) return hr;
+                --inputCredits;
+                discontinuity = false;
+            } else if (FAILED(hr = decode(input))) {
+                return hr;
+            }
+            if (!inFlight++) outputProgress = Clock::now();
+            if (!events && hr == S_OK) noteHevcOutput();
+            if (events && FAILED(hr = pumpHevcEvents())) return hr;
+        } else if (!events && inFlight) {
+            if (FAILED(hr = pull())) return hr;
+            if (hr == S_OK) noteHevcOutput();
+        }
+        if (inFlight && Clock::now() - outputProgress >= hevcOutputWait)
+            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        return S_OK;
+    }
+
     HRESULT decodeAndRead(IMFSample* input, BYTE* dst, DWORD waitMs, LONGLONG* pts) {
         // Reclaim a completed slot before admitting the next output when full.
         HRESULT previous = S_FALSE;
@@ -712,18 +876,22 @@ class Decoder {
     }
 
 public:
-    Decoder(UINT w, UINT h, bool gpu = false, ID3D11Device* renderDevice = nullptr)
-        : gpuOutput(gpu), requestedDevice(renderDevice), width(w), height(h) {}
+    Decoder(UINT w, UINT h, bool gpu = false, ID3D11Device* renderDevice = nullptr,
+            bool useHevc = false)
+        : gpuOutput(gpu), hevc(useHevc), requestedDevice(renderDevice), width(w), height(h) {}
     ~Decoder() { stop(); }
 
     HRESULT start() {
         HRESULT hr = mf.start();
         if (FAILED(hr)) return hr;
+        if (hevc) return configureHevc();
         hr = configure(true);
         return FAILED(hr) && !gpuOutput ? configure(false) : hr;
     }
 
     bool flush() {
+        // Discard the old async event queue as well as its input credits.
+        if (hevc) return streaming && SUCCEEDED(configureHevc());
         clearReadback();
         if (!streaming || FAILED(transform->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0))
             || FAILED(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))) return false;
@@ -782,12 +950,14 @@ public:
 
     int pushGpu(const BYTE* data, DWORD size, LONGLONG time, void** texture, LONGLONG* pts) {
         if (!gpuOutput || !transform) return E_INVALIDARG;
+        ComPtr<IMFSample> input;
         if (data) {
-            ComPtr<IMFSample> input;
-            HRESULT hr = makeInput(data, size, time, isIdr(data, size), discontinuity, &input);
+            const bool clean = hevc ? isHevcRandomAccess(data, size) : isIdr(data, size);
+            HRESULT hr = makeInput(data, size, time, clean, discontinuity, &input);
             if (FAILED(hr)) return hr;
-            if (FAILED(hr = decode(input.Get()))) return hr;
         }
+        const HRESULT hr = hevc ? decodeHevc(input.Get()) : (input ? decode(input.Get()) : S_FALSE);
+        if (FAILED(hr)) return hr;
         if (!pendingFrames) return NoOutput;
         auto& slot = frames[firstFrame];
         *pts = slot.pts;
@@ -807,7 +977,7 @@ public:
     }
 
     size_t outputBytes() const { return size_t(width) * height * 4; }
-    bool hasReadback() const { return pendingFrames != 0; }
+    bool hasReadback() const { return pendingFrames != 0 || (hevc && inFlight != 0); }
 };
 
 } // namespace
@@ -881,6 +1051,23 @@ extern "C" void* rcr_mf_decoder_new_gpu(uint32_t width, uint32_t height, void* d
     } catch (...) {
         return nullptr;
     }
+}
+
+extern "C" void* rcr_mf_decoder_new_hevc_gpu(uint32_t width, uint32_t height, void* device) {
+    if (!width || !height || width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
+        || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) return nullptr;
+    try {
+        auto decoder = std::make_unique<Decoder>(width, height, true, static_cast<ID3D11Device*>(device), true);
+        return SUCCEEDED(decoder->start()) ? decoder.release() : nullptr;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+extern "C" int rcr_mf_hevc_decode_available() {
+    std::unique_ptr<Decoder> probe(
+        static_cast<Decoder*>(rcr_mf_decoder_new_hevc_gpu(1920, 1080, nullptr)));
+    return probe ? 1 : 0;
 }
 
 extern "C" int rcr_mf_decoder_push_gpu(void* ctx, const uint8_t* annex_b, size_t bytes,

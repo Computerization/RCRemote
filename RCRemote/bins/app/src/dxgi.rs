@@ -874,9 +874,21 @@ mod readback_tests {
     #[test]
     #[ignore = "requires hardware D3D11 video processor and MF H.264 encoder/decoder"]
     fn native_texture_round_trip_preserves_red_and_blue() {
+        texture_round_trip(false);
+    }
+
+    #[test]
+    #[ignore = "requires HEVC hardware encode and D3D11 decode"]
+    fn native_texture_round_trip_hevc() {
+        assert!(crate::hardware_video::hevc_available(), "no HEVC encoder");
+        texture_round_trip(true);
+    }
+
+    fn texture_round_trip(hevc: bool) {
         use std::ffi::c_void;
         use crate::hardware_video::Encoder;
         unsafe extern "C" {
+            fn rcr_mf_decoder_new_hevc_gpu(w: u32, h: u32, device: *mut c_void) -> *mut c_void;
             fn rcr_mf_decoder_new_gpu(w: u32, h: u32, device: *mut c_void) -> *mut c_void;
             fn rcr_mf_decoder_push_gpu(ctx: *mut c_void, input: *const u8, len: usize,
                 pts: i64, out: *mut *mut c_void, output_pts: *mut i64) -> i32;
@@ -893,8 +905,9 @@ mod readback_tests {
             px.copy_from_slice(if i % w < w / 2 { &[0,0,255,255] } else { &[255,0,0,255] });
         }
         let source = upload(&device, w as i32, h as i32, &pixels);
-        let mut encoder = Encoder::new(w as u32, h as u32, 60, 12000).unwrap();
-        let decoder = Decoder(unsafe { rcr_mf_decoder_new_gpu(w as u32, h as u32, std::ptr::null_mut()) });
+        let mut encoder = Encoder::with_codec(w as u32, h as u32, 60, 12000, hevc).unwrap();
+        let create = if hevc { rcr_mf_decoder_new_hevc_gpu } else { rcr_mf_decoder_new_gpu };
+        let decoder = Decoder(unsafe { create(w as u32, h as u32, std::ptr::null_mut()) });
         assert!(!decoder.0.is_null(), "GPU decoder unavailable");
         let mut decoded = 0;
         let mut encoded = 0;
@@ -918,7 +931,7 @@ mod readback_tests {
             decoded += 1;
         }
         timings.sort_unstable();
-        println!("GPU 1080p: encoded={encoded} decoded={decoded} submit_us_p50={} p95={}", timings[29], timings[56]);
+        println!("GPU 1080p hevc={hevc}: encoded={encoded} decoded={decoded} submit_us_p50={} p95={}", timings[29], timings[56]);
         assert!(decoded >= 60);
         // Only the test reads back the last image to verify color and channel order.
         let texture = last.unwrap();

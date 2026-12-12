@@ -1,6 +1,7 @@
 //! Match saved preferences to an authenticated peer and restore its display.
 
 use super::{RelayRates, Session, FRAME_RATES};
+use crate::client::VideoMode;
 use crate::display::Resolution;
 use crate::gui::session_preferences::{self, Preferences};
 use rcremote::{hub::RelayPresets, proto::ALL_MONITORS, rate, session::DeviceId};
@@ -171,7 +172,7 @@ impl Session {
             self.profile =
                 rate::adaptive::Profile::from_wire(preferences.quality).unwrap_or_default();
             self.true_color = preferences.true_color;
-            self.hardware_video_requested = preferences.hardware_video;
+            self.preferred_video_mode = preferences.preferred_video_mode();
             self.clipboard = preferences.clipboard;
             self.view_only = preferences.view_only;
             self.lock_after_disconnect = preferences.lock_after_disconnect;
@@ -250,7 +251,8 @@ impl Session {
             bitrate: saved.bitrate,
             quality: self.profile as u8,
             true_color: self.true_color,
-            hardware_video: self.hardware_video_requested,
+            hardware_video: self.preferred_video_mode != VideoMode::Lossless,
+            video_mode: session_preferences::SavedVideoMode::from_mode(self.preferred_video_mode),
             monitor: saved.monitor,
             resolution: saved.resolution,
             clipboard: self.clipboard,
@@ -355,12 +357,12 @@ mod tests {
         });
         assert_eq!(session.current_preferences(), Some(previous));
         session.goal = 90;
-        session.hardware_video_requested = true;
+        session.preferred_video_mode = VideoMode::Hevc;
         session.restore_preferences_from(Some(first), |_| {
             panic!("a handover must retain live settings")
         });
         assert_eq!(session.current_preferences().unwrap().fps, 90);
-        assert!(session.current_preferences().unwrap().hardware_video);
+        assert_eq!(session.current_preferences().unwrap().preferred_video_mode(), VideoMode::Hevc);
         session.restore_preferences_from(Some(second), |key| {
             assert_eq!(key, second);
             None

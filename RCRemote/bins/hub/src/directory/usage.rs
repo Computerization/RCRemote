@@ -9,7 +9,7 @@ fn valid(s: &UsageSample) -> bool {
             .is_some_and(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
     }) && parts.next().is_none()
         && matches!(s.platform.as_str(), "windows" | "macos" | "linux")
-        && matches!(s.codec.as_str(), "h264" | "delta")
+        && matches!(s.codec.as_str(), "h264" | "hevc" | "lossless" | "raw" | "delta")
         && (1..=1000).contains(&s.target_fps)
         && s.fps <= 2000
         && s.kbps <= 10_000_000

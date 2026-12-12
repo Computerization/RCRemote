@@ -1,10 +1,28 @@
-//! Decode either desktop updates or independently negotiated H.264 access units.
+//! Decode either desktop updates or independently negotiated H.264 or HEVC access units.
 
 use rcremote::{assembler::FrameAssembler, codec, quic::video::Packet};
 use std::{sync::Arc, time::Instant};
 
 #[cfg(windows)]
 mod gpu;
+
+#[cfg(target_os = "macos")]
+mod vt;
+
+#[cfg(target_os = "macos")]
+pub(super) fn vt_decode_available() -> bool {
+    vt::available(vt::Codec::H264)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn hevc_decode_available() -> bool {
+    vt::available(vt::Codec::Hevc)
+}
+
+#[cfg(windows)]
+pub(super) fn hevc_decode_available() -> bool {
+    crate::hardware_video::available() && unsafe { gpu::rcr_mf_hevc_decode_available() > 0 }
+}
 
 #[cfg(windows)]
 use std::{
@@ -62,6 +80,7 @@ struct H264Decoder {
     epoch: u32,
     size: [u32; 2],
     handle: NonNull<c_void>,
+    hevc: bool,
     gpu: bool,
     pixels: Vec<u8>,
     input: Option<(u32, i64)>,
@@ -95,12 +114,17 @@ enum KeyframeRecovery {
 
 #[cfg(windows)]
 impl H264Decoder {
-    fn new(epoch: u32, size: [u32; 2], gpu: bool) -> Option<Self> {
+    fn new(epoch: u32, size: [u32; 2], gpu: bool, hevc: bool) -> Option<Self> {
         if !crate::hardware_video::available() {
             return None;
         }
         let handle = NonNull::new(unsafe {
-            if gpu {
+            if hevc {
+                if !gpu {
+                    return None;
+                }
+                gpu::rcr_mf_decoder_new_hevc_gpu(size[0], size[1], ptr::null_mut())
+            } else if gpu {
                 gpu::rcr_mf_decoder_new_gpu(size[0], size[1], ptr::null_mut())
             } else {
                 rcr_mf_decoder_new(size[0], size[1])
@@ -110,6 +134,7 @@ impl H264Decoder {
             epoch,
             size,
             handle,
+            hevc,
             gpu,
             pixels: Vec::new(),
             input: None,
@@ -239,13 +264,17 @@ pub(super) struct VideoDecoder {
     desktop: FrameAssembler,
     #[cfg(windows)]
     h264: Option<H264Decoder>,
+    #[cfg(target_os = "macos")]
+    h264: Option<vt::Decoder>,
+    #[cfg(target_os = "macos")]
+    consecutive_bad_vt_keyframes: u8,
     #[cfg(windows)]
     gpu_enabled: bool,
     #[cfg(windows)]
     gpu_failed: bool,
     pub(super) last_packet: Option<u32>,
     /// Frame ID of the output returned by the most recent decode or readback.
-    /// The MFT can return an earlier access unit than `last_packet`.
+    /// A buffered decoder can return an earlier access unit than `last_packet`.
     pub(super) output_frame_id: Option<u32>,
 }
 
@@ -289,6 +318,9 @@ impl VideoDecoder {
         if self.readback_wake_at().is_some_and(|wake| now >= wake) {
             let decoder = self.h264.as_mut().unwrap();
             let result = decoder.read(None);
+            if decoder.hevc {
+                return self.finish_h264(result);
+            }
             if decoder.gpu && result.is_err() {
                 self.h264 = None;
                 self.gpu_failed = true;
@@ -305,17 +337,31 @@ impl VideoDecoder {
         self.output_frame_id = None;
         let begin = &packet.begin;
         let payload = packet.payload();
-        if !begin.is_h264() {
+        let is_video = begin.is_video();
+        if !is_video {
             self.discard_h264();
         }
         if !codec::verify_frame(payload, begin.crc) {
-            return Err(DecodeError::BadFrame("CRC mismatch".into()));
+            let result = Err(DecodeError::BadFrame("CRC mismatch".into()));
+            #[cfg(target_os = "macos")]
+            if is_video {
+                return self.account_vt_result(begin.is_keyframe(), result);
+            }
+            return result;
         }
-        if begin.is_h264() {
-            return self.decode_h264(packet);
+        if is_video {
+            let result = self.decode_video(packet, begin.is_hevc());
+            #[cfg(target_os = "macos")]
+            return self.account_vt_result(begin.is_keyframe(), result);
+            #[cfg(not(target_os = "macos"))]
+            return result;
         }
         match self.desktop.assemble(begin, &packet.tiles, payload) {
             Ok(Some(canvas)) => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.consecutive_bad_vt_keyframes = 0;
+                }
                 self.last_packet = Some(begin.frame_id);
                 self.output_frame_id = Some(begin.frame_id);
                 Ok(Decoded::Frame(FramePixels::Cpu(canvas)))
@@ -326,11 +372,15 @@ impl VideoDecoder {
     }
 
     #[cfg(windows)]
-    fn decode_h264(&mut self, packet: &Packet) -> Result<Decoded, DecodeError> {
+    fn decode_video(&mut self, packet: &Packet, hevc: bool) -> Result<Decoded, DecodeError> {
         let begin = &packet.begin;
         let width = u32::from(begin.width);
         let height = u32::from(begin.height);
         let size = [width, height];
+        if hevc && (!self.gpu_enabled || !crate::hardware_video::supports_size(width, height)) {
+            self.discard_h264();
+            return Err(DecodeError::HardwareUnavailable);
+        }
         if !crate::hardware_video::supports_size(width, height)
             || begin.fmt != codec::FMT_BGRA
             || begin.stride != width * 4
@@ -341,13 +391,14 @@ impl VideoDecoder {
         let continuous = self
             .last_packet
             .is_some_and(|id| id.wrapping_add(1) == begin.frame_id);
-        let mut want_gpu = self.gpu_enabled && !self.gpu_failed;
+        let mut want_gpu = hevc || (self.gpu_enabled && !self.gpu_failed);
         if self
             .h264
             .as_ref()
             .is_some_and(|h264| {
                 h264.epoch != packet.epoch
                     || h264.size != size
+                    || h264.hevc != hevc
                     || (begin.is_keyframe() && h264.gpu != want_gpu)
             })
         {
@@ -362,7 +413,7 @@ impl VideoDecoder {
                 return Ok(Decoded::Buffered);
             }
             if matches!(h264.recovery.take(), Some(KeyframeRecovery::Flush)) && !h264.flush() {
-                if h264.gpu {
+                if h264.gpu && !hevc {
                     self.gpu_failed = true;
                     want_gpu = false;
                     rcremote::warn2!("h264_gpu_decode_failed stage=flush");
@@ -377,15 +428,18 @@ impl VideoDecoder {
                 return Ok(Decoded::NeedsKeyframe);
             }
             if want_gpu {
-                self.h264 = H264Decoder::new(packet.epoch, size, true);
+                self.h264 = H264Decoder::new(packet.epoch, size, true, hevc);
                 if self.h264.is_none() {
+                    if hevc {
+                        return Err(DecodeError::HardwareUnavailable);
+                    }
                     self.gpu_failed = true;
                     rcremote::warn2!("h264_gpu_decoder_unavailable stage=init");
                 }
             }
             if self.h264.is_none() {
                 self.h264 = Some(
-                    H264Decoder::new(packet.epoch, size, false)
+                    H264Decoder::new(packet.epoch, size, false, false)
                         .ok_or(DecodeError::HardwareUnavailable)?,
                 );
             }
@@ -394,7 +448,7 @@ impl VideoDecoder {
         }
         let h264 = self.h264.as_mut().unwrap();
         let mut result = h264.push(begin.frame_id, packet.payload());
-        if h264.gpu && result.is_err() {
+        if !hevc && h264.gpu && result.is_err() {
             self.gpu_failed = true;
             self.h264 = None;
             if !begin.is_keyframe() {
@@ -402,7 +456,7 @@ impl VideoDecoder {
                 return Ok(Decoded::HardwareNeedsKeyframe);
             }
             // This access unit can start a fresh CPU-output decoder immediately.
-            let mut cpu = H264Decoder::new(packet.epoch, size, false)
+            let mut cpu = H264Decoder::new(packet.epoch, size, false, false)
                 .ok_or(DecodeError::HardwareUnavailable)?;
             result = cpu.push(begin.frame_id, packet.payload());
             self.h264 = Some(cpu);
@@ -428,13 +482,79 @@ impl VideoDecoder {
         Ok(output)
     }
 
-    #[cfg(not(windows))]
-    fn decode_h264(&mut self, _: &Packet) -> Result<Decoded, DecodeError> {
+    #[cfg(target_os = "macos")]
+    fn decode_video(&mut self, packet: &Packet, hevc: bool) -> Result<Decoded, DecodeError> {
+        let begin = &packet.begin;
+        let size = [u32::from(begin.width), u32::from(begin.height)];
+        if let Err(error) = vt::validate_size(size) {
+            self.discard_h264();
+            return Err(error);
+        }
+        if begin.fmt != codec::FMT_BGRA
+            || begin.stride != size[0] * 4
+            || !packet.tiles.is_empty()
+        {
+            self.discard_h264();
+            return Err(DecodeError::BadFrame("Invalid video frame header".into()));
+        }
+        let codec = if hevc { vt::Codec::Hevc } else { vt::Codec::H264 };
+        let continuous = self.last_packet.is_some_and(|id| id.wrapping_add(1) == begin.frame_id);
+        if self.h264.as_ref().is_some_and(|decoder| {
+            !continuous || decoder.epoch != packet.epoch || decoder.size != size || decoder.codec != codec
+        }) {
+            self.discard_h264();
+        }
+        if self.h264.is_none() {
+            if !begin.is_keyframe() {
+                return Ok(Decoded::NeedsKeyframe);
+            }
+            self.h264 = Some(vt::Decoder::new(packet.epoch, size, codec));
+            self.desktop = FrameAssembler::new();
+        }
+        let decoder = self.h264.as_mut().unwrap();
+        match decoder.push(packet.payload(), begin.is_keyframe()) {
+            Ok(pixels) => {
+                self.last_packet = Some(begin.frame_id);
+                if let Some(pixels) = pixels {
+                    self.output_frame_id = Some(begin.frame_id);
+                    Ok(Decoded::Frame(FramePixels::Cpu(pixels)))
+                } else {
+                    Ok(Decoded::Buffered)
+                }
+            }
+            Err(error) => {
+                self.discard_h264();
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn account_vt_result(
+        &mut self,
+        keyframe: bool,
+        result: Result<Decoded, DecodeError>,
+    ) -> Result<Decoded, DecodeError> {
+        const BAD_KEYFRAME_LIMIT: u8 = 3;
+        if matches!(result, Ok(Decoded::Frame(_))) {
+            self.consecutive_bad_vt_keyframes = 0;
+        } else if keyframe && matches!(result, Err(DecodeError::BadFrame(_))) {
+            self.discard_h264();
+            self.consecutive_bad_vt_keyframes = self.consecutive_bad_vt_keyframes.saturating_add(1);
+            if self.consecutive_bad_vt_keyframes >= BAD_KEYFRAME_LIMIT {
+                return Err(DecodeError::HardwareUnavailable);
+            }
+        }
+        result
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn decode_video(&mut self, _: &Packet, _: bool) -> Result<Decoded, DecodeError> {
         Err(DecodeError::HardwareUnavailable)
     }
 
     pub(super) fn discard_h264(&mut self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if self.h264.take().is_some() {
             self.desktop.need_keyframe = true;
         }
@@ -442,6 +562,8 @@ impl VideoDecoder {
 
     pub(super) fn reset(&mut self) {
         self.desktop.need_keyframe = true;
+        #[cfg(target_os = "macos")]
+        self.discard_h264();
         // The next IDR can flush the retained transform. A freshly created
         // software fallback already has no queued frames or references.
         #[cfg(windows)]
@@ -449,5 +571,28 @@ impl VideoDecoder {
             h264.readback = None;
             h264.recovery.get_or_insert(KeyframeRecovery::Flush);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_bad_keyframes_trigger_fallback_even_across_packet_recovery() {
+        let mut decoder = VideoDecoder::default();
+        let bad = || Err(DecodeError::BadFrame("bad picture".into()));
+        for _ in 0..2 {
+            assert!(matches!(decoder.account_vt_result(true, bad()), Err(DecodeError::BadFrame(_))));
+            decoder.reset();
+            assert!(matches!(decoder.account_vt_result(false, bad()), Err(DecodeError::BadFrame(_))));
+        }
+        assert!(matches!(
+            decoder.account_vt_result(true, bad()),
+            Err(DecodeError::HardwareUnavailable)
+        ));
+        let frame = Ok(Decoded::Frame(FramePixels::Cpu(Arc::new(vec![0; 4]))));
+        assert!(matches!(decoder.account_vt_result(true, frame), Ok(Decoded::Frame(_))));
+        assert!(matches!(decoder.account_vt_result(true, bad()), Err(DecodeError::BadFrame(_))));
     }
 }

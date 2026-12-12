@@ -28,6 +28,8 @@ pub enum FrameMode {
     H264Key = 2,
     /// H.264 access unit that depends on preceding frames.
     H264Delta = 3,
+    HevcKey = 4,
+    HevcDelta = 5,
 }
 
 #[derive(Debug, Clone)]
@@ -52,8 +54,14 @@ pub struct FrameBegin {
 
 impl FrameBegin {
     pub fn is_keyframe(&self) -> bool {
-        self.mode == FrameMode::Full as u8 || self.mode == FrameMode::H264Key as u8
+        self.mode == FrameMode::Full as u8 || self.mode == FrameMode::H264Key as u8 || self.mode == FrameMode::HevcKey as u8
     }
+
+    pub fn is_hevc(&self) -> bool {
+        self.mode == FrameMode::HevcKey as u8 || self.mode == FrameMode::HevcDelta as u8
+    }
+
+    pub fn is_video(&self) -> bool { self.is_h264() || self.is_hevc() }
 
     pub fn is_h264(&self) -> bool {
         self.mode == FrameMode::H264Key as u8 || self.mode == FrameMode::H264Delta as u8

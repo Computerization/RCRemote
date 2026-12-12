@@ -13,6 +13,8 @@ use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_
 extern "C" {
     // Version the symbol whenever the C ABI changes, so an old native object
     // fails to link instead of silently ignoring the status argument.
+    fn rcr_mf_hevc_encode_available() -> i32;
+    fn rcr_mf_encoder_new_hevc(width: u32, height: u32, fps: u32, kbps: u32, status: *mut i32) -> *mut c_void;
     fn rcr_mf_encoder_new_v2(width: u32, height: u32, fps: u32, kbps: u32, status: *mut i32) -> *mut c_void;
     fn rcr_mf_encoder_set_bitrate(encoder: *mut c_void, kbps: u32) -> i32;
     fn rcr_mf_encoder_push(
@@ -41,6 +43,11 @@ pub(crate) fn supports_size(width: u32, height: u32) -> bool {
         && width % 2 == 0
         && height % 2 == 0
         && width * height <= 4096 * 2304
+}
+
+pub(crate) fn hevc_available() -> bool {
+    static HEVC: LazyLock<bool> = LazyLock::new(|| available() && unsafe { rcr_mf_hevc_encode_available() > 0 });
+    *HEVC
 }
 
 pub(crate) fn available() -> bool {
@@ -85,6 +92,10 @@ impl std::fmt::Display for EncoderError {
 
 impl Encoder {
     pub fn new(width: u32, height: u32, fps: u32, kbps: u32) -> Result<Self, EncoderError> {
+        Self::with_codec(width, height, fps, kbps, false)
+    }
+
+    pub fn with_codec(width:u32,height:u32,fps:u32,kbps:u32,hevc:bool) -> Result<Self,EncoderError> {
         if !supports_size(width, height) {
             return Err(EncoderError::UnsupportedSize);
         }
@@ -93,7 +104,8 @@ impl Encoder {
         }
         // The owning capture thread creates, uses and destroys the COM object.
         let mut status = 0i32;
-        NonNull::new(unsafe { rcr_mf_encoder_new_v2(width, height, fps, kbps, &mut status) })
+        let create = if hevc { rcr_mf_encoder_new_hevc } else { rcr_mf_encoder_new_v2 };
+        NonNull::new(unsafe { create(width, height, fps, kbps, &mut status) })
             .map(Self)
             .ok_or(EncoderError::InitializationFailed(status))
     }
