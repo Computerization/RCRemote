@@ -94,8 +94,13 @@ function Get-BridgeService {
         throw "Unexpected configuration for $serviceName."
     }
     if ($service -and $service.State -ne 'Stop Pending') {
-        $descriptor = (& $sc sdshow $serviceName | Where-Object { $_ -match '^\s*[ODGS]:' } | Select-Object -First 1)
-        if ($LASTEXITCODE -or -not $descriptor) { throw "Could not read ACL for $serviceName." }
+        # Let sc.exe exit before selecting the SDDL line. Select-Object -First
+        # on the native pipeline can stop sc.exe after it writes valid SDDL.
+        $aclOutput = @(& $sc sdshow $serviceName)
+        $aclExitCode = $LASTEXITCODE
+        if ($aclExitCode -ne 0) { throw "Could not read ACL for $serviceName (sc.exe sdshow exit code $aclExitCode)." }
+        $descriptor = $aclOutput | Where-Object { $_ -match '^\s*[ODGS]:' } | Select-Object -First 1
+        if (-not $descriptor) { throw "Could not read ACL for $serviceName (sc.exe sdshow returned no SDDL)." }
         $raw = [Security.AccessControl.RawSecurityDescriptor]::new($descriptor.Trim())
         if ($null -eq $raw.DiscretionaryAcl -or ($raw.Owner -and $raw.Owner.Value -notin $trusted)) {
             throw "Untrusted service security descriptor for $serviceName."
