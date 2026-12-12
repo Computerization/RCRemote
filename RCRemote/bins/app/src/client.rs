@@ -37,7 +37,15 @@ mod bulk;
 use frame_damage::{DamageHistory, FrameStamp};
 use video_decode::{DecodeError, Decoded, FramePixels, VideoDecoder};
 
+#[cfg(target_os = "macos")]
+pub(crate) use video_decode::PlatformGpuFrame as MacGpuFrame;
+#[cfg(target_os = "linux")]
+pub(crate) use video_decode::PlatformGpuFrame as LinuxGpuFrame;
+
+#[derive(Clone)]
 pub struct FrameInfo {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) gpu_surface: Option<Arc<video_decode::PlatformGpuFrame>>,
     pub width: u32,
     pub height: u32,
     pub stride: usize,
@@ -287,6 +295,8 @@ struct Outbox {
     peer_accepts_video_decoder_caps: AtomicBool,
     #[cfg(windows)]
     gpu_decode_enabled: AtomicBool,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    gpu_surface_formats: std::sync::atomic::AtomicU8,
     #[cfg(windows)]
     video_sink: Mutex<Option<VideoSink>>,
     target_fps: AtomicU32,
@@ -1191,6 +1201,18 @@ impl ClientHandle {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn gpu_surface_formats(&self) -> u8 {
+        self.out.gpu_surface_formats.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn set_gpu_surface_formats(&self, formats: u8) {
+        if self.out.gpu_surface_formats.swap(formats, Ordering::AcqRel) != formats {
+            self.request_keyframe();
+        }
+    }
+
     /// Keep H.264 selected and resume with CPU pixels at an IDR.
     #[cfg(windows)]
     pub fn gpu_decode_failed(&self) {
@@ -1746,7 +1768,9 @@ impl Presentation {
 }
 
 fn codec_label(begin: &codec::FrameBegin) -> &'static str {
-    if begin.is_av1() { "av1" }
+    if begin.video_codec() == Some(VIDEO_CODEC_H264_444) { "h264_444" }
+    else if begin.video_codec() == Some(VIDEO_CODEC_AVC444) { "avc444" }
+    else if begin.is_av1() { "av1" }
     else if begin.is_hevc() { "hevc" }
     else if begin.is_h264() { "h264" }
     else if begin.fmt == codec::FMT_BGRA && begin.comp == 0 { "raw" }
@@ -1767,7 +1791,12 @@ fn ready_frame(
         FramePixels::Cpu(data) => (data, None),
         FramePixels::Gpu(texture) => (Arc::default(), Some(texture)),
     };
-    #[cfg(not(windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let (data, gpu_surface) = match pixels {
+        FramePixels::Cpu(data) => (data, None),
+        FramePixels::Surface(surface) => (Arc::default(), Some(surface)),
+    };
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     let FramePixels::Cpu(data) = pixels;
     FrameInfo {
         width: begin.width.into(),
@@ -1776,8 +1805,10 @@ fn ready_frame(
         data,
         #[cfg(windows)]
         gpu_texture,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        gpu_surface,
         monitor: begin.monitor,
-        true_color: !begin.is_video() && begin.fmt == codec::FMT_BGRA,
+        true_color: (!begin.is_video() && begin.fmt == codec::FMT_BGRA) || matches!(begin.video_codec(), Some(VIDEO_CODEC_H264_444 | VIDEO_CODEC_AVC444)),
         hardware_video: begin.is_video(),
         codec_label: codec_label(begin),
         session,
@@ -1893,6 +1924,8 @@ fn receive(
         }
 
         let now = Instant::now();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        decoder.set_surface_formats(out.gpu_surface_formats.load(Ordering::Acquire));
         #[cfg(windows)]
         if decoder.set_gpu_enabled(out.gpu_decode_enabled.load(Ordering::Acquire)) {
             presentation.invalidate();
@@ -1976,7 +2009,7 @@ fn receive(
                 let request = out.video_codec_request.load(Ordering::Acquire);
                 let codec = out.modes.wire.load(Ordering::Acquire);
                 if request != 0
-                    && (matches!(codec, VIDEO_CODEC_H264 | VIDEO_CODEC_HEVC | VIDEO_CODEC_AV1)
+                    && (matches!(codec, VIDEO_CODEC_H264 | VIDEO_CODEC_HEVC | VIDEO_CODEC_AV1 | VIDEO_CODEC_H264_444 | VIDEO_CODEC_AVC444)
                         || confirmed_codec_epoch != Some((request, codec, packet.epoch)))
                 {
                     continue;
@@ -2113,7 +2146,7 @@ fn receive(
                     confirmed_codec_epoch = Some((f.seq, *codec, u32::from_le_bytes([*a, *b, *c, *d])));
                 }
                 [id] if out.modes.advertise(*id,direct) => {
-                    if *id == VIDEO_CODEC_AV1
+                    if matches!(*id, VIDEO_CODEC_AV1 | VIDEO_CODEC_H264_444 | VIDEO_CODEC_AVC444)
                         && !out.peer_accepts_video_decoder_caps.swap(true, Ordering::AcqRel)
                     {
                         out.report_video_decoders();
@@ -2406,7 +2439,9 @@ mod tests {
             Command::Send(message) if message.kind == MsgType::VideoCodec => Some(message.payload),
             _ => None,
         }).collect();
-        assert_eq!(payloads, [vec![VIDEO_DECODER_CAPABILITIES, VIDEO_DECODER_MASK], vec![VIDEO_CODEC_AV1]]);
+        assert_eq!(payloads.last(), Some(&vec![VIDEO_CODEC_AV1]));
+        assert_eq!(payloads[0][0], VIDEO_DECODER_CAPABILITIES);
+        assert_ne!(payloads[0][1] & (1 << VIDEO_CODEC_AV1), 0);
         let av1_request = out.video_codec_request.load(Ordering::Acquire);
         assert!(!out.fallback_video(None, Some(av1_request - 1), true, &events));
         assert!(out.fallback_video(None, Some(av1_request), true, &events));

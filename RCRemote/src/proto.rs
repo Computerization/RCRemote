@@ -113,6 +113,10 @@ pub const VIDEO_CODEC_RAW: u8 = 2;
 pub const VIDEO_CODEC_HEVC: u8 = 3;
 pub const VIDEO_CODEC_LOSSLESS: u8 = 4;
 pub const VIDEO_CODEC_AV1: u8 = 5;
+/// H.264 High 4:4:4 Predictive, negotiated independently from 4:2:0 H.264.
+pub const VIDEO_CODEC_H264_444: u8 = 6;
+/// AVC444v2 main/auxiliary H.264 4:2:0 components in an RCRemote envelope.
+pub const VIDEO_CODEC_AVC444: u8 = 7;
 
 /// Tag for a two-byte VideoCodec message carrying the controller's decoder mask.
 pub const VIDEO_DECODER_CAPABILITIES: u8 = 0;
@@ -120,7 +124,8 @@ pub const VIDEO_DECODER_CAPABILITIES: u8 = 0;
 /// A confirmation echoes the controller's selection sequence in the frame header.
 pub const VIDEO_CODEC_EPOCH: u8 = 1;
 pub const VIDEO_DECODER_MASK: u8 =
-    (1 << VIDEO_CODEC_H264) | (1 << VIDEO_CODEC_HEVC) | (1 << VIDEO_CODEC_AV1);
+    (1 << VIDEO_CODEC_H264) | (1 << VIDEO_CODEC_HEVC) | (1 << VIDEO_CODEC_AV1)
+        | (1 << VIDEO_CODEC_H264_444) | (1 << VIDEO_CODEC_AVC444);
 
 impl MsgType {
     pub fn from_u16(v: u16) -> Option<MsgType> {

@@ -352,6 +352,7 @@ impl Backend for WindowsBackend {
         out.startup = self.startup;
         out.auto_update = self.auto_update;
         out.update_status = self.update_status.clone();
+        out.update_migration = updater::migration_pending();
         out.update_prompt = self.available_update.as_ref().filter(|_| self.update_prompt && !self.close_prompt)
             .map(|update| update.version.clone());
         out.close_behavior = self.close_behavior;

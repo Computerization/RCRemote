@@ -64,7 +64,7 @@ import { createListCollapse } from "./list-collapse.js";
   const telemetryRoles = new Map([["controller", "主控端"], ["host", "被控端"]]);
   const telemetryRoutes = new Map([["direct", "直连"], ["relay", "中继"]]);
   const telemetryCodecs = new Map([
-    ["h264", "H.264 视频"], ["hevc", "HEVC 视频"], ["av1", "AV1 视频"],
+    ["h264", "H.264 视频"], ["hevc", "HEVC 视频"], ["av1", "AV1 视频"], ["h264_444", "H.264 4:4:4"], ["avc444", "AVC444v2"],
     ["lossless", "无损差分"], ["raw", "原始像素"], ["delta", "桌面差分"],
   ]);
   const telemetryGroups = new Map([

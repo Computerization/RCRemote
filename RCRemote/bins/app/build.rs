@@ -54,13 +54,16 @@ fn main() {
         println!("cargo:rerun-if-changed=native/macos_host.m");
         println!("cargo:rerun-if-changed=native/macos_encoder.m");
         println!("cargo:rerun-if-changed=native/macos_decoder.m");
+        println!("cargo:rerun-if-changed=native/macos_video_present.m");
+        println!("cargo:rerun-if-changed=native/macos_video_present_color.h");
         cc::Build::new()
+            .file("native/macos_video_present.m")
             .file("native/macos_encoder.m")
             .file("native/macos_decoder.m")
             .file("native/macos_host.m")
             .flag("-fobjc-arc")
             .compile("rcr_macos_host");
-        for framework in ["AppKit", "CoreGraphics", "CoreMedia", "CoreVideo", "Foundation", "VideoToolbox"] {
+        for framework in ["AppKit", "CoreGraphics", "CoreMedia", "CoreVideo", "Foundation", "VideoToolbox", "Metal", "OpenGL", "IOSurface"] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
         return;

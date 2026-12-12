@@ -1,7 +1,7 @@
 //! Per-connection codec negotiation from advertised encoders and local decoders.
 use super::{ClientHandle, Outbox, VideoCodecSelection};
 use rcremote::proto::{
-    VIDEO_CODEC_AV1, VIDEO_CODEC_DESKTOP, VIDEO_CODEC_H264, VIDEO_CODEC_HEVC, VIDEO_CODEC_LOSSLESS, VIDEO_CODEC_RAW,
+    VIDEO_CODEC_H264_444, VIDEO_CODEC_AVC444, VIDEO_CODEC_AV1, VIDEO_CODEC_DESKTOP, VIDEO_CODEC_H264, VIDEO_CODEC_HEVC, VIDEO_CODEC_LOSSLESS, VIDEO_CODEC_RAW,
 };
 use std::sync::{
     atomic::{AtomicU8, Ordering},
@@ -17,6 +17,8 @@ pub(crate) enum VideoMode {
     H264,
     Hevc,
     Av1,
+    H264444,
+    Avc444,
     Lossless,
     Raw,
 }
@@ -29,6 +31,8 @@ impl VideoMode {
             Self::H264 => VIDEO_CODEC_H264,
             Self::Hevc => VIDEO_CODEC_HEVC,
             Self::Av1 => VIDEO_CODEC_AV1,
+            Self::H264444 => VIDEO_CODEC_H264_444,
+            Self::Avc444 => VIDEO_CODEC_AVC444,
             Self::Lossless => VIDEO_CODEC_LOSSLESS,
             Self::Raw => VIDEO_CODEC_RAW,
         })
@@ -66,6 +70,7 @@ fn local_decoder(codec: u8) -> bool {
                 std::sync::LazyLock::new(super::video_decode::av1_decode_available);
             *AVAILABLE
         }
+        VIDEO_CODEC_H264_444 | VIDEO_CODEC_AVC444 => crate::full_chroma::decode_available(codec),
         VIDEO_CODEC_DESKTOP | VIDEO_CODEC_LOSSLESS | VIDEO_CODEC_RAW => true,
         _ => false,
     }
@@ -84,7 +89,7 @@ impl Modes {
     }
 
     pub(super) fn advertise(&self, codec: u8, direct: bool) -> bool {
-        if !matches!(codec, VIDEO_CODEC_H264 | VIDEO_CODEC_HEVC | VIDEO_CODEC_AV1 | VIDEO_CODEC_LOSSLESS | VIDEO_CODEC_RAW)
+        if !matches!(codec, VIDEO_CODEC_H264 | VIDEO_CODEC_HEVC | VIDEO_CODEC_AV1 | VIDEO_CODEC_H264_444 | VIDEO_CODEC_AVC444 | VIDEO_CODEC_LOSSLESS | VIDEO_CODEC_RAW)
             || (codec == VIDEO_CODEC_RAW && !direct)
         {
             return false;
@@ -135,7 +140,7 @@ impl Outbox {
     }
 
     pub(super) fn report_video_decoders(&self) {
-        let mask = [VIDEO_CODEC_H264, VIDEO_CODEC_HEVC, VIDEO_CODEC_AV1]
+        let mask = [VIDEO_CODEC_H264, VIDEO_CODEC_HEVC, VIDEO_CODEC_AV1, VIDEO_CODEC_H264_444, VIDEO_CODEC_AVC444]
             .into_iter()
             .filter(|&id| self.local_video_mode(id))
             .fold(0, |mask, id| mask | (1 << id));
@@ -155,12 +160,12 @@ impl Outbox {
         if self.modes.wire.swap(codec, Ordering::AcqRel) == codec {
             return;
         }
-        *selection = if matches!(codec, VIDEO_CODEC_H264 | VIDEO_CODEC_HEVC | VIDEO_CODEC_AV1) {
+        *selection = if matches!(codec, VIDEO_CODEC_H264 | VIDEO_CODEC_HEVC | VIDEO_CODEC_AV1 | VIDEO_CODEC_H264_444 | VIDEO_CODEC_AVC444) {
             VideoCodecSelection::Starting(Instant::now())
         } else {
             VideoCodecSelection::Desktop
         };
-        if codec == VIDEO_CODEC_AV1 {
+        if matches!(codec, VIDEO_CODEC_AV1 | VIDEO_CODEC_H264_444 | VIDEO_CODEC_AVC444) {
             self.report_video_decoders();
         }
         self.select_video_codec(codec);

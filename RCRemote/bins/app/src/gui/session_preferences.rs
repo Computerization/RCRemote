@@ -18,6 +18,8 @@ pub(super) enum SavedVideoMode {
     H264,
     Hevc,
     Av1,
+    H264444,
+    Avc444,
     Lossless,
 }
 
@@ -29,6 +31,8 @@ impl SavedVideoMode {
             VideoMode::H264 => Some(Self::H264),
             VideoMode::Hevc => Some(Self::Hevc),
             VideoMode::Av1 => Some(Self::Av1),
+            VideoMode::H264444 => Some(Self::H264444),
+            VideoMode::Avc444 => Some(Self::Avc444),
             VideoMode::Lossless => Some(Self::Lossless),
         }
     }
@@ -80,6 +84,8 @@ impl Preferences {
             Some(SavedVideoMode::H264) => VideoMode::H264,
             Some(SavedVideoMode::Hevc) => VideoMode::Hevc,
             Some(SavedVideoMode::Av1) => VideoMode::Av1,
+            Some(SavedVideoMode::H264444) => VideoMode::H264444,
+            Some(SavedVideoMode::Avc444) => VideoMode::Avc444,
             Some(SavedVideoMode::Lossless) => VideoMode::Lossless,
             None if self.hardware_video => VideoMode::Auto,
             None => VideoMode::Lossless,

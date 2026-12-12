@@ -45,10 +45,10 @@ impl Packet {
             .ok_or("画面头不完整")?;
         let epoch = u32::from_le_bytes(header[..4].try_into().unwrap());
         let begin = FrameBegin::decode(&header[4..])?;
-        if begin.mode > FrameMode::Av1Delta as u8 {
+        if begin.mode > FrameMode::Avc444Delta as u8 {
             return Err("Unknown frame mode".into());
         }
-        if begin.is_av1()
+        if (begin.is_av1() || matches!(begin.mode, 8..=11))
             && (begin.width == 0
                 || begin.height == 0
                 || begin.fmt != FMT_BGRA
@@ -58,7 +58,7 @@ impl Packet {
                 || begin.tile != 0
                 || begin.tile_count != 0)
         {
-            return Err("Invalid AV1 frame header".into());
+            return Err("Invalid encoded video frame header".into());
         }
         let count = usize::from(begin.tile_count);
         let payload_offset = header.len() + count * TILE_HEADER;

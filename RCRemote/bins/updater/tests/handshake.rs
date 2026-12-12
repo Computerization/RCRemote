@@ -128,15 +128,35 @@ fn is_elevated() -> bool {
 
 #[test]
 fn real_parent_wait_and_setup_failure_restore_client_and_helper() {
-    exercise_handoff(false);
+    exercise_handoff(false, None);
 }
 
 #[test]
 fn real_parent_wait_and_success_confirm_the_new_client() {
-    exercise_handoff(true);
+    exercise_handoff(true, None);
 }
 
-fn exercise_handoff(success: bool) {
+// Set both paths to exercise the root-level manifest's actual legacy Setup with
+// a copy of the published updater, independently of the new helper binary.
+#[test]
+fn published_helper_can_install_the_lowest_privilege_bridge() {
+    let Some(compiler) = std::env::var_os("RCR_TEST_ISCC") else {
+        return;
+    };
+    let Some(helper) = std::env::var_os("RCR_TEST_LEGACY_HELPER") else {
+        return;
+    };
+    assert!(
+        !is_elevated(),
+        "the v1.8.52 helper fixture needs a normal user session"
+    );
+    exercise_handoff(
+        true,
+        Some((&PathBuf::from(compiler), &PathBuf::from(helper))),
+    );
+}
+
+fn exercise_handoff(success: bool, legacy: Option<(&Path, &Path)>) {
     let root = Sandbox::new();
     let app = &root.0;
     let stage = app.join(".rcr-update-ABCD-2345-MNPQ");
@@ -157,8 +177,10 @@ fn exercise_handoff(success: bool) {
         .status()
         .unwrap()
         .success());
-    fs::copy(&client, &setup).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_rcr-updater"), &helper).unwrap();
+    let baseline_helper = legacy
+        .map(|(_, helper)| helper)
+        .unwrap_or_else(|| Path::new(env!("CARGO_BIN_EXE_rcr-updater")));
+    fs::copy(baseline_helper, &helper).unwrap();
     fs::copy(&helper, stage.join("rcr-updater.exe")).unwrap();
     let original_client = hash(&client);
     let original_helper = hash(&helper);
@@ -168,7 +190,32 @@ fn exercise_handoff(success: bool) {
         Vec::new()
     };
     next.extend_from_slice(b"replacement client");
-    let next_hash = format!("{:x}", Sha256::digest(next));
+    let next_hash = format!("{:x}", Sha256::digest(&next));
+    if let Some((compiler, _)) = legacy {
+        let payload = app.join("new-desktop.exe");
+        fs::write(&payload, &next).unwrap();
+        let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installer/windows.iss");
+        let result = Command::new(compiler)
+            .args([
+                "/Q",
+                "/DLegacyMigration",
+                "/DLegacyFixture",
+                "/DAppVersion=1.0.0",
+            ])
+            .arg(format!("/DAppExe={}", payload.display()))
+            .arg(format!("/DUpdaterExe={}", baseline_helper.display()))
+            .arg(format!("/O{}", stage.display()))
+            .arg(installer)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    } else {
+        fs::copy(&client, &setup).unwrap();
+    }
     let mut parent = Command::new(&client);
     parent
         .arg("parent")
@@ -252,12 +299,13 @@ fn exercise_handoff(success: bool) {
         assert!(log.contains("install_failed stage=run_setup exit_code=4"));
         assert!(log.contains("original_restarted emergency=false"));
     }
-    assert_eq!(
-        fs::read_to_string(logs.join("update-setup.log"))
-            .unwrap()
-            .trim(),
-        "Setup fixture"
-    );
+    let setup_log = fs::read_to_string(logs.join("update-setup.log")).unwrap();
+    if legacy.is_some() {
+        assert!(app.join("rcr-machine-migration").is_file());
+        assert!(setup_log.contains("RCRemote: closed 0 additional desktop instances."));
+    } else {
+        assert_eq!(setup_log.trim(), "Setup fixture");
+    }
     assert!(!log.contains("fixture-request"));
     assert!(!log.contains(app.to_str().unwrap()));
     fs::write(app.join("client-stop"), "").unwrap();

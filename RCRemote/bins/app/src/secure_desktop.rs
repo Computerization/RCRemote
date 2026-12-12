@@ -45,7 +45,6 @@ use windows::Win32::System::Services::{
     SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
     SERVICE_STATUS,
 };
-use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -54,9 +53,8 @@ use windows::Win32::System::IO::{
     CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
 };
 use windows::Win32::UI::Shell::{
-    FOLDERID_ProgramData, SHGetKnownFolderPath, ShellExecuteW, KF_FLAG_DEFAULT,
+    FOLDERID_ProgramData, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 pub const SERVICE_NAME: &str = "RCRemoteSecureDesktop";
 pub const PROTOCOL_VERSION: u32 = 2;
@@ -997,54 +995,9 @@ pub fn service_status() -> ServiceStatus {
     }
 }
 
-/// 通过 UAC 提权运行安装脚本（弹一次系统提权确认）。
-pub fn install() -> Result<(), String> {
-    run_script("Install")
-}
-
-pub fn uninstall() -> Result<(), String> {
-    run_script("Uninstall")
-}
-
-fn run_script(action: &str) -> Result<(), String> {
-    const SCRIPT: &str = include_str!("../../../installer/secure-desktop.ps1");
-    let exe = std::env::current_exe().map_err(|e| format!("定位程序路径失败: {e}"))?;
-    let exe = exe.to_str().ok_or("程序路径无法转换为 Unicode")?;
-    let sid = current_user_sid().ok_or("无法读取当前用户 SID")?;
-    // Keep the elevated payload and path out of writable files and command syntax.
-    let hex = |value: &str| -> String { value.bytes().map(|byte| format!("{byte:02x}")).collect() };
-    let script_hex = hex(SCRIPT);
-    let exe_hex = hex(exe);
-    let params = format!(
-        "-NoProfile -NonInteractive -WindowStyle Hidden -Command \"$ErrorActionPreference='Stop'; function FromHex($h) {{$b=[byte[]]::new($h.Length / 2); for($i=0;$i -lt $b.Length;$i++){{$b[$i]=[Convert]::ToByte($h.Substring(2*$i,2),16)}}; [Text.Encoding]::UTF8.GetString($b)}}; & ([ScriptBlock]::Create((FromHex '{script_hex}'))) -Action {action} -ClientPath (FromHex '{exe_hex}') -UserSid {sid}\""
-    );
-    if params.len() > 30_000 {
-        return Err("安装程序的命令行超出 Windows 长度限制".into());
-    }
-    let mut system_directory = [0u16; 260];
-    let len = unsafe { GetSystemDirectoryW(Some(&mut system_directory)) } as usize;
-    if len == 0 || len >= system_directory.len() {
-        return Err("无法定位 Windows 系统目录".into());
-    }
-    let powershell = PathBuf::from(String::from_utf16_lossy(&system_directory[..len]))
-        .join(r"WindowsPowerShell\v1.0\powershell.exe");
-    let powershell = wide(powershell.to_str().ok_or("系统目录无法转换为 Unicode")?);
-    let params = wide(&params);
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            windows::core::w!("runas"),
-            PCWSTR(powershell.as_ptr()),
-            PCWSTR(params.as_ptr()),
-            None,
-            SW_HIDE,
-        )
-    };
-    let code = result.0 as isize;
-    if code <= 32 {
-        return Err(format!("启动安装程序失败（代码 {code}）"));
-    }
-    Ok(())
+pub fn enrolled_here() -> bool {
+    let Some(sid) = current_user_sid() else { return false };
+    Config::load().is_ok_and(|config| config.user_sid.as_deref() == Some(sid.as_str()))
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ use rcremote::{assembler::FrameAssembler, codec, quic::video::Packet};
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use rcremote::proto::{VIDEO_CODEC_AV1, VIDEO_CODEC_H264, VIDEO_CODEC_HEVC};
 use std::{sync::Arc, time::Instant};
+mod full_chroma;
 
 #[cfg(windows)]
 mod gpu;
@@ -86,7 +87,12 @@ pub(super) enum Decoded {
     HardwareNeedsKeyframe,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use platform::GpuFrame as PlatformGpuFrame;
+
 pub(super) enum FramePixels {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Surface(Arc<PlatformGpuFrame>),
     Cpu(Arc<Vec<u8>>),
     #[cfg(windows)]
     Gpu(windows::Win32::Graphics::Direct3D11::ID3D11Texture2D),
@@ -278,6 +284,7 @@ impl Drop for H264Decoder {
 #[derive(Default)]
 pub(super) struct VideoDecoder {
     desktop: FrameAssembler,
+    full_chroma: Option<full_chroma::State>,
     #[cfg(windows)]
     h264: Option<H264Decoder>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -286,6 +293,8 @@ pub(super) struct VideoDecoder {
     consecutive_bad_hw_keyframes: u8,
     #[cfg(windows)]
     gpu_enabled: bool,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    surface_formats: u8,
     #[cfg(windows)]
     gpu_failed: bool,
     pub(super) last_packet: Option<u32>,
@@ -295,6 +304,13 @@ pub(super) struct VideoDecoder {
 }
 
 impl VideoDecoder {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn set_surface_formats(&mut self, formats: u8) {
+        // Platform decoders can read back retained surfaces without losing references.
+        // A GPU upgrade is applied at the keyframe requested by the renderer.
+        self.surface_formats = formats;
+    }
+
     #[cfg(windows)]
     pub(super) fn set_gpu_enabled(&mut self, enabled: bool) -> bool {
         self.gpu_enabled = enabled;
@@ -308,7 +324,11 @@ impl VideoDecoder {
     pub(super) fn reset_stream(&mut self) {
         #[cfg(windows)]
         let gpu_failed = self.gpu_failed;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let formats = self.surface_formats;
         *self = Self::default();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        { self.surface_formats = formats; }
         #[cfg(windows)]
         {
             self.gpu_failed = gpu_failed;
@@ -366,12 +386,22 @@ impl VideoDecoder {
             return result;
         }
         if let Some(video_codec) = video_codec {
+            if crate::full_chroma_session::is_full_chroma(video_codec) {
+                self.discard_h264();
+                self.desktop = FrameAssembler::new();
+                let result = full_chroma::decode(&mut self.full_chroma, packet, video_codec)?;
+                self.last_packet = Some(begin.frame_id);
+                if matches!(&result, Decoded::Frame(_)) { self.output_frame_id = Some(begin.frame_id); }
+                return Ok(result);
+            }
+            self.full_chroma = None;
             let result = self.decode_video(packet, video_codec);
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             return self.account_hw_result(begin.is_keyframe(), result);
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             return result;
         }
+        self.full_chroma = None;
         match self.desktop.assemble(begin, &packet.tiles, payload) {
             Ok(Some(canvas)) => {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -534,12 +564,15 @@ impl VideoDecoder {
             self.desktop = FrameAssembler::new();
         }
         let decoder = self.h264.as_mut().unwrap();
-        match decoder.push(packet.payload(), begin.is_keyframe()) {
+        match decoder.push_frame(packet.payload(), begin.is_keyframe(), self.surface_formats) {
             Ok(pixels) => {
                 self.last_packet = Some(begin.frame_id);
                 if let Some(pixels) = pixels {
                     self.output_frame_id = Some(begin.frame_id);
-                    Ok(Decoded::Frame(FramePixels::Cpu(pixels)))
+                    Ok(Decoded::Frame(match pixels {
+                        platform::Frame::Cpu(data) => FramePixels::Cpu(data),
+                        platform::Frame::Gpu(frame) => FramePixels::Surface(frame),
+                    }))
                 } else {
                     Ok(Decoded::Buffered)
                 }

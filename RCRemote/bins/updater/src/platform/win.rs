@@ -20,9 +20,182 @@ use windows_sys::Win32::{
         TOKEN_USER,
     },
     Storage::FileSystem::*,
+    System::Com::CoTaskMemFree,
+    System::Registry::{RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ},
+    System::SystemInformation::GetSystemDirectoryW,
     System::{Diagnostics::ToolHelp::*, Threading::*},
+    UI::Shell::{
+        FOLDERID_LocalAppData, FOLDERID_ProgramFilesX64, SHGetKnownFolderPath, ShellExecuteExW,
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    },
     UI::WindowsAndMessaging::*,
 };
+
+fn known_folder(id: &windows_sys::core::GUID) -> Result<PathBuf> {
+    let mut name = null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(id, 0, null_mut(), &mut name) };
+    if hr < 0 || name.is_null() {
+        return Err(io::Error::other(format!(
+            "known folder lookup failed ({hr:#x})"
+        )));
+    }
+    let mut len = 0;
+    while unsafe { *name.add(len) } != 0 {
+        len += 1;
+    }
+    let value = std::ffi::OsString::from_wide(unsafe { std::slice::from_raw_parts(name, len) });
+    unsafe { CoTaskMemFree(name.cast()) };
+    Ok(value.into())
+}
+
+pub(super) fn local_app_data() -> Result<PathBuf> {
+    known_folder(&FOLDERID_LocalAppData)
+}
+
+pub(super) fn machine_exe() -> Result<PathBuf> {
+    Ok(known_folder(&FOLDERID_ProgramFilesX64)?
+        .join("RCRemote")
+        .join("rcr.exe"))
+}
+
+pub(super) fn retarget_legacy_startup(legacy: &Path) -> Result<()> {
+    let key = windows_sys::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let name = windows_sys::w!("RCRemote");
+    let mut value = vec![0u16; 32768];
+    let mut bytes = (value.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            name,
+            RRF_RT_REG_SZ,
+            null_mut(),
+            value.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let old_value = String::from_utf16_lossy(&value[..(bytes as usize / 2).saturating_sub(1)]);
+    let old_path = old_value
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'));
+    let matches = old_path
+        .and_then(|s| super::local_path(PathBuf::from(s)).ok())
+        .is_some_and(|path| super::same_path(&path, legacy));
+    if !matches {
+        return Ok(());
+    }
+    let target = machine_exe()?;
+    let new_value: Vec<u16> = Some(u16::from(b'"'))
+        .into_iter()
+        .chain(target.as_os_str().encode_wide())
+        .chain([u16::from(b'"'), 0])
+        .collect();
+    let status = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key,
+            name,
+            REG_SZ,
+            new_value.as_ptr().cast(),
+            (new_value.len() * 2) as u32,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(())
+}
+
+pub(super) struct ElevatedSetup(Handle);
+
+impl ElevatedSetup {
+    pub(super) fn start(path: &Path, token: &str) -> Result<Self> {
+        let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let parameters: Vec<u16> = format!(
+            "/RCRUPDATE={token} /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /RESTARTEXITCODE=3010"
+        )
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+        let mut directory = [0u16; 32768];
+        let length = unsafe { GetSystemDirectoryW(directory.as_mut_ptr(), directory.len() as u32) };
+        if length == 0 || length as usize >= directory.len() {
+            return Err(invalid());
+        }
+        let mut launch: SHELLEXECUTEINFOW = unsafe { zeroed() };
+        launch.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        launch.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        launch.lpVerb = windows_sys::w!("runas");
+        launch.lpFile = path.as_ptr();
+        launch.lpParameters = parameters.as_ptr();
+        launch.lpDirectory = directory.as_ptr();
+        launch.nShow = SW_HIDE;
+        checked(unsafe { ShellExecuteExW(&mut launch) })?;
+        Ok(Self(Handle::new(launch.hProcess)?))
+    }
+
+    pub(super) fn try_wait(&self) -> Result<Option<u32>> {
+        if alive(&self.0)? {
+            return Ok(None);
+        }
+        self.exit_code().map(Some)
+    }
+
+    pub(super) fn wait(&self) -> Result<u32> {
+        wait_parent(&self.0)?;
+        self.exit_code()
+    }
+
+    fn exit_code(&self) -> Result<u32> {
+        let mut code = 0;
+        checked(unsafe { GetExitCodeProcess(self.0 .0, &mut code) })?;
+        Ok(code)
+    }
+}
+
+pub(super) struct UpdateEvents {
+    ready: Handle,
+    accept: Handle,
+    reject: Handle,
+    rollback: Handle,
+}
+
+impl UpdateEvents {
+    pub(super) fn open(token: &str) -> Result<Self> {
+        let open = |name, access| {
+            let path: Vec<u16> = format!("Local\\RCRemote-update-{token}-{name}")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            Handle::new(unsafe { OpenEventW(access, 0, path.as_ptr()) })
+        };
+        Ok(Self {
+            ready: open("ready", SYNCHRONIZE)?,
+            accept: open("accept", EVENT_MODIFY_STATE)?,
+            reject: open("reject", EVENT_MODIFY_STATE)?,
+            rollback: open("rollback", SYNCHRONIZE)?,
+        })
+    }
+
+    pub(super) fn ready(&self) -> Result<bool> {
+        alive(&self.ready).map(|pending| !pending)
+    }
+
+    pub(super) fn vote(&self, accepted: bool) -> Result<()> {
+        let signal = if accepted { &self.accept } else { &self.reject };
+        checked(unsafe { SetEvent(signal.0) })
+    }
+
+    pub(super) fn rollback_requested(&self) -> Result<bool> {
+        alive(&self.rollback).map(|pending| !pending)
+    }
+}
 
 pub(super) struct Handle(HANDLE);
 impl Handle {

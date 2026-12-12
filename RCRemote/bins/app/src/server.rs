@@ -275,11 +275,12 @@ struct VideoCodecs {
     h264: bool,
     hevc: bool,
     av1: bool,
+    full_chroma: u8,
 }
 
 impl VideoCodecs {
     fn for_transport(kind: TransportKind, h264: bool, hevc: bool, av1: bool) -> Self {
-        Self { raw: kind == TransportKind::Direct, h264, hevc, av1 }
+        Self { raw: kind == TransportKind::Direct, h264, hevc, av1, full_chroma: 0 }
     }
 
     fn supports(self, mode: u8) -> bool {
@@ -289,6 +290,7 @@ impl VideoCodecs {
             VIDEO_CODEC_H264 => self.h264,
             VIDEO_CODEC_HEVC => self.hevc,
             VIDEO_CODEC_AV1 => self.av1,
+            VIDEO_CODEC_H264_444 | VIDEO_CODEC_AVC444 => self.full_chroma & (1 << mode) != 0,
             _ => false,
         }
     }
@@ -561,7 +563,7 @@ pub(crate) fn handle_client_with_offer(
         crate::hardware_video::hevc_available()
             && crate::hardware_video::Encoder::with_video_codec(1280, 720, 30, 3000, VIDEO_CODEC_HEVC).is_ok()
     });
-    let video_codecs = VideoCodecs::for_transport(
+    let mut video_codecs = VideoCodecs::for_transport(
         conn.kind,
         *H264_ENCODER,
         *HEVC_ENCODER,
@@ -576,9 +578,13 @@ pub(crate) fn handle_client_with_offer(
         Vec::new(),
     ))
     .map_err(|error| error.to_string())?;
+    crate::full_chroma::wait_detection(std::time::Duration::from_secs(5));
+    for codec in [VIDEO_CODEC_H264_444, VIDEO_CODEC_AVC444] {
+        if crate::full_chroma::encode_available(codec) { video_codecs.full_chroma |= 1 << codec; }
+    }
     conn.send(&Frame::new(MsgType::VideoCodec, 0, vec![VIDEO_CODEC_EPOCH, 0]))
         .map_err(|error| error.to_string())?;
-    for mode in [VIDEO_CODEC_HEVC, VIDEO_CODEC_AV1, VIDEO_CODEC_H264, VIDEO_CODEC_RAW, VIDEO_CODEC_LOSSLESS] {
+    for mode in [VIDEO_CODEC_HEVC, VIDEO_CODEC_AV1, VIDEO_CODEC_H264, VIDEO_CODEC_H264_444, VIDEO_CODEC_AVC444, VIDEO_CODEC_RAW, VIDEO_CODEC_LOSSLESS] {
         if video_codecs.supports(mode) {
             conn.send(&Frame::new(MsgType::VideoCodec, 0, vec![mode]))
                 .map_err(|error| error.to_string())?;
@@ -992,25 +998,30 @@ fn handle_control(
                     state.peer_video_decoders & (1 << VIDEO_CODEC_AV1) != 0);
             } else if let [mode] = f.payload.as_slice() {
                 let mut state = state.lock().unwrap();
-                if state.video_codecs.supports(*mode)
-                    && (*mode != VIDEO_CODEC_AV1 || state.peer_video_decoders & (1 << VIDEO_CODEC_AV1) != 0)
+                let accepted = state.video_codecs.supports(*mode)
+                    && (!matches!(*mode, VIDEO_CODEC_AV1 | VIDEO_CODEC_H264_444 | VIDEO_CODEC_AVC444)
+                        || state.peer_video_decoders & (1 << *mode) != 0);
+                let chosen = if accepted { *mode } else { VIDEO_CODEC_DESKTOP };
+                let hardware = matches!(chosen, VIDEO_CODEC_H264 | VIDEO_CODEC_HEVC | VIDEO_CODEC_AV1);
+                let hevc = chosen == VIDEO_CODEC_HEVC;
+                let av1 = chosen == VIDEO_CODEC_AV1;
+                let desktop = if hardware { VIDEO_CODEC_DESKTOP } else { chosen };
+                if (hardware, hevc, av1, desktop)
+                    != (state.hardware_video, state.hevc, state.av1, state.desktop_codec)
+                    || f.seq != state.video_codec_request || !accepted
                 {
-                    let hardware = matches!(*mode, VIDEO_CODEC_H264 | VIDEO_CODEC_HEVC | VIDEO_CODEC_AV1);
-                    let hevc = *mode == VIDEO_CODEC_HEVC;
-                    let av1 = *mode == VIDEO_CODEC_AV1;
-                    let desktop = if hardware { VIDEO_CODEC_DESKTOP } else { *mode };
-                    if (hardware, hevc, av1, desktop)
-                        != (state.hardware_video, state.hevc, state.av1, state.desktop_codec)
-                        || f.seq != state.video_codec_request
-                    {
-                        state.video_codec_revision = state.video_codec_revision.wrapping_add(1);
-                        state.want_keyframe = true;
-                    }
-                    state.video_codec_request = f.seq;
-                    state.hardware_video = hardware;
-                    state.hevc = hevc;
-                    state.av1 = av1;
-                    state.desktop_codec = desktop;
+                    state.video_codec_revision = state.video_codec_revision.wrapping_add(1);
+                    state.want_keyframe = true;
+                }
+                state.video_codec_request = f.seq;
+                state.hardware_video = hardware;
+                state.hevc = hevc;
+                state.av1 = av1;
+                state.desktop_codec = desktop;
+                drop(state);
+                if !accepted {
+                    writer.lock().unwrap().send(&Frame::new(MsgType::VideoCodec, f.seq,
+                        vec![VIDEO_CODEC_DESKTOP])).map_err(|error| error.to_string())?;
                 }
             }
         }

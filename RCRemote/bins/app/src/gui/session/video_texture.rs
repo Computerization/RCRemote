@@ -225,6 +225,8 @@ mod tests {
         FrameInfo {
             #[cfg(windows)]
             gpu_texture: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            gpu_surface: None,
             width,
             height,
             stride: width as usize * 4,

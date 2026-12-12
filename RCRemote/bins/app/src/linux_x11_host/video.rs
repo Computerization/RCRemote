@@ -1,4 +1,5 @@
 use super::{describe, desktop, ShareFormat, X11Share, EPOCH};
+use crate::full_chroma_session::{is_full_chroma, IdrGate, IdrStatus};
 use crate::linux_video::Encoder;
 use rcremote::codec::{self, FrameBegin, FrameMode};
 use rcremote::net::ConnWriter;
@@ -6,7 +7,7 @@ use rcremote::proto::{
     Frame, MsgType, Reader, Writer, VIDEO_CODEC_AV1 as AV1, VIDEO_CODEC_DESKTOP as DESKTOP,
     VIDEO_CODEC_EPOCH, VIDEO_CODEC_H264 as H264, VIDEO_CODEC_HEVC as HEVC,
     VIDEO_CODEC_LOSSLESS as LOSSLESS, VIDEO_CODEC_RAW as RAW, VIDEO_DECODER_CAPABILITIES,
-    VIDEO_DECODER_MASK,
+    VIDEO_DECODER_MASK, VIDEO_CODEC_H264_444 as H264444, VIDEO_CODEC_AVC444 as AVC444,
 };
 use rcremote::rate::{BITRATE_MAX_KBPS, BITRATE_MIN_KBPS};
 use rcremote::{quic, util};
@@ -36,7 +37,7 @@ impl Pending {
             Some(MsgType::VideoCodec) => {
                 if let &[VIDEO_DECODER_CAPABILITIES, mask] = frame.payload.as_slice() {
                     self.decoder_mask = Some(mask & VIDEO_DECODER_MASK);
-                } else if let &[mode @ (DESKTOP | H264 | HEVC | AV1 | LOSSLESS | RAW)] =
+                } else if let &[mode @ (DESKTOP | H264 | HEVC | AV1 | LOSSLESS | RAW | H264444 | AVC444)] =
                     frame.payload.as_slice()
                 {
                     self.codec = Some((mode, frame.seq));
@@ -66,11 +67,12 @@ struct Capabilities {
     h264: bool,
     hevc: bool,
     av1: bool,
+    full_chroma: u8,
 }
 
 impl Capabilities {
     fn accepts(&self, mode: u8, decoder_mask: u8) -> bool {
-        self.supports(mode) && (mode != AV1 || decoder_mask & (1 << AV1) != 0)
+        self.supports(mode) && (!matches!(mode, AV1 | H264444 | AVC444) || decoder_mask & (1 << mode) != 0)
     }
 
     fn supports(&self, mode: u8) -> bool {
@@ -80,6 +82,7 @@ impl Capabilities {
             H264 => self.h264,
             HEVC => self.hevc,
             AV1 => self.av1,
+            H264444 | AVC444 => self.full_chroma & (1 << mode) != 0,
             _ => false,
         }
     }
@@ -174,11 +177,14 @@ pub(super) fn stream(
     cancelled: &AtomicBool,
     pending: &Mutex<Pending>,
 ) -> Result<(), String> {
+    crate::full_chroma::wait_detection(std::time::Duration::from_secs(5));
     let caps = Capabilities {
         direct,
         h264: Encoder::available(false),
         hevc: Encoder::available(true),
         av1: Encoder::av1_available(),
+        full_chroma: [H264444, AVC444].into_iter().filter(|&codec| crate::full_chroma::encode_available(codec))
+            .fold(0, |mask, codec| mask | (1 << codec)),
     };
     writer
         .lock()
@@ -189,7 +195,7 @@ pub(super) fn stream(
             vec![VIDEO_CODEC_EPOCH, 0],
         ))
         .map_err(describe)?;
-    for mode in [LOSSLESS, RAW, H264, HEVC, AV1] {
+    for mode in [LOSSLESS, RAW, H264, HEVC, AV1, H264444, AVC444] {
         if !capture.is_active() || cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -215,6 +221,8 @@ pub(super) fn stream(
     let mut epoch_pending = false;
     let mut kbps = DEFAULT_KBPS;
     let mut encoder = None;
+    let mut full_chroma = crate::full_chroma_session::Encoder::default();
+    let mut idr_gate = IdrGate::default();
     let mut stalled = None;
     let mut key = true;
     let mut next = Instant::now();
@@ -239,14 +247,17 @@ pub(super) fn stream(
         }
         fps = request.fps.unwrap_or(fps).clamp(1, format.fps);
         kbps = request.kbps.unwrap_or(kbps);
-        let compressed_video = matches!(mode, H264 | HEVC | AV1);
+        let compressed_video = matches!(mode, H264 | HEVC | AV1 | H264444 | AVC444);
+        let full_chroma_mode = is_full_chroma(mode);
+        let transport_failed = !full_chroma_mode && video.needs_keyframe();
         // The encoder has constructor-only rate controls. Reopen on effective
         // changes (including a return to automatic bitrate), never per packet.
         epoch_pending |= old.0 != mode
             || (compressed_video && old != (mode, fps, kbps))
-            || request.key
-            || (!key && video.needs_keyframe());
+            || (!full_chroma_mode && (request.key || (!key && transport_failed)));
         if epoch_pending {
+            idr_gate = IdrGate::default();
+            full_chroma = crate::full_chroma_session::Encoder::default();
             epoch = epoch.wrapping_add(1).max(1);
             publish_epoch(writer, format, epoch, mode, codec_request)?;
             epoch_pending = false;
@@ -255,7 +266,17 @@ pub(super) fn stream(
             previous.clear();
             key = true;
         }
-        key |= request.key | video.needs_keyframe();
+        // Full-chroma loss recovery stays in the current epoch. A new IDR
+        // supersedes the old prediction chain without another ScreenInfo.
+        let idr_status = if full_chroma_mode {
+            idr_gate.poll(video, epoch, Instant::now())
+        } else {
+            IdrStatus::Ready
+        };
+        key |= request.key || transport_failed || idr_status == IdrStatus::Recover;
+        if idr_status == IdrStatus::Wait && !key {
+            continue;
+        }
         let now = Instant::now();
         let interval = Duration::from_secs(1) / fps;
         if !key && old.1 == fps && now + interval / 8 < next {
@@ -266,7 +287,22 @@ pub(super) fn stream(
         } else {
             next + interval
         };
-        let update = if compressed_video {
+        let update = if full_chroma_mode {
+            bgra.resize(pixels * 4, 0);
+            for (dst, src) in bgra.chunks_exact_mut(4).zip(rgb.chunks_exact(3)) {
+                dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
+            }
+            match full_chroma.encode(mode, [width.into(), height.into()], fps, kbps, &bgra, key, frame_id, 0) {
+                Ok(encoded) => desktop::Update { begin: encoded.begin, tiles: Vec::new(), payload: Cow::Owned(encoded.bytes) },
+                Err(error) => {
+                    rcremote::warn2!("[x11-host] full_chroma_encode_failed: {error}");
+                    full_chroma = crate::full_chroma_session::Encoder::default();
+                    mode = DESKTOP; key = true; epoch_pending = true;
+                    announce(writer, codec_request, DESKTOP)?;
+                    continue;
+                }
+            }
+        } else if compressed_video {
             if encoder.is_none() {
                 encoder = Encoder::with_video_codec(width.into(), height.into(), fps, kbps, mode);
             }
@@ -317,6 +353,7 @@ pub(super) fn stream(
             key = true;
             continue;
         }
+        let send_started = Instant::now();
         let result = match update.payload {
             Cow::Owned(bytes) => video.send_owned(
                 epoch,
@@ -338,6 +375,15 @@ pub(super) fn stream(
         frame_id = frame_id.wrapping_add(1);
         match result {
             Ok(report) if report.delivered => {
+                if full_chroma_mode {
+                    if update.begin.is_keyframe() {
+                        idr_gate.sent_idr(
+                            epoch, update.begin.frame_id, send_started + FRAME_BUDGET, key,
+                        );
+                    } else {
+                        idr_gate.sent_delta(Instant::now());
+                    }
+                }
                 key = false;
                 last_sent = Instant::now();
                 if !compressed_video {
@@ -346,7 +392,7 @@ pub(super) fn stream(
             }
             Ok(_) => {
                 key = true;
-                epoch_pending = true;
+                epoch_pending = !full_chroma_mode;
                 if mode == RAW {
                     mode = DESKTOP;
                     announce(writer, codec_request, DESKTOP)?;
@@ -371,6 +417,7 @@ mod tests {
             h264: false,
             hevc: true,
             av1: false,
+            full_chroma: 0,
         };
         assert!(!caps.supports(RAW));
         assert!(!caps.supports(H264));

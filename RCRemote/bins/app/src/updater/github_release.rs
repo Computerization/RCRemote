@@ -77,7 +77,7 @@ mod tests {
     const TAG: &str = "v1.8.20";
     const DIRECT: &str = concat!(
         "https://github.com/Computerization/RCRemote/releases/download/v1.8.20/",
-        "rcr-windows-x64-setup.exe"
+        "rcr-windows-x64-machine-setup.exe"
     );
 
     fn metadata(tag: &str, name: &str, size: usize) -> Vec<u8> {

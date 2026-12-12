@@ -5,7 +5,7 @@ use eframe::{egui, egui_glow, glow};
 use glow::HasContext as _;
 use std::ffi::{c_char, c_void, CStr};
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::Interface as _;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
@@ -21,6 +21,7 @@ pub(super) struct GpuVideo {
     decoder_enabled: bool,
     plane: Arc<Mutex<Plane>>,
     direct: bool,
+    reported_wgl_blit: Arc<AtomicBool>,
 }
 
 impl Default for GpuVideo {
@@ -34,6 +35,7 @@ impl Default for GpuVideo {
             plane: Arc::default(),
             direct: std::env::var_os("RCR_VIDEO_PLANE").as_deref()
                 != Some(std::ffi::OsStr::new("0")),
+            reported_wgl_blit: Arc::default(),
         }
     }
 }
@@ -82,6 +84,7 @@ impl GpuVideo {
         let ctx = ui.ctx().clone();
         let viewport = ctx.viewport_id();
         let plane = self.plane.clone();
+        let reported_wgl_blit = self.reported_wgl_blit.clone();
         let direct = self.direct && unobstructed;
         let can_probe_plane = self.direct && viewport != egui::ViewportId::ROOT;
         ui.painter().add(egui::PaintCallback {
@@ -123,7 +126,11 @@ impl GpuVideo {
                         .ok_or("WGL_NV_DX_interop2 unavailable")
                         .and_then(|interop| {
                             if let Some(texture) = &texture {
-                                interop.draw(painter.gl(), texture, &info)
+                                interop.draw(painter.gl(), texture, &info).map(|blitted| {
+                                    if blitted && !reported_wgl_blit.swap(true, Ordering::Relaxed) {
+                                        rcremote::info!("[video] presentation=wgl_interop transfer=framebuffer_gpu_blit");
+                                    }
+                                })
                             } else {
                                 Ok(())
                             }
@@ -210,10 +217,10 @@ impl Interop {
         gl: &glow::Context,
         texture: &ID3D11Texture2D,
         info: &egui::PaintCallbackInfo,
-    ) -> Result<(), &'static str> {
+    ) -> Result<bool, &'static str> {
         let dst = info.viewport_in_pixels();
         if dst.width_px <= 0 || dst.height_px <= 0 {
-            return Ok(());
+            return Ok(false);
         }
         let mut desc = Default::default();
         texture.GetDesc(&mut desc);
@@ -257,7 +264,7 @@ impl Interop {
         };
         gl.delete_framebuffer(framebuffer);
         gl.delete_texture(name);
-        result
+        result.map(|()| true)
     }
 
     unsafe fn blit(

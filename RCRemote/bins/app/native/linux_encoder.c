@@ -13,6 +13,11 @@
 
 enum { RcrH264, RcrHevc, RcrAv1 };
 
+// Internal helpers in linux_decoder.c. The bridge links both translation units.
+int rcr_vaapi_device(AVBufferRef **device, uint64_t *render_node);
+int rcr_drm_map_encode(const void *frame, uint64_t node, AVBufferRef *pool,
+                       AVFrame *dst, int width, int height);
+
 typedef struct {
     AVCodecContext *codec;
     struct SwsContext *scale;
@@ -20,6 +25,7 @@ typedef struct {
     AVFrame *surface; // VAAPI only; NVENC accepts host NV12 directly.
     AVPacket *packet;
     int64_t pts;
+    uint64_t render_node;
     int need_idr;
     int mode;
 } RcrEncoder;
@@ -37,10 +43,11 @@ void rcr_enc_free(void *handle)
     free(enc);
 }
 
-static int init_vaapi(AVCodecContext *ctx)
+static int init_vaapi(RcrEncoder *enc)
 {
+    AVCodecContext *ctx = enc->codec;
     AVBufferRef *device = NULL;
-    if (av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_VAAPI, getenv("RCR_VAAPI_DEVICE"), NULL, 0) < 0)
+    if (rcr_vaapi_device(&device, &enc->render_node) < 0)
         return -1;
     ctx->hw_frames_ctx = av_hwframe_ctx_alloc(device);
     av_buffer_unref(&device);
@@ -101,7 +108,7 @@ static RcrEncoder *open_encoder(int vaapi, int mode, int width, int height,
     // Keep parameter sets or AV1 sequence headers in-band for random access.
     ctx->flags &= ~AV_CODEC_FLAG_GLOBAL_HEADER;
     ctx->pix_fmt = vaapi ? AV_PIX_FMT_VAAPI : AV_PIX_FMT_NV12;
-    if ((vaapi ? init_vaapi(ctx) : init_nvenc(ctx)) < 0 ||
+    if ((vaapi ? init_vaapi(enc) : init_nvenc(ctx)) < 0 ||
         avcodec_open2(ctx, codec, NULL) < 0)
         goto fail;
 
@@ -190,37 +197,13 @@ static int av1_has_sequence_header(const uint8_t *data, size_t len)
     return 0;
 }
 
-int rcr_encode(void *handle, const unsigned char *rgb24, int force_idr,
-               unsigned char *out, int capacity, int *key)
+static int encode_frame(RcrEncoder *enc, AVFrame *frame, int force_idr,
+                        unsigned char *out, int capacity, int *key)
 {
-    RcrEncoder *enc = handle;
-    if (key)
-        *key = 0;
-    if (!enc || !rgb24 || !out || capacity <= 0)
-        return -1;
-
-    AVFrame *frame = enc->nv12;
-    const uint8_t *src[4] = {rgb24};
-    const int stride[4] = {frame->width * 3};
-    if (av_frame_make_writable(frame) < 0 ||
-        sws_scale(enc->scale, src, stride, 0, frame->height,
-                  frame->data, frame->linesize) != frame->height)
-        return -1;
-
-    if (enc->surface) {
-        frame = enc->surface;
-        if (av_hwframe_get_buffer(enc->codec->hw_frames_ctx, frame, 0) < 0 ||
-            av_hwframe_transfer_data(frame, enc->nv12, 0) < 0) {
-            av_frame_unref(frame);
-            return -1;
-        }
-    }
     frame->pts = enc->pts;
     frame->pict_type = (force_idr || enc->need_idr) ? AV_PICTURE_TYPE_I
                                                     : AV_PICTURE_TYPE_NONE;
     int ret = avcodec_send_frame(enc->codec, frame);
-    if (enc->surface)
-        av_frame_unref(frame);
     if (ret < 0)
         return -1;
     enc->pts++;
@@ -249,6 +232,52 @@ int rcr_encode(void *handle, const unsigned char *rgb24, int force_idr,
         *key = !!(pkt->flags & AV_PKT_FLAG_KEY);
     av_packet_unref(pkt);
     return size;
+}
+
+int rcr_encode(void *handle, const unsigned char *rgb24, int force_idr,
+               unsigned char *out, int capacity, int *key)
+{
+    RcrEncoder *enc = handle;
+    if (key) *key = 0;
+    if (!enc || !rgb24 || !out || capacity <= 0) return -1;
+
+    AVFrame *frame = enc->nv12;
+    const uint8_t *src[4] = {rgb24};
+    const int stride[4] = {frame->width * 3};
+    if (av_frame_make_writable(frame) < 0 ||
+        sws_scale(enc->scale, src, stride, 0, frame->height,
+                  frame->data, frame->linesize) != frame->height) return -1;
+
+    if (enc->surface) {
+        frame = enc->surface;
+        if (av_hwframe_get_buffer(enc->codec->hw_frames_ctx, frame, 0) < 0 ||
+            av_hwframe_transfer_data(frame, enc->nv12, 0) < 0) {
+            av_frame_unref(frame);
+            return -1;
+        }
+    }
+    int ret = encode_frame(enc, frame, force_idr, out, capacity, key);
+    if (enc->surface) av_frame_unref(frame);
+    return ret;
+}
+
+// -2 means the frame could not be imported; the encoder has not consumed it.
+// Imported frames retain references to their VAAPI surface and exported FDs.
+int rcr_encode_drm_v1(void *handle, const void *source, int force_idr,
+                      unsigned char *out, int capacity, int *key)
+{
+    RcrEncoder *enc = handle;
+    if (key) *key = 0;
+    if (!enc || !out || capacity <= 0) return -1;
+    if (!enc->surface) return -2;
+    if (rcr_drm_map_encode(source, enc->render_node, enc->codec->hw_frames_ctx,
+                           enc->surface, enc->codec->width, enc->codec->height) < 0) {
+        av_frame_unref(enc->surface);
+        return -2;
+    }
+    int ret = encode_frame(enc, enc->surface, force_idr, out, capacity, key);
+    av_frame_unref(enc->surface);
+    return ret;
 }
 
 int rcr_enc_av1_available(void)

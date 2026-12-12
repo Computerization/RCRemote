@@ -1,5 +1,6 @@
 name: macOS host checks
 on:
+  workflow_dispatch:
   push:
     branches: ['codex/macos-host-check']
   pull_request:

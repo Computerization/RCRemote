@@ -84,16 +84,19 @@ jobs:
           $app = (Resolve-Path -LiteralPath target/x86_64-pc-windows-msvc/release/rcr.exe).Path
           $updater = (Resolve-Path -LiteralPath target/x86_64-pc-windows-msvc/release/rcr-updater.exe).Path
           & (Join-Path $compilerDir 'ISCC.exe') "/DUpdaterExe=$updater" "/DAppVersion=$version" "/DAppExe=$app" "/O$($PWD.Path)" 'RCRemote/installer/windows.iss'
-          if ($LASTEXITCODE) { throw 'RCRemote Setup build failed.' }
+          if ($LASTEXITCODE) { throw 'RCRemote machine Setup build failed.' }
+          & (Join-Path $compilerDir 'ISCC.exe') /DLegacyMigration "/DUpdaterExe=$updater" "/DAppVersion=$version" "/DAppExe=$app" "/O$($PWD.Path)" 'RCRemote/installer/windows.iss'
+          if ($LASTEXITCODE) { throw 'RCRemote legacy migration Setup build failed.' }
           & ./RCRemote/installer/test-upgrade.ps1 -Compiler (Join-Path $compilerDir 'ISCC.exe')
-      - name: Verify the per-user Windows installation
+      - name: Verify the machine-wide Windows installation
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $setup = (Resolve-Path -LiteralPath rcr-windows-x64-setup.exe).Path
-          $installDir = Join-Path $env:LOCALAPPDATA 'Programs/RCRemote'
-          $installerArgs = @('/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-',
-            '/NOCLOSEAPPLICATIONS', ('/DIR="{0}"' -f $installDir))
+          $setup = (Resolve-Path -LiteralPath rcr-windows-x64-machine-setup.exe).Path
+          $installDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'RCRemote'
+          $enrollmentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $installerArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-',
+            '/NOCLOSEAPPLICATIONS', ('/DIR="{0}"' -f $installDir), "/RCRUSERSID=$enrollmentSid")
           $process = Start-Process -FilePath $setup -ArgumentList $installerArgs -WindowStyle Hidden -Wait -PassThru
           if ($process.ExitCode) { throw "RCRemote Setup failed ($($process.ExitCode))." }
           $installed = Join-Path $installDir 'rcr.exe'
@@ -105,17 +108,27 @@ jobs:
           if ((Get-FileHash -LiteralPath $installedHelper).Hash -ne (Get-FileHash -LiteralPath target/x86_64-pc-windows-msvc/release/rcr-updater.exe).Hash) {
             throw 'Setup did not install the expected update helper.'
           }
-          $launcher = Join-Path ([Environment]::GetFolderPath('Programs')) 'RCRemote/RCRemote.lnk'
+          $service = Get-CimInstance Win32_Service -Filter "Name='RCRemoteSecureDesktop'"
+          if (!$service -or $service.State -ne 'Running' -or $service.StartMode -ne 'Auto' -or $service.StartName -ne 'LocalSystem') {
+            throw 'Setup did not start the automatic secure desktop service.'
+          }
+          $launcher = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'RCRemote.lnk'
           if (!(Test-Path -LiteralPath $launcher -PathType Leaf)) { throw 'Start menu shortcut is missing.' }
           $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($launcher)
           if ($shortcut.TargetPath -ne $installed) { throw 'Start menu shortcut points to a different executable.' }
           $setupHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$setupHash  rcr-windows-x64-setup.exe" | Set-Content -LiteralPath rcr-windows-x64-setup.sha256 -Encoding ascii
-          @($env:RELEASE_TAG.Substring(1), $setupHash, $appHash) | Set-Content -LiteralPath rcr-windows-x64-setup.manifest -Encoding ascii
+          "$setupHash  rcr-windows-x64-machine-setup.exe" | Set-Content -LiteralPath rcr-windows-x64-machine-setup.sha256 -Encoding ascii
+          @($env:RELEASE_TAG.Substring(1), $setupHash, $appHash) | Set-Content -LiteralPath rcr-windows-x64-machine.manifest -Encoding ascii
+          $legacyHash = (Get-FileHash -LiteralPath rcr-windows-x64-setup.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$legacyHash  rcr-windows-x64-setup.exe" | Set-Content -LiteralPath rcr-windows-x64-setup.sha256 -Encoding ascii
+          @($env:RELEASE_TAG.Substring(1), $legacyHash, $appHash) | Set-Content -LiteralPath rcr-windows-x64-setup.manifest -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
           name: rcr-windows
           path: |
+            rcr-windows-x64-machine-setup.exe
+            rcr-windows-x64-machine-setup.sha256
+            rcr-windows-x64-machine.manifest
             rcr-windows-x64-setup.exe
             rcr-windows-x64-setup.sha256
             rcr-windows-x64-setup.manifest
@@ -242,7 +255,7 @@ jobs:
           docker run --rm -v "$PWD:/src" -w /src -e DEBIAN_FRONTEND=noninteractive '${{ matrix.image }}' sh -ec '
             apt-get update -qq
             apt-get install -y --no-install-recommends gcc libc6-dev libavcodec-dev libavutil-dev libswscale-dev
-            cc -Wall -Wextra -O2 -shared -fPIC linux_encoder.c linux_decoder.c -Wl,-z,defs -lavcodec -lavutil -lswscale -o librcr-video-v1-${{ matrix.abi }}.so
+            cc -Wall -Wextra -O2 -shared -fPIC linux_encoder.c linux_decoder.c -Wl,-z,defs -lavcodec -lavutil -lswscale -ldl -o librcr-video-v1-${{ matrix.abi }}.so
             ldd librcr-video-v1-${{ matrix.abi }}.so | grep -F libavcodec.so.${{ matrix.abi }}
           '
       - uses: actions/upload-artifact@v4
@@ -423,7 +436,8 @@ jobs:
             digest=$(sha256sum "$asset" | cut -d' ' -f1)
             printf '%s %s %s\n' "$digest" "$(stat -c '%s' "$asset")" "$asset"
           done > rcrrelay-sha256.txt
-          gh release create "$RELEASE_TAG" rcr-windows-x64-setup.exe rcr-windows-x64-setup.sha256 rcr-windows-x64-setup.manifest \
+          gh release create "$RELEASE_TAG" rcr-windows-x64-machine-setup.exe rcr-windows-x64-machine-setup.sha256 rcr-windows-x64-machine.manifest \
+            rcr-windows-x64-setup.exe rcr-windows-x64-setup.sha256 rcr-windows-x64-setup.manifest \
             rcrhub-windows-x64.exe rcrhub-linux-x64 \
             rcrrelay-windows-x64.exe rcrrelay-linux-armv7 rcrrelay-linux-arm64 rcrrelay-linux-x64 rcrrelay-sha256.txt \
             rcr-client-linux-x64.tar.gz rcr-client-macos-arm64.zip \

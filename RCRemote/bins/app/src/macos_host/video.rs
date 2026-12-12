@@ -3,6 +3,7 @@ use super::{
     desktop::{self, Update},
     vt, Desktop,
 };
+use crate::full_chroma_session::{is_full_chroma, IdrGate, IdrStatus};
 use crate::tr;
 use rcremote::codec::{self, FrameBegin, FrameMode};
 use rcremote::proto::{
@@ -82,6 +83,8 @@ impl Encoder {
         let mut pixels = Vec::new();
         let mut surface = None;
         let mut hardware = None;
+        let mut full_chroma = crate::full_chroma_session::Encoder::default();
+        let mut idr_gate = IdrGate::default();
         let mut active = VIDEO_CODEC_DESKTOP;
         let mut next_slot = Instant::now();
         let mut previous_interval = Duration::ZERO;
@@ -143,10 +146,25 @@ impl Encoder {
                 let selection = state.selection.lock().unwrap();
                 (*selection, state.codec.load(Ordering::Acquire))
             };
-            let forced = state.keyframe.swap(false, Ordering::AcqRel) | video.needs_keyframe();
+            let full_chroma_mode = is_full_chroma(mode);
             let selection_changed = mode != active || selection.revision != active_revision;
-            epoch_pending |= selection_changed || (forced && sent_frame);
+            let idr_status = if full_chroma_mode && !selection_changed && !epoch_pending {
+                idr_gate.poll(video, epoch, Instant::now())
+            } else {
+                IdrStatus::Ready
+            };
+            let transport_failed = if full_chroma_mode {
+                idr_status == IdrStatus::Recover
+            } else {
+                video.needs_keyframe()
+            };
+            let forced = state.keyframe.swap(false, Ordering::AcqRel) | transport_failed;
+            // An IDR repairs full-chroma references without resetting a warm
+            // client decoder on a source or selection that stayed the same.
+            epoch_pending |= selection_changed || (!full_chroma_mode && forced && sent_frame);
             if epoch_pending {
+                idr_gate = IdrGate::default();
+                full_chroma = crate::full_chroma_session::Encoder::default();
                 epoch = epoch.wrapping_add(1).max(1);
                 if selection.request != 0 {
                     let mut payload = vec![VIDEO_CODEC_EPOCH, mode];
@@ -180,6 +198,11 @@ impl Encoder {
                     self.previous = Vec::new();
                 }
             }
+            if idr_status == IdrStatus::Wait && !forced {
+                // ScreenCaptureKit retains the newest picture while we wait.
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
             let vt_mode = matches!(mode, VIDEO_CODEC_H264 | VIDEO_CODEC_HEVC);
             if vt_mode {
                 if let Some(latest) = desktop.read_surface()? {
@@ -212,7 +235,20 @@ impl Encoder {
             }
             let now = Instant::now();
             next_slot = (next_slot + interval).max(now + interval * 3 / 4);
-            let update = if vt_mode {
+            let update = if full_chroma_mode {
+                let source = if pending_pixels { &pixels } else { &self.previous };
+                match full_chroma.encode(mode, [self.width.into(), self.height.into()],
+                    state.fps.load(Ordering::Relaxed), state.kbps.load(Ordering::Relaxed),
+                    source, recovery, self.frame_id, 0) {
+                    Ok(encoded) => Update { begin: encoded.begin, tiles: Vec::new(), payload: Cow::Owned(encoded.bytes) },
+                    Err(error) => {
+                        rcremote::warn2!("[mac-host] full_chroma_encode_failed: {error}");
+                        full_chroma = crate::full_chroma_session::Encoder::default();
+                        fallback(state, writer, mode, selection.revision)?;
+                        continue;
+                    }
+                }
+            } else if vt_mode {
                 let Some(pixel) = surface.as_ref() else {
                     continue;
                 };
@@ -275,6 +311,7 @@ impl Encoder {
                 state.keyframe.store(true, Ordering::Release);
                 continue;
             }
+            let send_started = Instant::now();
             let result = match update.payload {
                 Cow::Borrowed(bytes) => video.send(
                     epoch,
@@ -296,6 +333,15 @@ impl Encoder {
             let Ok(report) = result else { break };
             self.frame_id = self.frame_id.wrapping_add(1);
             if report.delivered {
+                if full_chroma_mode {
+                    if update.begin.is_keyframe() {
+                        idr_gate.sent_idr(
+                            epoch, update.begin.frame_id, send_started + FRAME_BUDGET, recovery,
+                        );
+                    } else {
+                        idr_gate.sent_delta(Instant::now());
+                    }
+                }
                 sent_frame = true;
                 if pending_pixels && !vt_mode {
                     std::mem::swap(&mut self.previous, &mut pixels);

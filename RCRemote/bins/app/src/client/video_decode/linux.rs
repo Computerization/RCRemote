@@ -1,6 +1,12 @@
 use super::DecodeError;
-use crate::linux_video::HardwareDecoder;
+pub(crate) use crate::linux_video::GpuFrame;
+use crate::linux_video::{DmaDecode, HardwareDecoder, FORMAT_NV12};
 use std::sync::{Arc, LazyLock};
+
+pub(super) enum Frame {
+    Cpu(Arc<Vec<u8>>),
+    Gpu(Arc<GpuFrame>),
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Codec {
     H264,
@@ -54,23 +60,52 @@ impl Decoder {
             buffer: Vec::new(),
         }
     }
+    #[allow(dead_code, reason = "CPU-only entry point for probes and tests")]
     pub(super) fn push(
         &mut self,
         data: &[u8],
-        _key: bool,
+        key: bool,
     ) -> Result<Option<Arc<Vec<u8>>>, DecodeError> {
+        match self.push_frame(data, key, 0)? {
+            Some(Frame::Cpu(pixels)) => Ok(Some(pixels)),
+            Some(Frame::Gpu(_)) => unreachable!("CPU-only decode returned a DMA-BUF"),
+            None => Ok(None),
+        }
+    }
+
+    pub(super) fn push_frame(
+        &mut self,
+        data: &[u8],
+        _key: bool,
+        formats: u8,
+    ) -> Result<Option<Frame>, DecodeError> {
+        validate_size(self.size)?;
         let decoder = self
             .inner
             .as_mut()
             .ok_or(DecodeError::HardwareUnavailable)?;
-        self.buffer
-            .resize((self.size[0] * self.size[1] * 4) as usize, 0);
-        match decoder.decode(data, &mut self.buffer, self.size) {
-            1 => {
-                self.pending = 0;
-                Ok(Some(Arc::new(std::mem::take(&mut self.buffer))))
+        let decoded = if formats & FORMAT_NV12 != 0 {
+            decoder.decode_frame(data, &mut self.buffer, self.size)
+        } else {
+            self.buffer
+                .resize((self.size[0] * self.size[1] * 4) as usize, 0);
+            match decoder.decode(data, &mut self.buffer, self.size) {
+                1 => DmaDecode::Bgra,
+                0 => DmaDecode::Delayed,
+                _ => DmaDecode::Failed,
             }
-            0 if self.pending < 8 => {
+        };
+        match decoded {
+            DmaDecode::Bgra => {
+                self.pending = 0;
+                Ok(Some(Frame::Cpu(Arc::new(std::mem::take(&mut self.buffer)))))
+            }
+            DmaDecode::Surface(frame) => {
+                self.pending = 0;
+                self.buffer = Vec::new();
+                Ok(Some(Frame::Gpu(Arc::new(frame))))
+            }
+            DmaDecode::Delayed if self.pending < 8 => {
                 self.pending += 1;
                 Ok(None)
             }

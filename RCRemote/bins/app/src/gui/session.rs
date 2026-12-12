@@ -6,6 +6,12 @@ mod auto_relay;
 #[path = "session/remember.rs"]
 mod remember;
 pub(super) use remember::code_key;
+#[cfg(target_os = "macos")]
+#[path = "session/macos_gpu.rs"]
+mod gpu_video;
+#[cfg(target_os = "linux")]
+#[path = "session/linux_gpu.rs"]
+mod gpu_video;
 #[path = "session/video_texture.rs"]
 mod video_texture;
 #[cfg(windows)]
@@ -259,7 +265,7 @@ impl ScreenInfo {
     fn matches(self, frame: &FrameInfo) -> bool {
         self.size == [frame.width, frame.height]
             && self.monitor == frame.monitor
-            && has_complete_pixels(frame)
+            && has_complete_picture(frame)
     }
 
     fn has_monitor(self, monitor: u8) -> bool {
@@ -269,6 +275,17 @@ impl ScreenInfo {
             usize::from(monitor) < self.monitors
         }
     }
+}
+
+fn has_complete_picture(frame: &FrameInfo) -> bool {
+    if frame.width == 0 || frame.height == 0 { return false; }
+    #[cfg(windows)]
+    if frame.gpu_texture.is_some() { return true; }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(surface) = &frame.gpu_surface {
+        return surface.size() == [frame.width, frame.height];
+    }
+    has_complete_pixels(frame)
 }
 
 fn has_complete_pixels(frame: &FrameInfo) -> bool {
@@ -385,8 +402,10 @@ pub struct Session {
     peer: Option<PeerInfo>,
     status: String,
     texture: VideoTexture,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     gpu_video: gpu_video::GpuVideo,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    gpu_source: Option<FrameInfo>,
     presentation: PresentationStats,
     input: RemoteInput,
     size: [u32; 2],
@@ -537,8 +556,10 @@ impl Session {
             peer: None,
             status: String::new(),
             texture: VideoTexture::default(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             gpu_video: gpu_video::GpuVideo::default(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            gpu_source: None,
             presentation: PresentationStats::default(),
             input: RemoteInput::default(),
             size: [0, 0],
@@ -1297,9 +1318,11 @@ impl Session {
         self.direct_degraded_since = None;
         self.uac_pause_hint = false;
         self.texture = VideoTexture::default();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
             self.gpu_video = gpu_video::GpuVideo::default();
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        { self.gpu_source = None; }
         }
         self.input = RemoteInput::default();
         self.presentation = PresentationStats::default();
@@ -1331,9 +1354,11 @@ impl Session {
                 NetEvent::DisplayModes(modes) => self.modes = Some(modes),
                 NetEvent::ScreenInfo { w, h, monitor, monitors } => {
                     self.texture.invalidate();
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                     {
                         self.gpu_video.clear();
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        { self.gpu_source = None; }
                     }
                     if [w, h] != self.screen_size || self.monitor != monitor {
                         self.texture.handle = None;
@@ -1353,9 +1378,11 @@ impl Session {
                     self.desktop_available = available;
                     self.uac_pause_hint = false;
                     if !available {
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                         {
                             self.gpu_video.clear();
+                            #[cfg(any(target_os = "macos", target_os = "linux"))]
+                            { self.gpu_source = None; }
                         }
                         self.handover_frame = None;
                         self.pending_frame = None;
@@ -1516,12 +1543,28 @@ impl Session {
             }
             return;
         }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(surface) = &frame.gpu_surface {
+            if [frame.width, frame.height].contains(&0) { return; }
+            self.size = [frame.width, frame.height];
+            self.monitor = frame.monitor;
+            self.actual_true_color = frame.true_color;
+            self.actual_codec = frame.codec_label;
+            self.gpu_video.latest = Some(surface.clone());
+            self.gpu_source = Some(frame.clone());
+            self.texture = VideoTexture::default();
+            self.presentation.record(frame, Instant::now(), 0);
+            self.present_gpu_fallback(ctx);
+            return;
+        }
         if !has_complete_pixels(frame) {
             return;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
             self.gpu_video.clear();
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            { self.gpu_source = None; }
         }
         let start = Instant::now();
         self.size = [frame.width, frame.height];
@@ -1530,6 +1573,19 @@ impl Session {
         self.actual_codec = frame.codec_label;
         let bytes = self.texture.submit(ctx, frame);
         self.presentation.record(frame, start, bytes);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn present_gpu_fallback(&mut self, ctx: &Context) {
+        if self.gpu_source.is_none() { return; }
+        let Some(data) = self.gpu_video.fallback_frame() else { return; };
+        let Some(mut frame) = self.gpu_source.take() else { return; };
+        frame.data = data;
+        frame.gpu_surface = None;
+        frame.stride = frame.width as usize * 4;
+        if has_complete_pixels(&frame) {
+            self.texture.submit(ctx, &frame);
+        }
     }
 
     fn present_pending_frame(&mut self, ctx: &Context) {
@@ -1544,6 +1600,7 @@ impl Session {
         let frame = if let Some(first) = self.handover_frame.take() {
             frame.filter(|frame| {
                 ScreenInfo { size: self.screen_size, monitor: self.monitor, monitors: self.monitors }.matches(frame)
+                    && (!frame.hardware_video || self.handle.as_ref().is_some_and(|handle| handle.accepts_video_frame(frame.ready_at)))
             }).or(Some(first))
         } else {
             frame
@@ -1577,10 +1634,12 @@ impl Session {
         }
         let previous = self.current_preferences();
         let reallocate = self.reallocate;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         if let Some(handle) = &self.handle {
             self.gpu_video.sync_decoder(handle);
         }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.present_gpu_fallback(ctx);
         self.present_pending_frame(ctx);
         let closed = if embedded {
             let mut open = true;
@@ -1760,7 +1819,7 @@ impl Session {
         }
         let has_gpu = self.has_gpu_picture();
         if self.texture.handle.is_none() && !has_gpu {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             self.gpu_video.paint(ui, ui.max_rect(), false);
             ui.centered_and_justified(|ui| {
                 ui.label(RichText::new(tr!("正在等待画面", "Waiting for the remote screen…")).color(Color32::WHITE));
@@ -1791,6 +1850,8 @@ impl Session {
                 && !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false));
             self.gpu_video.paint(ui, area, direct);
         }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.gpu_video.paint(ui, area, false);
         if let Some(handle) = &self.handle {
             let size = if self.screen_size.contains(&0) { self.size } else { self.screen_size };
             let input = if self.view_only { CanvasInput::Blocked } else { input };
@@ -1812,9 +1873,9 @@ impl Session {
     }
 
     fn has_gpu_picture(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         { self.gpu_video.latest.is_some() && self.gpu_video.accepts_frames() }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         { false }
     }
 
@@ -2148,6 +2209,8 @@ impl Session {
             "hevc" => tr!("当前 HEVC", "Active HEVC"),
             "h264" => tr!("当前 H.264", "Active H.264"),
             "av1" => tr!("当前 AV1", "Active AV1"),
+            "h264_444" => "H.264 4:4:4",
+            "avc444" => "AVC444v2",
             "raw" => tr!("当前原始像素", "Active raw"),
             "lossless" => tr!("当前无损", "Active lossless"),
             "desktop" | "delta" => tr!("当前桌面差分", "Active desktop delta"),
@@ -2179,6 +2242,18 @@ impl Session {
                 tr!("H.264 硬件编码", "H.264 hardware encoding"),
                 tr!("兼容性广", "Broad compatibility"),
                 tr!("使用被控端的 H.264 硬件编码，减少动态画面的带宽用量。", "Use the remote host's H.264 hardware encoder to reduce bandwidth for motion."),
+            ),
+            (
+                VideoMode::H264444,
+                "H.264 4:4:4",
+                tr!("完整色度 · 文字清晰", "Full chroma · Sharp text"),
+                tr!("使用 High 4:4:4 Predictive 压缩完整色度，需要双方安装带 libx264 的 FFmpeg 并通过检测。使用软件处理，CPU 和带宽开销高于 4:2:0。", "Compress full chroma with High 4:4:4 Predictive. Both peers need FFmpeg with libx264 and a successful capability check. Software processing uses more CPU and bandwidth than 4:2:0."),
+            ),
+            (
+                VideoMode::Avc444,
+                "AVC444v2",
+                tr!("双 AVC · 完整色度", "Dual AVC · Full chroma"),
+                tr!("使用 RDP AVC444v2 色度布局，经两路 H.264 4:2:0 重建完整色度。需要双方安装带 libx264 的 FFmpeg。使用 RCRemote 传输封装，不是 RDP 协议连接。", "Reconstruct full chroma from two H.264 4:2:0 components using the RDP AVC444v2 layout. Requires FFmpeg with libx264 on both peers. Uses RCRemote transport, not an RDP connection."),
             ),
             (
                 VideoMode::Desktop,
@@ -2222,7 +2297,16 @@ impl Session {
                 continue;
             }
             let handle = self.handle.as_ref().filter(|_| self.connected());
+            let full_chroma_codec = match mode {
+                VideoMode::H264444 => Some(rcremote::proto::VIDEO_CODEC_H264_444),
+                VideoMode::Avc444 => Some(rcremote::proto::VIDEO_CODEC_AVC444),
+                _ => None,
+            };
+            let unsupported_size = full_chroma_codec.is_some_and(|codec| {
+                !self.screen_size.contains(&0) && !crate::full_chroma::supports_size(codec, self.screen_size)
+            });
             let (enabled, hint) = match handle {
+                Some(_) if unsupported_size => (false, tr!("当前画面尺寸超出全色度编码后端的支持范围。请先选择支持的分辨率。", "The current frame size exceeds the full-chroma backend's limits. Select a supported resolution first.")),
                 None => (false, tr!("连接后检查编码支持。", "Connect to check codec support.")),
                 Some(_) if mode == VideoMode::Raw && !direct => (
                     false,
@@ -2239,6 +2323,11 @@ impl Session {
                     (false, false) => (false, tr!("本机解码器当前不可用，被控端也尚未通告支持此编码。", "The local decoder is currently unavailable, and the remote host has not advertised this codec.")),
                 },
             };
+            let backend_hint;
+            let hint = if let Some(reason) = full_chroma_codec.and_then(crate::full_chroma::unavailable_reason) {
+                backend_hint = format!("{hint}\n{reason}");
+                backend_hint.as_str()
+            } else { hint };
             let supported_hint;
             let hint = if enabled && matches!(mode, VideoMode::Hevc | VideoMode::Av1 | VideoMode::H264) {
                 supported_hint = tr!(
@@ -2698,7 +2787,9 @@ impl PresentationStats {
         self.upload_bytes += upload_bytes as u64;
         #[cfg(windows)]
         let is_gpu = frame.gpu_texture.is_some();
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let is_gpu = frame.gpu_surface.is_some();
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         let is_gpu = false;
         self.unchanged += u64::from(!is_gpu && upload_bytes == 0);
         let prepared = Instant::now();
@@ -2752,6 +2843,8 @@ pub(super) mod tests {
             Arc::new(FrameInfo {
                 #[cfg(windows)]
                 gpu_texture: None,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                gpu_surface: None,
                 width: 1,
                 height: 1,
                 stride: 4,
@@ -2829,6 +2922,8 @@ pub(super) mod tests {
         Arc::new(FrameInfo {
             #[cfg(windows)]
             gpu_texture: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            gpu_surface: None,
             width, height, stride: width as usize * 4,
             data: Arc::new([0, 0, red, 255].repeat((width * height) as usize)),
             monitor, true_color: true, hardware_video: false, codec_label: "desktop", session: 1, epoch,

@@ -10,6 +10,7 @@ extern "C" {
     fn rcr_vt_av1_decoder_new(
         width: u32,
         height: u32,
+        surface: bool,
         config: *const u8,
         config_len: usize,
         result: *mut i32,
@@ -19,6 +20,7 @@ extern "C" {
         width: u32,
         height: u32,
         hevc: bool,
+        surface: bool,
         vps: *const u8,
         vps_len: usize,
         sps: *const u8,
@@ -32,9 +34,79 @@ extern "C" {
         decoder: *mut c_void,
         avcc: *const u8,
         avcc_len: usize,
+        pixels: *mut *mut c_void,
+    ) -> i32;
+    fn rcr_vt_frame_release(pixels: *mut c_void);
+    fn rcr_macos_video_present_format(pixels: *mut c_void) -> u8;
+    fn rcr_vt_frame_read_bgra(
+        decoder: *mut c_void,
+        pixels: *mut c_void,
         bgra: *mut u8,
         bgra_len: usize,
     ) -> i32;
+}
+
+// Bits shared with the native presenter. A zero mask requests CPU output.
+pub(crate) const SURFACE_BGRA: u8 = 1;
+pub(crate) const SURFACE_NV12: u8 = 2;
+
+#[derive(Debug)]
+pub(crate) struct GpuFrame {
+    pixels: NonNull<c_void>,
+    size: [u32; 2],
+    surface_format: u8,
+}
+
+// The +1 CVPixelBuffer lease is independent of the decoder and its pool.
+// Published buffers are immutable. The consumers use read-only access, and the
+// presenter finishes GPU use before returning to the callback holding the lease.
+unsafe impl Send for GpuFrame {}
+unsafe impl Sync for GpuFrame {}
+
+impl GpuFrame {
+    pub(crate) fn size(&self) -> [u32; 2] {
+        self.size
+    }
+
+    pub(crate) fn surface_format(&self) -> u8 {
+        self.surface_format
+    }
+
+    pub(crate) fn as_raw(&self) -> *mut c_void {
+        self.pixels.as_ptr()
+    }
+
+    /// Exceptional CPU fallback for a surface already delivered to the GUI.
+    pub(crate) fn read_bgra(&self) -> Option<Arc<Vec<u8>>> {
+        self.copy_bgra(ptr::null_mut()).ok()
+    }
+
+    fn copy_bgra(&self, decoder: *mut c_void) -> Result<Arc<Vec<u8>>, DecodeError> {
+        let bytes = self.size[0] as usize * self.size[1] as usize * 4;
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(bytes)
+            .map_err(|_| DecodeError::HardwareUnavailable)?;
+        let status =
+            unsafe { rcr_vt_frame_read_bgra(decoder, self.as_raw(), pixels.as_mut_ptr(), bytes) };
+        if status != 1 {
+            return Err(DecodeError::HardwareUnavailable);
+        }
+        // Native initializes all bytes before returning success.
+        unsafe { pixels.set_len(bytes) };
+        Ok(Arc::new(pixels))
+    }
+}
+
+impl Drop for GpuFrame {
+    fn drop(&mut self) {
+        unsafe { rcr_vt_frame_release(self.as_raw()) };
+    }
+}
+
+pub(super) enum Frame {
+    Cpu(Arc<Vec<u8>>),
+    Gpu(Arc<GpuFrame>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,6 +150,7 @@ pub(super) fn validate_size([width, height]: [u32; 2]) -> Result<(), DecodeError
 
 struct Session {
     handle: NonNull<c_void>,
+    surface_requested: bool,
     vps: Option<Vec<u8>>,
     sps: Vec<u8>,
     pps: Vec<u8>,
@@ -87,6 +160,7 @@ impl Session {
     fn new(
         [width, height]: [u32; 2],
         codec: Codec,
+        surface: bool,
         vps: Option<&[u8]>,
         sps: &[u8],
         pps: &[u8],
@@ -98,6 +172,7 @@ impl Session {
                 width,
                 height,
                 codec == Codec::Hevc,
+                surface,
                 vps_ptr,
                 vps_len,
                 sps.as_ptr(),
@@ -116,6 +191,7 @@ impl Session {
         })?;
         Ok(Self {
             handle,
+            surface_requested: surface,
             vps: vps.map(<[u8]>::to_vec),
             sps: sps.to_vec(),
             pps: pps.to_vec(),
@@ -136,7 +212,6 @@ pub(super) struct Decoder {
     session: Option<Session>,
     av1_config: Option<Vec<u8>>,
     avcc: Vec<u8>,
-    pixels: Vec<u8>,
 }
 
 impl Decoder {
@@ -148,7 +223,6 @@ impl Decoder {
             session: None,
             av1_config: None,
             avcc: Vec::new(),
-            pixels: Vec::new(),
         }
     }
 
@@ -157,13 +231,35 @@ impl Decoder {
         data: &[u8],
         keyframe: bool,
     ) -> Result<Option<Arc<Vec<u8>>>, DecodeError> {
+        match self.push_frame(data, keyframe, 0)? {
+            Some(Frame::Cpu(pixels)) => Ok(Some(pixels)),
+            Some(Frame::Gpu(_)) => unreachable!("CPU-only VideoToolbox output requested"),
+            None => Ok(None),
+        }
+    }
+
+    pub(super) fn push_frame(
+        &mut self,
+        data: &[u8],
+        keyframe: bool,
+        formats: u8,
+    ) -> Result<Option<Frame>, DecodeError> {
+        let formats = formats & (SURFACE_BGRA | SURFACE_NV12);
         if self.codec == Codec::Av1 {
-            return self.push_av1(data, keyframe);
+            return self.push_av1(data, keyframe, formats);
         }
         let sets = convert_annex_b(data, self.codec, keyframe, &mut self.avcc)?;
+        let surface = formats & SURFACE_BGRA != 0;
+        let can_upgrade = surface
+            && keyframe
+            && sets.sps.is_some()
+            && sets.pps.is_some()
+            && (self.codec != Codec::Hevc || sets.vps.is_some());
         let needs_session = self.session.as_ref().is_none_or(|session| {
-            sets.vps
-                .is_some_and(|vps| Some(vps) != session.vps.as_deref())
+            (can_upgrade && !session.surface_requested)
+                || sets
+                    .vps
+                    .is_some_and(|vps| Some(vps) != session.vps.as_deref())
                 || sets.sps.is_some_and(|sps| sps != session.sps)
                 || sets.pps.is_some_and(|pps| pps != session.pps)
         });
@@ -178,22 +274,28 @@ impl Decoder {
             }
             // Close the old hardware decoder before requesting another session.
             self.session = None;
-            self.session = Some(Session::new(self.size, self.codec, sets.vps, sps, pps)?);
+            self.session = Some(Session::new(
+                self.size, self.codec, surface, sets.vps, sps, pps,
+            )?);
         }
 
-        self.decode_sample(None)
+        self.decode_sample(None, formats)
     }
 
     fn push_av1(
         &mut self,
         data: &[u8],
         keyframe: bool,
-    ) -> Result<Option<Arc<Vec<u8>>>, DecodeError> {
+        formats: u8,
+    ) -> Result<Option<Frame>, DecodeError> {
         if !unsafe { rcr_vt_av1_decoder_available() } {
             return Err(DecodeError::HardwareUnavailable);
         }
+        let surface = formats != 0;
         if let Some(config) = av1_config(data)? {
-            if self.av1_config.as_ref() != Some(&config) {
+            let can_upgrade =
+                keyframe && surface && self.session.as_ref().is_some_and(|s| !s.surface_requested);
+            if can_upgrade || self.av1_config.as_ref() != Some(&config) {
                 if !keyframe {
                     return Err(bad_frame("AV1 configuration changed outside a keyframe"));
                 }
@@ -204,6 +306,7 @@ impl Decoder {
                     rcr_vt_av1_decoder_new(
                         self.size[0],
                         self.size[1],
+                        surface,
                         config.as_ptr(),
                         config.len(),
                         &mut status,
@@ -217,6 +320,7 @@ impl Decoder {
                             DecodeError::HardwareUnavailable
                         }
                     })?,
+                    surface_requested: surface,
                     vps: None,
                     sps: Vec::new(),
                     pps: Vec::new(),
@@ -227,31 +331,38 @@ impl Decoder {
         if self.session.is_none() {
             return Err(bad_frame("AV1 keyframe must carry a sequence header"));
         }
-        self.decode_sample(Some(data))
+        self.decode_sample(Some(data), formats)
     }
 
-    fn decode_sample(&mut self, av1: Option<&[u8]>) -> Result<Option<Arc<Vec<u8>>>, DecodeError> {
+    fn decode_sample(
+        &mut self,
+        av1: Option<&[u8]>,
+        formats: u8,
+    ) -> Result<Option<Frame>, DecodeError> {
         let handle = self.session.as_ref().unwrap().handle;
         let sample = av1.unwrap_or(&self.avcc);
-        let bytes = (self.size[0] * self.size[1] * 4) as usize;
-        self.pixels
-            .try_reserve_exact(bytes)
-            .map_err(|_| DecodeError::HardwareUnavailable)?;
+        let mut pixels = ptr::null_mut();
         let status = unsafe {
-            rcr_vt_decoder_push(
-                handle.as_ptr(),
-                sample.as_ptr(),
-                sample.len(),
-                self.pixels.as_mut_ptr(),
-                bytes,
-            )
+            rcr_vt_decoder_push(handle.as_ptr(), sample.as_ptr(), sample.len(), &mut pixels)
         };
         match status {
             0 => Ok(None),
             1 => {
-                // Native initializes every output byte on success and returns synchronously.
-                unsafe { self.pixels.set_len(bytes) };
-                Ok(Some(Arc::new(std::mem::take(&mut self.pixels))))
+                let pixels = NonNull::new(pixels).ok_or(DecodeError::HardwareUnavailable)?;
+                let frame = GpuFrame {
+                    pixels,
+                    size: self.size,
+                    surface_format: if formats == 0 {
+                        0
+                    } else {
+                        unsafe { rcr_macos_video_present_format(pixels.as_ptr()) }
+                    },
+                };
+                if frame.surface_format() & formats != 0 {
+                    Ok(Some(Frame::Gpu(Arc::new(frame))))
+                } else {
+                    frame.copy_bgra(handle.as_ptr()).map(Frame::Cpu).map(Some)
+                }
             }
             2 => Err(bad_frame("VideoToolbox rejected the access unit")),
             _ => Err(DecodeError::HardwareUnavailable),

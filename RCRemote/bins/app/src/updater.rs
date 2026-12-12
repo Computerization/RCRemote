@@ -1,4 +1,4 @@
-//! Per-user Windows x64 Setup updates from the project's GitHub Releases.
+//! Windows x64 machine Setup updates from the project's GitHub Releases.
 
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -12,11 +12,14 @@ mod native_handoff;
 mod remote_attempt;
 mod windows_proxy;
 
-pub(crate) use remote_attempt::{previous_remote_update, restarted_remote_update, valid_request_id};
+pub(crate) use remote_attempt::{
+    previous_remote_update, restarted_remote_update, valid_request_id,
+};
 
 const RELEASES: &str = "https://github.com/Computerization/RCRemote/releases";
-const MANIFEST: &str = "rcr-windows-x64-setup.manifest";
-const ASSET: &str = "rcr-windows-x64-setup.exe";
+// Older clients apply the legacy manifest to a per-user installation in place.
+const MANIFEST: &str = "rcr-windows-x64-machine.manifest";
+const ASSET: &str = "rcr-windows-x64-machine-setup.exe";
 const MANIFEST_LIMIT: usize = 1024;
 const ASSET_LIMIT: usize = 32 * 1024 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -48,7 +51,9 @@ pub enum UpdateEvent {
 #[cfg(test)]
 pub(crate) fn fixture_release() -> Release {
     discover_release("1.0.0", |_, _| {
-        Ok(Some(format!("1.0.1\n{}\n{}\n", "01".repeat(32), "23".repeat(32)).into_bytes()))
+        Ok(Some(
+            format!("1.0.1\n{}\n{}\n", "01".repeat(32), "23".repeat(32)).into_bytes(),
+        ))
     })
     .unwrap()
     .unwrap()
@@ -56,14 +61,14 @@ pub(crate) fn fixture_release() -> Release {
 
 /// Checks the manifest on the caller's scheduler thread.
 pub(crate) fn check_release() -> UpdateEvent {
-    if let Ok(running) = std::env::current_exe() {
-        if let Some(install_dir) = running.parent() {
-            native_handoff::collect_finished_stages(install_dir);
-        }
+    if crate::paths::is_machine_install() {
+        native_handoff::collect_finished_stages(&native_handoff::machine_staging_root());
     }
-    match discover_release(rcremote::VERSION_STR, |url, limit| {
-        github_release::fetch_asset(url, None, MANIFEST, limit, download_request)
-    }) {
+    match discover_release_for(
+        rcremote::VERSION_STR,
+        crate::paths::legacy_migration_pending(),
+        |url, limit| github_release::fetch_asset(url, None, MANIFEST, limit, download_request),
+    ) {
         Ok(Some(release)) => UpdateEvent::Available(release),
         Ok(None) => UpdateEvent::Status(UpdateStatus::Current),
         Err(error) => {
@@ -73,6 +78,10 @@ pub(crate) fn check_release() -> UpdateEvent {
     }
 }
 
+pub(crate) fn migration_pending() -> bool {
+    crate::paths::legacy_migration_pending()
+}
+
 /// Downloads the selected release after the caller has accepted it.
 pub fn download_in_background(release: Release) -> Receiver<UpdateEvent> {
     let (tx, rx) = mpsc::channel();
@@ -80,6 +89,12 @@ pub fn download_in_background(release: Release) -> Receiver<UpdateEvent> {
         let tag = release.version.clone();
         let event = match download_release(release, |url, limit| {
             github_release::fetch_asset(url, Some(&tag), ASSET, limit, download_request)
+        })
+        .and_then(|update| {
+            if crate::paths::legacy_migration_pending() {
+                native_handoff::wait_for_legacy_handoff()?;
+            }
+            Ok(update)
         }) {
             Ok(update) => UpdateEvent::Ready(update),
             Err(error) => {
@@ -94,8 +109,17 @@ pub fn download_in_background(release: Release) -> Receiver<UpdateEvent> {
     rx
 }
 
+#[cfg(test)]
 fn discover_release(
     installed: &str,
+    fetch: impl FnOnce(&str, usize) -> Result<Option<Vec<u8>>, String>,
+) -> Result<Option<Release>, String> {
+    discover_release_for(installed, false, fetch)
+}
+
+fn discover_release_for(
+    installed: &str,
+    migration: bool,
     fetch: impl FnOnce(&str, usize) -> Result<Option<Vec<u8>>, String>,
 ) -> Result<Option<Release>, String> {
     let manifest = fetch(
@@ -105,7 +129,7 @@ fn discover_release(
     .ok_or("release manifest missing")?;
     let (version, checksums) = parse_manifest(&manifest)?;
     let installed = version_tuple(installed).ok_or("invalid app version")?;
-    if version <= installed {
+    if version < installed || (version == installed && !migration) {
         return Ok(None);
     }
     let [major, minor, patch] = version;
@@ -324,7 +348,20 @@ impl Update {
             &running,
             std::env::var_os("RCR_RECOVERY_INSTALL_PATH").map(PathBuf::from),
         )?;
-        native_handoff::install(self, &running, &current, request)
+        let migration = crate::paths::legacy_migration_pending();
+        if !crate::paths::is_machine_install() && !migration {
+            return Err(
+                "请先运行 RCRemote 计算机级安装程序 / Run RCRemote machine Setup first.".into(),
+            );
+        }
+        native_handoff::install(
+            self,
+            &running,
+            &current,
+            request,
+            &native_handoff::machine_staging_root(),
+            migration,
+        )
     }
 }
 

@@ -2,7 +2,7 @@ use crate::display::Resolution;
 use rcremote::net::{ConnReader, ConnWriter};
 use rcremote::proto::{Frame, MsgType, Reader, Writer};
 use rcremote::proto::{
-    VIDEO_CODEC_AV1, VIDEO_CODEC_DESKTOP, VIDEO_CODEC_H264, VIDEO_CODEC_HEVC, VIDEO_CODEC_LOSSLESS,
+    VIDEO_CODEC_H264_444, VIDEO_CODEC_AVC444, VIDEO_CODEC_AV1, VIDEO_CODEC_DESKTOP, VIDEO_CODEC_H264, VIDEO_CODEC_HEVC, VIDEO_CODEC_LOSSLESS,
     VIDEO_CODEC_RAW, VIDEO_DECODER_CAPABILITIES, VIDEO_DECODER_MASK,
 };
 use rcremote::transport::ConnectAttempt;
@@ -40,6 +40,7 @@ pub(super) struct Controls {
     pub(super) direct: bool,
     pub(super) vt: bool,
     pub(super) hevc: bool,
+    pub(super) full_chroma: u8,
     pub(super) codec: AtomicU8,
     // Serialize selection metadata with codec updates, including same-codec
     // requests and rapid A -> B -> A transitions.
@@ -68,7 +69,7 @@ impl Controls {
             return None;
         }
         let &[requested @ (VIDEO_CODEC_DESKTOP | VIDEO_CODEC_H264 | VIDEO_CODEC_HEVC
-        | VIDEO_CODEC_AV1 | VIDEO_CODEC_RAW | VIDEO_CODEC_LOSSLESS)] = payload
+        | VIDEO_CODEC_AV1 | VIDEO_CODEC_RAW | VIDEO_CODEC_LOSSLESS | VIDEO_CODEC_H264_444 | VIDEO_CODEC_AVC444)] = payload
         else {
             return None;
         };
@@ -78,6 +79,8 @@ impl Controls {
             VIDEO_CODEC_HEVC => self.hevc,
             VIDEO_CODEC_RAW => self.direct,
             VIDEO_CODEC_AV1 => false,
+            VIDEO_CODEC_H264_444 | VIDEO_CODEC_AVC444 => self.full_chroma & (1 << requested) != 0
+                && selection.decoder_mask.unwrap_or(0) & (1 << requested) != 0,
             _ => true,
         };
         let mode = if supported {
@@ -99,6 +102,7 @@ impl Default for Controls {
             direct: false,
             vt: false,
             hevc: false,
+            full_chroma: 0,
             codec: AtomicU8::new(VIDEO_CODEC_DESKTOP),
             selection: Mutex::default(),
             kbps: AtomicU32::new(20_000),

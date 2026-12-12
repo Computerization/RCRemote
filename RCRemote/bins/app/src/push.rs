@@ -119,6 +119,8 @@ impl StreamWindow {
 }
 
 fn stream_codec_label(hardware: bool, hevc: bool, av1: bool, desktop_codec: u8) -> &'static str {
+    if desktop_codec == VIDEO_CODEC_H264_444 { return "h264_444"; }
+    if desktop_codec == VIDEO_CODEC_AVC444 { return "avc444"; }
     if hardware {
         return match hardware_codec(hevc, av1) {
             VIDEO_CODEC_AV1 => "av1",
@@ -350,6 +352,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut codec_epoch_pending = false;
     let mut bitrate_refresh = false;
     let mut hardware = h264::HardwareStream::default();
+    let mut full_chroma = crate::full_chroma_session::Encoder::default();
     let mut desktop_waiting = false;
     let mut uac_hint = false;
     let mut next_prompt_probe = Instant::now();
@@ -460,13 +463,14 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         } else {
             None
         };
-        let stage = stream_stage(&adaptive, &policy, ctx.relayed, hardware_video);
+        let is_full_chroma = crate::full_chroma_session::is_full_chroma(desktop_codec);
+        let stage = stream_stage(&adaptive, &policy, ctx.relayed, hardware_video || is_full_chroma);
         let fps = if stage.max_fps == 0 {
             target_fps
         } else {
             target_fps.min(stage.max_fps)
         };
-        let hardware_settings = hardware_video.then_some((fps, bitrate));
+        let hardware_settings = (hardware_video || is_full_chroma).then_some((fps, bitrate));
         let encoder_settings = |(fps, limit)| {
             (fps, h264::target_bitrate(cap.width as u32, cap.height as u32, fps, limit))
         };
@@ -525,6 +529,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             previous = None;
         }
         if encoder_changed {
+            full_chroma = crate::full_chroma_session::Encoder::default();
             hardware = h264::HardwareStream::default();
         }
         if codec_changed {
@@ -541,6 +546,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 let begin = &pending.frame.begin;
                 encoder_changed || !need_keyframe || !begin.is_video() || !begin.is_keyframe()
             }) {
+                need_keyframe |= frame.begin.is_video();
                 latest_needs_encoding |= !frame.begin.is_video();
                 recycle(&mut cap, frame.data);
             }
@@ -649,7 +655,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         std::thread::sleep(next_frame.saturating_duration_since(Instant::now()));
         let start = Instant::now();
         let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
-        next_frame = if ctx.relayed && hardware_video {
+        next_frame = if ctx.relayed && (hardware_video || is_full_chroma) {
             next_relay_video_tick(next_frame, start, interval)
         } else {
             (next_frame + interval).max(start + interval / 2)
@@ -837,7 +843,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                     None
                 };
                 window.region_scans += u64::from(damage.is_some() && !full);
-                let frame = if let Some(settings) = hardware_settings {
+                let frame = if let Some(settings) = hardware_settings.filter(|_| hardware_video) {
                     match hardware.prepare(picture, data, texture, settings, frame_id, cap.monitor_index as u8, full, fresh_capture, active_codec) {
                         Ok(frame) => {
                             if texture.is_some() && !gpu_reported {
@@ -881,6 +887,32 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                             let codec = stream_codec_label(true, hevc, av1, desktop_codec);
                             rcremote::warn2!("[host:{:016x}] {codec}_encoder_unavailable size={}x{} fps={fps} reason={error}", ctx.session, width, height);
                             hardware = h264::HardwareStream::default();
+                            need_keyframe = true;
+                            continue;
+                        }
+                    }
+                } else if is_full_chroma {
+                    let target = h264::target_bitrate(picture.width as u32, picture.height as u32, fps, bitrate);
+                    match full_chroma.encode(desktop_codec, [picture.width as u32, picture.height as u32],
+                        fps, target, &data, full, frame_id, cap.monitor_index as u8) {
+                        Ok(encoded) => Some(PreparedFrame { begin: encoded.begin, tiles: Vec::new(),
+                            payload: encoded.bytes, data, picture, next_tile: 0 }),
+                        Err(error) => {
+                            full_chroma = crate::full_chroma_session::Encoder::default();
+                            let fallback = {
+                                let mut state = ctx.state.lock().unwrap();
+                                if state.video_codec_revision == codec_revision && state.desktop_codec == desktop_codec {
+                                    state.video_codec_revision = codec_revision.wrapping_add(1);
+                                    state.desktop_codec = VIDEO_CODEC_DESKTOP;
+                                    state.want_keyframe = true;
+                                    true
+                                } else { false }
+                            };
+                            if fallback {
+                                ctx.writer.lock().unwrap().send(&Frame::new(MsgType::VideoCodec, codec_request,
+                                    vec![VIDEO_CODEC_DESKTOP])).map_err(|e| e.to_string())?;
+                            }
+                            rcremote::warn2!("[host] full_chroma_encode_failed codec={desktop_codec} reason={error}");
                             need_keyframe = true;
                             continue;
                         }
@@ -938,14 +970,19 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         } else {
             None
         };
-        if !ctx.state.lock().unwrap().alive.load(Ordering::Acquire) {
-            break;
+        {
+            let state = ctx.state.lock().unwrap();
+            if !state.alive.load(Ordering::Acquire) { break; }
+            if state.video_codec_revision != codec_revision {
+                need_keyframe = true;
+                continue;
+            }
         }
         if !cap.poll_desktop() {
             continue;
         }
         let end = slice_end.filter(|&end| end != prepared.tiles.len() || prepared.next_tile != 0);
-        if ctx.relayed && hardware_video {
+        if ctx.relayed && (hardware_video || is_full_chroma) {
             let age_limit = max_frame_age.max(video.rtt().saturating_mul(3));
             if let Some(expired) = pending.take_if(|item| {
                 expired_video_delta(&item.frame.begin, item.prepared_at.elapsed(), age_limit)

@@ -4,7 +4,7 @@ RCRemote 用于控制 Windows 电脑或已开启共享的 Mac。Windows 桌面�
 
 ## Linux 和 macOS 主控端
 
-Linux 视频加速（v1.8.50）：保留程序旁的 `librcr-video-v1-*.so`，安装系统 FFmpeg（libavcodec 58–62、libavutil、libswscale）及显卡驱动，确保当前用户可使用 GPU。多显卡可用 `RCR_VAAPI_DEVICE=/dev/dri/renderD128` 指定渲染设备。没有兼容设备或插件时仍可使用桌面差分。源码构建可在 `RCRemote/bins/app/native` 运行 `cc -O2 -shared -fPIC linux_encoder.c linux_decoder.c -lavcodec -lavutil -lswscale -o librcr-video-v1-local.so`，将产物放到可执行文件旁。
+Linux 视频加速（v1.8.50）：保留程序旁的 `librcr-video-v1-*.so`，安装系统 FFmpeg（libavcodec 58–62、libavutil、libswscale）及显卡驱动，确保当前用户可使用 GPU。多显卡可用 `RCR_VAAPI_DEVICE=/dev/dri/renderD128` 指定渲染设备。没有兼容设备或插件时仍可使用桌面差分。源码构建可在 `RCRemote/bins/app/native` 运行 `cc -O2 -shared -fPIC linux_encoder.c linux_decoder.c -lavcodec -lavutil -lswscale -ldl -o librcr-video-v1-local.so`，将产物放到可执行文件旁。
 
 X11 只读共享：`RCR_X11_FORMAT=1920x1080@60 ./rcr-client --share-x11 --relay HOST:PORT`，需 zenity、FFmpeg x11grab 和支持私人房间的中继。最高可请求 3840×2160@60，主控可在采集上限内调节帧率和切换编码。仅在本地确认后共享，不支持远程输入或原生 Wayland 采集。
 

@@ -11,6 +11,8 @@ pub mod connection;
 mod device;
 pub mod display;
 pub mod frontend;
+mod full_chroma;
+mod full_chroma_session;
 pub mod gui;
 mod hub;
 #[cfg(target_os = "linux")]
@@ -57,3 +59,6 @@ pub mod secure_service;
 mod tray;
 #[cfg(windows)]
 mod updater;
+
+#[cfg(all(test, windows))]
+mod live_full_chroma;

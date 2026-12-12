@@ -167,6 +167,7 @@ pub struct Snapshot {
     pub update_status: UpdateStatus,
     /// Version waiting for download consent in the root window.
     pub update_prompt: Option<String>,
+    pub update_migration: bool,
     pub close_behavior: CloseChoice,
     pub appearance: Appearance,
     /// Which setting shows its explanation, using the stable SettingRow IDs.
@@ -204,6 +205,7 @@ impl Default for Snapshot {
             auto_update: true,
             update_status: UpdateStatus::default(),
             update_prompt: None,
+            update_migration: false,
             close_behavior: CloseChoice::default(),
             appearance: Appearance::System,
             note_row: None,

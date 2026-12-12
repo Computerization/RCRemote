@@ -15,7 +15,7 @@ mod hdr;
 
 use std::mem::size_of;
 use std::time::{Duration, Instant};
-use windows::core::Interface;
+use windows::core::{Interface, GUID};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -24,6 +24,142 @@ use windows::Win32::Graphics::Dxgi::*;
 
 const MAX_DAMAGE_METADATA_BYTES: usize = 64 * 1024;
 const MAX_REGION_COPIES: usize = 8;
+
+// Private-data contract with native/mf_encoder_texture.h. The capture object
+// owns the handle. The encoder opens it during a synchronous submission.
+const TEXTURE_INPUT_STATS_KEY: GUID = GUID::from_u128(0xf5e0017f_c611_478d_b235_14ed1c84c1bd);
+
+#[derive(Default)]
+#[repr(C)]
+struct TextureInputStats {
+    snapshot_handle: u64,
+    enabled: u64,
+    same_device_conversions: u64,
+    shared_snapshot_conversions: u64,
+    bridge_copies: u64,
+    bridge_conversions: u64,
+}
+
+impl TextureInputStats {
+    unsafe fn set(&self, texture: &ID3D11Texture2D) -> windows::core::Result<()> {
+        texture.SetPrivateData(
+            &TEXTURE_INPUT_STATS_KEY,
+            size_of::<Self>() as u32,
+            Some((self as *const Self).cast()),
+        )
+    }
+
+    unsafe fn get(texture: &ID3D11Texture2D) -> Self {
+        let mut stats = Self::default();
+        let mut size = size_of::<Self>() as u32;
+        if texture.GetPrivateData(&TEXTURE_INPUT_STATS_KEY, &mut size, Some((&mut stats as *mut Self).cast())).is_ok()
+            && size as usize == size_of::<Self>()
+        {
+            stats
+        } else {
+            Self::default()
+        }
+    }
+}
+
+struct Snapshot {
+    texture: ID3D11Texture2D,
+    shared: Option<(HANDLE, IDXGIKeyedMutex)>,
+}
+
+impl Snapshot {
+    unsafe fn new(
+        device: &ID3D11Device,
+        source: &ID3D11Texture2D,
+        diagnostics: bool,
+    ) -> windows::core::Result<Self> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        source.GetDesc(&mut desc);
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.CPUAccessFlags = 0;
+        desc.BindFlags = (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32;
+        desc.MiscFlags = (D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX).0 as u32;
+
+        let allocate = |desc: &D3D11_TEXTURE2D_DESC| {
+            let mut texture = None;
+            device.CreateTexture2D(desc, None, Some(&mut texture))?;
+            texture.ok_or_else(|| windows::core::Error::from(E_UNEXPECTED))
+        };
+        let enable_shared = || -> windows::core::Result<Self> {
+            let texture = allocate(&desc)?;
+            let mutex = texture.cast::<IDXGIKeyedMutex>()?;
+            let handle = texture.cast::<IDXGIResource1>()?.CreateSharedHandle(
+                None, DXGI_SHARED_RESOURCE_READ.0, windows::core::PCWSTR::null(),
+            )?;
+            let snapshot = Self { texture, shared: Some((handle, mutex)) };
+            TextureInputStats {
+                snapshot_handle: handle.0 as usize as u64,
+                enabled: u64::from(diagnostics),
+                ..Default::default()
+            }.set(&snapshot.texture)?;
+            Ok(snapshot)
+        };
+        if let Ok(snapshot) = enable_shared() {
+            return Ok(snapshot);
+        }
+        desc.BindFlags = 0;
+        desc.MiscFlags = 0;
+        let texture = allocate(&desc)?;
+        if diagnostics {
+            let _ = TextureInputStats { enabled: 1, ..Default::default() }.set(&texture);
+        }
+        Ok(Self { texture, shared: None })
+    }
+
+    unsafe fn copy(
+        &self, device: &ID3D11Device, context: &ID3D11DeviceContext,
+        dst: &ID3D11Texture2D, src: &ID3D11Texture2D,
+    ) -> windows::core::Result<()> {
+        if let Some((_, mutex)) = &self.shared {
+            // The generated AcquireSync wrapper accepts positive HRESULTs as
+            // success. WAIT_TIMEOUT and WAIT_ABANDONED grant no usable pixels.
+            let status = (mutex.vtable().AcquireSync)(mutex.as_raw(), 0, 60);
+            if status != S_OK {
+                return Err(windows::core::Error::from(if status.is_err() { status } else { E_FAIL }));
+            }
+            context.CopyResource(dst, src);
+            let release = mutex.ReleaseSync(0);
+            context.Flush();
+            release?;
+        } else {
+            context.CopyResource(dst, src);
+        }
+        device.GetDeviceRemovedReason()
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        if let Some((handle, _)) = &self.shared {
+            unsafe { let _ = CloseHandle(*handle); }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CopyCounts {
+    snapshot_copies: u64,
+    fallback_copies: u64,
+    same_device_conversions: u64,
+    shared_snapshot_conversions: u64,
+    bridge_copies: u64,
+    bridge_conversions: u64,
+}
+
+impl CopyCounts {
+    fn add_encoder_counts(&mut self, snapshot: &Snapshot) {
+        let stats = unsafe { TextureInputStats::get(&snapshot.texture) };
+        self.same_device_conversions += stats.same_device_conversions;
+        self.shared_snapshot_conversions += stats.shared_snapshot_conversions;
+        self.bridge_copies += stats.bridge_copies;
+        self.bridge_conversions += stats.bridge_conversions;
+    }
+}
 
 #[derive(Debug)]
 pub(crate) enum GrabError {
@@ -96,13 +232,16 @@ impl std::fmt::Display for GrabError {
 }
 
 pub struct DxgiCapturer {
-    _device: ID3D11Device,
+    device: ID3D11Device,
     context: ID3D11DeviceContext,
     dupl: IDXGIOutputDuplication,
-    staging: ID3D11Texture2D,
+    staging: Option<ID3D11Texture2D>,
     // Private GPU snapshot. DXGI duplication textures expire at ReleaseFrame;
     // a static screen may still need several encoder inputs or another IDR.
-    retained: Option<ID3D11Texture2D>,
+    retained: Option<Snapshot>,
+    copy_counts: Option<CopyCounts>,
+    reported_copies: CopyCounts,
+    copy_report_at: Instant,
     texture_mode: bool,
     scrgb: bool,
     pub width: i32,
@@ -209,15 +348,18 @@ impl DxgiCapturer {
             }
             let width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1);
             let height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1);
-            let staging = create_staging(&device, width, height, format)?;
             let stride = width as usize * 4;
 
             Ok(DxgiCapturer {
-                _device: device,
+                device,
                 context,
                 dupl,
-                staging,
+                staging: None,
                 retained: None,
+                copy_counts: (std::env::var_os("RCR_GPU_COPY_STATS").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))).then(CopyCounts::default),
+                reported_copies: CopyCounts::default(),
+                copy_report_at: Instant::now(),
                 texture_mode: false,
                 scrgb,
                 width,
@@ -262,7 +404,7 @@ impl DxgiCapturer {
     }
 
     pub(crate) fn texture(&self) -> Option<&ID3D11Texture2D> {
-        self.retained.as_ref()
+        self.retained.as_ref().map(|snapshot| &snapshot.texture)
     }
 
     pub(crate) fn grab_stream(&mut self, collect_damage: bool, gpu: bool) -> Result<bool, GrabError> {
@@ -272,16 +414,24 @@ impl DxgiCapturer {
         }
         self.texture_mode = gpu && !self.scrgb;
         if !self.texture_mode {
-            if let Some(last) = self.retained.take() {
+            if let Some(last) = self.take_snapshot() {
                 // Switching to desktop deltas or recovering from a driver error
                 // must also work when no new desktop present arrives.
                 self.damage_base_valid = false;
                 unsafe {
-                    self.context.CopyResource(&self.staging, &last);
-                    readback(&self.context, &self.staging, self.stride, self.height as usize,
-                        false, &CopyPlan::Full, &mut self.cpu_baseline, &mut self.buf)?;
+                    let staging = staging_for(&mut self.staging, &self.device, self.width, self.height, false)?;
+                    if last.copy(&self.device, &self.context, staging, &last.texture).is_ok() {
+                        if let Some(counts) = &mut self.copy_counts {
+                            counts.fallback_copies += 1;
+                        }
+                        readback(&self.context, staging, self.stride, self.height as usize,
+                            false, &CopyPlan::Full, &mut self.cpu_baseline, &mut self.buf)?;
+                        return Ok(true);
+                    }
                 }
-                return Ok(true);
+                // The shared snapshot is no longer accessible. Accept even a
+                // pointer-only acquisition to reestablish a full CPU baseline.
+                self.have_frame = false;
             }
         }
         acquire_desktop(self.timeout_ms, |timeout_ms| {
@@ -333,7 +483,33 @@ impl DxgiCapturer {
     }
 
     pub(crate) fn take_acquisition_counts(&mut self) -> AcquisitionCounts {
+        self.report_copy_counts(false);
         std::mem::take(&mut self.acquisition)
+    }
+
+    fn take_snapshot(&mut self) -> Option<Snapshot> {
+        let snapshot = self.retained.take()?;
+        if let Some(counts) = &mut self.copy_counts {
+            counts.add_encoder_counts(&snapshot);
+        }
+        Some(snapshot)
+    }
+
+    fn report_copy_counts(&mut self, force: bool) {
+        let Some(mut counts) = self.copy_counts else { return };
+        if !force && self.copy_report_at.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.copy_report_at = Instant::now();
+        if let Some(snapshot) = &self.retained {
+            counts.add_encoder_counts(snapshot);
+        }
+        if counts != self.reported_copies {
+            self.reported_copies = counts;
+            rcremote::info!("[host] gpu_copy_counts snapshot_gpu_copies={} snapshot_to_staging_copies={} same_device_nv12={} shared_snapshot_nv12={} encoder_bridge_gpu_copies={} encoder_bridge_nv12={}",
+                counts.snapshot_copies, counts.fallback_copies, counts.same_device_conversions,
+                counts.shared_snapshot_conversions, counts.bridge_copies, counts.bridge_conversions);
+        }
     }
 
     unsafe fn read_frame(
@@ -348,20 +524,18 @@ impl DxgiCapturer {
             .map_err(|e| GrabError::Capture(format!("cast texture: {e}")))?;
         if self.texture_mode {
             if self.retained.is_none() {
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                texture.GetDesc(&mut desc);
-                desc.Usage = D3D11_USAGE_DEFAULT;
-                desc.CPUAccessFlags = 0;
-                desc.BindFlags = 0;
-                desc.MiscFlags = 0;
-                if self._device.CreateTexture2D(&desc, None, Some(&mut self.retained)).is_err() {
-                    self.texture_mode = false;
-                }
+                self.retained = Snapshot::new(&self.device, &texture, self.copy_counts.is_some()).ok();
             }
-            if let Some(snapshot) = &self.retained {
-                self.context.CopyResource(snapshot, &texture);
+            if self.retained.as_ref().is_some_and(|snapshot| {
+                snapshot.copy(&self.device, &self.context, &snapshot.texture, &texture).is_ok()
+            }) {
+                if let Some(counts) = &mut self.copy_counts {
+                    counts.snapshot_copies += 1;
+                }
                 return Ok(());
             }
+            self.take_snapshot();
+            self.texture_mode = false;
         }
         let known_damage = self.damage_base_valid
             && desktop_updated
@@ -375,10 +549,11 @@ impl DxgiCapturer {
         // 采集基线独立于发送进度。移动区域从当前纹理取最终像素，
         // staging 和 CPU 缓冲均按相同范围更新。
         let plan = copy_plan(&self.damage, self.width, self.height);
-        plan.copy_texture(&self.context, &self.staging, &texture);
+        let staging = staging_for(&mut self.staging, &self.device, self.width, self.height, self.scrgb)?;
+        plan.copy_texture(&self.context, staging, &texture);
         readback(
             &self.context,
-            &self.staging,
+            staging,
             self.stride,
             self.height as usize,
             self.scrgb,
@@ -389,7 +564,7 @@ impl DxgiCapturer {
     }
 
     fn invalidate_frame(&mut self) {
-        self.retained = None;
+        self.take_snapshot();
         self.have_frame = false;
         self.damage.clear();
         self.damage_base_valid = false;
@@ -499,6 +674,7 @@ impl DxgiCapturer {
 
 impl Drop for DxgiCapturer {
     fn drop(&mut self) {
+        self.report_copy_counts(true);
         unsafe {
             let _ = self.release_frame();
         }
@@ -837,6 +1013,22 @@ fn monitor_match_requires_active_device_name_and_current_geometry() {
     assert!(!matches_monitor(&desc, &monitor));
 }
 
+fn staging_for<'a>(
+    staging: &'a mut Option<ID3D11Texture2D>,
+    device: &ID3D11Device,
+    width: i32,
+    height: i32,
+    scrgb: bool,
+) -> Result<&'a ID3D11Texture2D, GrabError> {
+    // Texture-only sessions allocate a staging surface only if readback is needed.
+    if let Some(staging) = staging {
+        return Ok(staging);
+    }
+    let format = if scrgb { DXGI_FORMAT_R16G16B16A16_FLOAT } else { DXGI_FORMAT_B8G8R8A8_UNORM };
+    let surface = create_staging(device, width, height, format).map_err(GrabError::Readback)?;
+    Ok(staging.insert(surface))
+}
+
 fn create_staging(
     device: &ID3D11Device,
     width: i32,
@@ -874,24 +1066,30 @@ mod readback_tests {
     #[test]
     #[ignore = "requires hardware D3D11 video processor and MF H.264 encoder/decoder"]
     fn native_texture_round_trip_preserves_red_and_blue() {
-        texture_round_trip(rcremote::proto::VIDEO_CODEC_H264);
+        texture_round_trip(rcremote::proto::VIDEO_CODEC_H264, false);
+    }
+
+    #[test]
+    #[ignore = "requires a same-adapter hardware H.264 encoder/decoder and shared D3D11 textures"]
+    fn native_texture_round_trip_uses_the_capture_snapshot_without_a_bridge_copy() {
+        texture_round_trip(rcremote::proto::VIDEO_CODEC_H264, true);
     }
 
     #[test]
     #[ignore = "requires HEVC hardware encode and D3D11 decode"]
     fn native_texture_round_trip_hevc() {
         assert!(crate::hardware_video::hevc_available(), "no HEVC encoder");
-        texture_round_trip(rcremote::proto::VIDEO_CODEC_HEVC);
+        texture_round_trip(rcremote::proto::VIDEO_CODEC_HEVC, false);
     }
 
     #[test]
     #[ignore = "requires AV1 hardware encode and D3D11 decode"]
     fn native_texture_round_trip_av1() {
         assert!(crate::hardware_video::av1_available(), "no AV1 encoder");
-        texture_round_trip(rcremote::proto::VIDEO_CODEC_AV1);
+        texture_round_trip(rcremote::proto::VIDEO_CODEC_AV1, false);
     }
 
-    fn texture_round_trip(codec: u8) {
+    fn texture_round_trip(codec: u8, share_snapshot: bool) {
         use std::ffi::c_void;
         use crate::hardware_video::Encoder;
         unsafe extern "C" {
@@ -906,13 +1104,28 @@ mod readback_tests {
         impl Drop for Decoder {
             fn drop(&mut self) { unsafe { rcr_mf_decoder_free(self.0) }; }
         }
-        let (device, _) = create_device().unwrap();
+        let (device, context) = create_device().unwrap();
         let (w, h) = (1920, 1080);
         let mut pixels = vec![0u8; w * h * 4];
         for (i, px) in pixels.chunks_exact_mut(4).enumerate() {
             px.copy_from_slice(if i % w < w / 2 { &[0,0,255,255] } else { &[255,0,0,255] });
         }
-        let source = upload(&device, w as i32, h as i32, &pixels);
+        let desktop = upload(&device, w as i32, h as i32, &pixels);
+        let snapshot = if share_snapshot {
+            let snapshot = unsafe { Snapshot::new(&device, &desktop, true).unwrap() };
+            assert!(snapshot.shared.is_some(), "NT-handle sharing unavailable");
+            Some(snapshot)
+        } else {
+            unsafe { TextureInputStats { enabled: 1, ..Default::default() }.set(&desktop).unwrap() };
+            None
+        };
+        let source = snapshot.as_ref().map_or(&desktop, |snapshot| &snapshot.texture);
+        let alternate = snapshot.as_ref().map(|_| {
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+            upload(&device, w as i32, h as i32, &pixels)
+        });
         let mut encoder = Encoder::with_video_codec(w as u32, h as u32, 60, 12000, codec).unwrap();
         let create = match codec {
             rcremote::proto::VIDEO_CODEC_AV1 => rcr_mf_decoder_new_av1_gpu,
@@ -926,8 +1139,12 @@ mod readback_tests {
         let mut last = None;
         let mut timings = Vec::new();
         for n in 0..72 {
+            if let (Some(snapshot), Some(alternate)) = (&snapshot, &alternate) {
+                let update = if n < 36 { &desktop } else { alternate };
+                unsafe { snapshot.copy(&device, &context, source, update).unwrap() };
+            }
             let start = std::time::Instant::now();
-            let (_, unit) = encoder.submit(&[], 0, Some(&source), false).unwrap();
+            let (_, unit) = encoder.submit(&[], 0, Some(source), false).unwrap();
             if n >= 12 { timings.push(start.elapsed().as_micros()); }
             let Some(unit) = unit else { continue };
             encoded += 1;
@@ -945,7 +1162,48 @@ mod readback_tests {
         timings.sort_unstable();
         println!("GPU 1080p codec={codec}: encoded={encoded} decoded={decoded} submit_us_p50={} p95={}", timings[29], timings[56]);
         assert!(decoded >= 60);
+        let stats = unsafe { TextureInputStats::get(source) };
+        println!("Encoder inputs shared_snapshot={} same_device={} bridge_copies={} bridge_conversions={}",
+            stats.shared_snapshot_conversions, stats.same_device_conversions, stats.bridge_copies, stats.bridge_conversions);
+        if share_snapshot {
+            assert_eq!(stats.shared_snapshot_conversions, 72);
+            assert_eq!(stats.bridge_copies, 0);
+            // Reopen the original shared handle with a fresh encoder, then
+            // read back the same snapshot as the static-desktop fallback does.
+            drop(encoder);
+            let mut restarted = Encoder::with_video_codec(w as u32, h as u32, 60, 12000, codec).unwrap();
+            restarted.submit(&[], 0, Some(source), false).unwrap();
+            assert_eq!(unsafe { TextureInputStats::get(source) }.shared_snapshot_conversions, 73);
+            let snapshot = snapshot.as_ref().unwrap();
+            let staging = create_staging(&device, w as i32, h as i32, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+            let mut out = Vec::new();
+            unsafe {
+                // A separate device can hold the mutex while capture and
+                // encode both observe a positive WAIT_TIMEOUT HRESULT.
+                let (other, _) = create_device().unwrap();
+                let (handle, _) = snapshot.shared.as_ref().unwrap();
+                let opened: ID3D11Texture2D = other.cast::<ID3D11Device1>().unwrap()
+                    .OpenSharedResource1(*handle).unwrap();
+                let hold = opened.cast::<IDXGIKeyedMutex>().unwrap();
+                assert_eq!((hold.vtable().AcquireSync)(hold.as_raw(), 0, 60), S_OK);
+                let blocked_snapshot = snapshot.copy(&device, &context, &staging, source);
+                let blocked_encode = restarted.submit(&[], 0, Some(source), false);
+                hold.ReleaseSync(0).unwrap();
+                assert!(blocked_snapshot.is_err());
+                assert!(matches!(blocked_encode, Err(crate::hardware_video::EncoderError::NativeFailure(-10))));
+                assert_eq!(TextureInputStats::get(source).shared_snapshot_conversions, 73);
+                restarted.submit(&[], 0, Some(source), false).unwrap();
+                assert_eq!(TextureInputStats::get(source).shared_snapshot_conversions, 74);
+                snapshot.copy(&device, &context, &staging, source).unwrap();
+                readback(&context, &staging, w*4, h, false, &CopyPlan::Full, &mut Vec::new(), &mut out).unwrap();
+            }
+            assert_eq!(out, pixels);
+        } else {
+            assert_eq!(stats.bridge_copies, 72);
+            assert_eq!(stats.bridge_conversions, 72);
+        }
         // Only the test reads back the last image to verify color and channel order.
+        drop(decoder);
         let texture = last.unwrap();
         let device = unsafe { texture.GetDevice().unwrap() };
         let ctx = unsafe { device.GetImmediateContext().unwrap() };

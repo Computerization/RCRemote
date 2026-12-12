@@ -67,7 +67,11 @@ impl SessionStats<'_> {
             let count = self.monitors.max(1);
             tr!(format!("屏幕 {index}/{count}"), format!("Display {index}/{count}"))
         };
-        let color = if self.codec == "av1" {
+        let color = if self.codec == "h264_444" {
+            "H.264 · 4:4:4"
+        } else if self.codec == "avc444" {
+            "AVC444v2 · 4:4:4"
+        } else if self.codec == "av1" {
             "AV1 · 4:2:0"
         } else if self.codec == "hevc" {
             "HEVC · 4:2:0"

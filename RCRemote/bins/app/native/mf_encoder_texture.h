@@ -1,7 +1,28 @@
 // Included by mf_encoder.cpp after Format and check().
 constexpr int texture_fallback = -10;
 
+// Private data on the producer texture, matching TextureInputStats in dxgi.rs.
+// Capture owns the handle and uses mutex key 0 for both readers and writers.
+// Other callers retain their existing texture submission contract.
+constexpr GUID texture_input_stats_key{
+    0xf5e0017f, 0xc611, 0x478d, {0xb2, 0x35, 0x14, 0xed, 0x1c, 0x84, 0xc1, 0xbd}};
+struct TextureInputStats {
+    uint64_t snapshot_handle, enabled;
+    uint64_t same_device_conversions, shared_snapshot_conversions;
+    uint64_t bridge_copies, bridge_conversions;
+};
+static_assert(sizeof(TextureInputStats) == 6 * sizeof(uint64_t));
+
 class TextureInput {
+    struct SourceBgra {
+        ComPtr<ID3D11Texture2D> texture;
+        ComPtr<ID3D11Device> producer;
+        ComPtr<IDXGIKeyedMutex> producer_mutex;
+        ComPtr<IDXGIKeyedMutex> shared_mutex;
+        ComPtr<ID3D11VideoProcessorInputView> direct_view;
+        TextureInputStats stats{};
+    };
+
     struct SharedBgra {
         ComPtr<ID3D11Device> producer;
         ComPtr<ID3D11DeviceContext> context;
@@ -21,10 +42,22 @@ class TextureInput {
         return desc.AdapterLuid;
     }
 
-    static void acquire(IDXGIKeyedMutex* mutex) {
-        // WAIT_TIMEOUT and WAIT_ABANDONED are not failed HRESULTs.
-        if (mutex->AcquireSync(0, 3) != S_OK) check(E_FAIL);
-    }
+    class KeyedLock {
+    public:
+        explicit KeyedLock(IDXGIKeyedMutex* mutex) : mutex_(mutex) {
+            // WAIT_TIMEOUT and WAIT_ABANDONED are nonnegative HRESULTs.
+            if (mutex_ && mutex_->AcquireSync(0, 3) != S_OK) check(E_FAIL);
+        }
+        KeyedLock(const KeyedLock&) = delete;
+        KeyedLock& operator=(const KeyedLock&) = delete;
+        ~KeyedLock() { unlock(); }
+        HRESULT unlock() {
+            auto* mutex = std::exchange(mutex_, nullptr);
+            return mutex ? mutex->ReleaseSync(0) : S_OK;
+        }
+    private:
+        IDXGIKeyedMutex* mutex_;
+    };
 
 public:
     TextureInput(ID3D11Device* device, ID3D11DeviceContext* context,
@@ -62,20 +95,13 @@ public:
 
     bool prepare(ID3D11Device* device, ID3D11DeviceContext* context, const Format& f, ID3D11Texture2D* source,
                  ComPtr<IMFSample>& sample) {
-        D3D11_TEXTURE2D_DESC desc{};
-        source->GetDesc(&desc);
-        if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.SampleDesc.Count != 1 ||
-            desc.Width != f.width || desc.Height != f.height ||
-            desc.Usage == D3D11_USAGE_STAGING) check(E_INVALIDARG);
-        ComPtr<ID3D11Device> producer;
-        source->GetDevice(&producer);
-        if (producer.Get() != shared_.producer.Get()) {
-            shared_ = share(device, producer.Get(), desc);
-        }
-
         HRESULT hr = pool_->AllocateSample(&sample);
         if (hr == MF_E_SAMPLEALLOCATOR_EMPTY) return false;
         check(hr);
+        if (source != source_.texture.Get()) {
+            source_ = select_source(device, f, source);
+            if (source_.direct_view) shared_ = {};
+        }
         ComPtr<IMFMediaBuffer> buffer;
         ComPtr<IMFDXGIBuffer> dxgi;
         ComPtr<IMF2DBuffer> two_d;
@@ -101,24 +127,44 @@ public:
         check(video_device_->CreateVideoProcessorOutputView(nv12.Get(), enumerator_.Get(), &output, &view));
 
         try {
-            acquire(shared_.write.Get());
-            shared_.context->CopySubresourceRegion(shared_.texture.Get(), 0, 0, 0, 0, source, 0, nullptr);
-            check(shared_.write->ReleaseSync(0));
-            shared_.context->Flush();
+            if (source_.direct_view) {
+                auto* mutex = source_.shared_mutex ? source_.shared_mutex.Get() : source_.producer_mutex.Get();
+                hr = convert(context, view.Get(), source_.direct_view.Get(), mutex);
+                if (SUCCEEDED(hr)) {
+                    if (source_.shared_mutex) ++source_.stats.shared_snapshot_conversions;
+                    else ++source_.stats.same_device_conversions;
+                    record_stats();
+                    return true;
+                }
+                // Some drivers accept a view but reject the direct blit.
+                check(device->GetDeviceRemovedReason());
+                source_.direct_view.Reset();
+                source_.shared_mutex.Reset();
+            }
 
-            acquire(shared_.read.Get());
-            D3D11_VIDEO_PROCESSOR_STREAM stream{};
-            stream.Enable = TRUE;
-            stream.pInputSurface = shared_.view.Get();
-            hr = video_context_->VideoProcessorBlt(processor_.Get(), view.Get(), 0, 1, &stream);
-            const HRESULT release = shared_.read->ReleaseSync(0);
-            // Submit the conversion and release before handing the surface
-            // to an MFT that may use its own video submission path.
-            context->Flush();
-            check(release);
-            check(hr);
+            if (source_.producer.Get() != shared_.producer.Get()) {
+                D3D11_TEXTURE2D_DESC desc{};
+                source->GetDesc(&desc);
+                shared_ = share(device, source_.producer.Get(), desc);
+            }
+            KeyedLock input(source_.producer_mutex.Get());
+            KeyedLock write(shared_.write.Get());
+            shared_.context->CopySubresourceRegion(shared_.texture.Get(), 0, 0, 0, 0, source, 0, nullptr);
+            ++source_.stats.bridge_copies;
+            const HRESULT release_write = write.unlock();
+            const HRESULT release_input = input.unlock();
+            shared_.context->Flush();
+            check(release_write);
+            check(release_input);
+            check(shared_.producer->GetDeviceRemovedReason());
+
+            check(convert(context, view.Get(), shared_.view.Get(), shared_.read.Get()));
+            ++source_.stats.bridge_conversions;
+            record_stats();
         } catch (...) {
             // A timed-out or abandoned handoff must never reuse stale pixels.
+            record_stats();
+            source_ = {};
             shared_ = {};
             throw;
         }
@@ -126,6 +172,89 @@ public:
     }
 
 private:
+    void record_stats() const {
+        if (source_.stats.enabled) {
+            source_.texture->SetPrivateData(texture_input_stats_key, sizeof(source_.stats), &source_.stats);
+        }
+    }
+
+    HRESULT convert(ID3D11DeviceContext* context, ID3D11VideoProcessorOutputView* output,
+                    ID3D11VideoProcessorInputView* input, IDXGIKeyedMutex* mutex) {
+        KeyedLock read(mutex);
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = input;
+        const HRESULT hr = video_context_->VideoProcessorBlt(processor_.Get(), output, 0, 1, &stream);
+        const HRESULT release = read.unlock();
+        // Submit the conversion before passing NV12 to the MFT.
+        context->Flush();
+        check(release);
+        return hr;
+    }
+
+    SourceBgra select_source(ID3D11Device* device, const Format& f, ID3D11Texture2D* texture) {
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.SampleDesc.Count != 1 ||
+            desc.Width != f.width || desc.Height != f.height ||
+            desc.Usage == D3D11_USAGE_STAGING) check(E_INVALIDARG);
+
+        SourceBgra source;
+        source.texture = texture;
+        texture->GetDevice(&source.producer);
+        UINT size = sizeof(source.stats);
+        if (FAILED(texture->GetPrivateData(texture_input_stats_key, &size, &source.stats)) ||
+            size != sizeof(source.stats)) source.stats = {};
+        if (source.stats.snapshot_handle) check(texture->QueryInterface(IID_PPV_ARGS(&source.producer_mutex)));
+        if (source.producer->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)
+            check(DXGI_ERROR_UNSUPPORTED);
+
+        if (device == source.producer.Get() &&
+            (source.producer_mutex || !(desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX))) {
+            source.direct_view = input_view(texture);
+        } else if (source.producer_mutex) {
+            const LUID input = adapter_luid(source.producer.Get());
+            const LUID output = adapter_luid(device);
+            if (input.LowPart != output.LowPart || input.HighPart != output.HighPart)
+                check(DXGI_ERROR_UNSUPPORTED);
+            try {
+                ComPtr<ID3D11Device1> consumer;
+                check(device->QueryInterface(IID_PPV_ARGS(&consumer)));
+                ComPtr<ID3D11Texture2D> opened;
+                const auto handle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(source.stats.snapshot_handle));
+                check(consumer->OpenSharedResource1(handle, IID_PPV_ARGS(&opened)));
+                check(opened.As(&source.shared_mutex));
+                source.direct_view = input_view(opened.Get());
+            } catch (HRESULT) {
+                source.shared_mutex.Reset();
+            }
+            if (!source.direct_view) source.shared_mutex.Reset();
+        }
+        return source;
+    }
+
+    static ComPtr<ID3D11Texture2D> open_shared(ID3D11Device* device, ID3D11Texture2D* texture, DWORD access) {
+        ComPtr<IDXGIResource1> resource;
+        check(texture->QueryInterface(IID_PPV_ARGS(&resource)));
+        ComPtr<ID3D11Device1> consumer;
+        check(device->QueryInterface(IID_PPV_ARGS(&consumer)));
+        HANDLE handle = nullptr;
+        check(resource->CreateSharedHandle(nullptr, access, nullptr, &handle));
+        ComPtr<ID3D11Texture2D> opened;
+        const HRESULT result = consumer->OpenSharedResource1(handle, IID_PPV_ARGS(&opened));
+        CloseHandle(handle);
+        check(result);
+        return opened;
+    }
+
+    ComPtr<ID3D11VideoProcessorInputView> input_view(ID3D11Texture2D* texture) {
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC desc{};
+        desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        ComPtr<ID3D11VideoProcessorInputView> view;
+        video_device_->CreateVideoProcessorInputView(texture, enumerator_.Get(), &desc, &view);
+        return view;
+    }
+
     SharedBgra share(ID3D11Device* device, ID3D11Device* producer, D3D11_TEXTURE2D_DESC desc) {
         const LUID input = adapter_luid(producer);
         const LUID output = adapter_luid(device);
@@ -147,17 +276,7 @@ private:
         desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
         check(producer->CreateTexture2D(&desc, nullptr, &shared.texture));
         check(shared.texture.As(&shared.write));
-        ComPtr<IDXGIResource1> resource;
-        check(shared.texture.As(&resource));
-        ComPtr<ID3D11Device1> consumer;
-        check(device->QueryInterface(IID_PPV_ARGS(&consumer)));
-        HANDLE handle = nullptr;
-        check(resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
-                                           nullptr, &handle));
-        ComPtr<ID3D11Texture2D> opened;
-        const HRESULT result = consumer->OpenSharedResource1(handle, IID_PPV_ARGS(&opened));
-        CloseHandle(handle);
-        check(result);
+        auto opened = open_shared(device, shared.texture.Get(), DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE);
         check(opened.As(&shared.read));
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC view{};
         view.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
@@ -172,5 +291,6 @@ private:
     ComPtr<ID3D11VideoProcessorEnumerator> enumerator_;
     ComPtr<ID3D11VideoProcessor> processor_;
     ComPtr<IMFVideoSampleAllocatorEx> pool_;
+    SourceBgra source_;
     SharedBgra shared_;
 };

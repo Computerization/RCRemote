@@ -21,11 +21,11 @@ typedef struct {
     uint32_t width, height;
     VTPixelTransferSessionRef transfer;
     CVPixelBufferRef converted;
+    bool native_format, surface, submitted;
 } RcrDecoder;
 
 typedef struct {
-    RcrDecoder *decoder;
-    uint8_t *bgra;
+    CVPixelBufferRef pixels;
     int result;
 } RcrOutput;
 
@@ -57,48 +57,83 @@ static void decode_output(void *output_ref, void *frame_ref, OSStatus status,
     }
     if (!image || (flags & kVTDecodeInfo_FrameDropped)) return;
 
-    CVPixelBufferRef pixels = image;
-    const uint32_t width = output->decoder->width;
-    const uint32_t height = output->decoder->height;
-    if (CVPixelBufferGetWidth(pixels) != width ||
-        CVPixelBufferGetHeight(pixels) != height) {
-        output->result = RcrUnavailable;
-        return;
-    }
+    if (output->pixels) CVPixelBufferRelease(output->pixels);
+    output->pixels = CVPixelBufferRetain(image);
+    output->result = RcrFrame;
+}
+
+void rcr_vt_frame_release(CVPixelBufferRef pixels) {
+    CVPixelBufferRelease(pixels);
+}
+
+bool rcr_macos_video_nv12_read_bgra(CVPixelBufferRef pixels, uint8_t *bgra);
+
+int rcr_vt_frame_read_bgra(void *opaque, CVPixelBufferRef pixels,
+                           uint8_t *bgra, size_t len) {
+    RcrDecoder *decoder = opaque;
+    const size_t width = CVPixelBufferGetWidth(pixels);
+    const size_t height = CVPixelBufferGetHeight(pixels);
+    const size_t dst_stride = width * 4;
+    if (!bgra || len != dst_stride * height) return RcrBadData;
+    // The Metal and CPU presentations use the same matrix, range and chroma
+    // sampling for supported NV12. VideoToolbox handles other pixel layouts.
+    if (rcr_macos_video_nv12_read_bgra(pixels, bgra)) return RcrFrame;
+
+    // The decode thread reuses its transfer session. An exceptional readback
+    // of a published frame has its own scratch state, independent of decoding.
+    VTPixelTransferSessionRef transfer = decoder ? decoder->transfer : NULL;
+    CVPixelBufferRef converted = decoder ? decoder->converted : NULL;
+    int result = RcrUnavailable;
     if (CVPixelBufferGetPixelFormatType(pixels) != kCVPixelFormatType_32BGRA) {
-        RcrDecoder *decoder = output->decoder;
-        if (!decoder->transfer ||
-            VTPixelTransferSessionTransferImage(decoder->transfer, pixels, decoder->converted) != noErr) {
-            output->result = RcrUnavailable;
-            return;
-        }
-        pixels = decoder->converted;
+        if (!transfer && VTPixelTransferSessionCreate(kCFAllocatorDefault, &transfer) != noErr)
+            goto done;
+        if (!converted && CVPixelBufferCreate(kCFAllocatorDefault, width, height,
+                kCVPixelFormatType_32BGRA, NULL, &converted) != kCVReturnSuccess)
+            goto done;
+        if (VTPixelTransferSessionTransferImage(transfer, pixels, converted) != noErr)
+            goto done;
+        pixels = converted;
     }
-    if (CVPixelBufferIsPlanar(pixels) || CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
-        output->result = RcrUnavailable;
-        return;
-    }
+    if (CVPixelBufferIsPlanar(pixels) ||
+        CVPixelBufferLockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
+        goto done;
+
     const uint8_t *src = CVPixelBufferGetBaseAddress(pixels);
     const size_t src_stride = CVPixelBufferGetBytesPerRow(pixels);
-    const size_t dst_stride = (size_t)width * 4;
     if (src && src_stride >= dst_stride) {
-        for (uint32_t row = 0; row < height; ++row) {
-            memcpy(output->bgra + row * dst_stride, src + row * src_stride, dst_stride);
+        for (size_t row = 0; row < height; ++row) {
+            memcpy(bgra + row * dst_stride, src + row * src_stride, dst_stride);
         }
-        output->result = RcrFrame;
-    } else {
-        output->result = RcrUnavailable;
+        result = RcrFrame;
     }
     CVPixelBufferUnlockBaseAddress(pixels, kCVPixelBufferLock_ReadOnly);
+
+done:
+    if (decoder) {
+        decoder->transfer = transfer;
+        decoder->converted = converted;
+    } else {
+        if (transfer) {
+            VTPixelTransferSessionInvalidate(transfer);
+            CFRelease(transfer);
+        }
+        if (converted) CVPixelBufferRelease(converted);
+    }
+    return result;
+}
+
+static void close_session(RcrDecoder *decoder) {
+    if (decoder->session) {
+        VTDecompressionSessionInvalidate(decoder->session);
+        CFRelease(decoder->session);
+        decoder->session = NULL;
+    }
 }
 
 void rcr_vt_decoder_free(void *opaque) {
     RcrDecoder *decoder = opaque;
     if (!decoder) return;
-    if (decoder->session) {
-        VTDecompressionSessionInvalidate(decoder->session);
-        CFRelease(decoder->session);
-    }
+    close_session(decoder);
     if (decoder->transfer) {
         VTPixelTransferSessionInvalidate(decoder->transfer);
         CFRelease(decoder->transfer);
@@ -108,52 +143,77 @@ void rcr_vt_decoder_free(void *opaque) {
     free(decoder);
 }
 
-static void *start_decoder(RcrDecoder *decoder, int *result) {
-    *result = RcrUnavailable;
-    OSStatus status;
+static bool create_session(RcrDecoder *decoder, bool native_format, bool surface) {
     const void *spec_keys[] = {kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder};
     const void *spec_values[] = {kCFBooleanTrue};
     CFDictionaryRef spec = CFDictionaryCreate(kCFAllocatorDefault, spec_keys, spec_values,
                                               1, &kCFTypeDictionaryKeyCallBacks,
                                               &kCFTypeDictionaryValueCallBacks);
-    int32_t bgra = kCVPixelFormatType_32BGRA;
-    CFNumberRef pixel_format = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bgra);
-    const void *image_keys[] = {kCVPixelBufferPixelFormatTypeKey};
-    const void *image_values[] = {pixel_format};
-    CFDictionaryRef attributes = pixel_format ? CFDictionaryCreate(
-        kCFAllocatorDefault, image_keys, image_values, 1, &kCFTypeDictionaryKeyCallBacks,
-        &kCFTypeDictionaryValueCallBacks) : NULL;
-    if (spec && (attributes || decoder->transfer)) {
+    CFMutableDictionaryRef attributes = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks);
+    bool ready = spec && attributes;
+    if (ready && !native_format) {
+        int32_t bgra = kCVPixelFormatType_32BGRA;
+        CFNumberRef pixel_format = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bgra);
+        if (pixel_format) {
+            CFDictionarySetValue(attributes, kCVPixelBufferPixelFormatTypeKey, pixel_format);
+            CFRelease(pixel_format);
+        } else {
+            ready = false;
+        }
+    }
+    if (ready && surface) {
+        CFDictionaryRef empty = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        if (empty) {
+            CFDictionarySetValue(attributes, kCVPixelBufferIOSurfacePropertiesKey, empty);
+            CFDictionarySetValue(attributes, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
+            CFRelease(empty);
+        } else {
+            ready = false;
+        }
+    }
+    OSStatus status = -1;
+    if (ready) {
         const VTDecompressionOutputCallbackRecord callback = {decode_output, NULL};
         status = VTDecompressionSessionCreate(kCFAllocatorDefault, decoder->format, spec,
-                                              decoder->transfer ? NULL : attributes, &callback,
+                                              native_format && !surface ? NULL : attributes, &callback,
                                               &decoder->session);
-    } else {
-        status = -1;
     }
     if (attributes) CFRelease(attributes);
-    if (pixel_format) CFRelease(pixel_format);
     if (spec) CFRelease(spec);
-    if (status != noErr || !decoder->session) goto fail;
+    if (status == noErr && decoder->session) {
+        CFTypeRef hardware = NULL;
+        status = VTSessionCopyProperty(decoder->session,
+            kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+            kCFAllocatorDefault, &hardware);
+        const bool using_hardware = status == noErr && hardware && CFEqual(hardware, kCFBooleanTrue);
+        if (hardware) CFRelease(hardware);
+        if (using_hardware) {
+            decoder->native_format = native_format;
+            decoder->surface = surface;
+            return true;
+        }
+    }
+    close_session(decoder);
+    return false;
+}
 
-    CFTypeRef hardware = NULL;
-    status = VTSessionCopyProperty(decoder->session,
-        kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
-        kCFAllocatorDefault, &hardware);
-    const bool using_hardware = status == noErr && hardware && CFEqual(hardware, kCFBooleanTrue);
-    if (hardware) CFRelease(hardware);
-    if (!using_hardware) goto fail;
-    *result = RcrNoOutput;
-    return decoder;
-
-fail:
+static void *start_decoder(RcrDecoder *decoder, bool native_format, bool surface, int *result) {
+    if ((surface && create_session(decoder, native_format, true)) ||
+        create_session(decoder, native_format, false)) {
+        *result = RcrNoOutput;
+        return decoder;
+    }
+    *result = RcrUnavailable;
     rcr_vt_decoder_free(decoder);
     return NULL;
 }
 
 // The parameter sets exclude Annex B start codes. Samples have four-byte
-// NAL lengths, and output is tightly packed BGRA.
-void *rcr_vt_decoder_new(uint32_t width, uint32_t height, bool hevc,
+// NAL lengths.
+void *rcr_vt_decoder_new(uint32_t width, uint32_t height, bool hevc, bool surface,
                          const uint8_t *vps, size_t vps_len, const uint8_t *sps,
                          size_t sps_len, const uint8_t *pps, size_t pps_len,
                          int *result) {
@@ -201,14 +261,14 @@ void *rcr_vt_decoder_new(uint32_t width, uint32_t height, bool hevc,
         coded.width < (int32_t)width || coded.height < (int32_t)height ||
         coded.width - (int32_t)width >= 64 || coded.height - (int32_t)height >= 64) goto fail;
 
-    return start_decoder(decoder, result);
+    return start_decoder(decoder, false, surface, result);
 
 fail:
     rcr_vt_decoder_free(decoder);
     return NULL;
 }
 
-void *rcr_vt_av1_decoder_new(uint32_t width, uint32_t height,
+void *rcr_vt_av1_decoder_new(uint32_t width, uint32_t height, bool surface,
                              const uint8_t *config, size_t config_len, int *result) {
     *result = RcrUnavailable;
     if (!rcr_vt_av1_decoder_available() ||
@@ -239,23 +299,37 @@ void *rcr_vt_av1_decoder_new(uint32_t width, uint32_t height,
     if (extensions) CFRelease(extensions);
     if (atoms) CFRelease(atoms);
     if (data) CFRelease(data);
-    // Let AV1 hardware return its native YUV surface. Convert for the existing
-    // BGRA client path, which reads back into system memory.
-    if (status != noErr || !decoder->format ||
-        VTPixelTransferSessionCreate(kCFAllocatorDefault, &decoder->transfer) != noErr ||
-        CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
-                            NULL, &decoder->converted) != kCVReturnSuccess) {
+    if (status != noErr || !decoder->format) {
         rcr_vt_decoder_free(decoder);
         return NULL;
     }
-    return start_decoder(decoder, result);
+    // Let AV1 hardware return its native YUV surface.
+    return start_decoder(decoder, true, surface, result);
+}
+
+static int decode_sample(RcrDecoder *decoder, CMSampleBufferRef sample,
+                         CVPixelBufferRef *pixels) {
+    RcrOutput output = {NULL, RcrNoOutput};
+    // With both async and temporal processing disabled, any callback for this
+    // sample finishes before DecodeFrame returns. No drain or wait is needed.
+    OSStatus status = VTDecompressionSessionDecodeFrame(decoder->session, sample, 0, &output, NULL);
+    const int result = status == noErr ? output.result : decode_status(status);
+    if (result == RcrFrame && output.pixels &&
+        CVPixelBufferGetWidth(output.pixels) == decoder->width &&
+        CVPixelBufferGetHeight(output.pixels) == decoder->height) {
+        *pixels = output.pixels;
+        return RcrFrame;
+    }
+    if (output.pixels) CVPixelBufferRelease(output.pixels);
+    return result == RcrFrame ? RcrUnavailable : result;
 }
 
 int rcr_vt_decoder_push(void *opaque, const uint8_t *bytes, size_t len,
-                        uint8_t *bgra, size_t bgra_len) {
+                        CVPixelBufferRef *pixels) {
     RcrDecoder *decoder = opaque;
-    if (!decoder || !bytes || !len || !bgra ||
-        bgra_len != (size_t)decoder->width * decoder->height * 4) return RcrBadData;
+    if (!pixels) return RcrBadData;
+    *pixels = NULL;
+    if (!decoder || !decoder->session || !bytes || !len) return RcrBadData;
 
     CMBlockBufferRef block = NULL;
     OSStatus status = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, len,
@@ -270,10 +344,15 @@ int rcr_vt_decoder_push(void *opaque, const uint8_t *bytes, size_t len,
     CFRelease(block);
     if (status != noErr) return RcrUnavailable;
 
-    RcrOutput output = {decoder, bgra, RcrNoOutput};
-    // With both async and temporal processing disabled, any callback for this
-    // sample finishes before DecodeFrame returns. No drain or wait is needed.
-    status = VTDecompressionSessionDecodeFrame(decoder->session, sample, 0, &output, NULL);
+    int result = decode_sample(decoder, sample, pixels);
+    if (!decoder->submitted && decoder->surface && result == RcrUnavailable) {
+        // Some decoders negotiate their pixel buffer pool on the first frame.
+        // A fresh session can retry that same keyframe with the CPU attributes.
+        close_session(decoder);
+        if (create_session(decoder, decoder->native_format, false))
+            result = decode_sample(decoder, sample, pixels);
+    }
+    decoder->submitted = true;
     CFRelease(sample);
-    return status == noErr ? output.result : decode_status(status);
+    return result;
 }

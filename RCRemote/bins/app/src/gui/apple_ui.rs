@@ -167,7 +167,7 @@ impl Controller {
             } else if self.apple_navigation.leave_organization {
                 self.apple_leave_alert(ctx);
             } else if let Some(version) = &self.snapshot.update_prompt {
-                if let Some(action) = update_alert(ctx, version) {
+                if let Some(action) = update_alert(ctx, version, self.snapshot.update_migration) {
                     self.run(ctx, action, None);
                 }
             } else if !locked {
@@ -414,14 +414,16 @@ impl Controller {
     }
 }
 
-fn update_alert(ctx: &Context, version: &str) -> Option<Action> {
+fn update_alert(ctx: &Context, version: &str, migration: bool) -> Option<Action> {
     let modal = egui::Modal::new("apple-update".into()).show(ctx, |ui| {
         ui.set_width(320.0);
         ui.heading(tr!("软件更新", "Software Update"));
-        ui.label(tr!(
+        if migration {
+            ui.label(tr!("将保留配置并安装 UAC 安全桌面服务。Windows 会请求管理员确认，完成后重启 RCRemote。", "Keep your settings and install the UAC secure desktop service. Windows will request administrator approval, then RCRemote will restart."));
+        } else { ui.label(tr!(
             format!("RCRemote {version} 已发布。安装并重启时，正在进行的连接会断开。"),
             format!("RCRemote {version} is available. Installing and restarting will disconnect active sessions.")
-        ));
+        )); }
         ui.horizontal(|ui| {
             if button(ui, tr!("稍后", "Later"), true, false).clicked() {
                 Some(Action::DeferUpdate)

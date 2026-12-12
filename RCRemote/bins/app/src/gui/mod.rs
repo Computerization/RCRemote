@@ -122,6 +122,7 @@ pub fn run(code: String, token: String) -> Result<(), String> {
         Box::new(|cc| {
             crate::paths::ensure_dirs();
             let _ = CONTEXT.set(cc.egui_ctx.clone());
+            crate::full_chroma::start_detection();
             #[cfg(windows)]
             hardware_encoder_settings::start_automatic_detection();
             crate::client::set_event_wake(wake);

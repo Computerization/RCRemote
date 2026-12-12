@@ -10,6 +10,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod assembler;
+pub mod avc444;
 #[cfg(windows)]
 pub mod clipboard;
 pub mod codec;

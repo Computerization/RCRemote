@@ -1,8 +1,8 @@
 # RCRemote
 
-RCRemote 用连接码远程控制 Windows 电脑或已开启共享的 Mac。Windows 桌面版可作主控、被控或中继，Linux 和 macOS 提供图形主控端。
+RCRemote 用连接码远程控制 Windows 电脑或已开启共享的 Mac。Windows 桌面版可作主控、被控或中继，Linux 和 macOS 提供图形主控端，Linux X11 也支持经本机确认的只读共享。
 
-RCRemote lets you control a Windows computer or a Mac that has enabled sharing using a connection code. The Windows desktop app can act as a controller, host, or relay. Graphical controllers are also available for Linux and macOS.
+RCRemote lets you control a Windows computer or a Mac that has enabled sharing using a connection code. The Windows desktop app can act as a controller, host, or relay. Graphical controllers are available for Linux and macOS. Linux X11 also supports view-only sharing with local consent.
 
 ## 亮点 / Highlights
 
@@ -17,9 +17,11 @@ RCRemote lets you control a Windows computer or a Mac that has enabled sharing u
 
 ## 下载 / Download
 
-[Windows x64 桌面安装包 / Desktop Setup](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64-setup.exe)
+[Windows x64 系统级安装包 / Machine-wide Setup](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64-machine-setup.exe)
 
-Windows 后续版本统一通过安装包发布。v1.8.35 及更早版本首次升级需手动运行一次新版 Setup，之后可在应用内更新。从便携版迁移时，关闭 RCRemote 后可将原来的 `RCRemote-Data` 复制到新安装目录。 Future Windows releases use Setup. Run the new Setup manually once to upgrade from v1.8.35 or earlier, then update from within the app. To migrate settings from a portable copy, close RCRemote and copy its `RCRemote-Data` folder to the new installation directory.
+**Windows 新安装与迁移 / New Windows installs and migration.** 新安装请运行上方系统级安装包，并批准本次安装的 Windows 管理员提示。已有按用户安装的 v1.8.52 或更早版本可通过支持的应用内更新先升级到按用户安装的 v1.8.53。v1.8.53 随后会提示迁移到同版本的系统级安装。迁移需要管理员确认，现有配置默认保留。 Windows 后续执行系统级更新时仍可能要求管理员确认。 For a new installation, run the machine-wide Setup above and approve the Windows administrator prompt for that installation. Existing per-user installations of v1.8.52 or earlier can use the in-app updater where available to reach the per-user v1.8.53 bridge. v1.8.53 then offers migration to a machine-wide installation of the same version. Migration requires administrator approval and keeps your existing settings by default. Windows may prompt for administrator approval again when applying future machine-wide updates.
+
+发布页中的 `rcr-windows-x64-setup.exe` 是供旧版应用内更新器使用的按用户安装桥接包。新版应用内更新使用 `rcr-windows-x64-machine.manifest` 和系统级安装包。 The `rcr-windows-x64-setup.exe` release asset is a per-user bridge for older in-app updaters. The current updater uses `rcr-windows-x64-machine.manifest` with the machine-wide Setup.
 
 桌面客户端 / Desktop clients: [Linux x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-client-linux-x64.tar.gz) · [macOS Apple Silicon](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-client-macos-arm64.zip)
 
@@ -34,6 +36,18 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 组织服务 / Organization service: [Linux x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcrhub-linux-x64) · [Windows x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcrhub-windows-x64.exe)
 
 ## 版本与平台支持 / Versions and platform support
+
+### v1.8.53 当前支持 / Current support
+
+- **Windows UAC 安全桌面 / Windows UAC secure desktop.** 系统级安装包会自动安装并配置 UAC 安全桌面桥接服务。可在「本机选项」查看当前 Windows 账户的桥接登记和服务状态。 Machine-wide Setup automatically installs and configures the UAC secure-desktop bridge service. Local Options shows the bridge enrollment and service status for the current Windows account.
+- **视频编码 / Video codecs.** 自动模式优先 HEVC，再尝试双方支持的 AV1、H.264，最后回退到桌面差分。无损差分和直连原始像素可保留完整 RGB。 Automatic mode prefers HEVC, then tries AV1 and H.264 when supported by both endpoints, and falls back to desktop deltas. Lossless deltas and direct raw pixels can preserve full RGB.
+- **全色度软件视频 / Full-chroma software video.** 会话的「控制中心 → 视频编码」提供 H.264 4:4:4 和 AVC444v2。它们走 CPU 编解码，按需使用另行安装的 FFmpeg。双方目前都需要带 `libx264` 和 H.264 软件解码器的 FFmpeg；6.1.1 是最早实测通过的版本。安装组件后需重启 RCRemote。程序从 `RCREMOTE_FFMPEG` 指定的可执行文件或 `PATH` 查找，并探测两端能力。外部 FFmpeg 仅在普通用户进程中启用。 Optional H.264 4:4:4 and AVC444v2 modes use CPU encoding and decoding via a separately installed FFmpeg executable. Both endpoints currently need FFmpeg with `libx264` and the H.264 software decoder; 6.1.1 is the earliest tested version. Restart RCRemote after installing the dependency. RCRemote probes support using the executable specified by `RCREMOTE_FFMPEG` or found on `PATH`. External FFmpeg is available in standard user processes.
+- **AVC444v2 兼容范围 / AVC444v2 scope.** AVC444v2 使用 RDP 定义的色度布局，从两路 H.264 4:2:0 分量重建全色度画面。数据经 RCRemote 自有传输封装发送，RDP 客户端和服务端不能直接连接。 AVC444v2 reconstructs full chroma from two H.264 4:2:0 components using the RDP chroma layout. The components travel over RCRemote's own transport. RDP clients and servers cannot connect directly.
+- **Windows GPU.** 兼容配置可使用 D3D11 纹理进行硬件视频编解码和呈现。颜色转换和写入交换链等环节仍需要 GPU 处理或复制，因此没有端到端零拷贝保证。 Compatible configurations can use D3D11 textures for hardware video and presentation. Color conversion and steps such as copying to the swap chain still require GPU work or copies, so end-to-end zero copy is not guaranteed.
+- **Linux GPU.** 兼容的 VA-API 解码器可将 NV12 帧导出为 DMA-BUF，由支持导入的 EGL/OpenGL 主控端呈现。无法导出或导入时使用 CPU 像素路径。X11 共享仍通过 CPU 采集，随后可使用受支持的硬件编码器。 Compatible VA-API decoders can export NV12 frames as DMA-BUF for presentation through EGL/OpenGL. The controller uses CPU pixels when export or import is unavailable. X11 sharing still captures on the CPU and can feed a supported hardware encoder.
+- **macOS GPU.** Apple Silicon 主控可保留 VideoToolbox 的 IOSurface 帧。支持的 NV12 帧经 Metal 转为 BGRA，再通过 CGL/OpenGL 呈现；BGRA IOSurface 可直接导入 CGL。运行时探测或导入失败时使用 CPU 像素路径。 On Apple Silicon, the controller can retain VideoToolbox IOSurface frames. Metal converts supported NV12 frames to BGRA for CGL/OpenGL presentation, and CGL can import compatible BGRA surfaces directly. The controller uses CPU pixels when the graphics path is unavailable.
+
+## 历史发布 / Release history
 
 ### v1.8.52
 

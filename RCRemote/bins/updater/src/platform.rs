@@ -7,13 +7,16 @@ use std::io::{self, Seek, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
 const SETUP: &str = "rcr-windows-x64-setup.exe";
+const MACHINE_SETUP: &str = "rcr-windows-x64-machine-setup.exe";
 const HELPER: &str = "rcr-updater.exe";
+const MACHINE: &str = "RCR_MACHINE_UPDATE";
+const CANDIDATE: &str = "RCR_MACHINE_CANDIDATE";
 const REMOTE: &str = "RCR_REMOTE_UPDATE_ID";
 const RECOVERY: &str = "RCR_RECOVERY_INSTALL_PATH";
 const VARIABLES: &[&str] = &[
@@ -25,6 +28,8 @@ const VARIABLES: &[&str] = &[
     "RCR_INSTALLED_SHA256",
     "RCR_UPDATE_LOG",
     "RCR_SETUP_LOG",
+    MACHINE,
+    CANDIDATE,
     REMOTE,
     RECOVERY,
 ];
@@ -108,6 +113,8 @@ fn verified(path: &Path, expected: &str) -> Result<File> {
 }
 
 struct Config {
+    machine: bool,
+    migration: bool,
     pid: u32,
     stage: PathBuf,
     app: PathBuf,
@@ -123,29 +130,65 @@ struct Config {
 impl Config {
     fn load() -> Result<Self> {
         let path = |name| local_path(env::var_os(name).ok_or_else(invalid)?.into());
+        let (machine, migration) = match env::var(MACHINE) {
+            Ok(value) if value == "1" => (true, false),
+            Ok(value) if value == "migration" => (true, true),
+            Err(env::VarError::NotPresent) => (false, false),
+            _ => return Err(invalid()),
+        };
         let stage = path("RCR_UPDATE_DIR")?;
-        let app = stage.parent().ok_or_else(invalid)?.to_owned();
+        let stage_parent = stage.parent().ok_or_else(invalid)?;
         let name = stage
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(invalid)?;
         let current = path("RCR_UPDATE_CURRENT")?;
-        let backup = path("RCR_UPDATE_BACKUP")?;
+        let profile = if machine {
+            let profile = local_path(win::local_app_data()?)?.join("RCRemote");
+            if !same_path(stage_parent, &profile.join("updates"))
+                || (!migration && !same_path(&current, &local_path(win::machine_exe()?)?))
+            {
+                return Err(invalid());
+            }
+            Some(profile)
+        } else {
+            None
+        };
+        let app = if machine {
+            current.parent().ok_or_else(invalid)?.to_owned()
+        } else {
+            stage_parent.to_owned()
+        };
+        let backup = if machine {
+            stage.with_extension("exe")
+        } else {
+            path("RCR_UPDATE_BACKUP")?
+        };
         if !stage_name(name)
             || !same_path(&current, &app.join("rcr.exe"))
-            || !same_path(&backup, &app.join(format!("{name}.exe")))
+            || (migration && !app.join("rcr-machine-migration").is_file())
+            || (!machine && !same_path(&backup, &app.join(format!("{name}.exe"))))
             || !same_path(&local_path(env::current_exe()?)?, &stage.join(HELPER))
         {
             return Err(invalid());
         }
         let log = path("RCR_UPDATE_LOG")?;
-        let setup_log = path("RCR_SETUP_LOG")?;
         let portable = app.join("RCRemote-Data").join("logs");
         let roaming = env::var_os("LOCALAPPDATA")
             .and_then(|base| local_path(base.into()).ok())
             .map(|base| base.join("RCRemote").join("logs"));
         let logs = log.parent().ok_or_else(invalid)?;
-        if !(same_path(logs, &portable) || roaming.as_ref().is_some_and(|dir| same_path(logs, dir)))
+        let setup_log = if machine {
+            logs.join("update-setup.log")
+        } else {
+            path("RCR_SETUP_LOG")?
+        };
+        let valid_logs = if let Some(profile) = profile {
+            same_path(logs, &profile.join("logs"))
+        } else {
+            same_path(logs, &portable) || roaming.as_ref().is_some_and(|dir| same_path(logs, dir))
+        };
+        if !valid_logs
             || !same_path(&log, &logs.join("rcr.log"))
             || !same_path(&setup_log, &logs.join("update-setup.log"))
         {
@@ -159,6 +202,8 @@ impl Config {
             _ => return Err(invalid()),
         };
         Ok(Self {
+            machine,
+            migration,
             pid,
             stage,
             app,
@@ -197,13 +242,29 @@ impl Config {
     }
 
     fn start_rcr(&self, path: &Path, hash: &str, emergency: bool) -> Result<Child> {
+        self.start_rcr_with_state(path, hash, emergency, false)
+    }
+
+    fn start_rcr_with_state(
+        &self,
+        path: &Path,
+        hash: &str,
+        emergency: bool,
+        candidate: bool,
+    ) -> Result<Child> {
         let _image = verified(path, hash)?;
         let mut command = self.command(path);
+        if let Some(directory) = path.parent() {
+            command.current_dir(directory);
+        }
         if let Some(id) = &self.remote {
             command.env(REMOTE, id);
         }
         if emergency {
             command.env(RECOVERY, &self.current);
+        }
+        if candidate {
+            command.env(CANDIDATE, "1");
         }
         command.spawn()
     }
@@ -262,6 +323,119 @@ impl Config {
             sleep(Duration::from_secs(1));
         }
         Err(io::ErrorKind::TimedOut.into())
+    }
+
+    // The Inno launcher requests consent and owns every privileged write.
+    // The helper stays in the original account and only votes on GUI startup.
+    fn install_machine(&self, setup: &Path, expect_listener: bool) -> Result<()> {
+        let token = self
+            .stage
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix(".rcr-update-"))
+            .ok_or_else(invalid)?;
+        let target = local_path(win::machine_exe()?)?;
+        let installer = win::ElevatedSetup::start(setup, token)?;
+        let mut updated = None;
+        let ready = loop {
+            if let Some(status) = installer.try_wait()? {
+                self.log(&format!(
+                    "machine_setup_exited_before_startup code={status}"
+                ));
+                return Err(io::Error::other("machine Setup exited before startup"));
+            }
+            if let Ok(events) = win::UpdateEvents::open(token) {
+                if events.ready()? {
+                    break events;
+                }
+            }
+            sleep(Duration::from_millis(150));
+        };
+        let accepted = match self.start_rcr_with_state(&target, &self.installed_hash, false, true) {
+            Ok(mut child) => {
+                if win::wait_startup(&mut child, expect_listener).unwrap_or(false) {
+                    updated = Some(child);
+                    true
+                } else {
+                    stop_child(&mut child)?;
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        let vote = ready.vote(accepted);
+        let status = loop {
+            if let Some(status) = installer.try_wait()? {
+                break status;
+            }
+            if ready.rollback_requested().unwrap_or(false) {
+                if let Some(mut child) = updated.take() {
+                    stop_child(&mut child)?;
+                }
+                ready.vote(false)?;
+                break installer.wait()?;
+            }
+            sleep(Duration::from_millis(150));
+        };
+        if vote.is_ok() && updated.is_some() && status == 0 {
+            self.log("machine_restarted");
+            return Ok(());
+        }
+        if let Some(mut child) = updated {
+            stop_child(&mut child)?;
+        }
+        self.log(&format!("machine_setup_failed code={status}"));
+        Err(io::Error::other(
+            "machine Setup was canceled or rolled back",
+        ))
+    }
+
+    fn machine_transaction(&self, stage_pin: File) -> Result<bool> {
+        let parent = win::parent(self.pid)?;
+        if !same_path(&local_path(win::process_image(&parent)?)?, &self.current) {
+            return Err(invalid());
+        }
+        let mut original = win::read_locked(&self.current)?;
+        let old_hash = digest(&mut original)?;
+        let mut helper = win::read_locked(&self.stage.join(HELPER))?;
+        let _installed_helper = verified(&self.app.join(HELPER), &digest(&mut helper)?)?;
+        let setup = self.stage.join(MACHINE_SETUP);
+        let setup_pin = verified(&setup, &self.setup_hash)?;
+        let expect_listener = win::has_listener(self.pid)?;
+        if !win::alive(&parent)? {
+            return Err(invalid());
+        }
+        let armed = self.stage.join("armed");
+        let marker = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&armed)?;
+        win::wait_parent(&parent)?;
+        drop((_installed_helper, original, marker));
+
+        let installed = self.install_machine(&setup, expect_listener).is_ok();
+        if installed && self.migration {
+            if win::retarget_legacy_startup(&self.current).is_err() {
+                self.log("machine_startup_retarget_deferred");
+            }
+            let _ = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.app.join("rcr-machine-migrated"));
+        } else if !installed {
+            // A denied consent or a successful elevated rollback leaves the verified
+            // previous version at its normal path. Never launch a writable backup.
+            if self.start_rcr(&self.current, &old_hash, false).is_err() {
+                self.log("machine_reopen_failed protected_recovery_may_be_pending");
+            }
+        }
+        drop((setup_pin, helper));
+        win::remove_owned(&setup);
+        win::remove_owned(&armed);
+        win::remove_owned(&self.stage.join(HELPER));
+        drop(stage_pin);
+        let _ = fs::remove_dir(&self.stage);
+        Ok(installed)
     }
 
     fn restore(&self, backup: &mut File, old_hash: &str, online: bool) -> Result<()> {
@@ -449,20 +623,177 @@ impl Config {
     }
 }
 
+fn stop_child(child: &mut Child) -> Result<()> {
+    if child.try_wait()?.is_none() {
+        child.kill()?;
+        child.wait()?;
+    }
+    Ok(())
+}
+
+fn launch_installed(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    win::require_unelevated()?;
+    let exe = win::machine_exe()?;
+    let directory = exe.parent().ok_or_else(invalid)?;
+    let _directory = win::pin_directories(directory)?;
+    let _image = win::read_locked(&exe)?;
+    let mut command = Command::new(&exe);
+    command.current_dir(directory).args(args);
+    for variable in VARIABLES {
+        command.env_remove(variable);
+    }
+    let winget_links = win::local_app_data()?.join(r"Microsoft\WinGet\Links");
+    if winget_links.is_dir() {
+        let path = env::var_os("PATH").unwrap_or_default();
+        let dirs = env::split_paths(&path).chain(Some(winget_links));
+        if let Ok(path) = env::join_paths(dirs) {
+            command.env("PATH", path);
+        }
+    }
+    command.spawn()?;
+    Ok(())
+}
+
+fn record_ffmpeg_failure(log: &Path, detail: &str, output: Option<&Output>) -> Result<()> {
+    fs::create_dir_all(log.parent().ok_or_else(invalid)?)?;
+    let mut options = OpenOptions::new();
+    options
+        .append(true)
+        .create(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    let mut file = win::plain_file(log, options)?;
+    writeln!(file, "\n[FFmpeg Essentials] {detail}")?;
+    if let Some(output) = output {
+        writeln!(file, "WinGet stdout:")?;
+        file.write_all(&output.stdout)?;
+        writeln!(file, "\nWinGet stderr:")?;
+        file.write_all(&output.stderr)?;
+        writeln!(file)?;
+    }
+    Ok(())
+}
+
+fn install_ffmpeg() -> Result<()> {
+    win::require_unelevated()?;
+    let local_app_data = win::local_app_data()?;
+    let configured_ffmpeg = env::var_os("RCREMOTE_FFMPEG").map(PathBuf::from);
+    let path = env::var_os("PATH").unwrap_or_default();
+    if configured_ffmpeg.is_some_and(|exe| exe.is_absolute() && exe.is_file())
+        || env::split_paths(&path).any(|dir| dir.is_absolute() && dir.join("ffmpeg.exe").is_file())
+        || local_app_data
+            .join(r"Microsoft\WinGet\Links\ffmpeg.exe")
+            .is_file()
+    {
+        return Ok(());
+    }
+    let winget = local_app_data.join(r"Microsoft\WindowsApps\winget.exe");
+    let output = Command::new(winget)
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+        .args([
+            "install",
+            "--id",
+            "Gyan.FFmpeg.Essentials",
+            "--exact",
+            "--source",
+            "winget",
+            "--scope",
+            "user",
+            "--disable-interactivity",
+            "--accept-source-agreements",
+            "--accept-package-agreements",
+        ])
+        .output();
+    let detail = match &output {
+        Ok(result) if result.status.success() => return Ok(()),
+        Ok(result) => format!("WinGet returned {}.", result.status),
+        Err(error) => format!("Could not start WinGet: {error}"),
+    };
+    let log = local_app_data.join(r"RCRemote\logs\setup-ffmpeg.log");
+    let diagnostic = if record_ffmpeg_failure(&log, &detail, output.as_ref().ok()).is_ok() {
+        format!("Diagnostic log: {}", log.display())
+    } else {
+        "The diagnostic log could not be written.".into()
+    };
+    Err(io::Error::other(format!("{detail}\n\n{diagnostic}")))
+}
+
 pub fn run() -> i32 {
+    let mut args = env::args_os().skip(1);
+    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--launch-installed") => return if launch_installed(args).is_ok() { 0 } else { 1 },
+        Some("--install-ffmpeg") => {
+            if let Err(error) = install_ffmpeg() {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    MessageBoxW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
+                };
+                let message: Vec<u16> = format!(
+                    "FFmpeg Essentials could not be installed. RCRemote Setup will continue. Full-chroma video requires FFmpeg.\n\n{error}"
+                )
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+                unsafe {
+                    MessageBoxW(
+                        std::ptr::null_mut(),
+                        message.as_ptr(),
+                        windows_sys::w!("RCRemote Setup"),
+                        MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+                    );
+                }
+                return 1;
+            }
+            return 0;
+        }
+        _ => {}
+    }
     let result = (|| {
         let config = Config::load()?;
         win::require_unelevated()?;
         let _app = win::pin_directories(&config.app)?;
         let _logs = win::pin_directories(config.log.parent().ok_or_else(invalid)?)?;
-        let stage = win::pin_directory(&config.stage)?;
-        config
-            .transaction(stage)
-            .inspect_err(|_| config.log("handoff_failed"))
+        let result = if config.machine {
+            let _stage_parent = win::pin_directories(config.stage.parent().ok_or_else(invalid)?)?;
+            config.machine_transaction(win::pin_directory(&config.stage)?)
+        } else {
+            config.transaction(win::pin_directory(&config.stage)?)
+        };
+        result.inspect_err(|_| config.log("handoff_failed"))
     })();
     match result {
         Ok(true) => 0,
         Ok(false) => 2,
         Err(_) => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    #[test]
+    fn ffmpeg_failure_log_keeps_exit_status_and_winget_output() {
+        let salt = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("rcr-ffmpeg-log-{}-{salt}", std::process::id()));
+        let log = dir.join("setup-ffmpeg.log");
+        let output = Output {
+            status: ExitStatus::from_raw(7),
+            stdout: b"Package: Gyan.FFmpeg.Essentials".to_vec(),
+            stderr: b"Download failed".to_vec(),
+        };
+        let detail = format!("WinGet returned {}.", output.status);
+        record_ffmpeg_failure(&log, &detail, Some(&output)).unwrap();
+        record_ffmpeg_failure(&log, "Could not start WinGet: file not found", None).unwrap();
+        let contents = fs::read_to_string(&log).unwrap();
+        fs::remove_file(log).unwrap();
+        fs::remove_dir(dir).unwrap();
+        assert!(contents.contains(&detail));
+        assert!(contents.contains("WinGet stdout:\nPackage: Gyan.FFmpeg.Essentials"));
+        assert!(contents.contains("WinGet stderr:\nDownload failed"));
+        assert!(contents.contains("Could not start WinGet: file not found"));
     }
 }

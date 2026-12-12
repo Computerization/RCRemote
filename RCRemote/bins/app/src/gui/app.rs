@@ -1059,7 +1059,7 @@ impl Controller {
         }
         let update_prompt = snapshot.update_prompt.as_deref().filter(|_| !close_modal && !confirming_logout);
         if let Some(version) = update_prompt {
-            if let Some(action) = update_prompt_action(ctx, version) {
+            if let Some(action) = update_prompt_action(ctx, version, snapshot.update_migration) {
                 self.backend.action(ctx, action, 0, &mut self.fields);
                 ctx.request_repaint();
             }
@@ -1110,7 +1110,7 @@ impl Controller {
     }
 }
 
-fn update_prompt_action(ctx: &Context, version: &str) -> Option<Action> {
+fn update_prompt_action(ctx: &Context, version: &str, migration: bool) -> Option<Action> {
     let colors = theme::palette();
     let ink = theme::color(colors.ink);
     let modal = egui::Modal::new(egui::Id::new("update-reminder"))
@@ -1120,8 +1120,13 @@ fn update_prompt_action(ctx: &Context, version: &str) -> Option<Action> {
             let text = |label: &str, size, face: theme::Face| {
                 egui::RichText::new(label).font(face.id(size)).color(ink)
             };
-            ui.label(text(&tr!(format!("RCRemote {version} 已发布"), format!("RCRemote {version} is available")), 20, theme::Face::Bold));
-            ui.label(text(tr!("下载后将重启 RCRemote，正在进行的连接会断开。", "RCRemote will restart after downloading. Active connections will close."), 15, theme::Face::Body));
+            let title = if migration { tr!("完成系统服务安装", "Complete system service installation").into() }
+                else { tr!(format!("RCRemote {version} 已发布"), format!("RCRemote {version} is available")) };
+            let detail = if migration {
+                tr!("将保留现有配置并迁移到系统安装目录，配置 UAC 安全桌面服务。Windows 会请求管理员确认，完成后重启 RCRemote。", "Keep your settings and move to the system installation directory with the UAC secure desktop service. Windows will request administrator approval, then RCRemote will restart.")
+            } else { tr!("下载后将重启 RCRemote，正在进行的连接会断开。", "RCRemote will restart after downloading. Active connections will close.") };
+            ui.label(text(&title, 20, theme::Face::Bold));
+            ui.label(text(detail, 15, theme::Face::Body));
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let later = egui::Button::new(text(tr!("稍后", "Later"), 15, theme::Face::Body))
@@ -1707,7 +1712,7 @@ mod tests {
             let decision = std::cell::Cell::new(None);
             let render = |events| {
                 ctx.run(egui::RawInput { events, ..input() }, |ctx| {
-                    decision.set(update_prompt_action(ctx, "v1.99.0"));
+                    decision.set(update_prompt_action(ctx, "v1.99.0", false));
                 })
             };
             let _ = render(Vec::new());

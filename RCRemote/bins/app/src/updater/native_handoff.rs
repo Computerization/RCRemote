@@ -11,50 +11,80 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const HELPER: &str = "rcr-updater.exe";
 const STAGE_PREFIX: &str = ".rcr-update-";
 
+pub(super) fn machine_staging_root() -> std::path::PathBuf {
+    crate::paths::windows_profile().join("updates")
+}
+
+pub(super) fn wait_for_legacy_handoff() -> Result<(), String> {
+    let running = std::env::current_exe().map_err(|error| error.to_string())?;
+    let root = running.parent().ok_or("missing legacy app directory")?;
+    let deadline = Instant::now() + Duration::from_secs(70);
+    loop {
+        let stages = fs::read_dir(root).map_err(|error| error.to_string())?;
+        let pending = stages.flatten().any(|entry| {
+            entry.file_name().to_str().is_some_and(valid_stage)
+                && entry.path().join("armed").is_file()
+                && entry.path().join("rcr-windows-x64-setup.exe").is_file()
+        });
+        if !pending {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("The legacy updater has not completed its handoff.".into());
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
 pub(super) fn install(
     update: Update,
     running: &Path,
     current: &Path,
     request: Option<&str>,
+    staging_root: &Path,
+    migration: bool,
 ) -> Result<(), String> {
     let install_dir = current.parent().ok_or("missing app directory")?;
-    let dir = install_dir.join(format!("{STAGE_PREFIX}{}", rcremote::crypto::gen_token()));
+    fs::create_dir_all(staging_root).map_err(|error| error.to_string())?;
+    let dir = staging_root.join(format!("{STAGE_PREFIX}{}", rcremote::crypto::gen_token()));
     let staged = dir.join(ASSET);
     let staged_helper = dir.join(HELPER);
     let armed = dir.join("armed");
-    // A recovery launch from this sibling still uses the installation's portable data.
-    let backup = dir.with_extension("exe");
     fs::create_dir(&dir).map_err(|error| error.to_string())?;
 
-    let mut created_backup = false;
     let mut child = None;
     let result = (|| {
         // Write Setup first so a stage in preparation never looks like a
         // completed stage containing only the helper image.
         fs::write(&staged, &update.setup).map_err(|error| error.to_string())?;
         let mut command = stage_helper(install_dir, &dir)?;
-        let mut old = fs::File::open(running).map_err(|error| error.to_string())?;
-        let mut copy = fs::File::create_new(&backup).map_err(|error| error.to_string())?;
-        created_backup = true;
-        std::io::copy(&mut old, &mut copy).map_err(|error| error.to_string())?;
-        copy.sync_all().map_err(|error| error.to_string())?;
-        drop(copy);
+        if running != current {
+            return Err("Restart RCRemote from Program Files before updating.".into());
+        }
+        if migration {
+            crate::paths::remember_legacy_profile(current).map_err(|err| err.to_string())?;
+        }
 
         if let Some(id) = request {
             command.env(remote_attempt::RESTART_REQUEST_ENV, id);
         } else {
             command.env_remove(remote_attempt::RESTART_REQUEST_ENV);
         }
-        let logs = crate::paths::logs_dir();
+        let logs = crate::paths::windows_profile().join("logs");
+        fs::create_dir_all(&logs).map_err(|error| error.to_string())?;
         let helper = command
             .env("RCR_UPDATE_PID", std::process::id().to_string())
             .env("RCR_UPDATE_CURRENT", current)
             .env("RCR_UPDATE_DIR", &dir)
-            .env("RCR_UPDATE_BACKUP", &backup)
+            .env(
+                "RCR_MACHINE_UPDATE",
+                if migration { "migration" } else { "1" },
+            )
+            .env_remove("RCR_UPDATE_BACKUP")
             .env("RCR_SETUP_SHA256", &update.checksums.setup)
             .env("RCR_INSTALLED_SHA256", &update.checksums.installed)
             .env("RCR_UPDATE_LOG", logs.join("rcr.log"))
-            .env("RCR_SETUP_LOG", logs.join("update-setup.log"))
+            .env_remove("RCR_SETUP_LOG")
             .spawn()
             .map_err(|error| format!("could not launch update helper: {error}"))?;
         let helper = child.insert(helper);
@@ -68,9 +98,6 @@ pub(super) fn install(
             .as_mut()
             .is_none_or(|helper| matches!(helper.try_wait(), Ok(Some(_))))
     {
-        if created_backup {
-            let _ = fs::remove_file(&backup);
-        }
         let _ = fs::remove_file(&armed);
         let _ = fs::remove_file(&staged);
         let _ = fs::remove_file(&staged_helper);
@@ -129,18 +156,7 @@ pub(super) fn collect_finished_stages(install_dir: &Path) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(token) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(STAGE_PREFIX))
-        else {
-            continue;
-        };
-        if token.len() != 14
-            || !token.bytes().enumerate().all(|(i, byte)| match i {
-                4 | 9 => byte == b'-',
-                _ => b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ".contains(&byte),
-            })
-        {
+        if !name.to_str().is_some_and(valid_stage) {
             continue;
         }
         let dir = entry.path();
@@ -163,6 +179,16 @@ pub(super) fn collect_finished_stages(install_dir: &Path) {
             _ => {}
         }
     }
+}
+
+fn valid_stage(name: &str) -> bool {
+    name.strip_prefix(STAGE_PREFIX).is_some_and(|token| {
+        token.len() == 14
+            && token.bytes().enumerate().all(|(i, byte)| match i {
+                4 | 9 => byte == b'-',
+                _ => b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ".contains(&byte),
+            })
+    })
 }
 
 #[cfg(test)]
@@ -222,7 +248,7 @@ mod tests {
                     installed: "22".repeat(32),
                 },
             };
-            let error = install(update, &current, &current, None).unwrap_err();
+            let error = install(update, &current, &current, None, &root.0, false).unwrap_err();
             let expected = if helper_present {
                 "could not launch"
             } else {
