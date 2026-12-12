@@ -617,12 +617,12 @@ fn setting_note(setting: SettingRow, state: &Snapshot) -> &'static str {
             "Open RCRemote automatically when you sign in to Windows.",
         ),
         AutoUpdate => tr!(
-            "开启后，启动时及运行期间每隔 4 小时从 GitHub 检查更新。关闭后仍可手动检查。下载和安装重启前都需要你确认。",
-            "Check GitHub for updates at startup and every 4 hours. You can also check manually. RCRemote asks before downloading and before installing.",
+            "开启后，启动时及运行期间每隔 4 小时从 GitHub 检查更新。关闭后仍可手动检查。确认更新后将自动安装并重启客户端。",
+            "Check GitHub for updates at startup and every 4 hours. You can also check manually. Confirm the update to download, install and restart RCRemote.",
         ),
         Update => tr!(
-            "发现新版本后可查看更新并确认下载。下载完成后，点击「安装并重启」应用新版。",
-            "Review the new release and confirm the download. When the download finishes, choose Install & Restart.",
+            "发现新版本后可查看更新并确认下载。下载完成后自动安装并重启。若更新失败，可选择「下载安装包」手动安装。",
+            "Review the new release and confirm the download. Setup starts automatically. If the update fails, use Get Setup to download the installer.",
         ),
         Relay => tr!(
             "在「中继接入」中粘贴节点提供的接入信息以获取跨网连接码，或选择「运行中继」在本机启动节点。",

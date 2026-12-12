@@ -1089,7 +1089,19 @@ mod readback_tests {
         texture_round_trip(rcremote::proto::VIDEO_CODEC_AV1, false);
     }
 
+    #[test]
+    #[ignore = "requires HEVC and AV1 hardware; runs for three minutes"]
+    fn sustained_1440p60_gpu_decode() {
+        for codec in [rcremote::proto::VIDEO_CODEC_HEVC, rcremote::proto::VIDEO_CODEC_AV1] {
+            texture_run(codec, false, 5400);
+        }
+    }
+
     fn texture_round_trip(codec: u8, share_snapshot: bool) {
+        texture_run(codec, share_snapshot, 72);
+    }
+
+    fn texture_run(codec: u8, share_snapshot: bool, count: u64) {
         use std::ffi::c_void;
         use crate::hardware_video::Encoder;
         unsafe extern "C" {
@@ -1105,7 +1117,7 @@ mod readback_tests {
             fn drop(&mut self) { unsafe { rcr_mf_decoder_free(self.0) }; }
         }
         let (device, context) = create_device().unwrap();
-        let (w, h) = (1920, 1080);
+        let (w, h) = if count > 72 { (2560, 1440) } else { (1920, 1080) };
         let mut pixels = vec![0u8; w * h * 4];
         for (i, px) in pixels.chunks_exact_mut(4).enumerate() {
             px.copy_from_slice(if i % w < w / 2 { &[0,0,255,255] } else { &[255,0,0,255] });
@@ -1138,7 +1150,12 @@ mod readback_tests {
         let mut encoded = 0;
         let mut last = None;
         let mut timings = Vec::new();
-        for n in 0..72 {
+        let started = std::time::Instant::now();
+        for n in 0..count {
+            if count > 72 {
+                let deadline = started + std::time::Duration::from_secs_f64(n as f64 / 60.0);
+                std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+            }
             if let (Some(snapshot), Some(alternate)) = (&snapshot, &alternate) {
                 let update = if n < 36 { &desktop } else { alternate };
                 unsafe { snapshot.copy(&device, &context, source, update).unwrap() };
@@ -1160,8 +1177,9 @@ mod readback_tests {
             decoded += 1;
         }
         timings.sort_unstable();
-        println!("GPU 1080p codec={codec}: encoded={encoded} decoded={decoded} submit_us_p50={} p95={}", timings[29], timings[56]);
-        assert!(decoded >= 60);
+        println!("GPU {w}x{h} codec={codec}: encoded={encoded} decoded={decoded} submit_us_p50={} p95={} elapsed={:?}",
+            timings[timings.len() / 2 - 1], timings[timings.len() * 95 / 100 - 1], started.elapsed());
+        assert!(decoded >= count - 12);
         let stats = unsafe { TextureInputStats::get(source) };
         println!("Encoder inputs shared_snapshot={} same_device={} bridge_copies={} bridge_conversions={}",
             stats.shared_snapshot_conversions, stats.same_device_conversions, stats.bridge_copies, stats.bridge_conversions);
@@ -1199,8 +1217,8 @@ mod readback_tests {
             }
             assert_eq!(out, pixels);
         } else {
-            assert_eq!(stats.bridge_copies, 72);
-            assert_eq!(stats.bridge_conversions, 72);
+            assert_eq!(stats.bridge_copies, count);
+            assert_eq!(stats.bridge_conversions, count);
         }
         // Only the test reads back the last image to verify color and channel order.
         drop(decoder);

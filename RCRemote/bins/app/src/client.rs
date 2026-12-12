@@ -1988,7 +1988,7 @@ fn receive(
         } else {
             // A held future-epoch packet needs ScreenInfo on the control stream.
             let received = if video_epoch != 0 && waiting_video.is_none() {
-                video.with_control_wake(|| reader.recv())
+                video.with_control_deadline(last_h264.as_ref().and_then(|_| decoder.readback_wake_at()), || reader.recv())
             } else {
                 reader.recv()
             };

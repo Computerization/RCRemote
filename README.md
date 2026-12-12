@@ -19,7 +19,7 @@ RCRemote lets you control a Windows computer or a Mac that has enabled sharing u
 
 [Windows x64 系统级安装包 / Machine-wide Setup](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64-machine-setup.exe)
 
-**Windows 新安装与迁移 / New Windows installs and migration.** 新安装请运行上方系统级安装包，并批准本次安装的 Windows 管理员提示。已有按用户安装的 v1.8.52 或更早版本可通过支持的应用内更新先升级到按用户安装的 v1.8.56。v1.8.56 随后会提示迁移到同版本的系统级安装。迁移需要管理员确认，现有配置默认保留。 Windows 后续执行系统级更新时仍可能要求管理员确认。 For a new installation, run the machine-wide Setup above and approve the Windows administrator prompt for that installation. Existing per-user installations of v1.8.52 or earlier can use the in-app updater where available to reach the per-user v1.8.56 bridge. v1.8.56 then offers migration to a machine-wide installation of the same version. Migration requires administrator approval and keeps your existing settings by default. Windows may prompt for administrator approval again when applying future machine-wide updates.
+**Windows 新安装与迁移 / New Windows installs and migration.** 新安装请运行上方系统级安装包，并批准本次安装的 Windows 管理员提示。已有按用户安装的 v1.8.52 或更早版本可通过支持的应用内更新先升级到按用户安装的 v1.8.57。v1.8.57 随后会提示迁移到同版本的系统级安装。迁移需要管理员确认，现有配置默认保留。 Windows 后续执行系统级更新时仍可能要求管理员确认。 For a new installation, run the machine-wide Setup above and approve the Windows administrator prompt for that installation. Existing per-user installations of v1.8.52 or earlier can use the in-app updater where available to reach the per-user v1.8.57 bridge. v1.8.57 then offers migration to a machine-wide installation of the same version. Migration requires administrator approval and keeps your existing settings by default. Windows may prompt for administrator approval again when applying future machine-wide updates.
 
 发布页中的 `rcr-windows-x64-setup.exe` 是供旧版应用内更新器使用的按用户安装桥接包。新版应用内更新使用 `rcr-windows-x64-machine.manifest` 和系统级安装包。 The `rcr-windows-x64-setup.exe` release asset is a per-user bridge for older in-app updaters. The current updater uses `rcr-windows-x64-machine.manifest` with the machine-wide Setup.
 
@@ -37,7 +37,10 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-### v1.8.56 当前支持 / Current support
+### v1.8.57 当前支持 / Current support
+
+- **编码恢复 / Codec recovery.** Windows 主控异步等待 GPU 输出。HEVC、AV1 短暂异常时优先尝试恢复；双方仍支持时，可在控制中心点击已回退的编码重试，无需重新连接。 Windows polls GPU output asynchronously. HEVC and AV1 can recover from transient errors. Retry a supported codec in Control Center without reconnecting.
+- **更新排障 / Update troubleshooting.** 若旧版已下载但无法开始安装，请退出 RCRemote，运行[系统级安装包](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64-machine-setup.exe)，无需先卸载。 If an older client downloads an update but Setup never starts, exit RCRemote and run the [machine installer](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64-machine-setup.exe) without uninstalling first.
 
 - **Windows UAC 安全桌面 / Windows UAC secure desktop.** 系统级安装包自动配置服务，设置页只读显示服务和连接状态。服务运行不代表客户端已连接；未连接时需在被控设备上处理 UAC 提示。 Machine-wide Setup configures the service. Settings shows its status and connection separately. A running service does not mean the client is connected. While disconnected, respond to UAC prompts on the host.
 - **桌面差分与管理面板 / Desktop updates and administration.** 重复的纯色块可在同批次内复用编码结果。设备列表仅重绘会话计数变化的状态栏；历史统计按时间从新到旧读取，最多显示 500 组。 Repeated solid tiles can reuse encoded data within a batch. The device list refreshes session indicators only when counts change. History loads the newest groups first, up to 500.

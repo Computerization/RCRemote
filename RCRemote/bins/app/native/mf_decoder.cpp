@@ -218,6 +218,8 @@ struct FrameLayout {
 struct FrameSlot {
     ComPtr<ID3D11Texture2D> staging;
     ComPtr<ID3D11Texture2D> renderTarget;
+    ComPtr<ID3D11Query> renderReady;
+    Clock::time_point submitted{};
     UINT textureWidth{}, textureHeight{};
     // Hold the MFT surface until the GPU copy is complete.
     ComPtr<IMFSample> sample;
@@ -280,6 +282,7 @@ class Decoder {
 
     void clearReadback() {
         for (auto& frame : frames) {
+            frame.renderReady.Reset();
             frame.renderTarget.Reset();
             frame.buffer.Reset();
             frame.sample.Reset();
@@ -622,17 +625,10 @@ class Decoder {
         if (FAILED(hr = videoContext->VideoProcessorBlt(processor, output.Get(), 0, 1, &stream))) return hr;
         immediate->End(ready.Get());
         immediate->Flush();
-        const auto start = Clock::now();
-        for (;;) {
-            BOOL complete = FALSE;
-            hr = immediate->GetData(ready.Get(), &complete, sizeof(complete), D3D11_ASYNC_GETDATA_DONOTFLUSH);
-            if (FAILED(hr)) return hr;
-            if (hr == S_OK && complete) break;
-            const auto elapsed = Clock::now() - start;
-            if (elapsed >= std::chrono::milliseconds(maxReadbackWaitMs)) return DXGI_ERROR_WAIT_TIMEOUT;
-            if (elapsed < std::chrono::milliseconds(2)) SwitchToThread();
-            else Sleep(1);
-        }
+        // Keep the source sample and destination together until the GPU fence
+        // signals. The receive loop already polls pending output on idle frames.
+        slot.renderReady = std::move(ready);
+        slot.submitted = Clock::now();
         slot.renderTarget = std::move(texture);
         return S_OK;
     }
@@ -985,6 +981,19 @@ public:
         if (FAILED(hr)) return hr;
         if (!pendingFrames) return NoOutput;
         auto& slot = frames[firstFrame];
+        if (!slot.renderReady) return E_UNEXPECTED;
+        BOOL complete = FALSE;
+        const HRESULT ready = immediate->GetData(slot.renderReady.Get(), &complete,
+            sizeof(complete), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (FAILED(ready)) return ready;
+        if (ready != S_OK || !complete) {
+            // A busy GPU is not a decoder failure. Never block packet processing
+            // or hand the renderer a texture that is still being written.
+            if (Clock::now() - slot.submitted >= std::chrono::milliseconds(200))
+                return DXGI_ERROR_WAIT_TIMEOUT;
+            return NoOutput;
+        }
+        slot.renderReady.Reset();
         *pts = slot.pts;
         *texture = slot.renderTarget.Detach();
         slot.sample.Reset();

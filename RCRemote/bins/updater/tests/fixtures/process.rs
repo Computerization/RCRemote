@@ -103,7 +103,8 @@ fn main() {
                 }
                 thread::sleep(Duration::from_millis(20));
             };
-            assert_eq!(status.code(), Some(1));
+            let elevated = env::var_os("RCR_FIXTURE_EXPECT_ELEVATION_REFUSAL").is_some();
+            assert_eq!(status.code(), Some(if elevated { 10 } else { 1 }));
             assert!(!stage.join("armed").exists());
         } else {
             wait_for(&stage.join("armed"));

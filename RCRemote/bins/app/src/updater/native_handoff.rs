@@ -45,18 +45,18 @@ pub(super) fn install(
     migration: bool,
 ) -> Result<(), String> {
     let install_dir = current.parent().ok_or("missing app directory")?;
-    fs::create_dir_all(staging_root).map_err(|error| error.to_string())?;
+    fs::create_dir_all(staging_root).map_err(|error| format!("create staging root: {error}"))?;
     let dir = staging_root.join(format!("{STAGE_PREFIX}{}", rcremote::crypto::gen_token()));
     let staged = dir.join(ASSET);
     let staged_helper = dir.join(HELPER);
     let armed = dir.join("armed");
-    fs::create_dir(&dir).map_err(|error| error.to_string())?;
+    fs::create_dir(&dir).map_err(|error| format!("create update stage: {error}"))?;
 
     let mut child = None;
     let result = (|| {
         // Write Setup first so a stage in preparation never looks like a
         // completed stage containing only the helper image.
-        fs::write(&staged, &update.setup).map_err(|error| error.to_string())?;
+        fs::write(&staged, &update.setup).map_err(|error| format!("write Setup: {error}"))?;
         let mut command = stage_helper(install_dir, &dir)?;
         if running != current {
             return Err("Restart RCRemote from Program Files before updating.".into());
@@ -72,7 +72,7 @@ pub(super) fn install(
         }
         let logs = crate::paths::windows_profile().join("logs");
         fs::create_dir_all(&logs).map_err(|error| error.to_string())?;
-        let helper = command
+        command
             .env("RCR_UPDATE_PID", std::process::id().to_string())
             .env("RCR_UPDATE_CURRENT", current)
             .env("RCR_UPDATE_DIR", &dir)
@@ -84,8 +84,8 @@ pub(super) fn install(
             .env("RCR_SETUP_SHA256", &update.checksums.setup)
             .env("RCR_INSTALLED_SHA256", &update.checksums.installed)
             .env("RCR_UPDATE_LOG", logs.join("rcr.log"))
-            .env_remove("RCR_SETUP_LOG")
-            .spawn()
+            .env_remove("RCR_SETUP_LOG");
+        let helper = retry_locked(|| command.spawn())
             .map_err(|error| format!("could not launch update helper: {error}"))?;
         let helper = child.insert(helper);
         wait_for_helper(helper, &armed, Duration::from_secs(10))
@@ -107,7 +107,7 @@ pub(super) fn install(
 }
 
 fn stage_helper(install_dir: &Path, dir: &Path) -> Result<Command, String> {
-    let mut source = fs::File::open(install_dir.join(HELPER))
+    let mut source = retry_locked(|| fs::File::open(install_dir.join(HELPER)))
         .map_err(|error| format!("could not open installed {HELPER}: {error}"))?;
     let staged_helper = dir.join(HELPER);
     let mut destination = fs::File::create_new(&staged_helper)
@@ -126,13 +126,37 @@ fn stage_helper(install_dir: &Path, dir: &Path) -> Result<Command, String> {
     Ok(command)
 }
 
+// A just-written executable can still be locked by a filesystem scanner.
+// Only retry before a process was created, never after a possibly live handoff.
+fn retry_locked<T>(mut action: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for delay in [40, 100, 200, 400] {
+        match action() {
+            Err(err) if matches!(err.raw_os_error(), Some(32 | 33)) => {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            other => return other,
+        }
+    }
+    action()
+}
+
+fn helper_exit_error(code: Option<i32>) -> String {
+    match code {
+        Some(10) => "请正常启动 RCRemote，不要以管理员身份运行，再重新更新。 / Restart RCRemote without elevation and retry.".into(),
+        Some(11) => "无法验证更新参数 / Invalid update configuration".into(),
+        Some(12) => "无法打开安装目录或日志目录 / Could not open installation or log directory".into(),
+        Some(13) => "无法验证更新暂存目录 / Could not validate update staging directory".into(),
+        _ => format!("update helper exited before handoff (code {code:?})"),
+    }
+}
+
 fn wait_for_helper(helper: &mut Child, armed: &Path, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     let error = loop {
         let ready = armed.is_file();
         match helper.try_wait() {
             Ok(Some(status)) => {
-                return Err(format!("update helper exited before handoff ({status})"))
+                return Err(helper_exit_error(status.code()))
             }
             Err(error) => break error.to_string(),
             Ok(None) if ready => return Ok(()),
@@ -262,6 +286,24 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(STAGE_PREFIX)));
         }
+    }
+
+    #[test]
+    fn handoff_retries_only_transient_file_locks() {
+        let mut calls = 0;
+        retry_locked(|| {
+            calls += 1;
+            if calls == 1 { Err(std::io::Error::from_raw_os_error(32)) } else { Ok(()) }
+        }).unwrap();
+        assert_eq!(calls, 2);
+        let denied = retry_locked(|| {
+            calls += 1;
+            Err::<(), _>(std::io::Error::from_raw_os_error(5))
+        });
+        assert_eq!(denied.unwrap_err().raw_os_error(), Some(5));
+        assert_eq!(calls, 3);
+        assert!(helper_exit_error(Some(10)).contains("without elevation"));
+        assert!(helper_exit_error(Some(13)).contains("staging"));
     }
 
     #[test]

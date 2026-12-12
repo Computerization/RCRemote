@@ -214,6 +214,8 @@ impl WindowsBackend {
 
     fn install_update(&mut self, ctx: &Context) {
         if let Some(update) = self.ready_update.take() {
+            let version = update.version.clone();
+            rcremote::info!("[update] handoff_start version={version}");
             let result = match self.remote_updates.id() {
                 Some(id) => update.install_after_exit_for_request(id),
                 None => update.install_after_exit(),
@@ -221,8 +223,10 @@ impl WindowsBackend {
             if let Err(error) = result {
                 self.update_status = UpdateStatus::Failed;
                 self.remote_updates.finish("failed");
+                rcremote::warn2!("[update] handoff_failed version={version} error={error}");
                 self.notice = tr!(format!("无法安装更新 / {error}"), format!("Could not install the update / {error}"));
             } else {
+                rcremote::info!("[update] handoff_ready version={version}");
                 self.remote_updates.handed_off();
                 self.quit(ctx);
             }
@@ -401,6 +405,14 @@ impl Backend for WindowsBackend {
                         }
                     }
                     Err(error) => self.notice = tr!(format!("无法保存更新设置 / {error}"), format!("Could not save update settings / {error}")),
+                }
+                return true;
+            }
+            DownloadSetup => {
+                if self.update_status == UpdateStatus::Failed {
+                    ctx.open_url(egui::OpenUrl::new_tab(
+                        "https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64-machine-setup.exe",
+                    ));
                 }
                 return true;
             }

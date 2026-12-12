@@ -455,6 +455,18 @@ fn await_ready(reader: &Receiver) {
 }
 
 #[test]
+fn pending_gpu_frame_wakes_idle_control_before_normal_timeout() {
+    let (_host, mut client) = loopback();
+    client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let reader = Receiver::new(client.quic_connection().unwrap());
+    let started = std::time::Instant::now();
+    let error = reader.with_control_deadline(Some(started + Duration::from_millis(2)),
+        || client.read(&mut [0])).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
 fn ready_video_wakes_idle_control_until_the_queue_is_drained() {
     let (host, mut client) = loopback();
     client

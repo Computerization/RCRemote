@@ -423,9 +423,12 @@ pub(crate) fn export(connection: &quinn::Connection) -> io::Result<[u8; 32]> {
 impl Transport for QuicTransport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let reader = self.rx.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
-        let read = bounded(reader.read(buf), self.read_timeout);
-        let received = match self.control_stream.then(|| video::control_wake(&self.connection)).flatten() {
-            Some(video) => block(async {
+        let wake = self.control_stream.then(|| video::control_wake(&self.connection)).flatten();
+        let timeout = wake.as_ref().and_then(|(_, deadline)| *deadline)
+            .map_or(self.read_timeout, |at| self.read_timeout.min(at.saturating_duration_since(std::time::Instant::now())));
+        let read = bounded(reader.read(buf), timeout);
+        let received = match wake {
+            Some((video, _)) => block(async {
                 // A single Quinn read is cancel-safe. Keep ready control bytes
                 // and stream closure ahead of the video wake.
                 tokio::select! {

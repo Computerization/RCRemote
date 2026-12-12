@@ -25,6 +25,7 @@ pub enum Action {
     ToggleAutoUpdate,
     ToggleDiagnosticOptOut,
     CheckUpdate,
+    DownloadSetup,
     InstallUpdate,
     ConfirmUpdate,
     DeferUpdate,
@@ -338,6 +339,19 @@ impl Layout {
                         ToggleAutoUpdate, switch_w, "", Kind::Switch, update_supported,
                         state.auto_update && update_supported,
                     ),
+                    SettingRow::Update if windows && state.update_status == UpdateStatus::Failed => {
+                        let width = p(112).max(100);
+                        for (action, label, right) in [
+                            (CheckUpdate, tr!("重新检查", "Retry"), control_right - width - gap),
+                            (DownloadSetup, tr!("下载安装包", "Get Setup"), control_right),
+                        ] {
+                            buttons.push(Button {
+                                action, rect: control_right_rect(right, width, top, button_h),
+                                label, kind: Kind::Quiet, enabled: true, on: false, group: 0,
+                            });
+                        }
+                        width * 2 + gap
+                    }
                     SettingRow::Update => {
                         let (action, label, kind, enabled) = match &state.update_status {
                             UpdateStatus::Available(_) => (InstallUpdate, tr!("查看新版本", "View Update"), Kind::Primary, true),
@@ -1028,6 +1042,7 @@ mod tests {
         use UpdateStatus::*;
 
         let mut state = Snapshot {
+            settings_platform: SettingsPlatform::Windows,
             page: Page::Settings,
             ..Snapshot::default()
         };
@@ -1035,7 +1050,7 @@ mod tests {
         for (status, action, label, enabled) in [
             (Idle, Action::CheckUpdate, "检查更新", true),
             (Current, Action::CheckUpdate, "检查更新", true),
-            (Failed, Action::CheckUpdate, "检查更新", true),
+            (Failed, Action::CheckUpdate, "重新检查", true),
             (Checking, Action::CheckUpdate, "检查更新", false),
             (Downloading("2.0.0".into()), Action::CheckUpdate, "检查更新", false),
             (Unsupported, Action::CheckUpdate, "检查更新", false),
@@ -1058,6 +1073,11 @@ mod tests {
                 .find(|button| matches!(button.action, Action::CheckUpdate | Action::InstallUpdate))
                 .expect("update button");
             assert_eq!((button.action, button.label, button.enabled), (action, label, enabled));
+            let setup = layout.buttons.iter().find(|b| b.action == Action::DownloadSetup);
+            assert_eq!(setup.is_some(), state.update_status == Failed);
+            if let Some(setup) = setup {
+                assert!(setup.enabled && setup.rect.left > button.rect.right);
+            }
             let help = layout
                 .buttons
                 .iter()

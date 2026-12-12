@@ -880,19 +880,21 @@ pub fn run() -> i32 {
         }
         _ => {}
     }
-    let result = (|| {
-        let config = Config::load()?;
-        win::require_unelevated()?;
-        let _app = win::pin_directories(&config.app)?;
-        let _logs = win::pin_directories(config.log.parent().ok_or_else(invalid)?)?;
-        let result = if config.machine {
-            let _stage_parent = win::pin_directories(config.stage.parent().ok_or_else(invalid)?)?;
-            config.machine_transaction(win::pin_directory(&config.stage)?)
-        } else {
-            config.transaction(win::pin_directory(&config.stage)?)
-        };
-        result.inspect_err(|_| config.log("handoff_failed"))
-    })();
+    // Report pre-handoff failures via exit status, before a trusted log is available.
+    let Ok(config) = Config::load() else { return 11 };
+    if win::require_unelevated().is_err() { return 10; }
+    let Ok(_app) = win::pin_directories(&config.app) else { return 12 };
+    let Some(logs) = config.log.parent() else { return 12 };
+    let Ok(_logs) = win::pin_directories(logs) else { return 12 };
+    let result = if config.machine {
+        let Some(parent) = config.stage.parent() else { return 13 };
+        let Ok(_stage_parent) = win::pin_directories(parent) else { return 13 };
+        let Ok(stage) = win::pin_directory(&config.stage) else { return 13 };
+        config.machine_transaction(stage)
+    } else {
+        let Ok(stage) = win::pin_directory(&config.stage) else { return 13 };
+        config.transaction(stage)
+    }.inspect_err(|_| config.log("handoff_failed"));
     match result {
         Ok(true) => 0,
         Ok(false) => 2,

@@ -230,6 +230,7 @@ fn exercise_handoff(success: bool, legacy: Option<(&Path, &Path)>) {
         .env("RCR_REMOTE_UPDATE_ID", "fixture-request");
 
     if is_elevated() {
+        parent.env("RCR_FIXTURE_EXPECT_ELEVATION_REFUSAL", "1");
         fs::copy(&client, &backup).unwrap();
         wait_child(
             &mut parent

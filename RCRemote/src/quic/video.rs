@@ -516,12 +516,12 @@ impl ReceiveState {
 }
 
 tokio::task_local! {
-    static CONTROL_WAKE: Arc<ReceiveState>;
+    static CONTROL_WAKE: (Arc<ReceiveState>, Option<Instant>);
 }
 
-pub(super) fn control_wake(connection: &quinn::Connection) -> Option<Arc<ReceiveState>> {
+pub(super) fn control_wake(connection: &quinn::Connection) -> Option<(Arc<ReceiveState>, Option<Instant>)> {
     CONTROL_WAKE
-        .try_with(|state| (state.connection_id == connection.stable_id()).then(|| state.clone()))
+        .try_with(|(state, deadline)| (state.connection_id == connection.stable_id()).then(|| (state.clone(), *deadline)))
         .ok()
         .flatten()
 }
@@ -606,7 +606,12 @@ impl Receiver {
     /// Also wake a synchronous control read for this QUIC connection when
     /// a video packet can be dequeued or a gap requires a new keyframe.
     pub fn with_control_wake<T>(&self, read: impl FnOnce() -> T) -> T {
-        CONTROL_WAKE.sync_scope(self.state.clone(), read)
+        self.with_control_deadline(None, read)
+    }
+
+    /// Wake a control read for a pending decoder output even on a static desktop.
+    pub fn with_control_deadline<T>(&self, deadline: Option<Instant>, read: impl FnOnce() -> T) -> T {
+        CONTROL_WAKE.sync_scope((self.state.clone(), deadline), read)
     }
 
     pub fn try_recv(&mut self) -> Option<Packet> {
