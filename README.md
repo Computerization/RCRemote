@@ -35,6 +35,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.48
+
+- 连接后打开「控制中心 → 视频编码」，可选自动选择、H.264 硬件编码、HEVC 硬件编码、无损差分压缩或原始像素传输。自动选择优先使用 H.264，只有双方支持的模式可以选择。原始像素仅供直连手动开启，不保存为设备偏好。
+- Apple Silicon Mac 已接入 VideoToolbox 硬件编码与解码。Mac 被控支持请求最高 120 fps，实际帧率受刷新率、画面、硬件与网络限制。感谢 [HaoyeShen 的 PR #4](https://github.com/Computerization/RCRemote/pull/4) 提供的原始像素传输、节流与 4K 回环测试。
+- Open **Control Center → Video codec** during a session. Automatic selection prefers H.264. HEVC requires compatible hardware and drivers on both ends. Lossless tiles work over direct and relayed sessions. Uncompressed pixels are direct-only, opt-in and never saved. Mac hosts can accept requests up to 120 fps; sustained 4K at 120 fps has not been verified.
+
 ### v1.8.47
 
 - Mac 被控：连接后，在主控的「控制中心 → 屏幕与分辨率」直接切换共享画面分辨率，不再需要共享前选择。按 Mac 实际屏幕比例和像素列出可用尺寸，最高长边 3840 像素。不更改 Mac 本机显示设置。
@@ -318,6 +324,9 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 | 服务端调度中继更新 / Server-scheduled relay updates | 独立中继 / Standalone relay | 独立中继 / Standalone relay | 无 / No |
 | 独立会话窗口 / Separate session windows | 有 / Yes | 有 / Yes | 待真机验证 / Device testing pending |
 | 手动选组织中继、占用率与延迟 / Managed relay selection, load and latency | 有 / Yes | 有 / Yes | 有，待真机验证 / Yes, device testing pending |
+| H.264 / HEVC 硬件编解码 / Hardware codecs | Media Foundation（HEVC 需驱动及解码组件 / requires compatible drivers and decoder） | 暂无 / No | VideoToolbox |
+| 无损差分 / Lossless tiles | 主控与被控 / Both | 主控 / Controller | 主控与被控 / Both |
+| 原始像素 / Raw pixels | 仅直连 / Direct only | 仅直连主控 / Direct controller | 仅直连 / Direct only |
 | 自定义帧率 / Frame rate selection | 有 / Yes | 有 / Yes | 待真机验证 / Device testing pending |
 | 中继码率档位与自定义 / Relay presets and custom bitrate | 有 / Yes | 有 / Yes | 待真机验证 / Device testing pending |
 | 截图剪贴板 / Screenshot clipboard sync | 有 / Yes | X11 已验证 / X11 verified | 待真机验证 / Device testing pending |
