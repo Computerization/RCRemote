@@ -23,6 +23,7 @@ pub enum Action {
     Back,
     ToggleStartup,
     ToggleAutoUpdate,
+    ToggleDiagnosticOptOut,
     CheckUpdate,
     InstallUpdate,
     ConfirmUpdate,
@@ -62,13 +63,14 @@ pub(super) enum SettingRow {
     Appearance,
     Close,
     Language,
+    Diagnostics,
 }
 
 impl SettingRow {
     fn order(style: ThemeStyle) -> &'static [Self] {
         use SettingRow::*;
         match style {
-            ThemeStyle::Endfield => &[Startup, Close, AutoUpdate, Update, Relay, Language, Appearance],
+            ThemeStyle::Endfield => &[Startup, Close, AutoUpdate, Update, Relay, Diagnostics, Language, Appearance],
             ThemeStyle::Apple => &[Startup, AutoUpdate, Update, Relay, Appearance, Close],
         }
     }
@@ -127,6 +129,7 @@ pub struct Layout {
     pub settings_rows: [RECT; 6],
     /// Endfield's extra row, before appearance.
     language_row: RECT,
+    diagnostics_row: RECT,
     /// Settings: where the explanation appears when a row's disclosure is open.
     pub note: RECT,
     /// Relay pages: the content column.
@@ -239,6 +242,7 @@ impl Layout {
         let mut panels = [RECT::default(); 2];
         let mut settings_rows = [RECT::default(); 6];
         let mut language_row = RECT::default();
+        let mut diagnostics_row = RECT::default();
         let mut note = RECT::default();
         let mut relay_panel = RECT::default();
         let mut relay_inputs = [None; 3];
@@ -270,7 +274,7 @@ impl Layout {
                 // Reserve a status line and the independent 44 pt style picker.
                 ((h - y - TOUCH - 8 - p(48) - 4) / 6).clamp(TOUCH, ROW_H)
             } else {
-                ((h - y - TOUCH - 8 - p(48) - 4) / 7).clamp(button_h, p(ROW_H))
+                ((h - y - TOUCH - 8 - p(48) - 4) / 8).clamp(button_h, p(ROW_H))
             };
             add(
                 Back,
@@ -297,6 +301,8 @@ impl Layout {
                 y = row.bottom;
                 if setting == SettingRow::Language {
                     language_row = row;
+                } else if setting == SettingRow::Diagnostics {
+                    diagnostics_row = row;
                 } else {
                     *slots.next().expect("shared settings row") = row;
                 }
@@ -314,6 +320,10 @@ impl Layout {
                     width
                 };
                 let reserved = match setting {
+                    SettingRow::Diagnostics => control(
+                        ToggleDiagnosticOptOut, switch_w, "", Kind::Switch, true,
+                        crate::telemetry::opted_out(),
+                    ),
                     SettingRow::Startup => control(
                         ToggleStartup, switch_w, "", Kind::Switch, windows,
                         windows && state.startup != Startup::Off,
@@ -643,6 +653,7 @@ impl Layout {
             panels,
             settings_rows,
             language_row,
+            diagnostics_row,
             note,
             relay_panel,
             relay_inputs,
@@ -671,6 +682,8 @@ impl Layout {
         SettingRow::order(self.style).iter().copied().map(move |setting| {
             let rect = if setting == SettingRow::Language {
                 self.language_row
+            } else if setting == SettingRow::Diagnostics {
+                self.diagnostics_row
             } else {
                 slots.next().expect("shared settings row")
             };
@@ -910,13 +923,13 @@ mod tests {
                     }
                 }
                 if l.settings() {
-                    let end = l.settings_rows[5].bottom + scale(48, l.dpi);
+                    let end = l.settings_rows.last().unwrap().bottom + scale(48, l.dpi);
                     assert!(end + TOUCH <= window.bottom);
-                    for (index, row) in l.settings_rows.iter().enumerate() {
+                    for (setting, row) in l.settings_entries() {
                         let help = l
                             .buttons
                             .iter()
-                            .find(|b| b.kind == Kind::Help && b.group as usize == index)
+                            .find(|b| b.kind == Kind::Help && b.group == setting as u8)
                             .unwrap();
                         assert!(help.rect.left - row.left >= 128, "settings label space");
                     }

@@ -199,8 +199,27 @@ pub struct BootDevice {
     pub name: String,
 }
 
+/// The offer is checked in memory and never stored in diagnostics.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageSample {
+    pub offer_id: String,
+    pub version: String,
+    pub platform: String,
+    pub role: String,
+    pub route: String,
+    pub codec: String,
+    pub target_fps: u32,
+    pub fps: u32,
+    pub kbps: u32,
+    pub rtt_ms: u32,
+    pub drops: u32,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 pub struct SyncRequest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usage: Vec<UsageSample>,
     pub name: String,
     pub can_host: bool,
     pub allow_cross_account: bool,
@@ -275,6 +294,8 @@ pub struct ConnectRequest {
 
 #[derive(Deserialize, Serialize)]
 pub struct SyncReply {
+    #[serde(default)]
+    pub telemetry_enabled: bool,
     pub account: String,
     #[serde(default)]
     pub github_id: u64,

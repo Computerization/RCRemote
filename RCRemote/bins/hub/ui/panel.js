@@ -45,7 +45,13 @@ import { createDirectory } from "./directory.js";
     ["user_vip_revoked", "取消 VIP"],
     ["relay_config_updated", "修改中继设置"],
     ["relay_policy_updated", "修改组织策略"],
+    ["telemetry_enabled", "开启组织性能诊断"],
+    ["telemetry_disabled", "关闭组织性能诊断"],
+    ["telemetry_cleared", "清空组织性能诊断数据"],
   ]);
+  const telemetryRoles = new Map([["controller", "主控端"], ["host", "被控端"]]);
+  const telemetryRoutes = new Map([["direct", "直连"], ["relay", "中继"]]);
+  const telemetryCodecs = new Map([["h264", "H.264 视频"], ["delta", "增量编码"]]);
 
   function text(element, value) {
     const content = value == null || value === "" ? missing : String(value);
@@ -75,6 +81,8 @@ import { createDirectory } from "./directory.js";
   const relayUpdatePath = (id) => `./relay-updates/${encodeURIComponent(id)}`;
   const relayPath = (id) => `./relays/${encodeURIComponent(id)}`;
   const relayRemovalPath = (id) => `${relayPath(id)}/removal`;
+  const telemetryPath = "./telemetry";
+  const telemetryRefreshInterval = 30_000;
   const errorMessage = (error) => error instanceof Error ? error.message : "请求失败，请重试。";
   const countryNames = new Intl.DisplayNames(["zh-CN"], { type: "region" });
 
@@ -343,6 +351,94 @@ import { createDirectory } from "./directory.js";
     byId("toolbar").hidden = !isUnlocked;
   }
 
+  function renderTelemetry(data) {
+    const toggle = byId("telemetry-toggle");
+    toggle.disabled = !data;
+    toggle.setAttribute("aria-checked", String(data?.enabled === true));
+    byId("telemetry-clear").disabled = !data;
+    badge(byId("telemetry-state"), data ? (data.enabled ? "已开启" : "已关闭") : "待读取",
+      data?.enabled ? "ok" : "");
+    text(byId("telemetry-retention"), data?.retention_days ?? 7);
+
+    const rows = data?.rows ?? [];
+    const fragment = document.createDocumentFragment();
+    for (const row of rows) {
+      const element = document.createElement("tr");
+      for (const value of [
+        timestamp(row.hour), row.platform, row.version,
+        telemetryRoles.get(row.role) ?? row.role,
+        telemetryRoutes.get(row.route) ?? row.route,
+        telemetryCodecs.get(row.codec) ?? row.codec,
+        count(row.samples), count(row.fps), row.rtt_ms === null ? "未测" : count(row.rtt_ms), count(row.kbps),
+        count(row.drops), count(row.target_fps),
+      ]) appendText(element, "td", value);
+      fragment.append(element);
+    }
+    byId("telemetry-body").replaceChildren(fragment);
+    byId("telemetry-table").hidden = !rows.length;
+    byId("telemetry-empty").hidden = !data || Boolean(rows.length);
+  }
+
+  function applyTelemetry(current, data) {
+    if (typeof data?.enabled !== "boolean" || !Number.isInteger(data.retention_days)
+      || data.retention_days < 1 || !Array.isArray(data.rows)
+      || !data.rows.every((row) => Number.isFinite(row?.hour) && Math.abs(row.hour) <= 8.64e12)) {
+      throw new Error("Hub 返回的性能诊断格式无效。");
+    }
+    current.telemetry = data;
+    current.telemetryRefreshAt = performance.now();
+    renderTelemetry(data);
+    feedback("telemetry-feedback");
+  }
+
+  async function refreshTelemetry(current, manual = false) {
+    const now = performance.now();
+    if (current !== session || current.mutating || current.telemetryRefreshing
+      || (!manual && now - (current.telemetryRefreshAt ?? -Infinity) < telemetryRefreshInterval)) return;
+    current.telemetryRefreshing = true;
+    current.telemetryRefreshAt = now;
+    const revision = current.revision;
+    try {
+      const data = await request(current, telemetryPath);
+      if (current === session && revision === current.revision) applyTelemetry(current, data);
+    } catch (error) {
+      if (current !== session || revision !== current.revision) return;
+      if (error.status === 401) {
+        lock("管理员密钥无效或访问已被撤销，请重新解锁。", "error");
+        return;
+      }
+      current.telemetry = null;
+      renderTelemetry(null);
+      badge(byId("telemetry-state"), "读取失败", "warning");
+      const message = error.status === 404
+        ? "此 Hub 暂未提供性能诊断接口。"
+        : `性能诊断读取失败。 ${errorMessage(error)}`;
+      feedback("telemetry-feedback", message, "error");
+    } finally {
+      current.telemetryRefreshing = false;
+    }
+  }
+
+  function openTelemetryAction(clear = false) {
+    if (!session?.telemetry) return;
+    const enabled = !session.telemetry.enabled;
+    const verb = enabled ? "开启" : "关闭";
+    openAction({
+      title: clear ? "清空组织性能诊断数据" : `${verb}组织性能诊断`,
+      description: clear
+        ? "将永久删除本组织所有已保留的诊断数据，包括最近 24 小时以外的数据。若收集已开启，之后仍会收到新样本。"
+        : enabled ? "开启后，Hub 将收集本组织远程会话的性能样本。" : "关闭后停止收集新的性能样本。",
+      label: clear ? "确认清空" : `确认${verb}`,
+      danger: clear,
+      path: telemetryPath,
+      method: "POST",
+      body: clear ? { clear: true } : { enabled },
+      apply: applyTelemetry,
+      successStatus: "telemetry-operation-status",
+      success: clear ? "已清空组织性能诊断数据。" : `已${verb}组织性能诊断。`,
+    });
+  }
+
   function lock(message = "", tone = "", focus = true) {
     if (session) {
       session.token = "";
@@ -358,6 +454,9 @@ import { createDirectory } from "./directory.js";
     key.disabled = false;
     unlock.disabled = false;
     directory.reset();
+    renderTelemetry(null);
+    feedback("telemetry-feedback");
+    feedback("telemetry-operation-status");
     relayCards.clear();
     sessionRows.clear();
     for (const id of ["relay-list", "session-list", "audit-body", "latest-release", "older-release-list"]) {
@@ -407,6 +506,7 @@ import { createDirectory } from "./directory.js";
     feedback("refresh-status", warnings.join(" "), "warning");
     render(current);
     void directory.refresh(current);
+    void refreshTelemetry(current);
     if (initial) {
       feedback("login-status");
       setUnlocked(true);
@@ -751,7 +851,8 @@ import { createDirectory } from "./directory.js";
     cancelAction.disabled = true;
     text(button, "正在提交…");
     feedback("action-error");
-    feedback("operation-status");
+    const successStatus = next.successStatus ?? "operation-status";
+    feedback(successStatus);
     try {
       const result = await request(current, next.path, {
         method: next.method,
@@ -765,7 +866,7 @@ import { createDirectory } from "./directory.js";
       next.apply?.(current, result);
       dialog.close();
       render(current);
-      feedback("operation-status", next.success);
+      feedback(successStatus, next.success);
     } catch (error) {
       if (current !== session) return;
       if (error.status === 401) {
@@ -824,11 +925,14 @@ import { createDirectory } from "./directory.js";
   byId("refresh").addEventListener("click", () => {
     if (session && !session.refreshing && !session.mutating) {
       badge(byId("sync-state"), "正在刷新");
+      if (session.overview) void refreshTelemetry(session, true);
       void refresh(session);
     }
   });
   byId("lock").addEventListener("click", () => lock("控制台已锁定。"));
   byId("edit-policy").addEventListener("click", openPolicyEditor);
+  byId("telemetry-toggle").addEventListener("click", () => openTelemetryAction());
+  byId("telemetry-clear").addEventListener("click", () => openTelemetryAction(true));
   window.addEventListener("pagehide", () => lock("", "", false));
   byId("action-form").addEventListener("submit", submitAction);
   cancelAction.addEventListener("click", () => dialog.close());

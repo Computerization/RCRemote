@@ -23,6 +23,7 @@ mod relay_probes;
 mod relay_removals;
 mod relay_updates;
 mod store;
+mod telemetry;
 
 use directory::{AccessRule, Directory, Node, NodeConfig, RelayPolicy, RotateStatus};
 use relay_updates::catalog::Catalog;
@@ -251,6 +252,7 @@ async fn main() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     relay_probes::start(&app.directory);
     tokio::spawn(refresh_authorizations(app.clone()));
+    tokio::spawn(telemetry::expire(app.clone()));
     println!(
         "RCRemote Hub {} · {}",
         rcremote::VERSION_STR,
@@ -280,6 +282,7 @@ fn router_with_identity(app: App, identity: Router<App>) -> Router {
         .route("/device/rotate-token", post(rotate_token))
         .route("/logout", post(logout))
         .route("/admin/relays", get(relay_status))
+        .route("/admin/telemetry", get(telemetry::overview).post(telemetry::change))
         .route("/admin/relay-versions", get(relay_updates::versions))
         .route("/relay/update/{node}", post(relay_updates::poll))
         .route("/relay/removal/{node}", post(relay_removals::relay_action))

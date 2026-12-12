@@ -98,9 +98,41 @@ fn main() {
         return;
     }
 
+    let version = env!("CARGO_PKG_VERSION");
+    let version_component = |component: &str| {
+        std::env::var(component)
+            .expect("Cargo package version component is missing")
+            .parse::<u16>()
+            .expect("PE version components must fit in 16 bits")
+    };
+    let major = version_component("CARGO_PKG_VERSION_MAJOR");
+    let minor = version_component("CARGO_PKG_VERSION_MINOR");
+    let patch = version_component("CARGO_PKG_VERSION_PATCH");
+
     // rc.exe 会解析字符串里的 C 风格转义。资源路径使用正斜杠。
     let rc_src = format!(
-        "1 ICON \"{}\"\n1 24 \"{}\"\n",
+        r#"1 ICON "{}"
+1 24 "{}"
+1 VERSIONINFO
+FILEVERSION {major},{minor},{patch},0
+PRODUCTVERSION {major},{minor},{patch},0
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileVersion", "{version}\0"
+            VALUE "ProductVersion", "{version}\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+"#,
         slash(&icon_a),
         slash(&manifest_a)
     );

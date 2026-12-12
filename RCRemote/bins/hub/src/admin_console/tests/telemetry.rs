@@ -1,0 +1,103 @@
+use super::*;
+
+#[tokio::test]
+async fn usage_requires_admin_opt_in_and_a_matching_active_offer() {
+    let hub = TestHub::start(true).await;
+    let read = || hub.request(Method::GET, "telemetry", Some(ADMIN_KEY));
+    let write = || hub.request(Method::POST, "telemetry", Some(ADMIN_KEY));
+    let offer = hub.start_relay_session();
+    let report = |role: &str, id: &str| SyncRequest {
+        version: "1.8.38".into(),
+        usage: vec![rcremote::hub::UsageSample {
+            offer_id: id.into(),
+            version: "1.8.38".into(),
+            platform: "windows".into(),
+            role: role.into(),
+            route: "relay".into(),
+            codec: "h264".into(),
+            target_fps: 60,
+            fps: 58,
+            rtt_ms: 25,
+            kbps: 2300,
+            drops: 1,
+        }],
+        ..Default::default()
+    };
+    assert!(
+        !hub.controller_sync(report("controller", &offer.id))
+            .telemetry_enabled
+    );
+    for method in [Method::GET, Method::POST] {
+        let response = hub
+            .request(method, "telemetry", Some(DEVICE_TOKEN))
+            .json(&json!({"enabled":true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    let initial: Value = write()
+        .json(&json!({"enabled":true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial["rows"], json!([]));
+    assert!(
+        hub.controller_sync(report("host", &offer.id))
+            .telemetry_enabled
+    );
+    hub.controller_sync(report("controller", "not-an-offer"));
+    for _ in 0..2 {
+        let mut request = report("controller", &offer.id);
+        request.protocol = rcremote::quic::VERSION;
+        request.multi_session = true;
+        let url = format!("{}/sync", hub.base.trim_end_matches("/admin"));
+        let response = hub
+            .http
+            .post(url)
+            .bearer_auth(DEVICE_TOKEN)
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            response
+                .json::<SyncReply>()
+                .await
+                .unwrap()
+                .telemetry_enabled
+        );
+    }
+    let response = read().send().await.unwrap();
+    assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+    let data: Value = response.json().await.unwrap();
+    assert_eq!(data["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(data["rows"][0]["samples"], 1);
+    assert!(!data.to_string().contains(&offer.id));
+    let disabled: Value = write()
+        .json(&json!({"enabled":false}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(disabled["enabled"], false);
+    assert!(
+        !hub.controller_sync(report("controller", &offer.id))
+            .telemetry_enabled
+    );
+    let cleared: Value = write()
+        .json(&json!({"clear":true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared["rows"], json!([]));
+}

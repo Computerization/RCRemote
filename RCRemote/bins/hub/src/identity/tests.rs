@@ -322,6 +322,33 @@ async fn ticket_login_enforces_join_and_target_account_policy() {
             .unwrap();
         assert_eq!(reply.status(), StatusCode::OK);
         let ticket = reply.json::<serde_json::Value>().await.unwrap();
+        if id == 42 {
+            let wrong_audience = post("/identity/redeem")
+                .json(&json!({
+                    "ticket": ticket["ticket"],
+                    "audience": "https://other-organization.example",
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(wrong_audience.status(), StatusCode::UNAUTHORIZED);
+
+            let personal_as_ticket = post("/login/ticket")
+                .header(JOIN_HEADER, &join)
+                .json(&json!({ "issuer": origin, "ticket": personal }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(personal_as_ticket.status(), StatusCode::BAD_REQUEST);
+
+            let ticket_as_personal = post("/identity/ticket")
+                .bearer_auth(ticket["ticket"].as_str().unwrap())
+                .json(&json!({ "audience": origin }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ticket_as_personal.status(), StatusCode::UNAUTHORIZED);
+        }
         let login = json!({ "issuer": origin, "ticket": ticket["ticket"] });
         assert_eq!(
             post("/login/ticket")

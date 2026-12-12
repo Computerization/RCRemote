@@ -20,6 +20,7 @@
         <a href="#sessions">会话</a>
         <a href="#directory">用户与设备</a>
         <a href="#organization">组织</a>
+        <a href="#telemetry">性能诊断</a>
         <a href="#audit">审计</a>
       </nav>
       <div id="toolbar" class="toolbar" hidden>
@@ -159,6 +160,34 @@
             <dd id="owner" class="tier-value"></dd>
           </div>
         </dl>
+      </section>
+
+      <section id="telemetry" class="section" aria-labelledby="telemetry-heading">
+        <div class="section-heading">
+          <h2 id="telemetry-heading">组织性能诊断</h2>
+        </div>
+        <p id="telemetry-scope">默认关闭。开启后，Hub 会收集本组织远程会话的性能样本，按小时及平台、版本、角色、线路和编解码器汇总。诊断表仅显示性能指标和上述维度。数据保留 <span id="telemetry-retention">7</span> 天，表格显示最近 24 小时（本地时间）。</p>
+        <div class="toolbar">
+          <button id="telemetry-toggle" type="button" role="switch" aria-checked="false" aria-describedby="telemetry-scope" disabled>收集性能诊断</button>
+          <span id="telemetry-state" class="badge" role="status">待读取</span>
+          <button id="telemetry-clear" type="button" class="danger-text" disabled>清空诊断数据</button>
+        </div>
+        <p id="telemetry-feedback" class="feedback" role="status" hidden></p>
+        <p id="telemetry-operation-status" class="feedback" role="status" hidden></p>
+        <div id="telemetry-table" class="table-scroll surface" tabindex="0" role="region" aria-labelledby="telemetry-heading" hidden>
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">小时</th><th scope="col">平台</th><th scope="col">版本</th>
+                <th scope="col">角色</th><th scope="col">传输线路</th><th scope="col">编码</th>
+                <th scope="col">样本数</th><th scope="col">帧率（FPS）</th><th scope="col">往返时延（ms）</th>
+                <th scope="col">码率（kbps）</th><th scope="col">丢帧数</th><th scope="col">目标帧率（FPS）</th>
+              </tr>
+            </thead>
+            <tbody id="telemetry-body"></tbody>
+          </table>
+        </div>
+        <p id="telemetry-empty" class="empty surface" hidden>最近 24 小时暂无诊断数据。</p>
       </section>
 
       <section id="audit" class="section" aria-labelledby="audit-heading">

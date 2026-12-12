@@ -15,6 +15,7 @@ use std::net::SocketAddrV4;
 use std::time::{Duration, Instant};
 
 mod accounts;
+mod usage;
 mod admin;
 mod policy;
 mod policy_override;
@@ -121,6 +122,7 @@ enum State {
 }
 
 struct Link {
+    sampled: [Option<Instant>; 2],
     // A handover temporarily owns a second offer for the same device pair.
     // Only the controller can promote it after end-to-end authentication.
     slot: String,
@@ -646,6 +648,13 @@ impl Directory {
         );
 
         self.tick(now);
+        // Attribute the final window before processing cancellations and route retirement.
+        let telemetry_enabled = self.store.telemetry_enabled().unwrap_or(false);
+        if telemetry_enabled {
+            for sample in request.usage.iter().take(4) {
+                self.accept_usage(&id, sample, now);
+            }
+        }
         let mut terminated_slots = HashMap::new();
         if request.multi_session {
             for target in request.cancel_targets.iter().take(MAX_OUTGOING_SESSIONS) {
@@ -771,6 +780,7 @@ impl Directory {
             })
             .unzip();
         Ok(Some(SyncReply {
+            telemetry_enabled,
             account: user.login,
             github_id: user.account,
             version: rcremote::VERSION_STR.into(),
@@ -1648,6 +1658,7 @@ impl Directory {
             .and_then(|id| self.switch_original(controller, &request.target, id))
             .map_or_else(random_secret, |link| link.admin_id.clone());
         self.links.push(Link {
+            sampled: [None; 2],
             slot,
             admin_id,
             active_since: None,

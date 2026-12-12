@@ -127,7 +127,7 @@ fn switching_to_english_preserves_the_connection_editor_and_localizes_navigation
 #[test]
 fn apple_settings_show_both_languages_and_put_appearance_last() {
     with_language(Language::English, || {
-        let mut w = Window::new(560.0, 900.0);
+        let mut w = Window::new(560.0, 1100.0);
         w.app.set_page(Page::Settings);
         w.frame(vec![]);
         let out = w.frame(vec![]);
@@ -135,6 +135,7 @@ fn apple_settings_show_both_languages_and_put_appearance_last() {
             "Startup & Closing",
             "Software Update",
             "Relay Node",
+            "Performance Diagnostics",
             "Language",
             "Appearance",
         ]
@@ -142,7 +143,7 @@ fn apple_settings_show_both_languages_and_put_appearance_last() {
         {
             assert!(text_bounds(&out, pair[0]).bottom() < text_bounds(&out, pair[1]).top());
         }
-        for label in ["简体中文", "English", "System", "Light", "Dark"] {
+        for label in ["Decline Diagnostic Uploads", "简体中文", "English", "System", "Light", "Dark"] {
             node(&out, label);
         }
     });

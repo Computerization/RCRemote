@@ -375,6 +375,16 @@ pub(crate) fn handle_client(
     cfg: Arc<ServerConfig>,
     on_authenticated: impl FnOnce(&PeerInfo),
 ) -> Result<(), String> {
+    handle_client_with_offer(transport, peer_desc, cfg, None, on_authenticated)
+}
+
+pub(crate) fn handle_client_with_offer(
+    transport: Box<dyn Transport>,
+    peer_desc: &str,
+    cfg: Arc<ServerConfig>,
+    offer_id: Option<&str>,
+    on_authenticated: impl FnOnce(&PeerInfo),
+) -> Result<(), String> {
     let mut conn = Conn::new(transport).map_err(|e| e.to_string())?;
     let _ = peer_desc;
 
@@ -447,6 +457,7 @@ pub(crate) fn handle_client(
         stats: stats.clone(),
         session,
         relayed: relay,
+        offer_id: offer_id.map(str::to_owned),
     };
     let capture_alive = alive.clone();
     let cap_thread = std::thread::spawn(move || {

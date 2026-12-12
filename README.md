@@ -35,6 +35,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.38
+
+- **组织性能诊断 / Organization diagnostics** — 管理员可在 Hub 控制台开启性能统计，默认关闭。新版主控和被控端自动汇总组织会话指标，可在设置中拒绝上传。诊断数据只发往接入的 Hub，保留 7 天。[字段与管理说明](RCRemote/bins/hub/README.md#组织性能诊断)。 Admins can enable performance reporting in the Hub console. It is off by default. Updated controllers and hosts report managed sessions to their own Hub only. Users can opt out in Settings. Summaries expire after seven days.
+- 中继 H.264 在发送停顿后重新安排下一帧，入队前再次检查画面是否过期。 H.264 relay sessions recheck stale frames before sending and avoid bursty catch-up after stalls.
+- Windows 更新器保留安装前后 SHA-256 校验，并识别安装程序要求重启的情况。 Windows updates verify SHA-256 before and after installation and recognize Setup restart requests.
+
 ### v1.8.37
 
 - 组织会话切换中继时，被控端会更快收到候选线路，主控端会提前发送帧率和显示设置。候选线路收到首帧后接管。两端均需更新才能获得完整修复。 During a managed relay switch, hosts check for a replacement route sooner and controllers send the selected frame rate and display settings early. The replacement takes over after its first frame. Update both endpoints for the full fix.

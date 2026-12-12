@@ -526,6 +526,7 @@ impl Session {
 
     pub fn attach(&mut self, handle: ClientHandle, events: Receiver<NetEvent>, cap: Option<u32>) {
         self.detach();
+        self.route_id = None;
         self.handle = Some(handle);
         self.events = Some(events);
         self.allocated_cap = cap;
@@ -1112,12 +1113,32 @@ impl Session {
                 }
                 // A repaint reads the current codec selection from the handle.
                 NetEvent::HardwareVideoFallback => {}
-                NetEvent::Stat { fps, kbps, rtt, quic_read_us, decode_us } => {
+                NetEvent::Stat {
+                    fps, kbps, rtt, quic_rtt_ms, discarded, sample_codec, sample_target,
+                    quic_read_us, decode_us,
+                } => {
                     self.fps = fps;
                     self.kbps = kbps;
                     self.rtt = rtt;
                     self.quic_read_us = quic_read_us;
                     self.decode_us = decode_us;
+                    if !self.closed {
+                        if let (Some(offer_id), Some(route)) = (self.route_id.as_deref(), self.route) {
+                            let route = match route {
+                                TransportKind::Direct | TransportKind::UdpPunch => "direct",
+                                TransportKind::Relay => "relay",
+                            };
+                            let codec = match sample_codec {
+                                "h264" => "h264",
+                                "desktop" => "delta",
+                                _ => continue,
+                            };
+                            crate::telemetry::record_usage(
+                                offer_id, "controller", route, codec, sample_target, fps,
+                                quic_rtt_ms, kbps, discarded,
+                            );
+                        }
+                    }
                 }
                 NetEvent::ServerStat { limited, bitrate_cap, timings, .. } => {
                     self.limited = limited;
@@ -2477,7 +2498,7 @@ pub(super) mod tests {
         session.events = Some(rx);
         let ctx = Context::default();
         session.present(&ctx, &synthetic_frame(2, 2, 0, 1, 31));
-        ctx.tex_manager().write().take_delta();
+        let _ = ctx.tex_manager().write().take_delta();
 
         events.send(NetEvent::DesktopAvailable(false)).unwrap();
         events.send(NetEvent::ScreenInfo { w: 2, h: 2, monitor: 0, monitors: 1 }).unwrap();

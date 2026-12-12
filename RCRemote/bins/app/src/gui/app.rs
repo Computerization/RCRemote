@@ -634,6 +634,17 @@ impl Controller {
         // Navigation belongs to the shared controller, so every platform has
         // the same pages.
         match action {
+            ToggleDiagnosticOptOut => {
+                self.status = match crate::telemetry::set_opted_out(!crate::telemetry::opted_out()) {
+                    Ok(()) => String::new(),
+                    Err(error) => tr!(
+                        format!("无法保存诊断上传设置 / {error}"),
+                        format!("Could not save diagnostic upload settings / {error}"),
+                    ),
+                };
+                ctx.request_repaint();
+                return;
+            }
             Settings => {
                 self.set_page(Page::Settings);
                 let fields = &mut self.fields;

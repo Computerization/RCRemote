@@ -29,6 +29,7 @@ pub struct PushCtx {
     pub stats: Arc<crate::server::Stats>,
     pub session: u64,
     pub relayed: bool,
+    pub offer_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -40,6 +41,8 @@ struct StreamWindow {
     confirm: Timing,
     send_gap: Timing,
     frames: u64,
+    last_sent_h264: Option<bool>,
+    failed_frames: u64,
     idle: u64,
     dxgi_pointer_only: u64,
     dxgi_timeouts: u64,
@@ -66,7 +69,7 @@ impl StreamWindow {
         waits.max(writes.min(100) as u64) as u32
     }
 
-    fn report(&self, ctx: &PushCtx, elapsed: Duration, backend: &str, live_fps: u32) {
+    fn report(&self, ctx: &PushCtx, elapsed: Duration, backend: &str, live_fps: u32, video: &rcremote::quic::video::Sender) {
         let frames = self.frames;
         let seconds = elapsed.as_secs_f64();
         let fps = (frames as f64 / seconds).round() as u64;
@@ -83,7 +86,24 @@ impl StreamWindow {
             enqueue_us: self.queue.average_us(),
             confirm_us: self.confirm.average_us(),
         });
-        let target_fps = ctx.state.lock().unwrap().fps;
+        let (target_fps, hardware_video) = {
+            let state = ctx.state.lock().unwrap();
+            (state.fps, state.hardware_video)
+        };
+        if let Some(offer_id) = ctx.offer_id.as_deref() {
+            let h264 = self.last_sent_h264.unwrap_or(hardware_video);
+            crate::telemetry::record_usage(
+                offer_id,
+                "host",
+                if ctx.relayed { "relay" } else { "direct" },
+                if h264 { "h264" } else { "delta" },
+                target_fps,
+                fps.min(u64::from(u32::MAX)) as u32,
+                video.rtt().as_millis().min(u128::from(u32::MAX)) as u32,
+                kbps.min(u64::from(u32::MAX)) as u32,
+                self.replaced.saturating_add(self.failed_frames).min(u64::from(u32::MAX)) as u32,
+            );
+        }
         rcremote::info!(
             "[host:{:016x}] stream window_ms={} backend={backend} target_fps={target_fps} effective_fps={live_fps} scheduler_ticks={} capture_ticks={} captured={} capture_fps={capture_fps:.1} idle={} dxgi_pointer_only={} dxgi_timeouts={} unchanged={} failures={} sent={} fps={fps} kbps={kbps} full={} rate_wait_ticks={} rate_debt_ticks={} network_wait_ticks={} stream_credit_wait_ticks={} replaced={} region_scans={} capture_ms={} encode_ms={} queue_ms={} confirm_ms={}",
             ctx.session, elapsed.as_millis(), self.ticks, self.capture.count(), self.captured_frames.count(), self.idle,
@@ -96,6 +116,70 @@ impl StreamWindow {
         rcremote::info!("[host:{:016x}] video_bytes window_ms={} keyframe={} delta={} headers={} split_delta_parts={}",
             ctx.session, elapsed.as_millis(), self.keyframe_bytes, self.bytes - self.keyframe_bytes, self.header_bytes, self.delta_slices);
     }
+}
+
+fn next_relay_h264_tick(scheduled: Instant, started: Instant, interval: Duration) -> Instant {
+    let next = scheduled + interval;
+    if next <= started + interval / 2 {
+        // After a stall, resume at the configured cadence without a short catch-up tick.
+        started + interval
+    } else {
+        next
+    }
+}
+
+fn expired_h264_delta(begin: &FrameBegin, age: Duration, limit: Duration) -> bool {
+    begin.is_h264() && !begin.is_keyframe() && age > limit
+}
+
+#[cfg(test)]
+#[test]
+fn relay_h264_60fps_recovers_cadence_after_stall() {
+    let scheduled = Instant::now();
+    let interval = Duration::from_secs_f64(1.0 / 60.0);
+    let late = scheduled + Duration::from_millis(2);
+    assert_eq!(
+        next_relay_h264_tick(scheduled, late, interval),
+        scheduled + interval,
+    );
+
+    for delay in [interval / 2 + Duration::from_micros(1), interval * 4] {
+        let stalled = scheduled + delay;
+        let resumed = next_relay_h264_tick(scheduled, stalled, interval);
+        assert_eq!(resumed, stalled + interval);
+        assert_eq!(
+            next_relay_h264_tick(resumed, resumed, interval),
+            resumed + interval,
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn h264_delta_can_expire_between_tick_start_and_offer() {
+    let mut begin = FrameBegin {
+        frame_id: 1,
+        width: 1920,
+        height: 1080,
+        stride: 7680,
+        fmt: codec::FMT_BGRA,
+        chunks: 0,
+        comp: 0,
+        crc: 0,
+        monitor: 0,
+        ts_ms: 0,
+        mode: FrameMode::H264Delta as u8,
+        tile: 0,
+        tile_count: 0,
+    };
+    let limit = Duration::from_millis(100);
+    let at_offer = limit + Duration::from_millis(1);
+    assert!(!expired_h264_delta(&begin, limit, limit));
+    assert!(expired_h264_delta(&begin, at_offer, limit));
+    begin.mode = FrameMode::H264Key as u8;
+    assert!(!expired_h264_delta(&begin, at_offer, limit));
+    begin.mode = FrameMode::Tiles as u8;
+    assert!(!expired_h264_delta(&begin, at_offer, limit));
 }
 
 fn stream_stage(
@@ -319,7 +403,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 adaptive.observe(&policy, window.pressure(elapsed), window.frames);
             }
             let completed = std::mem::take(&mut window);
-            completed.report(&ctx, elapsed, cap.backend_name(), last_fps);
+            completed.report(&ctx, elapsed, cap.backend_name(), last_fps, &video);
             let current = video.transport_stats();
             rcremote::info!("[host:{:016x}] quic_path window_ms={} observation={path:?} rtt_ms={} min_rtt_ms={} cwnd_bytes={} udp_tx_bytes={} packets_sent={} packets_lost={} bytes_lost={} congestion_events={}",
                 ctx.session, elapsed.as_millis(), current.path.rtt.as_millis(), current.path.min_rtt.as_millis(), current.path.cwnd,
@@ -348,6 +432,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         let (confirmed_keyframe, failed_frame) = video.take_frame_status(epoch);
         let expired_video = failed_frame.is_some();
         window.network_waits += u64::from(expired_video);
+        window.failed_frames += u64::from(expired_video);
         if let Some((id, queued_at)) = recovery_ack {
             if confirmed_keyframe == Some(id) {
                 let confirmed_in = queued_at.elapsed();
@@ -406,9 +491,11 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         encoding = Some(next_encoding);
         need_keyframe |= keyframe || expired_video || encoder_changed;
         if let Some(expired) = pending.take_if(|item| {
-            item.frame.begin.is_h264()
-                && !item.frame.begin.is_keyframe()
-                && item.prepared_at.elapsed() > max_frame_age.max(video.rtt().saturating_mul(3))
+            expired_h264_delta(
+                &item.frame.begin,
+                item.prepared_at.elapsed(),
+                max_frame_age.max(video.rtt().saturating_mul(3)),
+            )
         }) {
             // Skipping a predictive unit invalidates its dependents. Recover
             // from a fresh IDR using the latest pixels, even on a static screen.
@@ -505,7 +592,11 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         std::thread::sleep(next_frame.saturating_duration_since(Instant::now()));
         let start = Instant::now();
         let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
-        next_frame = (next_frame + interval).max(start + interval / 2);
+        next_frame = if ctx.relayed && hardware_video {
+            next_relay_h264_tick(next_frame, start, interval)
+        } else {
+            (next_frame + interval).max(start + interval / 2)
+        };
         if start >= next_path_sample {
             path = path_observer.observe(start, &video.transport_stats());
             next_path_sample = start + path_sample_interval;
@@ -741,6 +832,18 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             continue;
         }
         let end = slice_end.filter(|&end| end != prepared.tiles.len() || prepared.next_tile != 0);
+        if ctx.relayed && hardware_video {
+            let age_limit = max_frame_age.max(video.rtt().saturating_mul(3));
+            if let Some(expired) = pending.take_if(|item| {
+                expired_h264_delta(&item.frame.begin, item.prepared_at.elapsed(), age_limit)
+            }) {
+                // Sleep and capture can exhaust the frame's remaining lifetime.
+                window.replaced += 1;
+                need_keyframe = true;
+                recycle(&mut cap, expired.frame.data);
+                continue;
+            }
+        }
         let mut offered = pending.take().unwrap();
         let (begin, tiles, payload) = if let Some(end) = end {
             let pack_started = Instant::now();
@@ -781,7 +884,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 if !ctx.state.lock().unwrap().alive.load(Ordering::Acquire) || util::is_shutdown() {
                     break;
                 }
-                window.report(&ctx, last_report.elapsed(), cap.backend_name(), last_fps);
+                window.report(&ctx, last_report.elapsed(), cap.backend_name(), last_fps, &video);
                 return Err(error.to_string());
             }
         };
@@ -791,6 +894,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             limiter.consume(bytes);
         }
         if !delivery.delivered {
+            window.failed_frames += 1;
             window.network_waits += 1;
             need_keyframe = true;
             frame_id = frame_id.wrapping_add(1);
@@ -805,6 +909,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             window.send_gap.record(previous.elapsed());
         }
         window.frames += 1;
+        window.last_sent_h264 = Some(begin.is_h264());
         window.delta_slices += u64::from(end.is_some());
         need_keyframe = false;
         window.full += u64::from(begin.is_keyframe());
@@ -844,7 +949,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         || window.rate_debt_ticks != 0
         || window.network_waits != 0
     {
-        window.report(&ctx, last_report.elapsed(), cap.backend_name(), last_fps);
+        window.report(&ctx, last_report.elapsed(), cap.backend_name(), last_fps, &video);
     }
     Ok(())
 }

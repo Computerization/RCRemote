@@ -174,10 +174,16 @@ impl Hosting {
 
 fn serve(grant: Grant, transport: impl rcremote::transport::Transport + 'static, path: &str) {
     let mut connected = false;
-    let _ = server::handle_client(Box::new(transport), path, grant.config.clone(), |_| {
-        connected = true;
-        send(&grant.sender, &grant.offer.id, Phase::Active, None);
-    });
+    let _ = server::handle_client_with_offer(
+        Box::new(transport),
+        path,
+        grant.config.clone(),
+        Some(&grant.offer.id),
+        |_| {
+            connected = true;
+            send(&grant.sender, &grant.offer.id, Phase::Active, None);
+        },
+    );
     grant.attempt.finish();
     let phase = if connected {
         Phase::Finished

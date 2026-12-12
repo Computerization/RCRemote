@@ -557,7 +557,10 @@ impl Worker {
                 next
             };
             match commands.recv_timeout(wait) {
-                Ok(Command::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Ok(Command::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    crate::telemetry::policy(false);
+                    break;
+                }
                 Ok(command) => {
                     self.command(command);
                     self.publish();
@@ -949,6 +952,7 @@ impl Worker {
         if !rcremote::relay::valid_secret(&token) {
             return Err(tr!("组织服务返回了无效的登录凭据", "The organization returned an invalid session credential").into());
         }
+        crate::telemetry::policy(false);
         self.profile.token = Some(token);
         self.profile.can_host = cfg!(windows);
         self.profile.account = account;
@@ -1013,6 +1017,7 @@ impl Worker {
     }
 
     fn forget_login(&mut self) -> Result<(), String> {
+        crate::telemetry::policy(false);
         self.profile.token = None;
         self.profile.can_host = false;
         self.profile.allow_cross_account = false;
@@ -1096,6 +1101,7 @@ impl Worker {
             })
             .collect();
         SyncRequest {
+            usage: Vec::new(),
             route_switches,
             direct_checks,
             name: self.profile.name.clone(),
@@ -1153,7 +1159,12 @@ impl Worker {
             self.relay_samples = result;
             self.probes = None;
         }
-        let request = self.sync_request();
+        let mut request = self.sync_request();
+        request.usage = crate::telemetry::take_usage(&request.reports);
+        // Optional diagnostics must never displace routing reports.
+        if !request.usage.is_empty() && serde_json::to_vec(&request).map_or(true, |v| v.len() > 16 * 1024) {
+            request.usage.clear();
+        }
         let response = self
             .request("/sync")
             .timeout(Duration::from_secs(4))
@@ -1171,6 +1182,7 @@ impl Worker {
             Ok(response) if response.status().is_success() => response.json::<SyncReply>().ok(),
             _ => None,
         };
+        crate::telemetry::policy(reply.as_ref().is_some_and(|r| r.telemetry_enabled));
         let Some(reply) = reply else {
             self.state.online = false;
             self.state.devices.clear();

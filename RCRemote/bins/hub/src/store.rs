@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod accounts;
 mod policy_override;
+mod telemetry;
 mod relay_overrides;
 mod relay_removals;
 mod relay_updates;
@@ -129,7 +130,9 @@ impl Store {
             tx.commit()?;
         }
         Self::initialize_accounts(&mut db)?;
-        Ok(Self(db))
+        let store = Self(db);
+        store.init_telemetry()?;
+        Ok(store)
     }
 
     pub fn user(&self, hash: &[u8; 32]) -> rusqlite::Result<Option<Identity>> {

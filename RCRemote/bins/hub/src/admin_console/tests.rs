@@ -24,6 +24,7 @@ const OWNER_ID: u64 = 9_007_199_254_740_993;
 const VIP_ID: u64 = 9_007_199_254_740_995;
 
 mod accounts;
+mod telemetry;
 mod removals;
 
 fn fixture_node() -> Node {
@@ -99,7 +100,7 @@ impl TestHub {
             http: http.clone(),
             relay_catalog: crate::relay_updates::catalog::client().unwrap(),
             github_client_id: "test".into(),
-            github_users: Arc::default(),
+            github_users: Arc::new([OWNER_ID, VIP_ID].into_iter().collect()),
             allow_any_github_user: false,
             admin_hash: admin_enabled.then(|| token_hash(ADMIN_KEY)),
             join_hash: Some(token_hash(OTHER_KEY)),
@@ -107,7 +108,7 @@ impl TestHub {
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/api/v1/admin", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, router(app)).await.unwrap() });
+        let server = tokio::spawn(async move { axum::serve(listener, router(app).into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
         Self {
             base,
             http,

@@ -11,6 +11,7 @@ pub mod state;
 pub mod theme;
 pub mod view;
 
+mod diagnostic_settings;
 #[cfg(windows)]
 mod file_picker;
 mod input;

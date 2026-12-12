@@ -454,6 +454,7 @@ fn draw_settings(
         tr!("外观", "Appearance"),
         tr!("关闭窗口时", "On Window Close"),
         tr!("语言", "Language"),
+        super::diagnostic_settings::label(),
     ];
     let windows = state.settings_platform == SettingsPlatform::Windows;
     let update_status = state.update_status.label();
@@ -461,6 +462,7 @@ fn draw_settings(
     for (position, (setting, row)) in layout.settings_entries().enumerate() {
         let title = labels[setting as usize];
         let value = match setting {
+            SettingRow::Diagnostics => super::diagnostic_settings::status(),
             SettingRow::Startup if windows => state.startup.label(),
             SettingRow::Startup => tr!("此版本不支持", "Unavailable in this build"),
             SettingRow::AutoUpdate if state.update_status == UpdateStatus::Unsupported => {
@@ -539,23 +541,26 @@ fn draw_settings(
     }
 
     if !state.status.is_empty() {
-        let row = layout.settings_rows[5];
+        let row = layout.settings_rows.last().unwrap();
         let top = row.bottom + p(12);
         draw_status_line(dc, rc(row.left, top, row.right, top + p(36)), &state.status, pal, p(14));
     }
 
     // The explanation appears as a floating panel while the pointer is on a
     // row's help button. No click is needed.
-    if let Some((Action::ToggleNote, index)) = hover.or(focus) {
-        let anchor = layout
-            .buttons
-            .iter()
-            .find(|b| b.kind == Kind::Help && b.group == index)
-            .map(|b| b.rect);
-        let setting = layout.settings_entries().find(|(setting, _)| *setting as u8 == index);
-        if let (Some(anchor), Some((setting, _))) = (anchor, setting) {
-            draw_tooltip(dc, anchor, labels[index as usize], setting_note(setting, state), pal, layout);
-        }
+    let note = match hover.or(focus) {
+        Some((Action::ToggleDiagnosticOptOut, _)) => Some(SettingRow::Diagnostics as u8),
+        Some((Action::ToggleNote, index)) => Some(index),
+        _ => None,
+    };
+    if let Some((setting, anchor)) = note.and_then(|group| {
+        let (setting, _) = layout.settings_entries().find(|(setting, _)| *setting as u8 == group)?;
+        let help = layout.buttons.iter().find(|b| b.kind == Kind::Help && b.group == group)?;
+        // Both hover targets share the help button's anchor so the panel stays
+        // clear of the switch when the pointer moves between the two controls.
+        Some((setting, help.rect))
+    }) {
+        draw_tooltip(dc, anchor, labels[setting as usize], setting_note(setting, state), pal, layout);
     }
 }
 
@@ -684,6 +689,7 @@ fn setting_note(setting: SettingRow, state: &Snapshot) -> &'static str {
             "点 × 时：每次询问、缩到托盘继续接受连接，或者直接退出。",
             "When you close the window, ask what to do, keep accepting connections in the system tray, or quit.",
         ),
+        Diagnostics => super::diagnostic_settings::help(),
         Language => tr!(
             "选择后立即切换界面语言。",
             "Choose a language to apply it immediately.",
@@ -1219,6 +1225,7 @@ mod tests {
                     SettingRow::AutoUpdate,
                     SettingRow::Update,
                     SettingRow::Relay,
+                    SettingRow::Diagnostics,
                     SettingRow::Language,
                     SettingRow::Appearance,
                 ]));
@@ -1259,7 +1266,7 @@ mod tests {
             ] {
                 let state = Snapshot { page, ..state.clone() };
                 let layout = Layout::for_style(screen, 96, &state, ThemeStyle::Endfield);
-                let hover = (page == Page::Settings).then_some((Action::ToggleNote, SettingRow::Language as u8));
+                let hover = (page == Page::Settings).then_some((Action::ToggleDiagnosticOptOut, 0));
                 let raw = egui::RawInput { screen_rect: Some(screen.rect()), ..Default::default() };
                 let output = ctx.run(raw, |ctx| {
                     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
@@ -1272,6 +1279,7 @@ mod tests {
                     });
                 });
                 let mut saw_title = false;
+                let mut saw_diagnostics_help = false;
                 for shape in &output.shapes {
                     if let egui::Shape::Text(text) = &shape.shape {
                         let label_text = text.galley.text();
@@ -1279,6 +1287,7 @@ mod tests {
                             continue;
                         }
                         saw_title |= label_text == label;
+                        saw_diagnostics_help |= label_text.contains("retains them for 7 days");
                         let bounds = text.visual_bounding_rect();
                         let visible = shape.clip_rect.intersect(screen.rect()).expand(1.5);
                         assert!(visible.contains_rect(bounds),
@@ -1286,6 +1295,9 @@ mod tests {
                     }
                 }
                 assert!(saw_title, "{page:?} must render {label}");
+                if page == Page::Settings {
+                    assert!(saw_diagnostics_help);
+                }
             }
         });
     }

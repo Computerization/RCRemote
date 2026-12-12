@@ -402,12 +402,21 @@ function Start-UpdateProcess($path, $arguments, [bool]$hidden) {
 function Start-Rcr($path) {
     Start-UpdateProcess $path '' $false
 }
+function Get-UpdateSha256($path) {
+    # Use literal paths and avoid module autoload during the timed handoff.
+    $stream = [IO.File]::OpenRead($path)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
+        finally { $sha.Dispose() }
+    } finally { $stream.Dispose() }
+}
 function Assert-StagedSetup {
-    if ((Get-FileHash -LiteralPath $staged).Hash -ne $env:RCR_SETUP_SHA256) { throw 'Staged Setup checksum mismatch' }
+    if ((Get-UpdateSha256 $staged) -ne $env:RCR_SETUP_SHA256) { throw 'Staged Setup checksum mismatch' }
 }
 function Start-Setup {
     $arguments = @('/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-',
-        '/NOCLOSEAPPLICATIONS', ('/DIR="' + $appDir + '"'))
+        '/NOCLOSEAPPLICATIONS', '/RESTARTEXITCODE=3010', ('/DIR="' + $appDir + '"'))
     $setup = Start-UpdateProcess $staged ($arguments -join ' ') $true
     try {
         $setup.WaitForExit()
@@ -435,7 +444,7 @@ function Replace-Current($source) {
     [IO.File]::Replace($source, $current, [System.Management.Automation.Language.NullString]::Value)
 }
 function Restore-Current {
-    if ([IO.File]::Exists($current) -and (Get-FileHash -LiteralPath $current).Hash -eq $oldHash) { return }
+    if ([IO.File]::Exists($current) -and (Get-UpdateSha256 $current) -eq $oldHash) { return }
     # Never consume the only known good copy, even if ReplaceFile partially fails.
     [IO.File]::Copy($backup, $restore, $true)
     if ([IO.File]::Exists($current)) { Replace-Current $restore }
@@ -445,7 +454,7 @@ function Repair-WhileServing($child) {
     do {
         try {
             if ([IO.File]::Exists($current)) {
-                $hash = (Get-FileHash -LiteralPath $current).Hash
+                $hash = (Get-UpdateSha256 $current)
                 if ($hash -ne $oldHash -and $hash -ne $env:RCR_INSTALLED_SHA256) {
                     Write-UpdateLog 'repair_skipped installation changed externally'
                     return
@@ -508,7 +517,7 @@ function Install-AfterExit {
     try {
         Assert-StagedSetup
         Start-Setup
-        if ((Get-FileHash -LiteralPath $current).Hash -ne $env:RCR_INSTALLED_SHA256) { throw 'Installed executable checksum mismatch' }
+        if ((Get-UpdateSha256 $current) -ne $env:RCR_INSTALLED_SHA256) { throw 'Installed executable checksum mismatch' }
         $candidate = Start-Rcr $current
         if (!(Wait-RcrStartup $candidate)) { throw 'Replacement did not finish startup' }
     } catch {
@@ -526,8 +535,8 @@ function Install-AfterExit {
 function Invoke-Handoff {
     $original = Get-Process -Id ([int]$env:RCR_UPDATE_PID)
     $null = $original.Handle
-    $oldHash = (Get-FileHash -LiteralPath $backup).Hash
-    if (!$oldHash -or $oldHash -ne (Get-FileHash -LiteralPath $current).Hash) { throw 'Rollback copy does not match installed file' }
+    $oldHash = (Get-UpdateSha256 $backup)
+    if (!$oldHash -or $oldHash -ne (Get-UpdateSha256 $current)) { throw 'Rollback copy does not match installed file' }
     $expectListener = Test-HostListener $original
     Assert-StagedSetup
     [IO.File]::WriteAllText([IO.Path]::Combine($dir, 'armed'), '')
@@ -576,7 +585,7 @@ $events = [Collections.Generic.List[string]]::new()
 $payload = 'new'
 function Start-UpdateProcess($path, $arguments, [bool]$hidden) {
     if ($path -cne [IO.Path]::Combine($dir, 'rcr-windows-x64-setup.exe') -or !$hidden) { exit 74 }
-    $expected = '/CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOCLOSEAPPLICATIONS /DIR="' + $appDir + '"'
+    $expected = '/CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOCLOSEAPPLICATIONS /RESTARTEXITCODE=3010 /DIR="' + $appDir + '"'
     if ($arguments -cne $expected) { exit 75 }
     if ($original -and !$original.HasExited) { exit 76 }
     $events.Add('setup')
@@ -629,6 +638,7 @@ function Wait-RcrStartup($child) {
         let mut original = system_tool("cmd.exe")
             .unwrap()
             .args(["/d", "/q", "/c", "set /p answer="])
+            .current_dir(&root)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .spawn()
@@ -639,6 +649,7 @@ function Wait-RcrStartup($child) {
             .env("RCR_UPDATE_PID", original.id().to_string())
             .env("RCR_UPDATE_CURRENT", &current)
             .env("RCR_UPDATE_DIR", &dir)
+            .current_dir(&root)
             .env("RCR_UPDATE_BACKUP", &backup)
             .env("RCR_SETUP_SHA256", checksum(TEST_SETUP))
             .env("RCR_INSTALLED_SHA256", checksum("new"))
@@ -758,6 +769,7 @@ function Wait-RcrStartup($child) {
                 .env("RCR_UPDATE_CURRENT", &current)
                 .env("RCR_UPDATE_BACKUP", &backup)
                 .env("RCR_UPDATE_DIR", &root)
+                .current_dir(&root)
                 .env("RCR_SETUP_SHA256", checksum(TEST_SETUP))
                 .stderr(std::process::Stdio::piped())
                 .spawn()
@@ -795,7 +807,11 @@ function Wait-RcrStartup($child) {
 
     #[test]
     fn setup_failure_or_wrong_installed_checksum_restores_the_old_executable() {
-        for injected in ["$setupExitCode = 4", "$payload = 'unexpected executable'"] {
+        for injected in [
+            "$setupExitCode = 4",
+            "$setupExitCode = 3010",
+            "$payload = 'unexpected executable'",
+        ] {
             run_helper_case(injected, "old", "setup,start-old,probe-old", false, false);
         }
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::gui::diagnostic_settings;
 use crate::gui::layout::Layout;
 use crate::gui::state::{CloseChoice, SettingsPlatform, Startup, UpdateStatus};
 use crate::locale::{language, Language};
@@ -151,6 +152,18 @@ impl Controller {
                     true,
                     false,
                 );
+            }
+        });
+        group(ui, tr!("性能诊断", "Performance Diagnostics"), |ui| {
+            ui.label(diagnostic_settings::status())
+                .on_hover_text(diagnostic_settings::help());
+            let mut opted_out = crate::telemetry::opted_out();
+            let response = ui
+                .checkbox(&mut opted_out, diagnostic_settings::label())
+                .on_hover_text(diagnostic_settings::help());
+            widgets::feedback(ui, &response);
+            if response.changed() {
+                self.run(ui.ctx(), Action::ToggleDiagnosticOptOut, None);
             }
         });
         let next_language = language_row(ui);
