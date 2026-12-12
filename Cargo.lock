@@ -3054,7 +3054,7 @@ dependencies = [
 
 [[package]]
 name = "rcr"
-version = "1.8.48"
+version = "1.8.49"
 dependencies = [
  "arboard",
  "cc",
@@ -3063,6 +3063,7 @@ dependencies = [
  "fontdb",
  "half",
  "image",
+ "libloading",
  "raw-window-handle",
  "rcremote",
  "reqwest",
@@ -3074,7 +3075,7 @@ dependencies = [
 
 [[package]]
 name = "rcr-client"
-version = "1.8.48"
+version = "1.8.49"
 dependencies = [
  "rcr",
  "rcremote",
@@ -3082,7 +3083,7 @@ dependencies = [
 
 [[package]]
 name = "rcr-updater"
-version = "1.8.48"
+version = "1.8.49"
 dependencies = [
  "sha2",
  "windows-sys 0.59.0",
@@ -3108,7 +3109,7 @@ dependencies = [
 
 [[package]]
 name = "rcremote"
-version = "1.8.48"
+version = "1.8.49"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -3133,7 +3134,7 @@ dependencies = [
 
 [[package]]
 name = "rcrhub"
-version = "1.8.48"
+version = "1.8.49"
 dependencies = [
  "axum",
  "maxminddb",

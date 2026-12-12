@@ -1,17 +1,22 @@
 use crate::linux_x11_share::{local_display, X11Share};
-use rcremote::codec::{self, FrameBegin, FrameMode};
+use rcremote::codec;
 use rcremote::net::{Conn, ConnReader, ConnWriter};
 use rcremote::proto::{Frame, MsgType, Writer};
 use rcremote::quic;
 use rcremote::relay;
 use rcremote::session;
-use rcremote::transport::ConnectAttempt;
+use rcremote::transport::{ConnectAttempt, TransportKind};
 use rcremote::util;
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+// The desktop tile encoder is platform-independent and takes tightly packed BGRA.
+#[path = "macos_host/desktop.rs"]
+mod desktop;
+mod video;
 
 #[derive(Clone, Copy)]
 struct ShareFormat {
@@ -28,13 +33,13 @@ impl ShareFormat {
         let width = width.parse::<u16>().map_err(|_| usage)?;
         let height = height.parse::<u16>().map_err(|_| usage)?;
         let fps = fps.parse::<u32>().map_err(|_| usage)?;
-        if !(320..=1920).contains(&width)
-            || !(180..=1080).contains(&height)
+        if !(320..=3840).contains(&width)
+            || !(180..=2160).contains(&height)
             || width % 2 != 0
             || height % 2 != 0
-            || !(1..=30).contains(&fps)
+            || !(1..=60).contains(&fps)
         {
-            return Err("Use even dimensions within 320x180 to 1920x1080 and 1–30 fps".into());
+            return Err("Use even dimensions within 320x180 to 3840x2160 and 1–60 fps".into());
         }
         Ok(Self { width, height, fps })
     }
@@ -126,14 +131,17 @@ fn authenticate_and_share(
     }
 }
 
-fn share(conn: Conn, ShareFormat { width, height, fps }: ShareFormat) -> Result<(), String> {
+fn share(conn: Conn, format: ShareFormat) -> Result<(), String> {
+    let ShareFormat { width, height, fps } = format;
+    let direct = conn.kind == TransportKind::Direct;
+    let pending = Mutex::new(video::Pending::default());
     let (reader, writer) = conn.into_split();
     let video = writer.video_sender().ok_or("QUIC video is unavailable")?;
     let writer = Mutex::new(writer);
     let cancelled = Arc::new(AtomicBool::new(false));
 
     thread::scope(|scope| {
-        let controls = scope.spawn(|| receive_controls(reader, &writer, &cancelled));
+        let controls = scope.spawn(|| receive_controls(reader, &writer, &cancelled, &pending));
         let result = (|| {
             // Possession of the one-time code authenticates the session. It
             // does not establish an account or a human-readable identity.
@@ -173,69 +181,15 @@ fn share(conn: Conn, ShareFormat { width, height, fps }: ShareFormat) -> Result<
                 .send(&Frame::new(MsgType::ScreenInfo, EPOCH, screen.finish()))
                 .map_err(describe)?;
 
-            let pixels = usize::from(width) * usize::from(height);
-            let mut rgb = vec![0; pixels * 3];
-            let mut packed = Vec::with_capacity(pixels * 2);
-            let mut frame_id = 1u32;
-            let mut previous = Vec::new();
-            let mut last_sent = None::<std::time::Instant>;
-            while capture.read_frame(&mut rgb).map_err(describe)? {
-                if previous == rgb
-                    && last_sent.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
-                {
-                    continue;
-                }
-                packed.clear();
-                for pixel in rgb.chunks_exact(3) {
-                    let value = (u16::from(pixel[0] >> 3) << 11)
-                        | (u16::from(pixel[1] >> 2) << 5)
-                        | u16::from(pixel[2] >> 3);
-                    packed.extend_from_slice(&value.to_le_bytes());
-                }
-                let compressed = codec::compress_frame(&packed, 1);
-                let payload = if compressed.len() < packed.len() {
-                    &compressed
-                } else {
-                    &packed
-                };
-                let begin = FrameBegin {
-                    frame_id,
-                    width: width,
-                    height: height,
-                    stride: u32::from(width) * 2,
-                    fmt: codec::FMT_RGB565,
-                    chunks: 1,
-                    comp: 1,
-                    crc: util::crc32(payload),
-                    monitor: 0,
-                    ts_ms: util::now_ms(),
-                    mode: FrameMode::Full as u8,
-                    tile: codec::TILE as u16,
-                    tile_count: 0,
-                };
-                if !capture.is_active() {
-                    break;
-                }
-                match video.send(
-                    EPOCH,
-                    &begin,
-                    &[],
-                    payload,
-                    Duration::from_millis(250),
-                    false,
-                ) {
-                    Ok(report) if report.delivered => {
-                        std::mem::swap(&mut previous, &mut rgb);
-                        rgb.resize(pixels * 3, 0);
-                        last_sent = Some(std::time::Instant::now());
-                    }
-                    Ok(_) => {}
-                    Err(_) if cancelled.load(Ordering::Acquire) => break,
-                    Err(error) => return Err(describe(error)),
-                }
-                frame_id = frame_id.wrapping_add(1);
-            }
-            Ok(())
+            video::stream(
+                &mut capture,
+                format,
+                direct,
+                &video,
+                &writer,
+                &cancelled,
+                &pending,
+            )
         })();
 
         cancelled.store(true, Ordering::Release);
@@ -246,7 +200,12 @@ fn share(conn: Conn, ShareFormat { width, height, fps }: ShareFormat) -> Result<
     })
 }
 
-fn receive_controls(mut reader: ConnReader, writer: &Mutex<ConnWriter>, cancelled: &AtomicBool) {
+fn receive_controls(
+    mut reader: ConnReader,
+    writer: &Mutex<ConnWriter>,
+    cancelled: &AtomicBool,
+    pending: &Mutex<video::Pending>,
+) {
     while !cancelled.load(Ordering::Acquire) {
         match reader.recv() {
             Ok(Some(frame)) if frame.msg_type == MsgType::Ping as u16 => {
@@ -263,7 +222,8 @@ fn receive_controls(mut reader: ConnReader, writer: &Mutex<ConnWriter>, cancelle
             }
             Ok(Some(frame)) if frame.msg_type == MsgType::Disconnect as u16 => break,
             // Input, files, clipboard, audio and any other commands have no handler.
-            Ok(_) => {}
+            Ok(Some(frame)) => pending.lock().unwrap().receive(&frame),
+            Ok(None) => {}
             Err(_) => break,
         }
     }
@@ -370,10 +330,16 @@ mod tests {
         writer
             .send(&Frame::new(MsgType::Ping, 42, Vec::new()))
             .unwrap();
-        let pong = reader
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .expect("Pong");
+        let pong = loop {
+            let reply = reader
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .expect("Pong");
+            if reply.msg_type != MsgType::VideoCodec as u16 {
+                break reply;
+            }
+            assert_ne!(reply.payload, [rcremote::proto::VIDEO_CODEC_RAW]);
+        };
         assert_eq!((pong.msg_type, pong.seq), (MsgType::Pong as u16, 42));
 
         eprintln!("Xvfb test: close the local Stop sharing dialog");

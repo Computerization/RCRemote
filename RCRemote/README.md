@@ -4,6 +4,10 @@ RCRemote 用于控制 Windows 电脑或已开启共享的 Mac。Windows 桌面�
 
 ## Linux 和 macOS 主控端
 
+Linux 视频加速（v1.8.49）：保留程序旁的 `librcr-video-v1-*.so`，安装系统 FFmpeg（libavcodec 58–62、libavutil、libswscale）及显卡驱动，确保当前用户可使用 GPU。多显卡可用 `RCR_VAAPI_DEVICE=/dev/dri/renderD128` 指定渲染设备。没有兼容设备或插件时仍可使用桌面差分。源码构建可在 `RCRemote/bins/app/native` 运行 `cc -O2 -shared -fPIC linux_encoder.c linux_decoder.c -lavcodec -lavutil -lswscale -o librcr-video-v1-local.so`，将产物放到可执行文件旁。
+
+X11 只读共享：`RCR_X11_FORMAT=1920x1080@60 ./rcr-client --share-x11 --relay HOST:PORT`，需 zenity、FFmpeg x11grab 和支持私人房间的中继。最高可请求 3840×2160@60，主控可在采集上限内调节帧率和切换编码。仅在本地确认后共享，不支持远程输入或原生 Wayland 采集。
+
 - **Linux x64** 下载并解压 `rcr-client-linux-x64.tar.gz`，在桌面环境下运行 `./rcr-client`。需要 OpenGL 和 glibc 2.35 或更新版本。在 X11 上需要 `libxkbcommon-x11`（Ubuntu 和 Debian 的包名为 `libxkbcommon-x11-0`）。中文字体可使用系统的 `fonts-noto-cjk`。剪贴板需要 X11，或支持 data-control 协议的 Wayland 合成器。
 - **Apple Silicon（macOS 12 或更新版本）** 下载 Apple Silicon 的 ZIP，解压后打开 `RCRemote.app`。安装包使用临时签名，尚未经过 Apple 公证。
 - **Intel Mac** 已停止更新，v1.5.0 是最后一版。[下载 Intel Mac v1.5.0](https://github.com/Computerization/RCRemote/releases/download/v1.5.0/rcr-client-macos-x64.zip)
@@ -24,7 +28,7 @@ On macOS 12.3+ (Apple Silicon), choose **Share This Mac** and grant Screen Recor
 ## 控制中心 → 视频编码
 
 - **自动选择**：优先使用双方支持的 H.264，否则尝试可用的 HEVC 或桌面差分。旧版设备不需要升级协议才能使用原有模式。
-- **H.264 / HEVC 硬件编码**：适合视频和滚动。Mac 使用 VideoToolbox，Windows 使用 Media Foundation。HEVC 需要双方具备对应能力，Windows 主控还需要可用的 D3D11 纹理显示路径。Linux 主控暂用桌面差分。
+- **H.264 / HEVC 硬件编码**：适合视频和滚动。Mac 使用 VideoToolbox，Windows 使用 Media Foundation。HEVC 需要双方具备对应能力，Windows 主控还需要可用的 D3D11 纹理显示路径。Linux 使用 VA-API 或 NVIDIA NVENC/NVDEC。
 - **无损差分压缩**：保留采集后的 BGRA 像素。适合文字、图纸和静态画面，快速变化时可能需要较高带宽。
 - **原始像素传输**：仅直连会话手动启用，不经过中继，不记忆。4K 全屏持续变化时每帧约 33 MB，不建议在普通网络使用。
 

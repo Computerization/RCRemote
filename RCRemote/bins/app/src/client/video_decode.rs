@@ -8,15 +8,20 @@ mod gpu;
 
 #[cfg(target_os = "macos")]
 mod vt;
-
 #[cfg(target_os = "macos")]
-pub(super) fn vt_decode_available() -> bool {
-    vt::available(vt::Codec::H264)
+use vt as platform;
+#[cfg(target_os = "linux")]
+#[path = "video_decode/linux.rs"]
+mod platform;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn h264_decode_available() -> bool {
+    platform::available(platform::Codec::H264)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn hevc_decode_available() -> bool {
-    vt::available(vt::Codec::Hevc)
+    platform::available(platform::Codec::Hevc)
 }
 
 #[cfg(windows)]
@@ -264,10 +269,10 @@ pub(super) struct VideoDecoder {
     desktop: FrameAssembler,
     #[cfg(windows)]
     h264: Option<H264Decoder>,
-    #[cfg(target_os = "macos")]
-    h264: Option<vt::Decoder>,
-    #[cfg(target_os = "macos")]
-    consecutive_bad_vt_keyframes: u8,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    h264: Option<platform::Decoder>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    consecutive_bad_hw_keyframes: u8,
     #[cfg(windows)]
     gpu_enabled: bool,
     #[cfg(windows)]
@@ -343,24 +348,24 @@ impl VideoDecoder {
         }
         if !codec::verify_frame(payload, begin.crc) {
             let result = Err(DecodeError::BadFrame("CRC mismatch".into()));
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if is_video {
-                return self.account_vt_result(begin.is_keyframe(), result);
+                return self.account_hw_result(begin.is_keyframe(), result);
             }
             return result;
         }
         if is_video {
             let result = self.decode_video(packet, begin.is_hevc());
-            #[cfg(target_os = "macos")]
-            return self.account_vt_result(begin.is_keyframe(), result);
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            return self.account_hw_result(begin.is_keyframe(), result);
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             return result;
         }
         match self.desktop.assemble(begin, &packet.tiles, payload) {
             Ok(Some(canvas)) => {
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 {
-                    self.consecutive_bad_vt_keyframes = 0;
+                    self.consecutive_bad_hw_keyframes = 0;
                 }
                 self.last_packet = Some(begin.frame_id);
                 self.output_frame_id = Some(begin.frame_id);
@@ -482,11 +487,11 @@ impl VideoDecoder {
         Ok(output)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn decode_video(&mut self, packet: &Packet, hevc: bool) -> Result<Decoded, DecodeError> {
         let begin = &packet.begin;
         let size = [u32::from(begin.width), u32::from(begin.height)];
-        if let Err(error) = vt::validate_size(size) {
+        if let Err(error) = platform::validate_size(size) {
             self.discard_h264();
             return Err(error);
         }
@@ -497,7 +502,7 @@ impl VideoDecoder {
             self.discard_h264();
             return Err(DecodeError::BadFrame("Invalid video frame header".into()));
         }
-        let codec = if hevc { vt::Codec::Hevc } else { vt::Codec::H264 };
+        let codec = if hevc { platform::Codec::Hevc } else { platform::Codec::H264 };
         let continuous = self.last_packet.is_some_and(|id| id.wrapping_add(1) == begin.frame_id);
         if self.h264.as_ref().is_some_and(|decoder| {
             !continuous || decoder.epoch != packet.epoch || decoder.size != size || decoder.codec != codec
@@ -508,7 +513,7 @@ impl VideoDecoder {
             if !begin.is_keyframe() {
                 return Ok(Decoded::NeedsKeyframe);
             }
-            self.h264 = Some(vt::Decoder::new(packet.epoch, size, codec));
+            self.h264 = Some(platform::Decoder::new(packet.epoch, size, codec));
             self.desktop = FrameAssembler::new();
         }
         let decoder = self.h264.as_mut().unwrap();
@@ -529,32 +534,32 @@ impl VideoDecoder {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    fn account_vt_result(
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn account_hw_result(
         &mut self,
         keyframe: bool,
         result: Result<Decoded, DecodeError>,
     ) -> Result<Decoded, DecodeError> {
         const BAD_KEYFRAME_LIMIT: u8 = 3;
         if matches!(result, Ok(Decoded::Frame(_))) {
-            self.consecutive_bad_vt_keyframes = 0;
+            self.consecutive_bad_hw_keyframes = 0;
         } else if keyframe && matches!(result, Err(DecodeError::BadFrame(_))) {
             self.discard_h264();
-            self.consecutive_bad_vt_keyframes = self.consecutive_bad_vt_keyframes.saturating_add(1);
-            if self.consecutive_bad_vt_keyframes >= BAD_KEYFRAME_LIMIT {
+            self.consecutive_bad_hw_keyframes = self.consecutive_bad_hw_keyframes.saturating_add(1);
+            if self.consecutive_bad_hw_keyframes >= BAD_KEYFRAME_LIMIT {
                 return Err(DecodeError::HardwareUnavailable);
             }
         }
         result
     }
 
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     fn decode_video(&mut self, _: &Packet, _: bool) -> Result<Decoded, DecodeError> {
         Err(DecodeError::HardwareUnavailable)
     }
 
     pub(super) fn discard_h264(&mut self) {
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         if self.h264.take().is_some() {
             self.desktop.need_keyframe = true;
         }
@@ -562,7 +567,7 @@ impl VideoDecoder {
 
     pub(super) fn reset(&mut self) {
         self.desktop.need_keyframe = true;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.discard_h264();
         // The next IDR can flush the retained transform. A freshly created
         // software fallback already has no queued frames or references.
@@ -574,7 +579,7 @@ impl VideoDecoder {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
 
@@ -583,16 +588,16 @@ mod tests {
         let mut decoder = VideoDecoder::default();
         let bad = || Err(DecodeError::BadFrame("bad picture".into()));
         for _ in 0..2 {
-            assert!(matches!(decoder.account_vt_result(true, bad()), Err(DecodeError::BadFrame(_))));
+            assert!(matches!(decoder.account_hw_result(true, bad()), Err(DecodeError::BadFrame(_))));
             decoder.reset();
-            assert!(matches!(decoder.account_vt_result(false, bad()), Err(DecodeError::BadFrame(_))));
+            assert!(matches!(decoder.account_hw_result(false, bad()), Err(DecodeError::BadFrame(_))));
         }
         assert!(matches!(
-            decoder.account_vt_result(true, bad()),
+            decoder.account_hw_result(true, bad()),
             Err(DecodeError::HardwareUnavailable)
         ));
         let frame = Ok(Decoded::Frame(FramePixels::Cpu(Arc::new(vec![0; 4]))));
-        assert!(matches!(decoder.account_vt_result(true, frame), Ok(Decoded::Frame(_))));
-        assert!(matches!(decoder.account_vt_result(true, bad()), Err(DecodeError::BadFrame(_))));
+        assert!(matches!(decoder.account_hw_result(true, frame), Ok(Decoded::Frame(_))));
+        assert!(matches!(decoder.account_hw_result(true, bad()), Err(DecodeError::BadFrame(_))));
     }
 }

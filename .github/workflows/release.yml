@@ -219,7 +219,40 @@ jobs:
           path: rcrrelay-windows-x64.exe
           if-no-files-found: error
 
+  linux-codecs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - {image: 'ubuntu:22.04', abi: 58}
+          - {image: 'debian:bookworm', abi: 59}
+          - {image: 'ubuntu:24.04', abi: 60}
+          - {image: 'debian:trixie', abi: 61}
+          - {image: 'ubuntu:26.04', abi: 62}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+      - name: Build optional FFmpeg bridge
+        working-directory: RCRemote/bins/app/native
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src -e DEBIAN_FRONTEND=noninteractive '${{ matrix.image }}' sh -ec '
+            apt-get update -qq
+            apt-get install -y --no-install-recommends gcc libc6-dev libavcodec-dev libavutil-dev libswscale-dev
+            cc -Wall -Wextra -O2 -shared -fPIC linux_encoder.c linux_decoder.c -Wl,-z,defs -lavcodec -lavutil -lswscale -o librcr-video-v1-${{ matrix.abi }}.so
+            ldd librcr-video-v1-${{ matrix.abi }}.so | grep -F libavcodec.so.${{ matrix.abi }}
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-video-${{ matrix.abi }}
+          path: RCRemote/bins/app/native/librcr-video-v1-*.so
+          if-no-files-found: error
+
   desktop-client:
+    needs: linux-codecs
     strategy:
       fail-fast: false
       matrix:
@@ -297,11 +330,20 @@ jobs:
             echo "RCRemote did not show its window within 45 seconds" >&2
             exit 1
           ' bash "$PWD/target/$TARGET/release/rcr-client"
+      - uses: actions/download-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          pattern: linux-video-*
+          merge-multiple: true
+          path: linux-video
       - name: Package Linux controller
         if: runner.os == 'Linux'
         run: |
           mkdir -p client-assets "$ASSET"
           install -m 755 "target/$TARGET/release/rcr-client" "$ASSET/rcr-client"
+          for abi in 58 59 60 61 62; do
+            install -m 644 "linux-video/librcr-video-v1-$abi.so" "$ASSET/"
+          done
           tar -czf "client-assets/$ASSET.tar.gz" "$ASSET"
       - name: Package macOS controller
         if: runner.os == 'macOS'

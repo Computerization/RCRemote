@@ -1784,7 +1784,7 @@ fn receive(
     let mut decoder = VideoDecoder::default();
     let mut presentation = Presentation::new();
     let mut last_h264 = None::<(codec::FrameBegin, Instant)>;
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     let mut last_unsupported_h264 = None::<Instant>;
     let mut last_rx = start;
     let mut report = start;
@@ -1925,7 +1925,7 @@ fn receive(
             }) {
                 continue;
             }
-            #[cfg(not(any(windows, target_os = "macos")))]
+            #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
             if b.is_video() {
                 // Recover even if a peer sends H.264 without a codec request.
                 let now = Instant::now();

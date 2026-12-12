@@ -35,6 +35,11 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.49
+
+- Linux x64 主控和 X11 只读共享接入 H.264 / HEVC 硬件编解码。保留解压目录内的 `.so` 文件；需要兼容的 FFmpeg 库、驱动和 GPU 权限，不满足时自动使用桌面差分。X11 共享支持请求最高 3840×2160、60 fps，仍需本地确认。
+- Linux x64 hardware video via VA-API or NVENC/NVDEC requires compatible FFmpeg libraries and GPU drivers. Keep the bundled plugins beside the executable. X11 sharing remains consent-based and view-only.
+
 ### v1.8.48
 
 - 连接后打开「控制中心 → 视频编码」，可选自动选择、H.264 硬件编码、HEVC 硬件编码、无损差分压缩或原始像素传输。自动选择优先使用 H.264，只有双方支持的模式可以选择。原始像素仅供直连手动开启，不保存为设备偏好。
@@ -324,8 +329,8 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 | 服务端调度中继更新 / Server-scheduled relay updates | 独立中继 / Standalone relay | 独立中继 / Standalone relay | 无 / No |
 | 独立会话窗口 / Separate session windows | 有 / Yes | 有 / Yes | 待真机验证 / Device testing pending |
 | 手动选组织中继、占用率与延迟 / Managed relay selection, load and latency | 有 / Yes | 有 / Yes | 有，待真机验证 / Yes, device testing pending |
-| H.264 / HEVC 硬件编解码 / Hardware codecs | Media Foundation（HEVC 需驱动及解码组件 / requires compatible drivers and decoder） | 暂无 / No | VideoToolbox |
-| 无损差分 / Lossless tiles | 主控与被控 / Both | 主控 / Controller | 主控与被控 / Both |
+| H.264 / HEVC 硬件编解码 / Hardware codecs | Media Foundation（HEVC 需驱动及解码组件 / requires compatible drivers and decoder） | VA-API / NVENC / NVDEC | VideoToolbox |
+| 无损差分 / Lossless tiles | 主控与被控 / Both | 主控及 X11 共享 / Controller and X11 sharing | 主控与被控 / Both |
 | 原始像素 / Raw pixels | 仅直连 / Direct only | 仅直连主控 / Direct controller | 仅直连 / Direct only |
 | 自定义帧率 / Frame rate selection | 有 / Yes | 有 / Yes | 待真机验证 / Device testing pending |
 | 中继码率档位与自定义 / Relay presets and custom bitrate | 有 / Yes | 有 / Yes | 待真机验证 / Device testing pending |

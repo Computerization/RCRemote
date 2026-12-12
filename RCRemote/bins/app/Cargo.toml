@@ -1,6 +1,6 @@
 [package]
 name = "rcr"
-version = "1.8.48"
+version = "1.8.49"
 edition = "2021"
 build = "build.rs"
 description = "RCRemote 单一可执行文件（主控端 + 被控端 + 中继 + 诊断）"
@@ -22,6 +22,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 
 [target.'cfg(not(windows))'.dependencies]
 arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = "0.8"
 
 [build-dependencies]
 cc = "1"

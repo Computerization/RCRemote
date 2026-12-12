@@ -31,9 +31,9 @@ fn local_decoder(codec: u8) -> bool {
     match codec {
         #[cfg(windows)]
         VIDEO_CODEC_H264 => crate::hardware_video::available(),
-        #[cfg(target_os = "macos")]
-        VIDEO_CODEC_H264 => super::video_decode::vt_decode_available(),
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        VIDEO_CODEC_H264 => super::video_decode::h264_decode_available(),
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         VIDEO_CODEC_HEVC => {
             static AVAILABLE: std::sync::LazyLock<bool> =
                 std::sync::LazyLock::new(super::video_decode::hevc_decode_available);

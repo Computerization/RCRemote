@@ -14,6 +14,8 @@ pub mod frontend;
 pub mod gui;
 mod hub;
 #[cfg(target_os = "linux")]
+mod linux_video;
+#[cfg(target_os = "linux")]
 pub mod linux_x11_host;
 #[cfg(target_os = "linux")]
 mod linux_x11_share;
