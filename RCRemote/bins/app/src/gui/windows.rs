@@ -143,6 +143,11 @@ impl WindowsBackend {
                     let unchanged = self.available_update.as_ref().is_some_and(|current| current.version == update.version);
                     self.update_prompt = (unchanged && self.update_prompt)
                         || !automatic || update.version != self.deferred_update;
+                    if automatic && !unchanged && self.update_prompt {
+                        if let Some(tray) = &self.tray {
+                            tray.notify_update(&update.version);
+                        }
+                    }
                     self.update_status = UpdateStatus::Available(update.version.clone());
                     self.available_update = Some(update);
                 }
@@ -564,6 +569,10 @@ impl Backend for WindowsBackend {
         self.owner
             .map(super::file_picker::pick_files)
             .unwrap_or_default()
+    }
+
+    fn root_hidden(&self) -> bool {
+        self.tray.as_ref().is_some_and(Tray::is_hidden)
     }
 
     fn handle_window(&mut self, ctx: &Context) -> bool {

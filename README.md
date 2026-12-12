@@ -35,6 +35,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
+### v1.8.44
+
+- Windows 启动后常驻通知区域，左键打开主窗口，右键可隐藏或退出。资源管理器重新启动后会重建图标。隐藏主窗口时暂停主页绘制，保持会话和后台服务运行；检测到新版本时可从系统通知打开确认窗口。
+- 改进重复启动时的窗口恢复、画面更新区域计算和 scRGB 缓冲区复用。收到不完整画面时保留上一帧。
+- The Windows tray icon stays available until exit and returns after Explorer restarts. Click to open or right-click to hide or quit. The hidden launcher skips painting while sessions continue. Update notifications open the confirmation window. Improved window activation, dirty-region processing and scRGB buffer reuse; incomplete frames no longer replace the last valid picture.
+
 ### v1.8.43
 
 - Windows 重复启动会唤回当前主窗口，包括已隐藏到托盘的窗口。可在主窗口中同时连接多台设备。已有窗口时，命令行不会另开客户端，也不会转交新的连接码或令牌。

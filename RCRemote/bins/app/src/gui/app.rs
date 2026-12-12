@@ -36,6 +36,7 @@ pub const FIELD_INVITATION: usize = 3;
 /// What a platform provides behind the shared interface. Windows answers
 /// every question; the other desktops answer the controller-only ones.
 pub trait Backend {
+    fn root_hidden(&self) -> bool { false }
     fn request_remote_update(&mut self, _id: String) {}
     fn cancel_remote_update(&mut self) {}
     fn take_remote_update_report(&mut self) -> Option<(String, &'static str)> { None }
@@ -859,6 +860,13 @@ impl Controller {
     fn frame(&mut self, ctx: &Context, style: theme::ThemeStyle) {
         self.refresh();
         let close_modal = self.backend.handle_window(ctx);
+        // Account, sessions, host state and update handoffs run before this
+        // point. Only skip painting and animating the hidden launcher.
+        if self.backend.root_hidden() {
+            self.menu = None;
+            self.local_options_pressed = false;
+            return;
+        }
         let update_modal = self.pending_update.is_some();
         if close_modal || self.snapshot.update_prompt.is_some() {
             self.pending_update = None;
@@ -1040,6 +1048,7 @@ impl Controller {
             // release that opens it cannot dismiss it or activate a row.
             if let Some(anchor) = local_options_click {
                 self.menu = (!menu_was_open).then_some(anchor);
+                ctx.request_repaint();
             } else if !menu_was_open {
                 self.input(ctx, primary_press);
             }
@@ -1050,7 +1059,7 @@ impl Controller {
         if self.preview.pending() {
             ctx.request_repaint_after(POLL_INTERVAL);
         }
-        if self.motion.active(snapshot.connecting) || self.menu.is_some() {
+        if self.motion.active(snapshot.connecting) {
             ctx.request_repaint();
         }
         if let Some(remaining) = self
@@ -1173,6 +1182,9 @@ impl Controller {
         if response.clicked_elsewhere() || escape {
             self.menu = None;
         }
+        if self.menu.is_none() {
+            ctx.request_repaint();
+        }
         true
     }
 
@@ -1280,9 +1292,10 @@ mod tests {
         use theme::ThemeStyle;
 
         #[derive(Clone, Default)]
-        struct RecordingBackend(Rc<RefCell<Vec<Action>>>);
+        struct RecordingBackend(Rc<RefCell<Vec<Action>>>, Rc<std::cell::Cell<bool>>);
 
         impl Backend for RecordingBackend {
+            fn root_hidden(&self) -> bool { self.1.get() }
             fn snapshot(&mut self, out: &mut Snapshot) {
                 // These input-layer regressions need an actionable startup switch.
                 out.settings_platform = crate::gui::state::SettingsPlatform::Windows;
@@ -1435,6 +1448,21 @@ mod tests {
             assert!(!organization::Page::menu_open(&w.ctx));
             w.pointer(pos, true);
             assert_eq!(*w.backend.0.borrow(), [Action::Settings, Action::ToggleStartup]);
+        }
+
+        #[test]
+        fn hidden_launcher_skips_paint_and_cancels_a_partial_menu_click() {
+            let mut w = Window::new(Page::Home, ThemeStyle::Endfield);
+            let button = w.button(Action::LocalOptions).center();
+            w.pointer(button, true);
+            assert!(w.app.local_options_pressed);
+            w.backend.1.set(true);
+            assert!(w.frame(vec![]).shapes.is_empty());
+            assert!(!w.app.local_options_pressed);
+            w.backend.1.set(false);
+            w.pointer(button, false);
+            assert!(w.app.menu.is_none());
+            assert!(!w.frame(vec![]).shapes.is_empty());
         }
 
         #[test]

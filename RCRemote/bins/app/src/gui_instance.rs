@@ -48,8 +48,9 @@ pub(crate) fn acquire() -> Result<Option<Instance>, Box<dyn std::error::Error>> 
     }
 
     let deadline = Instant::now() + Duration::from_secs(10);
+    let mut wait_ms = 0;
     loop {
-        match unsafe { WaitForSingleObject(mutex.0, 0) } {
+        match unsafe { WaitForSingleObject(mutex.0, wait_ms) } {
             WAIT_OBJECT_0 | WAIT_ABANDONED => {
                 let mutex = OwnedMutex(mutex);
                 let marker = Handle(unsafe {
@@ -63,6 +64,10 @@ pub(crate) fn acquire() -> Result<Option<Instance>, Box<dyn std::error::Error>> 
             WAIT_TIMEOUT => {}
             _ => return Err(Error::from_win32().into()),
         }
+        if Instant::now() >= deadline {
+            return Err("could not restore the existing RCRemote window".into());
+        }
+
         let mut candidate = Candidate {
             name: &name,
             hwnd: HWND::default(),
@@ -75,6 +80,7 @@ pub(crate) fn acquire() -> Result<Option<Instance>, Box<dyn std::error::Error>> 
             let mut acknowledged = 0;
             unsafe {
                 let _ = AllowSetForegroundWindow(candidate.pid);
+                SetLastError(ERROR_SUCCESS);
                 let delivered = SendMessageTimeoutW(
                     candidate.hwnd,
                     activate,
@@ -87,12 +93,33 @@ pub(crate) fn acquire() -> Result<Option<Instance>, Box<dyn std::error::Error>> 
                 if delivered.0 != 0 && acknowledged == 1 {
                     return Ok(None);
                 }
+                // A visible root can still be activated if Tray::attach failed.
+                // A hidden root needs the tray handler to clear its hidden state.
+                if (delivered.0 != 0 || GetLastError() == ERROR_ACCESS_DENIED)
+                    && candidate.is_visible_root()
+                    && (!IsIconic(candidate.hwnd).as_bool()
+                        || ShowWindowAsync(candidate.hwnd, SW_RESTORE).as_bool())
+                {
+                    if !SetForegroundWindow(candidate.hwnd).as_bool() {
+                        let _ = FlashWindowEx(&FLASHWINFO {
+                            cbSize: size_of::<FLASHWINFO>() as u32,
+                            hwnd: candidate.hwnd,
+                            dwFlags: FLASHW_TRAY,
+                            uCount: 3,
+                            dwTimeout: 0,
+                        });
+                    }
+                    return Ok(None);
+                }
             }
         }
-        if Instant::now() >= deadline {
-            return Err("could not restore the existing RCRemote window".into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
+
+        // Wait on the mutex so a closing or crashed owner can be replaced
+        // immediately, including during the final retry interval.
+        wait_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(50) as u32;
     }
 }
 
@@ -146,6 +173,14 @@ struct Candidate<'a> {
     pid: u32,
 }
 
+impl Candidate<'_> {
+    unsafe fn is_visible_root(&self) -> bool {
+        let mut pid = 0;
+        GetWindowThreadProcessId(self.hwnd, Some(&mut pid));
+        pid != 0 && pid == self.pid && IsWindowVisible(self.hwnd).as_bool()
+    }
+}
+
 unsafe extern "system" fn find_window(hwnd: HWND, param: LPARAM) -> BOOL {
     let candidate = &mut *(param.0 as *mut Candidate<'_>);
     let mut title = [0; 16];
@@ -181,16 +216,51 @@ mod tests {
         assert_eq!(unsafe { WaitForSingleObject(owner.0, 0) }, WAIT_OBJECT_0);
         let guard = OwnedMutex(owner);
         std::thread::scope(|scope| {
+            let (ready, waiting) = std::sync::mpsc::channel();
             let name = &name;
-            scope.spawn(move || {
+            let waiter = scope.spawn(move || {
                 let peer = open_mutex(name).unwrap();
                 assert_eq!(unsafe { WaitForSingleObject(peer.0, 0) }, WAIT_TIMEOUT);
+                ready.send(()).unwrap();
+                assert_eq!(unsafe { WaitForSingleObject(peer.0, 5_000) }, WAIT_OBJECT_0);
+                drop(OwnedMutex(peer));
             });
+            waiting.recv().unwrap();
+            drop(guard);
+            waiter.join().unwrap();
         });
-        drop(guard);
-        let peer = open_mutex(&name).unwrap();
-        assert_eq!(unsafe { WaitForSingleObject(peer.0, 0) }, WAIT_OBJECT_0);
-        drop(OwnedMutex(peer));
+    }
+
+    #[test]
+    fn fallback_requires_a_visible_window_belonging_to_the_candidate() {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("RCRemote"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let mut candidate = Candidate {
+                name: "",
+                hwnd,
+                pid: std::process::id(),
+            };
+            assert!(!candidate.is_visible_root());
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            assert!(candidate.is_visible_root());
+            candidate.pid = 0;
+            assert!(!candidate.is_visible_root());
+            DestroyWindow(hwnd).unwrap();
+        }
     }
 
     #[test]

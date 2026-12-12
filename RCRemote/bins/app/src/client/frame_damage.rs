@@ -134,11 +134,15 @@ pub(crate) struct DamageRegions {
 
 impl DamageRegions {
     fn from_tiles(tiles: &[TileDesc]) -> Self {
+        let first = Region::tile(&tiles[0]);
         let mut damage = Self {
-            bounds: Region::tile(&tiles[0]),
+            bounds: first,
+            sparse_area: first.area(),
+            sparse_count: 1,
             ..Self::default()
         };
-        for tile in tiles {
+        damage.sparse[0] = first;
+        for tile in &tiles[1..] {
             let region = Region::tile(tile);
             damage.bounds = damage.bounds.union(region);
             damage.add_sparse(region);
@@ -185,5 +189,37 @@ impl DamageRegions {
         } else {
             &[]
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_tile_is_counted_once_and_kept_in_upload_order() {
+        let first = TileDesc {
+            x: 16,
+            y: 8,
+            w: 16,
+            h: 16,
+            off: 0,
+            len: 0,
+        };
+        let distant = TileDesc { x: 240, ..first };
+        let full = Region::full([320, 200]);
+
+        let single = DamageRegions::from_tiles(std::slice::from_ref(&first));
+        let uploads = single.upload_regions(full);
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].origin(), [16, 8]);
+        assert_eq!(uploads[0].size(), [16, 16]);
+
+        let damage = DamageRegions::from_tiles(&[first.clone(), first, distant]);
+        let uploads = damage.upload_regions(full);
+        assert_eq!(damage.sparse_area, 2 * 16 * 16);
+        assert_eq!(uploads.len(), 2);
+        assert_eq!(uploads[0].origin(), [16, 8]);
+        assert_eq!(uploads[1].origin(), [240, 8]);
     }
 }

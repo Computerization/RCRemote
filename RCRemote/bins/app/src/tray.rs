@@ -8,7 +8,9 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const EVENT: u32 = WM_APP + 4;
+const RETRY_TIMER: usize = 0x52435254;
 const SUBCLASS: usize = 1;
 // The RT_GROUP_ICON containing app.ico is declared as "1 ICON" in build.rs.
 const APP_ICON: PCWSTR = PCWSTR(1usize as *const u16);
@@ -29,6 +31,7 @@ struct TrayState {
     ctx: Context,
     hidden: Cell<bool>,
     quit: Cell<bool>,
+    retry_ms: Cell<u32>,
     taskbar_created: u32,
     activate_gui: u32,
 }
@@ -39,6 +42,7 @@ impl Tray {
             ctx,
             hidden: Cell::new(false),
             quit: Cell::new(false),
+            retry_ms: Cell::new(0),
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
             activate_gui: unsafe { RegisterWindowMessageW(w!("RCRemote.ActivateGui.v1")) },
         });
@@ -48,21 +52,77 @@ impl Tray {
             let _ = unsafe { ChangeWindowMessageFilterEx(hwnd, state.activate_gui, MSGFLT_ALLOW, None) };
         }
         let reference = &*state as *const TrayState as usize;
-        unsafe { SetWindowSubclass(hwnd, Some(window_event), SUBCLASS, reference) }
-            .as_bool()
-            .then_some(Self { hwnd, state })
+        if !unsafe { SetWindowSubclass(hwnd, Some(window_event), SUBCLASS, reference) }.as_bool() {
+            return None;
+        }
+        state.register(hwnd);
+        Some(Self { hwnd, state })
     }
 
     pub fn hide(&self) -> bool {
+        self.state.hide(self.hwnd)
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.state.hidden.get()
+    }
+
+    /// Never bring the main window forward without a user action. The normal
+    /// confirmation remains available if Windows suppresses notifications.
+    pub fn notify_update(&self, version: &str) {
+        if !self.is_hidden() {
+            return;
+        }
+        let mut icon = icon_data(self.hwnd);
+        icon.uFlags = NIF_INFO;
+        icon.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+        let text = tr!(format!("发现新版本 {version}，点击查看更新。"), format!("Version {version} is available. Click to review."));
+        for (slot, unit) in icon.szInfoTitle.iter_mut().zip("RCRemote".encode_utf16()) {
+            *slot = unit;
+        }
+        for (slot, unit) in icon.szInfo.iter_mut().zip(text.encode_utf16().take(255)) {
+            *slot = unit;
+        }
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &icon) };
+    }
+
+    pub fn take_quit(&self) -> bool {
+        self.state.quit.replace(false)
+    }
+}
+
+impl TrayState {
+    // Explorer may not be ready when the application starts at sign-in. Never
+    // poll in the normal case; a successful registration disarms the timer.
+    fn register(&self, hwnd: HWND) -> bool {
+        if unsafe { add(hwnd) } {
+            self.stop_retry(hwnd);
+            return true;
+        }
+        let delay = (self.retry_ms.get() * 2).clamp(1000, 60000);
+        self.retry_ms.set(delay);
+        unsafe { SetTimer(hwnd, RETRY_TIMER, delay, None) };
+        false
+    }
+
+    fn stop_retry(&self, hwnd: HWND) {
+        if self.retry_ms.replace(0) != 0 {
+            let _ = unsafe { KillTimer(hwnd, RETRY_TIMER) };
+        }
+    }
+
+    fn hide(&self, hwnd: HWND) -> bool {
+        // Confirm the shell still owns the callback before removing the user's
+        // last visible way back. Explorer may have restarted since attach.
         unsafe {
-            if !self.state.hidden.get() && !add(self.hwnd) {
+            if !Shell_NotifyIconW(NIM_MODIFY, &icon_data(hwnd)).as_bool() && !self.register(hwnd) {
                 return false;
             }
-            self.state.hidden.set(true);
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-            if IsWindowVisible(self.hwnd).as_bool() {
+            self.hidden.set(true);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            if IsWindowVisible(hwnd).as_bool() {
                 let _ = SetWindowPos(
-                    self.hwnd,
+                    hwnd,
                     None,
                     0,
                     0,
@@ -71,27 +131,21 @@ impl Tray {
                     SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
                 );
             }
-            if IsWindowVisible(self.hwnd).as_bool() {
-                self.state.hidden.set(false);
-                remove(self.hwnd);
+            if IsWindowVisible(hwnd).as_bool() {
+                self.hidden.set(false);
                 rcremote::warn2!("[tray] main window is still visible after hiding");
                 return false;
             }
         }
         true
     }
-
-    pub fn take_quit(&self) -> bool {
-        self.state.quit.replace(false)
-    }
 }
 
 impl Drop for Tray {
     fn drop(&mut self) {
         unsafe {
-            if self.state.hidden.replace(false) {
-                remove(self.hwnd);
-            }
+            self.state.stop_retry(self.hwnd);
+            remove(self.hwnd);
             let _ = RemoveWindowSubclass(self.hwnd, Some(window_event), SUBCLASS);
         }
     }
@@ -107,9 +161,8 @@ unsafe extern "system" fn window_event(
 ) -> LRESULT {
     let state = &*(reference as *const TrayState);
     if msg == WM_NCDESTROY {
-        if state.hidden.replace(false) {
-            remove(hwnd);
-        }
+        state.stop_retry(hwnd);
+        remove(hwnd);
         let _ = RemoveWindowSubclass(hwnd, Some(window_event), SUBCLASS);
     } else if msg == WM_CLOSE {
         // Let winit deliver CloseRequested and give the root window a paint pass.
@@ -122,30 +175,38 @@ unsafe extern "system" fn window_event(
     } else if msg != 0 && msg == state.activate_gui {
         restore(hwnd, state);
         return LRESULT(1);
-    } else if msg == EVENT && state.hidden.get() {
+    } else if msg == EVENT {
         match lp.0 as u32 & 0xffff {
-            0x400 | 0x401 | WM_LBUTTONUP | WM_LBUTTONDBLCLK => restore(hwnd, state),
-            WM_CONTEXTMENU | WM_RBUTTONUP => match menu(hwnd) {
+            NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK | WM_LBUTTONUP | WM_LBUTTONDBLCLK => restore(hwnd, state),
+            WM_CONTEXTMENU | WM_RBUTTONUP => match menu(hwnd, state.hidden.get()) {
+                Some(MenuAction::Hide) => { state.hide(hwnd); }
                 Some(MenuAction::Open) => restore(hwnd, state),
                 Some(MenuAction::Quit) => {
                     state.quit.set(true);
-                    restore(hwnd, state);
+                    // Use the regular GUI shutdown path without foregrounding it.
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    state.ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
                 }
                 None => {}
             },
             _ => {}
         }
         return LRESULT(0);
-    } else if msg != 0 && msg == state.taskbar_created && state.hidden.get() && !add(hwnd) {
-        restore(hwnd, state);
+    } else if msg == WM_TIMER && wp.0 == RETRY_TIMER {
+        if state.retry_ms.get() != 0 {
+            state.register(hwnd);
+        }
+        return LRESULT(0);
+    } else if msg != 0 && msg == state.taskbar_created {
+        if !state.register(hwnd) && state.hidden.get() {
+            restore(hwnd, state);
+        }
     }
     DefSubclassProc(hwnd, msg, wp, lp)
 }
 
 unsafe fn restore(hwnd: HWND, state: &TrayState) {
-    if state.hidden.replace(false) {
-        remove(hwnd);
-    }
+    state.hidden.set(false);
     let command = if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW };
     let _ = ShowWindow(hwnd, command);
     let _ = SetForegroundWindow(hwnd);
@@ -275,14 +336,19 @@ pub unsafe fn remove(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_DELETE, &icon_data(hwnd));
 }
 
-pub enum MenuAction {
+enum MenuAction {
+    Hide,
     Open,
     Quit,
 }
 
-pub unsafe fn menu(hwnd: HWND) -> Option<MenuAction> {
+unsafe fn menu(hwnd: HWND, hidden: bool) -> Option<MenuAction> {
     let menu = CreatePopupMenu().ok()?;
     let _ = AppendMenuW(menu, MF_STRING, 1, tr!(w!("打开 RCRemote"), w!("Open RCRemote")));
+    if !hidden {
+        let _ = AppendMenuW(menu, MF_STRING, 3, tr!(w!("隐藏到托盘"), w!("Hide to tray")));
+    }
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, 2, tr!(w!("退出 RCRemote"), w!("Quit RCRemote")));
     let mut point = POINT::default();
     let _ = GetCursorPos(&mut point);
@@ -298,9 +364,11 @@ pub unsafe fn menu(hwnd: HWND) -> Option<MenuAction> {
     )
     .0;
     let _ = DestroyMenu(menu);
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     match action {
         1 => Some(MenuAction::Open),
         2 => Some(MenuAction::Quit),
+        3 => Some(MenuAction::Hide),
         _ => None,
     }
 }
@@ -414,9 +482,7 @@ mod tests {
                 None, None, None, None,
             )
             .unwrap();
-            // Explorer already has the icon while the window is still visible.
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            assert!(add(hwnd));
             let tray = Tray::attach(hwnd, Context::default()).unwrap();
             let identifier = NOTIFYICONIDENTIFIER {
                 cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
@@ -427,7 +493,12 @@ mod tests {
             assert!(Shell_NotifyIconGetRect(&identifier).is_ok());
             assert!(IsWindowVisible(hwnd).as_bool());
             assert!(tray.hide());
+            assert!(tray.is_hidden());
             assert!(!IsWindowVisible(hwnd).as_bool());
+            SendMessageW(hwnd, EVENT, WPARAM(0), LPARAM(NIN_BALLOONUSERCLICK as isize));
+            assert!(!tray.is_hidden());
+            assert!(IsWindowVisible(hwnd).as_bool());
+            assert!(tray.hide());
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             assert!(!IsWindowVisible(hwnd).as_bool());
             assert!(tray.hide());
@@ -437,8 +508,14 @@ mod tests {
             assert!(Shell_NotifyIconGetRect(&identifier).is_ok());
             SendMessageW(hwnd, EVENT, WPARAM(0), LPARAM(WM_LBUTTONUP as isize));
             assert!(IsWindowVisible(hwnd).as_bool());
-            assert!(Shell_NotifyIconGetRect(&identifier).is_err());
+            assert!(Shell_NotifyIconGetRect(&identifier).is_ok());
+            remove(hwnd);
+            SendMessageW(hwnd, tray.state.taskbar_created, WPARAM(0), LPARAM(0));
+            assert!(Shell_NotifyIconGetRect(&identifier).is_ok());
+            assert!(IsWindowVisible(hwnd).as_bool());
+            remove(hwnd);
             assert!(tray.hide());
+            assert!(Shell_NotifyIconGetRect(&identifier).is_ok());
             assert!(!IsWindowVisible(hwnd).as_bool());
             drop(tray);
             assert!(Shell_NotifyIconGetRect(&identifier).is_err());

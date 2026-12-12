@@ -523,11 +523,15 @@ impl MappedFrame {
 
     unsafe fn copy_full(&self, out: &mut Vec<u8>) {
         let len = self.stride * self.rows;
-        out.clear();
         if self.scrgb {
+            // Conversion overwrites every pixel, so keep the initialized
+            // bytes of a recycled buffer instead of zeroing them again.
             out.resize(len, 0);
             self.convert_rows(0, self.rows, 0, self.stride, out);
-        } else if self.pitch == self.stride {
+            return;
+        }
+        out.clear();
+        if self.pitch == self.stride {
             out.extend_from_slice(std::slice::from_raw_parts(self.src, len));
         } else {
             out.reserve(len);
@@ -820,6 +824,30 @@ fn create_staging(
 #[cfg(test)]
 mod readback_tests {
     use super::*;
+
+    #[test]
+    fn scrgb_full_readback_overwrites_a_recycled_buffer_with_padded_rows() {
+        let mut source = [0u8; 32];
+        source[16..24].copy_from_slice(&[0, 0x3c, 0, 0x38, 0, 0x34, 0, 0x3c]);
+        let mapped = D3D11_MAPPED_SUBRESOURCE {
+            pData: source.as_mut_ptr().cast(),
+            RowPitch: 16,
+            ..Default::default()
+        };
+        let frame = MappedFrame::new(&mapped, 4, 2, true).unwrap();
+        let mut expected = [0u8; 8];
+        hdr::row(&source[..8], &mut expected[..4]);
+        hdr::row(&source[16..24], &mut expected[4..]);
+
+        for len in [4, 8, 12] {
+            let mut out = Vec::with_capacity(12);
+            out.resize(len, 0xA5);
+            let allocation = out.as_ptr();
+            unsafe { frame.copy_full(&mut out) };
+            assert_eq!(out, expected);
+            assert_eq!(out.as_ptr(), allocation);
+        }
+    }
 
     fn upload(device: &ID3D11Device, width: i32, height: i32, pixels: &[u8]) -> ID3D11Texture2D {
         let desc = D3D11_TEXTURE2D_DESC {

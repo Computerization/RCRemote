@@ -251,11 +251,9 @@ struct ScreenInfo {
 
 impl ScreenInfo {
     fn matches(self, frame: &FrameInfo) -> bool {
-        !self.size.contains(&0)
-            && self.size == [frame.width, frame.height]
+        self.size == [frame.width, frame.height]
             && self.monitor == frame.monitor
-            && frame.stride >= frame.width as usize * 4
-            && frame.stride.checked_mul(frame.height as usize).is_some_and(|bytes| frame.data.len() >= bytes)
+            && has_complete_pixels(frame)
     }
 
     fn has_monitor(self, monitor: u8) -> bool {
@@ -265,6 +263,13 @@ impl ScreenInfo {
             usize::from(monitor) < self.monitors
         }
     }
+}
+
+fn has_complete_pixels(frame: &FrameInfo) -> bool {
+    frame.width != 0
+        && frame.height != 0
+        && (frame.width as usize).checked_mul(4).is_some_and(|row| row <= frame.stride)
+        && frame.stride.checked_mul(frame.height as usize).is_some_and(|bytes| bytes <= frame.data.len())
 }
 
 #[derive(Default)]
@@ -1479,6 +1484,9 @@ impl Session {
     }
 
     fn present(&mut self, ctx: &Context, frame: &FrameInfo) {
+        if !has_complete_pixels(frame) {
+            return;
+        }
         let start = Instant::now();
         self.size = [frame.width, frame.height];
         self.monitor = frame.monitor;
@@ -2602,6 +2610,31 @@ pub(super) mod tests {
         };
         assert_eq!(image.pixels, [Color32::from_rgb(99, 0, 0)]);
         assert!(latest.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn incomplete_frame_keeps_the_last_presented_picture() {
+        let mut session = Session::new(4, "pc".into());
+        let ctx = Context::default();
+        let mut valid = synthetic_frame(1, 2, 0, 1, 42);
+        let padded = Arc::get_mut(&mut valid).unwrap();
+        padded.stride = 8;
+        padded.data = Arc::new(vec![42; 16]);
+        let _ = frame(&ctx, 0.0, vec![], |ctx| session.present(ctx, &valid));
+        let texture = session.texture.handle.as_ref().unwrap().id();
+
+        for (width, height, stride, bytes) in [(2, 2, 8, 15), (2, 2, 4, 16), (0, 2, 4, 8), (1, 2, usize::MAX, 8)] {
+            let mut invalid = synthetic_frame(1, 1, 1, 1, 99);
+            let pixels = Arc::get_mut(&mut invalid).unwrap();
+            pixels.width = width;
+            pixels.height = height;
+            pixels.stride = stride;
+            pixels.data = Arc::new(vec![0; bytes]);
+            session.present(&ctx, &invalid);
+            assert_eq!(session.size, [1, 2]);
+            assert_eq!(session.monitor, 0);
+            assert_eq!(session.texture.handle.as_ref().unwrap().id(), texture);
+        }
     }
 
     fn visible_text(output: &FullOutput, label: &str) -> Option<Rect> {

@@ -43,7 +43,9 @@ impl Tracker {
             return Ok(());
         }
         self.last_poll = Some(Instant::now());
-        let current = foreground_caret();
+        let Some(current) = probe_caret(writer, foreground_caret) else {
+            return Ok(());
+        };
         if current != self.last_sent {
             if let Ok(mut tx) = writer.try_lock() {
                 let payload = current.map_or_else(Vec::new, DesktopCaret::encode);
@@ -53,6 +55,13 @@ impl Tracker {
         }
         Ok(())
     }
+}
+
+// Avoid querying the desktop when this best-effort update cannot send.
+// Release the probe lock before calling Win32 and recheck when sending.
+fn probe_caret<T, R>(writer: &Mutex<T>, probe: impl FnOnce() -> R) -> Option<R> {
+    drop(writer.try_lock().ok()?);
+    Some(probe())
 }
 
 fn foreground_caret() -> Option<DesktopCaret> {
@@ -101,5 +110,19 @@ fn foreground_caret() -> Option<DesktopCaret> {
             right: start.x.max(end.x),
             bottom: end.y,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_writer_skips_caret_query_and_free_writer_releases_lock_before_query() {
+        let writer = Mutex::new(());
+        let guard = writer.lock().unwrap();
+        assert_eq!(probe_caret(&writer, || panic!("unexpected query")), None::<()>);
+        drop(guard);
+        assert_eq!(probe_caret(&writer, || writer.try_lock().is_ok()), Some(true));
     }
 }
