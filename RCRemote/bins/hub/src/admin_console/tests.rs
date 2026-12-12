@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 
 const ADMIN_KEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const OTHER_KEY: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const OPERATIONS_KEY: &str = "dddddddddddddddddddddddddddddddd";
+const OPERATIONS_TOKEN: &str = "rcr-ops-dddddddddddddddddddddddddddddddd";
+const DIAGNOSTICS_TOKEN: &str = "rcr-metrics-cccccccccccccccccccccccccccccccc";
 const DEVICE_ID: &str = "11111111111111111111111111111111";
 const OTHER_DEVICE_ID: &str = "22222222222222222222222222222222";
 const DEVICE_TOKEN: &str = "33333333333333333333333333333333";
@@ -103,7 +106,7 @@ impl TestHub {
             github_users: Arc::new([OWNER_ID, VIP_ID].into_iter().collect()),
             allow_any_github_user: false,
             diagnostics_reader: admin_enabled.then(|| token_hash("cccccccccccccccccccccccccccccccc")),
-            operations_reader: None,
+            operations_reader: admin_enabled.then(|| token_hash(OPERATIONS_KEY)),
             admin_hash: admin_enabled.then(|| token_hash(ADMIN_KEY)),
             join_hash: Some(token_hash(OTHER_KEY)),
             geoip: None,
@@ -284,6 +287,125 @@ async fn live_management_requires_the_admin_key() {
                 "{method} {path}"
             );
         }
+    }
+    assert!(hub.registered(DEVICE_TOKEN));
+    assert_eq!(hub.overview().await["audit"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn scoped_management_access_matrix() {
+    let hub = TestHub::start(true).await;
+    let credentials = [
+        (Some(ADMIN_KEY), [true, true, true]),
+        (Some(OPERATIONS_TOKEN), [false, true, true]),
+        (Some(DIAGNOSTICS_TOKEN), [false, false, true]),
+        (Some(OPERATIONS_KEY), [false, false, false]),
+        (Some(OTHER_KEY), [false, false, false]),
+        (Some(DEVICE_TOKEN), [false, false, false]),
+        (Some("rcr-ops-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), [false, false, false]),
+        (Some("rcr-ops-cccccccccccccccccccccccccccccccc"), [false, false, false]),
+        (Some("rcr-metrics-dddddddddddddddddddddddddddddddd"), [false, false, false]),
+        (Some("rcr-ops-invalid"), [false, false, false]),
+        (None, [false, false, false]),
+    ];
+    for (key, expected) in credentials {
+        for (path, allowed) in ["overview?compact=true", "relays", "telemetry?hours=6"]
+            .into_iter()
+            .zip(expected)
+        {
+            let response = hub.request(Method::GET, path, key).send().await.unwrap();
+            assert_eq!(
+                response.status(),
+                if allowed { StatusCode::OK } else { StatusCode::UNAUTHORIZED },
+                "{path} and {key:?}"
+            );
+        }
+    }
+
+    let scoped = hub.request(Method::GET, "relays", Some(OPERATIONS_TOKEN)).send().await.unwrap();
+    assert_eq!(scoped.headers()[CACHE_CONTROL], "no-store");
+    let health: Value = scoped.json().await.unwrap();
+    assert_eq!(health["version"], rcremote::VERSION_STR);
+    let relay = health["relays"][0].as_object().unwrap();
+    assert_eq!(relay["id"], RELAY_ID);
+    assert_eq!(
+        relay.keys().map(String::as_str).collect::<std::collections::BTreeSet<_>>(),
+        [
+            "id", "enabled", "healthy", "version", "percent", "online", "accepting",
+            "effective_room_capacity", "occupied_rooms", "reserved_sessions", "reserved_kbps",
+            "probe_state",
+        ].into_iter().collect()
+    );
+
+    for key in [OPERATIONS_TOKEN, DIAGNOSTICS_TOKEN] {
+        for path in ["users", "devices", "relay-updates", "relay-versions"] {
+            let response = hub.request(Method::GET, path, Some(key)).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+        for (method, path, body) in [
+            (Method::POST, "telemetry".into(), Some(json!({"enabled": true}))),
+            (Method::POST, "telemetry".into(), Some(json!({"clear": true}))),
+            (Method::PATCH, format!("users/{VIP_ID}"), Some(json!({"status": "suspended"}))),
+            (Method::DELETE, format!("devices/{DEVICE_ID}"), None),
+            (Method::POST, format!("devices/{DEVICE_ID}/disconnect"), None),
+            (Method::DELETE, format!("sessions/{DEVICE_ID}"), None),
+            (Method::PATCH, format!("relays/{RELAY_ID}"), Some(json!({"enabled": false}))),
+            (Method::PATCH, "policy".into(), Some(json!({"admission_percent": 90}))),
+            (Method::POST, format!("relays/{RELAY_ID}/removal/prepare"), None),
+            (Method::POST, format!("relays/{RELAY_ID}/removal"), Some(json!({"confirmation": "invalid"}))),
+            (Method::POST, format!("relay-updates/{RELAY_ID}"), Some(json!({"version": "9.9.9"}))),
+            (Method::DELETE, format!("relay-updates/{RELAY_ID}"), None),
+        ] {
+            let mut request = hub.request(method.clone(), &path, Some(key));
+            if let Some(body) = body {
+                request = request.json(&body);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+        }
+    }
+
+    for path in ["telemetry", &format!("relay-updates/{RELAY_ID}")] {
+        for (key, expected) in [
+            (OPERATIONS_TOKEN, StatusCode::UNAUTHORIZED),
+            (ADMIN_KEY, StatusCode::BAD_REQUEST),
+        ] {
+            let response = hub
+                .request(Method::POST, path, Some(key))
+                .header(CONTENT_TYPE, "application/json")
+                .body("{")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+        }
+    }
+    for (key, expected) in [
+        (OTHER_KEY, StatusCode::UNAUTHORIZED),
+        (OPERATIONS_TOKEN, StatusCode::BAD_REQUEST),
+    ] {
+        let response = hub
+            .request(Method::GET, "telemetry?hours=invalid", Some(key))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    for path in ["overview?compact=true", "relays", "telemetry"] {
+        let mut headers = reqwest::header::HeaderMap::new();
+        for token in [ADMIN_KEY, OPERATIONS_TOKEN] {
+            headers.append(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+        }
+        let response = hub
+            .request(Method::GET, path, None)
+            .headers(headers)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
     }
     assert!(hub.registered(DEVICE_TOKEN));
     assert_eq!(hub.overview().await["audit"].as_array().unwrap().len(), 2);

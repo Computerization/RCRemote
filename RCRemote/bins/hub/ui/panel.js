@@ -14,6 +14,10 @@ import { createDirectory } from "./directory.js";
   const number = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 3 });
   const dateTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "medium" });
   const missing = "—";
+  const relayNetworkLabels = new Map([
+    ["online", ["在线", "ok"]], ["offline", ["离线", "error"]],
+    ["stale", ["探测已过期", "warning"]], ["checking", ["正在探测", "warning"]],
+  ]);
   let session = null;
   let action = null;
 
@@ -92,6 +96,7 @@ import { createDirectory } from "./directory.js";
   const relayPath = (id) => `./relays/${encodeURIComponent(id)}`;
   const relayRemovalPath = (id) => `${relayPath(id)}/removal`;
   const telemetryPath = "./telemetry";
+  const operationsRelayPath = "./relays";
   const telemetryRefreshInterval = 30_000;
   const errorMessage = (error) => error instanceof Error ? error.message : "请求失败，请重试。";
   const countryNames = new Intl.DisplayNames(["zh-CN"], { type: "region" });
@@ -110,6 +115,10 @@ import { createDirectory } from "./directory.js";
   }
 
   async function request(current, path, { method = "GET", body } = {}) {
+    if (current.role === "operations" && (method !== "GET" || body !== undefined
+      || ![operationsRelayPath, telemetryPath].includes(path.split("?")[0]))) {
+      throw new Error("只读运维凭证仅可读取中继健康和汇总性能诊断。");
+    }
     const headers = { Authorization: `Bearer ${current.token}`, Accept: "application/json" };
     if (body !== undefined) headers["Content-Type"] = "application/json";
     const deadline = AbortSignal.timeout(25_000);
@@ -209,11 +218,7 @@ import { createDirectory } from "./directory.js";
     text(fields.address, node.address);
     const state = networkState(node, snapshotAge);
     const probe = node.probe;
-    const networkLabel = {
-      online: ["在线", "ok"], offline: ["离线", "error"],
-      stale: ["探测已过期", "warning"], checking: ["正在探测", "warning"],
-    };
-    badge(fields["network-state"], ...(networkLabel[state] || ["状态未知", "warning"]));
+    badge(fields["network-state"], ...(relayNetworkLabels.get(state) ?? ["状态未知", "warning"]));
     const historical = state === "stale";
     const window = probe?.window;
     text(fields.rtt, state === "online" ? milliseconds(probe?.rtt_ms) : "暂无有效读数");
@@ -358,17 +363,24 @@ import { createDirectory } from "./directory.js";
   }
 
   function setUnlocked(isUnlocked) {
+    const operations = session?.role === "operations";
     byId("login").hidden = isUnlocked;
-    byId("dashboard").hidden = !isUnlocked;
-    byId("navigation").hidden = !isUnlocked;
+    byId("console-content").hidden = !isUnlocked;
+    byId("dashboard").hidden = !isUnlocked || operations;
+    byId("navigation").hidden = !isUnlocked || operations;
+    byId("operations-dashboard").hidden = !isUnlocked || !operations;
+    byId("operations-navigation").hidden = !isUnlocked || !operations;
+    byId("telemetry-toggle").hidden = operations;
+    byId("telemetry-clear").hidden = operations;
     byId("toolbar").hidden = !isUnlocked;
   }
 
   function renderTelemetry(data) {
     const toggle = byId("telemetry-toggle");
-    toggle.disabled = !data;
+    const canManage = session?.role === "admin";
+    toggle.disabled = !data || !canManage;
     toggle.setAttribute("aria-checked", String(data?.enabled === true));
-    byId("telemetry-clear").disabled = !data;
+    byId("telemetry-clear").disabled = !data || !canManage;
     badge(byId("telemetry-state"), data ? (data.enabled ? "已开启" : "已关闭") : "待读取",
       data?.enabled ? "ok" : "");
     text(byId("telemetry-retention"), data?.retention_days ?? 7);
@@ -544,8 +556,8 @@ import { createDirectory } from "./directory.js";
       applyTelemetry(current, data);
     } catch (error) {
       if (!isCurrent()) return;
-      if (error.status === 401) {
-        lock("管理员密钥无效或访问已被撤销，请重新解锁。", "error");
+      if (error.status === 401 || error.status === 403) {
+        lock("控制台凭证无效或访问已被撤销，请重新解锁。", "error");
         return;
       }
       current.telemetry = null;
@@ -561,7 +573,7 @@ import { createDirectory } from "./directory.js";
   }
 
   function openTelemetryAction(clear = false) {
-    if (!session?.telemetry) return;
+    if (session?.role !== "admin" || !session.telemetry) return;
     const enabled = !session.telemetry.enabled;
     const verb = enabled ? "开启" : "关闭";
     openAction({
@@ -613,13 +625,13 @@ import { createDirectory } from "./directory.js";
     feedback("telemetry-operation-status");
     relayCards.clear();
     sessionRows.clear();
-    for (const id of ["relay-list", "session-list", "audit-body", "latest-release", "older-release-list"]) {
+    for (const id of ["relay-list", "session-list", "audit-body", "latest-release", "older-release-list", "operations-relays"]) {
       byId(id).replaceChildren();
     }
     for (const id of [
       "hub-version", "summary-relays", "summary-reserved", "summary-sessions", "summary-devices", "summary-users",
       "member-max", "vip-max", "owner", "admission-policy", "last-refresh", "sync-state",
-      "action-title", "action-description",
+      "action-title", "action-description", "operations-version",
     ]) byId(id).textContent = "";
     for (const id of ["operation-status", "refresh-status", "action-error"]) feedback(id);
     setUnlocked(false);
@@ -629,6 +641,10 @@ import { createDirectory } from "./directory.js";
 
   async function refresh(current, initial = false) {
     if (current !== session || current.refreshing || current.mutating) return;
+    if (current.role === "operations") {
+      await refreshOperations(current, initial);
+      return;
+    }
     current.refreshing = true;
     const revision = current.revision;
     const [overview, updates] = await Promise.allSettled([getOverview(current), getUpdates(current)]);
@@ -673,6 +689,57 @@ import { createDirectory } from "./directory.js";
     }
   }
 
+  async function refreshOperations(current, initial) {
+    current.refreshing = true;
+    try {
+      const health = await request(current, operationsRelayPath);
+      if (current !== session) return;
+      if (typeof health?.version !== "string" || !Array.isArray(health.relays)
+        || !health.relays.every((relay) => typeof relay?.id === "string")) {
+        throw new Error("Hub 返回的中继健康格式无效。");
+      }
+      const rows = document.createDocumentFragment();
+      for (const relay of health.relays) {
+        const row = document.createElement("tr");
+        const state = relayNetworkLabels.get(relay.probe_state)?.[0]
+          ?? (relay.online === true ? "在线" : relay.online === false ? "离线" : "状态未知");
+        const access = relay.enabled === false ? "已停用"
+          : relay.accepting === true ? "可接入" : relay.accepting === false ? "暂停接入" : missing;
+        for (const value of [
+          relay.id, state, access, percentage(relay.percent),
+          `${count(relay.occupied_rooms)} / ${count(relay.effective_room_capacity)}`,
+          count(relay.reserved_sessions), mbps(relay.reserved_kbps), relay.version,
+        ]) appendText(row, "td", value);
+        rows.append(row);
+      }
+      byId("operations-relays").replaceChildren(rows);
+      byId("operations-table").hidden = !health.relays.length;
+      byId("operations-empty").hidden = Boolean(health.relays.length);
+      text(byId("operations-version"), `Hub ${health.version} · 更新于 ${dateTime.format(Date.now())}`);
+      feedback("refresh-status");
+      if (initial) {
+        feedback("login-status");
+        setUnlocked(true);
+        byId("operations-heading").focus();
+        current.timer = setInterval(() => {
+          if (!document.hidden) void refresh(current);
+        }, 5_000);
+      }
+    } catch (error) {
+      if (current !== session) return;
+      if (error.status === 401 || error.status === 403) {
+        lock("只读运维凭证无效或访问已被撤销。", "error");
+      } else if (initial) {
+        lock(errorMessage(error), "error");
+      } else {
+        feedback("refresh-status", `中继健康刷新失败，正在显示上次结果。 ${errorMessage(error)}`, "warning");
+      }
+    } finally {
+      current.refreshing = false;
+    }
+    if (current === session) void refreshTelemetry(current);
+  }
+
   function showAction(next) {
     action = next;
     dialog.toggleAttribute("data-removal", Boolean(next.removal));
@@ -692,7 +759,7 @@ import { createDirectory } from "./directory.js";
   }
 
   function openAction(next) {
-    if (!session?.overview || session.mutating || dialog.open) return false;
+    if (session?.role !== "admin" || !session.overview || session.mutating || dialog.open) return false;
     showAction(next);
     return true;
   }
@@ -988,7 +1055,7 @@ import { createDirectory } from "./directory.js";
     event.preventDefault();
     const current = session;
     const next = action;
-    if (!current || !next || current.mutating || next.picker) return;
+    if (current?.role !== "admin" || !next || current.mutating || next.picker) return;
     try {
       void mutate(current, next, next.readBody?.() ?? next.body, confirmAction);
     } catch (error) {
@@ -997,7 +1064,7 @@ import { createDirectory } from "./directory.js";
   }
 
   async function mutate(current, next, body, button) {
-    if (current.mutating) return;
+    if (current.role !== "admin" || current.mutating) return;
     current.mutating = true;
     current.revision++;
     const initialLabel = button.textContent;
@@ -1055,9 +1122,11 @@ import { createDirectory } from "./directory.js";
     if (session) return;
     const token = key.value.trim();
     key.value = "";
-    if (!/^[\da-f]{32}$/i.test(token)) {
+    const role = /^rcr-ops-[\da-fA-F]{32}$/.test(token) ? "operations"
+      : /^[\da-f]{32}$/i.test(token) ? "admin" : null;
+    if (!role) {
       key.setAttribute("aria-invalid", "true");
-      feedback("login-status", "请输入 32 位十六进制管理员密钥。", "error");
+      feedback("login-status", "请输入管理员密钥或带 rcr-ops- 前缀的只读运维凭证。", "error");
       key.focus();
       return;
     }
@@ -1067,6 +1136,7 @@ import { createDirectory } from "./directory.js";
     feedback("login-status", "正在验证密钥并读取 Hub 状态…");
     session = {
       token,
+      role,
       controller: new AbortController(),
       revision: 0,
       overview: null,
@@ -1077,13 +1147,15 @@ import { createDirectory } from "./directory.js";
   });
   key.addEventListener("input", () => key.removeAttribute("aria-invalid"));
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && session?.overview) void refresh(session);
+    if (!document.hidden && session && (session.overview || session.role === "operations")) void refresh(session);
   });
   byId("refresh").addEventListener("click", () => {
     if (session && !session.refreshing && !session.mutating) {
-      badge(byId("sync-state"), "正在刷新");
-      void directory.refresh(session, true);
-      if (session.overview) void refreshTelemetry(session, true);
+      if (session.role === "admin") {
+        void directory.refresh(session, true);
+        badge(byId("sync-state"), "正在刷新");
+      }
+      void refreshTelemetry(session, true);
       void refresh(session);
     }
   });

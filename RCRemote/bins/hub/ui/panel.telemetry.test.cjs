@@ -6,7 +6,7 @@ const vm = require("node:vm");
 
 const source = readFileSync(join(__dirname, "panel.js"), "utf8").replace(/^import[^\n]+\n/, "");
 
-function setup() {
+function setup({ unlocked = true } = {}) {
   const elements = new Map();
   const requests = [];
   const chart = [];
@@ -17,6 +17,9 @@ function setup() {
       replaceChildren(...children) { this.children = children; },
       addEventListener(name, handler) { this.handlers.set(name, handler); },
       setAttribute() {},
+      removeAttribute() {},
+      reset() {},
+      focus() {},
       click() { this.handlers.get("click")(); },
       change(value) {
         this.value = value;
@@ -40,19 +43,26 @@ function setup() {
   getElementById("telemetry-hours").value = "24";
   getElementById("telemetry-metric").value = "fps";
   const current = {
-    token: "test", overview: {}, revision: 0, telemetryHours: 24, controller: new AbortController(),
+    token: "test", role: "admin", overview: {}, revision: 0, telemetryHours: 24,
+    controller: new AbortController(),
   };
   const hooks = {};
   vm.runInNewContext(source.replace(/\}\)\(\);\s*$/, `
-    session = current;
-    Object.assign(hooks, { refreshTelemetry, telemetryTrend, renderTelemetry });
+    if (unlocked) session = current;
+    Object.assign(hooks, { refreshTelemetry, telemetryTrend, renderTelemetry, request, refresh,
+      openAction, getSession: () => session });
   })();`), {
-    document, current, hooks, AbortSignal, window: element(), performance,
-    createDirectory: () => ({}),
+    document, current, unlocked, hooks, AbortSignal, AbortController, window: element(), performance,
+    setInterval: () => 1, clearInterval() {},
+    createDirectory: () => ({ reset() {} }),
     Option: function (text, value) { Object.assign(this, { text, value }); },
     getComputedStyle: () => ({ getPropertyValue: () => "#116655" }),
-    fetch: (path) => new Promise((resolve) => {
-      requests.push({ path, complete: (data) => resolve({ ok: true, json: async () => data }) });
+    fetch: (path, options) => new Promise((resolve) => {
+      requests.push({
+        path, options,
+        complete: (data) => resolve({ ok: true, json: async () => data }),
+        rejectWith: (status) => resolve({ ok: false, status, headers: new Headers() }),
+      });
     }),
   });
   return { hooks, current, requests, chart, byId: getElementById };
@@ -64,6 +74,41 @@ const row = {
   route: "direct", codec: "delta", samples: 2, fps: 30, rtt_ms: null, drops: 0, target_fps: 60,
 };
 const result = (hours, rows) => ({ hours, enabled: true, retention_days: 7, rows });
+
+test("operations login only fetches scoped reads and locks on revoked access", async () => {
+  const { hooks, requests, byId } = setup({ unlocked: false });
+  const token = "rcr-ops-dddddddddddddddddddddddddddddddd";
+  byId("admin-key").value = token;
+  byId("unlock-form").handlers.get("submit")({ preventDefault() {} });
+  assert.equal(requests[0].path, "./relays");
+  assert.equal(requests[0].options.headers.Authorization, `Bearer ${token}`);
+  assert.equal(byId("admin-key").value, "");
+  requests[0].complete({ version: "1.8.40", relays: [{ id: "<relay>" }] });
+  await new Promise(setImmediate);
+  assert.equal(byId("operations-dashboard").hidden, false);
+  assert.equal(byId("operations-navigation").hidden, false);
+  assert.equal(byId("dashboard").hidden, true);
+  assert.equal(byId("telemetry-clear").hidden, true);
+  assert.equal(byId("operations-relays").children[0].children[0].children[0].textContent, "<relay>");
+  assert.equal(requests[1].path, "./telemetry?hours=24");
+  requests[1].complete(result(24, []));
+  await new Promise(setImmediate);
+  const session = hooks.getSession();
+  assert.equal(byId("telemetry-clear").disabled, true);
+  assert.equal(hooks.openAction({}), false);
+  assert.equal(byId("telemetry-clear").click(), undefined);
+  await assert.rejects(hooks.request(session, "./overview"));
+  await assert.rejects(hooks.request(session, "./telemetry", { method: "POST", body: { clear: true } }));
+  assert.equal(requests.length, 2);
+
+  const refresh = hooks.refresh(session);
+  assert.equal(requests[2].path, "./relays");
+  requests[2].rejectWith(401);
+  await refresh;
+  assert.equal(hooks.getSession(), null);
+  assert.equal(byId("operations-dashboard").hidden, true);
+  assert.equal(byId("operations-relays").children.length, 0);
+});
 
 test("requests the default range and ignores late responses after changing it", async () => {
   const { hooks, current, requests, byId } = setup();

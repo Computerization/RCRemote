@@ -1,0 +1,12 @@
+[Unit]
+Description=RCRemote Hub SQLite online backup and retention
+
+[Service]
+Type=oneshot
+User=rcrhub
+EnvironmentFile=/etc/rcremote/hub-backup.env
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+TimeoutStartSec=900
+ExecStart=/usr/bin/python3 /opt/rcremote/ops/hub_db.py --repository ${HUB_BACKUP_REPOSITORY} cycle --database ${HUB_DATABASE} --keep-days ${HUB_BACKUP_KEEP_DAYS}

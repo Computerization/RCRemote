@@ -7,7 +7,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>管理员控制台 · RCRemote Hub</title>
+  <title>组织控制台 · RCRemote Hub</title>
   <link rel="stylesheet" href="./console/panel.css">
   <script src="./console/panel.js" type="module"></script>
 </head>
@@ -20,8 +20,12 @@
         <a href="#sessions">会话</a>
         <a href="#directory">用户与设备</a>
         <a href="#organization">组织</a>
-        <a href="#telemetry">性能诊断</a>
         <a href="#audit">审计</a>
+        <a href="#telemetry">性能诊断</a>
+      </nav>
+      <nav id="operations-navigation" aria-label="运维导航" hidden>
+        <a href="#operations-dashboard">中继健康</a>
+        <a href="#telemetry">性能诊断</a>
       </nav>
       <div id="toolbar" class="toolbar" hidden>
         <button id="refresh" type="button" class="primary">刷新</button>
@@ -36,13 +40,13 @@
 
   <main class="shell">
     <section id="login" class="login surface" aria-labelledby="login-title">
-      <h1 id="login-title">管理员控制台</h1>
+      <h1 id="login-title">组织控制台</h1>
       <form id="unlock-form" novalidate>
         <div class="field">
-          <label for="admin-key">管理员密钥</label>
+          <label for="admin-key">控制台凭证</label>
           <input id="admin-key" type="password" autocomplete="off" spellcheck="false"
                  autocapitalize="off" required aria-describedby="key-hint">
-          <details class="help" id="key-hint"><summary>密钥格式</summary><p>32 位十六进制字符。</p></details>
+          <details class="help" id="key-hint"><summary>凭证格式</summary><p>管理员使用 32 位十六进制密钥。只读运维使用带 rcr-ops- 前缀的 32 位十六进制密钥。</p></details>
         </div>
         <button id="unlock" class="primary" type="submit" disabled>解锁控制台</button>
       </form>
@@ -50,6 +54,7 @@
       <noscript><p class="feedback error">请启用 JavaScript 以使用管理员控制台。</p></noscript>
     </section>
 
+    <div id="console-content" class="dashboard" hidden>
     <div id="dashboard" class="dashboard" hidden>
       <section aria-labelledby="overview-heading">
         <div class="overview-heading">
@@ -170,6 +175,40 @@
         </dl>
       </section>
 
+      <section id="audit" class="section" aria-labelledby="audit-heading">
+        <div class="section-heading">
+          <h2 id="audit-heading">近期审计</h2>
+        </div>
+        <div id="audit-scroll" class="table-scroll surface" tabindex="0" role="region" aria-labelledby="audit-heading">
+          <table>
+            <thead><tr><th scope="col">本地时间</th><th scope="col">事件</th><th scope="col">发起方</th><th scope="col">目标</th><th scope="col">节点</th></tr></thead>
+            <tbody id="audit-body"></tbody>
+          </table>
+        </div>
+        <p id="audit-empty" class="empty surface" hidden>暂无审计事件。</p>
+      </section>
+    </div>
+      <section id="operations-dashboard" class="section" aria-labelledby="operations-heading" hidden>
+        <div class="overview-heading">
+          <div>
+            <h2 id="operations-heading" tabindex="-1">只读运维</h2>
+            <p id="operations-version" class="muted"></p>
+          </div>
+          <span class="badge">只读</span>
+        </div>
+        <div id="operations-table" class="table-scroll surface" tabindex="0" role="region" aria-labelledby="operations-heading" hidden>
+          <table>
+            <thead><tr>
+              <th scope="col">中继 ID</th><th scope="col">状态</th><th scope="col">接入</th>
+              <th scope="col">负载</th><th scope="col">房间占用 / 容量</th><th scope="col">已预留会话</th>
+              <th scope="col">已预留带宽</th><th scope="col">版本</th>
+            </tr></thead>
+            <tbody id="operations-relays"></tbody>
+          </table>
+        </div>
+        <p id="operations-empty" class="empty surface" hidden>暂无中继节点。</p>
+      </section>
+
       <section id="telemetry" class="section" aria-labelledby="telemetry-heading">
         <div class="section-heading">
           <h2 id="telemetry-heading">组织性能诊断</h2>
@@ -240,19 +279,6 @@
           </table>
         </div>
         <p id="telemetry-empty" class="empty surface" hidden></p>
-      </section>
-
-      <section id="audit" class="section" aria-labelledby="audit-heading">
-        <div class="section-heading">
-          <h2 id="audit-heading">近期审计</h2>
-        </div>
-        <div id="audit-scroll" class="table-scroll surface" tabindex="0" role="region" aria-labelledby="audit-heading">
-          <table>
-            <thead><tr><th scope="col">本地时间</th><th scope="col">事件</th><th scope="col">发起方</th><th scope="col">目标</th><th scope="col">节点</th></tr></thead>
-            <tbody id="audit-body"></tbody>
-          </table>
-        </div>
-        <p id="audit-empty" class="empty surface" hidden>暂无审计事件。</p>
       </section>
     </div>
   </main>

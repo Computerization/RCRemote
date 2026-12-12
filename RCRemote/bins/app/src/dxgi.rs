@@ -11,6 +11,8 @@
 
 #![cfg(windows)]
 
+mod hdr;
+
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
@@ -98,6 +100,7 @@ pub struct DxgiCapturer {
     context: ID3D11DeviceContext,
     dupl: IDXGIOutputDuplication,
     staging: ID3D11Texture2D,
+    scrgb: bool,
     pub width: i32,
     pub height: i32,
     pub stride: usize,
@@ -121,7 +124,12 @@ pub struct DxgiCapturer {
 
 unsafe impl Send for DxgiCapturer {}
 
+#[cfg(test)]
 fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+    create_device_for(None)
+}
+
+fn create_device_for(adapter: Option<&IDXGIAdapter>) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
     unsafe {
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
@@ -132,9 +140,9 @@ fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
             D3D_FEATURE_LEVEL_10_0,
         ];
         let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-        if D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
+        if let Err(error) = D3D11CreateDevice(
+            adapter,
+            if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE },
             HMODULE::default(),
             flags,
             Some(&levels),
@@ -142,9 +150,11 @@ fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
             Some(&mut device),
             Some(&mut feature),
             Some(&mut context),
-        )
-        .is_err()
-        {
+        ) {
+            // WARP cannot duplicate an output owned by a physical adapter.
+            if adapter.is_some() {
+                return Err(format!("D3D11CreateDevice for selected display: {error}"));
+            }
             D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_WARP,
@@ -168,25 +178,34 @@ fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
 impl DxgiCapturer {
     pub fn new(monitor_index: usize) -> Result<Self, String> {
         unsafe {
-            let (device, context) = create_device()?;
-            let dxgi_device: IDXGIDevice =
-                device.cast().map_err(|e| format!("IDXGIDevice: {e}"))?;
-            let adapter = dxgi_device
-                .GetAdapter()
-                .map_err(|e| format!("GetAdapter: {e}"))?;
-            let output = pick_output(&adapter, monitor_index)?;
+            let (adapter, output) = pick_output(monitor_index)?;
+            let (device, context) = create_device_for(Some(&adapter))?;
             let desc = output.GetDesc().map_err(|e| format!("GetDesc: {e}"))?;
             if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
                 return Err("此输出的旋转模式需使用 GDI 采集".into());
             }
-            let out1: IDXGIOutput1 = output.cast().map_err(|e| format!("IDXGIOutput1: {e}"))?;
-            let dupl = out1
-                .DuplicateOutput(&device)
-                .map_err(|e| format!("DuplicateOutput 失败: {e}"))?;
-
+            // Only request FP16 on HDR displays; leave SDR capture and older
+            // Windows drivers on their existing BGRA path. Allow opt-out.
+            let hdr_output = output.cast::<IDXGIOutput6>().ok().filter(|out| {
+                std::env::var_os("RCR_HDR_TONEMAP").as_deref() != Some(std::ffi::OsStr::new("0"))
+                    && out.GetDesc1().is_ok_and(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+            });
+            let high_precision = hdr_output.and_then(|out| {
+                out.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM]).ok()
+            });
+            let dupl = match high_precision {
+                Some(d) => d,
+                None => output.cast::<IDXGIOutput1>().and_then(|out| out.DuplicateOutput(&device))
+                    .map_err(|e| format!("DuplicateOutput 失败: {e}"))?,
+            };
+            let format = dupl.GetDesc().ModeDesc.Format;
+            let scrgb = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            if !scrgb && format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                return Err("不支持的桌面像素格式".into());
+            }
             let width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1);
             let height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1);
-            let staging = create_staging(&device, width, height)?;
+            let staging = create_staging(&device, width, height, format)?;
             let stride = width as usize * 4;
 
             Ok(DxgiCapturer {
@@ -194,6 +213,7 @@ impl DxgiCapturer {
                 context,
                 dupl,
                 staging,
+                scrgb,
                 width,
                 height,
                 stride,
@@ -316,6 +336,7 @@ impl DxgiCapturer {
             &self.staging,
             self.stride,
             self.height as usize,
+            self.scrgb,
             &plan,
             &mut self.cpu_baseline,
             &mut self.buf,
@@ -443,6 +464,7 @@ unsafe fn readback(
     staging: &ID3D11Texture2D,
     stride: usize,
     rows: usize,
+    scrgb: bool,
     plan: &CopyPlan<'_>,
     baseline: &mut Vec<u8>,
     out: &mut Vec<u8>,
@@ -451,7 +473,7 @@ unsafe fn readback(
     context
         .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
         .map_err(|e| GrabError::Readback(format!("Map: {e}")))?;
-    let frame = MappedFrame::new(&mapped, stride, rows);
+    let frame = MappedFrame::new(&mapped, stride, rows, scrgb);
     if let Some(frame) = &frame {
         if matches!(plan, CopyPlan::Full) {
             // 高运动时直接写入输出，避免额外整帧拷贝。容量留给下次局部更新。
@@ -482,25 +504,30 @@ struct MappedFrame {
     pitch: usize,
     stride: usize,
     rows: usize,
+    scrgb: bool,
 }
 
 impl MappedFrame {
-    fn new(mapped: &D3D11_MAPPED_SUBRESOURCE, stride: usize, rows: usize) -> Option<Self> {
+    fn new(mapped: &D3D11_MAPPED_SUBRESOURCE, stride: usize, rows: usize, scrgb: bool) -> Option<Self> {
         let src = mapped.pData.cast::<u8>();
         let pitch = mapped.RowPitch as usize;
-        (!src.is_null() && pitch >= stride && pitch.checked_mul(rows)? <= isize::MAX as usize)
+        (!src.is_null() && pitch >= stride.checked_mul(if scrgb { 2 } else { 1 })? && pitch.checked_mul(rows)? <= isize::MAX as usize)
             .then_some(Self {
                 src,
                 pitch,
                 stride,
                 rows,
+                scrgb,
             })
     }
 
     unsafe fn copy_full(&self, out: &mut Vec<u8>) {
         let len = self.stride * self.rows;
         out.clear();
-        if self.pitch == self.stride {
+        if self.scrgb {
+            out.resize(len, 0);
+            self.convert_rows(0, self.rows, 0, self.stride, out);
+        } else if self.pitch == self.stride {
             out.extend_from_slice(std::slice::from_raw_parts(self.src, len));
         } else {
             out.reserve(len);
@@ -511,12 +538,22 @@ impl MappedFrame {
         }
     }
 
+    unsafe fn convert_rows(&self, top: usize, bottom: usize, x: usize, len: usize, out: &mut [u8]) {
+        for y in top..bottom {
+            let start = y * self.stride + x;
+            let src = std::slice::from_raw_parts(self.src.add(y * self.pitch + x * 2), len * 2);
+            hdr::row(src, &mut out[start..start + len]);
+        }
+    }
+
     unsafe fn copy_region(&self, region: D3D11_BOX, out: &mut [u8]) {
         let x = region.left as usize * 4;
         let len = region.right as usize * 4 - x;
         let top = region.top as usize;
         let bottom = region.bottom as usize;
-        if len == self.stride && self.pitch == self.stride {
+        if self.scrgb {
+            self.convert_rows(top, bottom, x, len, out);
+        } else if len == self.stride && self.pitch == self.stride {
             let range = top * self.stride..bottom * self.stride;
             let src = std::slice::from_raw_parts(self.src.add(range.start), range.len());
             out[range].copy_from_slice(src);
@@ -698,35 +735,63 @@ fn many_small_updates_can_use_grouped_copies() {
     assert!(matches!(copy_plan(&[], 1920, 1080), CopyPlan::Full));
 }
 
-fn pick_output(adapter: &IDXGIAdapter, monitor_index: usize) -> Result<IDXGIOutput, String> {
+// The monitor list is in desktop order, not adapter order. On hybrid graphics
+// systems a dock or an external monitor may be driven by a different GPU.
+fn pick_output(monitor_index: usize) -> Result<(IDXGIAdapter, IDXGIOutput), String> {
     let monitors = crate::capture::enumerate_monitor_infos();
     let target = monitors.get(monitor_index).ok_or("找不到指定的显示器")?;
     unsafe {
-        let mut index = 0;
-        while let Ok(output) = adapter.EnumOutputs(index) {
-            let desc = output.GetDesc().map_err(|error| error.to_string())?;
-            let position = desc.DesktopCoordinates;
-            if desc.AttachedToDesktop.as_bool()
-                && (position.left, position.top, position.right, position.bottom)
-                    == (
-                        target.x,
-                        target.y,
-                        target.x + target.width,
-                        target.y + target.height,
-                    )
-            {
-                return Ok(output);
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|e| format!("DXGI factory: {e}"))?;
+        for gpu in 0.. {
+            let adapter = match factory.EnumAdapters1(gpu) {
+                Ok(adapter) => adapter,
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(e) => return Err(format!("EnumAdapters1: {e}")),
+            };
+            for index in 0.. {
+                let Ok(output) = adapter.EnumOutputs(index) else { break };
+                let Ok(desc) = output.GetDesc() else { continue };
+                if matches_monitor(&desc, target) {
+                    return Ok((adapter.cast().map_err(|e| format!("IDXGIAdapter: {e}"))?, output));
+                }
             }
-            index += 1;
         }
     }
-    Err("当前图形适配器没有指定的显示输出".into())
+    Err("显示输出已变更或不可用".into())
+}
+
+fn matches_monitor(desc: &DXGI_OUTPUT_DESC, target: &crate::capture::MonitorInfo) -> bool {
+    let pos = desc.DesktopCoordinates;
+    let name = desc.DeviceName.split(|&unit| unit == 0).next().unwrap_or_default();
+    desc.AttachedToDesktop.as_bool()
+        && String::from_utf16_lossy(name).eq_ignore_ascii_case(&target.name)
+        && (pos.left, pos.top, pos.right, pos.bottom)
+            == (target.x, target.y, target.x + target.width, target.y + target.height)
+}
+
+#[test]
+fn monitor_match_requires_active_device_name_and_current_geometry() {
+    let monitor = crate::capture::MonitorInfo {
+        name: "DISPLAY2".into(), x: -1920, y: 0, width: 1920, height: 1080, primary: false,
+    };
+    let mut desc = DXGI_OUTPUT_DESC::default();
+    desc.DesktopCoordinates = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+    desc.AttachedToDesktop = TRUE;
+    assert!(!matches_monitor(&desc, &monitor));
+    for (unit, value) in desc.DeviceName.iter_mut().zip("display2".encode_utf16()) { *unit = value; }
+    assert!(matches_monitor(&desc, &monitor));
+    desc.DesktopCoordinates.bottom = 1440;
+    assert!(!matches_monitor(&desc, &monitor));
+    desc.DesktopCoordinates.bottom = 1080;
+    desc.AttachedToDesktop = FALSE;
+    assert!(!matches_monitor(&desc, &monitor));
 }
 
 fn create_staging(
     device: &ID3D11Device,
     width: i32,
     height: i32,
+    format: DXGI_FORMAT,
 ) -> Result<ID3D11Texture2D, String> {
     unsafe {
         let desc = D3D11_TEXTURE2D_DESC {
@@ -734,7 +799,7 @@ fn create_staging(
             Height: height as u32,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -789,7 +854,7 @@ mod readback_tests {
         let (device, context) = create_device().unwrap();
         let (width, height) = (1937, 192);
         let stride = width as usize * 4;
-        let staging = create_staging(&device, width, height).unwrap();
+        let staging = create_staging(&device, width, height, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
         let mut pixels: Vec<_> = (0..stride * height as usize)
             .map(|i| (i ^ (i >> 9)) as u8)
             .collect();
@@ -863,6 +928,7 @@ mod readback_tests {
                     &staging,
                     stride,
                     height as usize,
+                    false,
                     &plan,
                     &mut baseline,
                     &mut out,
@@ -889,6 +955,7 @@ mod readback_tests {
                 &texture,
                 16 * 4,
                 16,
+                false,
                 &CopyPlan::Full,
                 &mut Vec::new(),
                 &mut out,

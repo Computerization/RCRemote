@@ -1,6 +1,8 @@
 //! Diagnostics have no separate anonymous ingestion endpoint: samples are part
 //! of device sync, and aggregate reads accept scoped management credentials.
 use super::*;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::Query;
 type Response = Result<
     (
         [(header::HeaderName, &'static str); 1],
@@ -25,9 +27,10 @@ pub(crate) struct Period {
 pub async fn overview(
     State(app): State<App>,
     headers: HeaderMap,
-    axum::extract::Query(period): axum::extract::Query<Period>,
+    period: Result<Query<Period>, QueryRejection>,
 ) -> Response {
     management_reader(&app, &headers)?;
+    let Query(period) = period.map_err(|error| error.status())?;
     let hours = period.hours.unwrap_or(24);
     if !(1..=168).contains(&hours) {
         return Err(StatusCode::BAD_REQUEST);
@@ -43,9 +46,10 @@ pub async fn overview(
 pub async fn change(
     State(app): State<App>,
     headers: HeaderMap,
-    Json(change): Json<Change>,
+    change: Result<Json<Change>, JsonRejection>,
 ) -> Response {
     require_admin(&app, &headers)?;
+    let Json(change) = change.map_err(|error| error.status())?;
     let directory = app.directory.lock().unwrap();
     let db = &directory.store;
     let action = match (change.enabled, change.clear) {

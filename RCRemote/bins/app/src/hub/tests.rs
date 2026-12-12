@@ -13,7 +13,6 @@ fn worker() -> (Worker, Receiver<Update>) {
         output,
         #[cfg(windows)]
         hosting: host::Hosting::new(PlatformHost::default()),
-        #[cfg(windows)]
         sender: mpsc::channel().0,
         addresses: Vec::new(),
         login_at: None,

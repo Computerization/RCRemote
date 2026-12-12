@@ -13,7 +13,7 @@ const RELAY_SWITCH_TIMEOUT: Duration = Duration::from_secs(25);
 const DIRECT_SWITCH_TIMEOUT: Duration = Duration::from_secs(45);
 pub(super) const DIRECT_DEGRADED_RTT_MS: u32 = 140;
 pub(super) const DIRECT_DEGRADED_FOR: Duration = Duration::from_secs(12);
-pub(super) const RETURN_TO_DIRECT_AFTER: Duration = Duration::from_secs(60);
+const RETURN_TO_DIRECT_AFTER: Duration = Duration::from_secs(60);
 pub(super) const LIVE_SAMPLE_MAX_AGE: Duration = Duration::from_secs(5);
 
 pub(super) enum CandidateRoute {
@@ -152,8 +152,9 @@ impl Selection {
         self.reset();
     }
 
-    pub fn has_evidence(&self) -> bool {
-        self.evidence.is_some()
+    pub fn should_check_direct(&self, relay_age: Duration) -> bool {
+        relay_age >= RETURN_TO_DIRECT_AFTER
+            && (self.evidence.is_none() || relay_age >= RETURN_TO_DIRECT_AFTER + RELAY_SAMPLE_MAX_AGE)
     }
 
     pub fn fallback(now: Instant, nodes: &[RelayStatus], current: Option<u32>) -> Option<Target> {

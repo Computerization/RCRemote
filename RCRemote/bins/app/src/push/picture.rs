@@ -126,20 +126,14 @@ impl Picture {
 }
 
 fn full_payload(source: Cow<'_, [u8]>, level: u32, limit: usize) -> Option<Vec<u8>> {
-    let mut compressed = codec::compress_frame(&source, level);
     if source.len() > limit {
-        if compressed.len() > limit {
-            return None;
-        }
-        // Keep the complete stream without retaining the large compression buffer.
+        let mut compressed = codec::compress_frame_bounded(&source, level, limit)?;
         compressed.shrink_to_fit();
         return Some(compressed);
     }
-    Some(if compressed.len() + 128 < source.len() {
-        compressed
-    } else {
-        source.into_owned()
-    })
+    // The wire format uses raw pixels if compression saves at most 128 bytes.
+    let budget = source.len().saturating_sub(129);
+    Some(codec::compress_frame_bounded(&source, level, budget).unwrap_or_else(|| source.into_owned()))
 }
 
 #[cfg(test)]

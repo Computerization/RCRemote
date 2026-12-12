@@ -144,6 +144,7 @@ nav a:hover { background: var(--inset); color: var(--ink); }
   gap: 36px;
   padding-block: 32px 56px;
 }
+#console-content > .dashboard { padding-block: 0; }
 .overview-heading, .section-heading {
   display: flex;
   flex-wrap: wrap;

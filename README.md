@@ -38,8 +38,9 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 ### v1.8.40
 
 - 组织直连可在普通地址不可达时通过同一个 UDP 套接字尝试 IPv4 NAT 穿透。自动模式支持在直连和中继之间切换，候选线路通过认证并收到画面后才接管。 Managed sessions can attempt authenticated IPv4 UDP hole punching and hand over between direct and relay routes.
-- Windows 调整了 DXGI 桌面采集帧的释放时机。硬件编码器枚举不代表正在使用 HEVC 或 AV1。 Windows adjusts DXGI frame ownership. Detected hardware codecs are not necessarily active.
-- Hub 增加只读运维权限、设备筛选与跳页以及[备份恢复工具](RCRemote/bins/hub/ops/README.md)。 Hub adds read-only operations access, directory filters, pagination and offline recovery tools.
+- Windows 可以按显示器选择对应的显卡采集，支持将 HDR 桌面映射到 SDR 画面。若驱动不兼容，可设置环境变量 `RCR_HDR_TONEMAP=0` 后重启。 Windows selects the GPU driving each display and can tone-map HDR desktops to SDR. Set `RCR_HDR_TONEMAP=0` to disable this path.
+- Windows 设置中可使用合成帧验证本机 HEVC、AV1 硬件编码和解码。远程串流仍使用 H.264 或桌面差分编码。 Windows Settings can verify HEVC and AV1 locally with synthetic frames. Streaming still uses H.264 or desktop deltas.
+- Hub 增加只读运维面板、设备筛选与跳页、备机就绪检查以及[备份恢复工具](RCRemote/bins/hub/ops/README.md)。 Hub adds read-only operations access, directory filters, pagination and offline recovery tools.
 - Linux X11 可通过终端发起一次性只读共享：`rcr-client --share-x11 --relay HOST:PORT`。默认 1280×720、12 fps，可通过 `RCR_X11_FORMAT=1920x1080@15` 调节。需要 zenity、带 x11grab 的 FFmpeg 和允许私人房间的中继。认证后仍需本地确认。macOS 仍为 Apple Silicon 主控端。 Linux X11 screen sharing requires local consent; macOS remains controller-only.
 
 ### v1.8.39

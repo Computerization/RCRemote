@@ -945,18 +945,26 @@ pub fn verify_frame(data: &[u8], expect_crc: u32) -> bool {
 
 /// Encode a complete screen frame as zlib, compatible with the existing decoder.
 pub fn compress_frame(data: &[u8], level: u32) -> Vec<u8> {
-    let mut encoded = vec![0; zlib_rs::compress_bound(data.len())];
+    compress_frame_bounded(data, level, usize::MAX).unwrap_or_else(|| compress(data, level))
+}
+
+/// Stop deflating as soon as the frame cannot fit. One spare byte allows
+/// the compressor to signal completion when the payload exactly fits.
+pub fn compress_frame_bounded(data: &[u8], level: u32, limit: usize) -> Option<Vec<u8>> {
+    if limit == 0 { return None; }
+    let capacity = zlib_rs::compress_bound(data.len()).min(limit.saturating_add(1));
+    let mut encoded = vec![0; capacity];
     let config = zlib_rs::DeflateConfig {
         level: level.min(9) as i32,
         ..Default::default()
     };
     let (compressed, status) = zlib_rs::compress_slice(&mut encoded, data, config);
     let len = compressed.len();
-    if status != zlib_rs::ReturnCode::Ok {
-        return compress(data, level);
+    if status != zlib_rs::ReturnCode::Ok || len > limit {
+        return None;
     }
     encoded.truncate(len);
-    encoded
+    Some(encoded)
 }
 
 pub fn compress(data: &[u8], level: u32) -> Vec<u8> {

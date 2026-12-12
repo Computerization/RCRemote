@@ -58,7 +58,7 @@ impl Controller {
             if windows {
                 use crate::gui::hardware_encoder_settings;
                 ui.collapsing(hardware_encoder_settings::title(), |ui| {
-                    ui.label(hardware_encoder_settings::details());
+                    hardware_encoder_settings::show(ui);
                 });
             }
             let status = &self.snapshot.update_status;

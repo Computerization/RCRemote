@@ -41,6 +41,10 @@ use video_texture::VideoTexture;
 const BITRATE_EDIT_DELAY: Duration = Duration::from_millis(220);
 const PRESENTATION_WINDOW: Duration = Duration::from_secs(2);
 const HANDOVER_FRAME_TIMEOUT: Duration = Duration::from_secs(8);
+const HANDOVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(18);
+const HANDOVER_RTT_TIMEOUT: Duration = Duration::from_secs(6);
+const MANUAL_HANDOVER_TIMEOUT: Duration = Duration::from_secs(55);
+const CANDIDATE_EVENT_BUDGET: usize = 128;
 const RELAY_METRICS_HINT: &str =
     "百分比为已预留带宽占节点配置带宽的比例。延迟为本机到该节点的 UDP 探测往返时间。";
 
@@ -172,7 +176,7 @@ impl Candidate {
             self.handle.select_monitor(monitor);
         }
         let mut ready = None;
-        loop {
+        for _ in 0..CANDIDATE_EVENT_BUDGET {
             let event = match self.events.try_recv() {
                 Ok(event) => event,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -219,20 +223,7 @@ impl Candidate {
                 }
                 NetEvent::DisplayModes(modes) => video.modes = Some(modes),
                 NetEvent::HardwareVideoAvailable => video.hardware_video_available = true,
-                NetEvent::Stat { rtt, .. } => {
-                    let now = Instant::now();
-                    if let Some(rtt) = rtt.filter(|_| !video.paused) {
-                        let latest = video.rtt_samples[1];
-                        if latest.is_none_or(|(at, _)| now.saturating_duration_since(at) >= Duration::from_secs(1)) {
-                            video.rtt_samples[0] = latest;
-                        }
-                        // Keep the most recent value even if several queued stats
-                        // arrived in one pass and can only count as one window.
-                        video.rtt_samples[1] = Some((now, rtt));
-                    } else {
-                        video.rtt_samples = [None; 2];
-                    }
-                }
+                NetEvent::Stat { rtt, .. } => video.observe_rtt(Instant::now(), rtt),
                 NetEvent::DesktopAvailable(available) => {
                     video.paused = !available;
                     if video.paused {
@@ -244,6 +235,10 @@ impl Candidate {
                 _ => {}
             }
         }
+        // Let the UI run before draining another batch. Promotion still waits
+        // for an empty queue so an ordered pause or disconnect wins over video.
+        super::wake();
+        Ok(None)
     }
 }
 
@@ -287,6 +282,19 @@ struct CandidateVideo {
 }
 
 impl CandidateVideo {
+    fn observe_rtt(&mut self, now: Instant, rtt: Option<u32>) {
+        let Some(rtt) = rtt.filter(|_| self.peer.is_some() && !self.paused) else {
+            self.rtt_samples = [None; 2];
+            return;
+        };
+        let latest = self.rtt_samples[1];
+        if latest.is_none_or(|(at, _)| now.saturating_duration_since(at) >= Duration::from_secs(1)) {
+            self.rtt_samples[0] = latest;
+        }
+        // A queued burst stays in one window and its latest value still wins.
+        self.rtt_samples[1] = Some((now, rtt));
+    }
+
     fn ready(&self) -> Option<(ScreenInfo, Arc<FrameInfo>)> {
         self.peer.as_ref()?;
         let screen = self.screen.filter(|screen| {
@@ -305,6 +313,7 @@ struct Handover {
     switch: Switch,
     started: Instant,
     dial_started: Option<Instant>,
+    rtt_deadline: Option<Instant>,
     choice: RouteChoice,
     bitrate: u32,
     refresh_reservation: bool,
@@ -340,6 +349,7 @@ pub struct Session {
     title: String,
     remembered: Option<remember::Remembered>,
     pending_device: Option<DeviceId>,
+    authenticated_device: Option<DeviceId>,
     opened: bool,
     focus_requested: bool,
     native_viewport: Arc<AtomicBool>,
@@ -490,6 +500,7 @@ impl Session {
             title,
             remembered: None,
             pending_device: None,
+            authenticated_device: None,
             opened: false,
             focus_requested: false,
             native_viewport: Arc::default(),
@@ -753,8 +764,8 @@ impl Session {
             };
             if let Some(relay) = better_relay {
                 CandidateRoute::BetterRelay(relay)
-            } else if !self.auto_relay.has_evidence() && self.fresh_route_rtt(now).is_some()
-                && self.route_started.is_some_and(|at| now.saturating_duration_since(at) >= auto_relay::RETURN_TO_DIRECT_AFTER)
+            } else if self.fresh_route_rtt(now).is_some()
+                && self.route_started.is_some_and(|at| self.auto_relay.should_check_direct(now.saturating_duration_since(at)))
             {
                 // The Hub authorizes and checks direct candidates for this active offer.
                 CandidateRoute::ReturnDirect
@@ -840,6 +851,7 @@ impl Session {
             switch: switch.clone(),
             started: Instant::now(),
             dial_started: None,
+            rtt_deadline: None,
             choice,
             bitrate: self.bitrate,
             refresh_reservation,
@@ -906,6 +918,8 @@ impl Session {
         }
         let now = Instant::now();
         h.dial_started = Some(now);
+        h.rtt_deadline = None;
+        candidate.video.deadline = Some(now + HANDOVER_CONNECT_TIMEOUT);
         rcremote::info!(
             "[handover] offer_ms={} relay={} target_fps={}",
             now.saturating_duration_since(h.started).as_millis(), candidate.cap.is_some(), self.goal,
@@ -927,6 +941,16 @@ impl Session {
         }
     }
 
+    fn expire_handover(&mut self, agent: &Agent, now: Instant) {
+        let Some(h) = &self.handover else { return };
+        let timeout = h.automatic.as_ref().map_or(MANUAL_HANDOVER_TIMEOUT, |route| route.timeout());
+        if now.saturating_duration_since(h.started) >= timeout {
+            let switch = h.switch.clone();
+            self.switch_failed(&switch, tr!("切换线路等待超时", "Route change timed out").into());
+            agent.cancel_switch(switch);
+        }
+    }
+
     fn prepare_automatic_handover(&mut self, agent: &Agent) {
         let Some(h) = self.handover.as_ref() else { return };
         let Some(preferred) = &h.automatic else { return };
@@ -941,8 +965,7 @@ impl Session {
                 && agent.relay_nodes.as_deref().is_some_and(|nodes| nodes.iter().any(|node| {
                     relay.matches(&node.node) && auto_relay::fallback_rtt(now, self.fresh_route_rtt(now), node).is_some()
                 })),
-            CandidateRoute::ReturnDirect => self.route == Some(TransportKind::Relay)
-                && self.fresh_route_rtt(now).is_some(),
+            CandidateRoute::ReturnDirect => self.route == Some(TransportKind::Relay),
         };
         if !valid {
             self.cancel_switch(agent);
@@ -950,11 +973,7 @@ impl Session {
         }
 
         let switch = h.switch.clone();
-        if now.saturating_duration_since(h.started) >= preferred.timeout() {
-            self.switch_failed(&switch, tr!("自动切换等待超时", "Automatic route change timed out").into());
-            agent.cancel_switch(switch);
-            return;
-        }
+
         let Some((route, _)) = &h.pending_dial else { return };
         let preserves_cap = !matches!(preferred, CandidateRoute::BetterRelay(_))
             || self.allocated_cap.is_some_and(|cap| {
@@ -974,6 +993,7 @@ impl Session {
         if std::mem::take(&mut self.cancel_requested) {
             self.cancel_switch(agent);
         }
+        self.expire_handover(agent, Instant::now());
         self.prepare_automatic_handover(agent);
         if let Some(choice) = self.switch_requested.take() {
             self.repaint = true;
@@ -1026,7 +1046,8 @@ impl Session {
                 let progress = tr!("正在验证候选线路延迟", "Checking candidate route latency…");
                 self.repaint |= h.progress != progress;
                 h.progress = progress.into();
-                if candidate.video.deadline.is_none_or(|deadline| now < deadline) {
+                let deadline = *h.rtt_deadline.get_or_insert_with(|| now + HANDOVER_RTT_TIMEOUT);
+                if now < deadline {
                     return false;
                 }
             }
@@ -1036,6 +1057,14 @@ impl Session {
                 agent.cancel_switch(switch);
                 return false;
             }
+        }
+        if matches!((self.authenticated_device, candidate.video.device),
+            (Some(active), Some(next)) if active != next)
+        {
+            let switch = h.switch.clone();
+            self.switch_failed(&switch, tr!("候选连接的设备身份已变更", "The candidate reported a different device identity").into());
+            agent.cancel_switch(switch);
+            return false;
         }
         let mut next = h.candidate.take().unwrap();
         let video = std::mem::take(&mut next.video);
@@ -1053,6 +1082,7 @@ impl Session {
         // Carry the image across the handover. The attachment resets its baseline.
         let last_frame = self.texture.handle.take();
         let id = next.id.clone();
+        let device = video.device.or(self.authenticated_device);
         self.attach_dial(next, handover.bitrate);
         self.texture.handle = last_frame;
         self.rtt = None;
@@ -1062,8 +1092,8 @@ impl Session {
         if handover.automatic.is_none() {
             self.choice = handover.choice.clone();
         }
-        self.pending_device = video.device;
-        self.activate_route(route, peer, Some(self.goal));
+        self.pending_device = device;
+        self.activate_route(route, peer, true);
         self.screen_size = screen.size;
         self.monitor = screen.monitor;
         self.monitors = screen.monitors;
@@ -1096,20 +1126,16 @@ impl Session {
 
     pub(super) fn handover_deadline(&self) -> Option<Instant> {
         let handover = self.handover.as_ref()?;
-        let frame_deadline = handover.candidate.as_ref().and_then(|c| c.video.deadline);
-        if let Some(preferred) = &handover.automatic {
-            let deadline = handover.started + preferred.timeout();
-            Some(frame_deadline.map_or(deadline, |frame| frame.min(deadline)))
-        } else {
-            frame_deadline
-        }
+        let timeout = handover.automatic.as_ref().map_or(MANUAL_HANDOVER_TIMEOUT, |route| route.timeout());
+        let overall = handover.started + timeout;
+        let stage = handover.rtt_deadline.or_else(|| handover.candidate.as_ref().and_then(|c| c.video.deadline));
+        Some(stage.map_or(overall, |deadline| deadline.min(overall)))
     }
 
     pub fn reconnect(&mut self, agent: &Agent, target: &str) {
-        self.choice = RouteChoice::default();
         self.switch_result.clear();
         self.repaint = true;
-        agent.reconnect_via(target, self.bitrate, ConnectionMethod::Auto, false, None);
+        agent.reconnect_via(target, self.bitrate, self.method(), false, self.choice.relay_node.clone());
     }
 
     pub fn update_reallocation(&mut self, agent: &Agent, target: &str) {
@@ -1246,6 +1272,7 @@ impl Session {
         self.viewport_lifecycle = None;
         self.pick_files_requested = None;
         self.pending_device = None;
+        self.authenticated_device = None;
         self.current_relay = None;
         self.events = None;
         self.pending_frame = None;
@@ -1416,10 +1443,10 @@ impl Session {
     }
 
     fn on_connected(&mut self, route: TransportKind, peer: PeerInfo) {
-        self.activate_route(route, peer, None);
+        self.activate_route(route, peer, false);
     }
 
-    fn activate_route(&mut self, route: TransportKind, peer: PeerInfo, handover_goal: Option<u32>) {
+    fn activate_route(&mut self, route: TransportKind, peer: PeerInfo, handover: bool) {
         if !self.opened {
             self.opened = true;
             self.focus();
@@ -1429,9 +1456,11 @@ impl Session {
         self.peer = Some(peer);
         self.status.clear();
         let device = self.pending_device.take();
-        self.restore_preferences(device);
-        if let Some(goal) = handover_goal {
-            self.goal = goal;
+        self.authenticated_device = device;
+        if handover {
+            self.restore_handover_display();
+        } else {
+            self.restore_preferences(device);
         }
         self.tune();
         if let Some(handle) = &self.handle {
@@ -2966,7 +2995,7 @@ pub(super) mod tests {
 
     #[test]
     fn automatic_handover_keeps_auto_after_first_frame_and_keeps_old_route_on_pause_or_failure() {
-        for blocked in ["", "pause", "failure"] {
+        for blocked in ["", "pause", "failure", "identity"] {
             let (mut session, mut agent, old_events, _unused_candidate_events) = synthetic_handover();
             session.cancel_switch(&agent);
             let now = Instant::now();
@@ -3002,6 +3031,10 @@ pub(super) mod tests {
             assert_eq!(session.method(), ConnectionMethod::Auto);
 
             let (mut candidate, events) = synthetic_candidate("new");
+            if blocked == "identity" {
+                session.authenticated_device = Some([1; 32]);
+                events.send(NetEvent::DeviceIdentified([2; 32])).unwrap();
+            }
             candidate.relay_node = Some(agent.relay_nodes.as_ref().unwrap()[1].node.clone());
             candidate.cap = Some(30_000);
             session.handover.as_mut().unwrap().candidate = Some(candidate);
@@ -3025,6 +3058,134 @@ pub(super) mod tests {
             assert!(session.choice.relay_node.is_none());
             assert!(!session.automatic_switch_pending());
         }
+    }
+
+    #[test]
+    fn direct_recovery_starts_despite_unsettled_relay_evidence_and_waits_for_live_rtt() {
+        let (mut session, mut agent, _old, _previous_candidate) = synthetic_handover();
+        session.cancel_switch(&agent);
+        session.remember_code([41; 32]);
+        session.pending_device = Some([42; 32]);
+        session.on_connected(TransportKind::Relay, PeerInfo::local(rcremote::quic::VERSION));
+        session.goal = 90;
+        session.view_only = true;
+        session.clipboard = false;
+        session.bitrate = 22_000;
+        session.reallocate = false;
+        session.allocated_cap = Some(30_000);
+        session.present(&Context::default(), &synthetic_frame(2, 2, 0, 1, 31));
+
+        let now = Instant::now();
+        session.route_started = Some(now - Duration::from_secs(61));
+        session.rtt = Some(65);
+        session.rtt_observed = Some(now);
+        let mut nodes = [
+            relay_node("current", 50, true, true, RelayLatency::Measured(80)),
+            relay_node("other-relay", 20, true, true, RelayLatency::Measured(30)),
+        ];
+        for node in &mut nodes {
+            node.measured_at = Some(now);
+        }
+        session.current_relay = Some(nodes[0].node.clone());
+        agent.relay_nodes = Some(Vec::from(nodes).into());
+        session.update_automatic_relay(&agent, "viewer");
+        assert!(session.handover.is_none(), "give a fresh relay lead time to qualify");
+
+        session.route_started = Some(now - Duration::from_secs(111));
+        session.update_automatic_relay(&agent, "viewer");
+        assert!(matches!(
+            session.handover.as_ref().unwrap().automatic.as_ref(),
+            Some(auto_relay::CandidateRoute::ReturnDirect)
+        ));
+
+        let (candidate, events) = synthetic_candidate("direct");
+        session.handover.as_mut().unwrap().candidate = Some(candidate);
+        events.send(NetEvent::Connected(TransportKind::Direct, PeerInfo::local(rcremote::quic::VERSION))).unwrap();
+        events.send(NetEvent::ScreenInfo { w: 2, h: 2, monitor: 0, monitors: 1 }).unwrap();
+        queue_frame(&events, synthetic_frame(2, 2, 0, 2, 42));
+        assert!(!session.update_handover(&agent, "viewer"));
+        assert_eq!(session.route_id.as_deref(), Some("old"));
+
+        let h = session.handover.as_mut().unwrap();
+        h.candidate.as_mut().unwrap().video.deadline = Some(now);
+        let rtt_deadline = h.rtt_deadline.unwrap();
+        assert_eq!(session.handover_deadline(), Some(rtt_deadline));
+
+        let video = &mut session.handover.as_mut().unwrap().candidate.as_mut().unwrap().video;
+        video.observe_rtt(now - Duration::from_secs(2), Some(32));
+        video.observe_rtt(now, Some(34));
+        video.observe_rtt(now + Duration::from_millis(10), Some(120));
+        assert!(!session.update_handover(&agent, "viewer"), "the latest sample in a burst still counts");
+        session.handover.as_mut().unwrap().candidate.as_mut().unwrap().video
+            .observe_rtt(now + Duration::from_millis(11), Some(34));
+
+        session.rtt_observed = None;
+        assert!(!session.update_handover(&agent, "viewer"), "wait through a brief live RTT gap");
+        session.rtt_observed = Some(Instant::now());
+        assert!(session.update_handover(&agent, "viewer"));
+        assert_eq!(session.route_id.as_deref(), Some("direct"));
+        assert_eq!(session.method(), ConnectionMethod::Auto);
+        assert_eq!((session.goal, session.bitrate), (90, 22_000));
+        assert!(session.view_only);
+        assert!(!session.clipboard);
+        assert_eq!(session.authenticated_device, Some([42; 32]));
+    }
+
+    #[test]
+    fn degraded_direct_uses_a_healthy_relay_and_cancels_if_direct_recovers() {
+        let (mut session, mut agent, _old, _previous_candidate) = synthetic_handover();
+        session.cancel_switch(&agent);
+        session.on_connected(TransportKind::Direct, PeerInfo::local(rcremote::quic::VERSION));
+        session.present(&Context::default(), &synthetic_frame(2, 2, 0, 1, 31));
+        let now = Instant::now();
+        session.route_stat_at = Some(now);
+        session.rtt_observed = Some(now);
+        session.rtt = Some(180);
+        session.direct_degraded_since = Some(now);
+        let mut nodes = [
+            relay_node("overloaded", 90, true, true, RelayLatency::Measured(12)),
+            relay_node("healthy", 30, true, true, RelayLatency::Measured(35)),
+        ];
+        for node in &mut nodes {
+            node.measured_at = Some(now);
+        }
+        agent.relay_nodes = Some(Vec::from(nodes).into());
+        session.update_automatic_relay(&agent, "viewer");
+        assert!(session.handover.is_none(), "a single poor RTT should not switch");
+
+        session.direct_degraded_since = Some(now - auto_relay::DIRECT_DEGRADED_FOR);
+        session.update_automatic_relay(&agent, "viewer");
+        assert_eq!(session.handover.as_ref().unwrap().choice.relay_node.as_deref(), Some("healthy"));
+        session.rtt = Some(35);
+        session.direct_degraded_since = None;
+        assert!(!session.update_handover(&agent, "viewer"));
+        assert!(session.handover.is_none());
+        assert_eq!(session.route_id.as_deref(), Some("old"));
+        session.rtt = Some(180);
+        session.direct_degraded_since = Some(now - auto_relay::DIRECT_DEGRADED_FOR);
+        session.update_automatic_relay(&agent, "viewer");
+        assert!(session.handover.is_none(), "a cancelled automatic switch still cools down");
+    }
+
+    #[test]
+    fn candidate_batch_preserves_order_and_stalled_manual_offer_expires() {
+        let (mut session, agent, _old, candidate) = synthetic_handover();
+        candidate.send(NetEvent::ScreenInfo { w: 2, h: 2, monitor: 0, monitors: 1 }).unwrap();
+        queue_frame(&candidate, synthetic_frame(2, 2, 0, 1, 42));
+        for _ in 0..CANDIDATE_EVENT_BUDGET {
+            candidate.send(NetEvent::Connecting("queued".into())).unwrap();
+        }
+        candidate.send(NetEvent::Disconnected("candidate closed".into())).unwrap();
+        assert!(!session.update_handover(&agent, "viewer"));
+        assert!(session.handover.as_ref().unwrap().candidate.is_some());
+        assert!(!session.update_handover(&agent, "viewer"));
+        assert!(session.handover.as_ref().unwrap().candidate.is_none());
+
+        session.handover.as_mut().unwrap().started = Instant::now() - MANUAL_HANDOVER_TIMEOUT;
+        assert!(!session.update_handover(&agent, "viewer"));
+        assert!(session.handover.is_none());
+        assert_eq!(session.route_id.as_deref(), Some("old"));
+        assert!(session.connected());
     }
 
     #[test]
@@ -3421,6 +3582,7 @@ pub(super) mod tests {
             }
             session.detach();
             assert!(session.retry());
+            session.reconnect(&hub, "pc");
             assert_eq!(session.method(), method);
         }
     }
@@ -3592,7 +3754,7 @@ pub(super) mod tests {
         assert_eq!(session.route, Some(TransportKind::Relay));
         rcremote::session::authenticate_host(&mut conn, &std::sync::Mutex::new("test".into()), true).unwrap();
         let deadline = Instant::now() + timeout;
-        while session.handover_deadline().is_none() {
+        while session.handover.as_ref().unwrap().candidate.as_ref().unwrap().video.peer.is_none() {
             assert!(!session.update_handover(&hub, "pc"));
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
@@ -3617,6 +3779,7 @@ pub(super) mod tests {
             }
             assert!(Instant::now() < deadline);
         }
+        session.goal = 90;
         let mut screen = Writer::new();
         screen.u16(1).u16(1).u8(0).u16(2).u8(3);
         outgoing.send(&Frame::new(MsgType::ScreenInfo, 1, screen.finish())).unwrap();
@@ -3659,7 +3822,7 @@ pub(super) mod tests {
             if packet.msg_type == MsgType::SetQuality as u16 {
                 let mut r = Reader::new(&packet.payload);
                 let _quality = r.u32().unwrap();
-                assert_eq!(r.u32().unwrap(), 60);
+                assert_eq!(r.u32().unwrap(), 90);
                 assert_eq!(r.u32().unwrap(), 0);
                 assert_eq!(r.u8().unwrap(), 1);
                 assert_eq!(r.u8().unwrap(), 1); // Restore lock-on-disconnect on the new route.

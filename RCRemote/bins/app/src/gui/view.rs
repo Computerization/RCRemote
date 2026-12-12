@@ -565,9 +565,10 @@ fn draw_settings(
         if windows && setting == SettingRow::Update {
             use super::hardware_encoder_settings;
             let details = format!(
-                "{help}\n\n{}\n{}",
+                "{help}\n\n{}\n{}\n\n{}",
                 hardware_encoder_settings::title(),
                 hardware_encoder_settings::details(),
+                tr!("点击此问号可打开硬件验证。", "Click this help icon to open hardware verification."),
             );
             draw_tooltip(dc, anchor, labels[setting as usize], &details, pal, layout);
             return;

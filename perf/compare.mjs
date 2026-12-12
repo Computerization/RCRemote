@@ -104,7 +104,7 @@ function median(values) {
   return sorted.length % 2 ? sorted[middle] : sorted[middle - 1] / 2 + sorted[middle] / 2;
 }
 
-function compare(baseline, candidate, thresholds) {
+function compare(baseline, candidate, thresholds, durationToleranceMs) {
   if (baseline.size !== candidate.size) throw new Error('group sets differ');
   const groups = [];
   for (const key of [...baseline.keys()].sort()) {
@@ -118,8 +118,16 @@ function compare(baseline, candidate, thresholds) {
     for (const [trial, sample] of before.trials) {
       const match = after.trials.get(trial);
       if (!match) throw new Error('trial sets differ within a group');
-      if (sample.duration_ms !== match.duration_ms) throw new Error('paired durations differ');
-      pairs.push([sample, match]);
+      const durationDifference = Math.abs(sample.duration_ms - match.duration_ms);
+      if (durationDifference > durationToleranceMs
+        || durationDifference > Math.min(sample.duration_ms, match.duration_ms) * 0.05) {
+        throw new Error('paired durations differ beyond tolerance');
+      }
+      // Compare discard counts over the same exposure as the baseline trial.
+      const normalized = durationDifference === 0 ? match : {
+        ...match, drops: match.drops * (sample.duration_ms / match.duration_ms),
+      };
+      pairs.push([sample, normalized]);
     }
 
     const metrics = Object.fromEntries(metricNames.map(name => {
@@ -146,6 +154,7 @@ async function main(args) {
   const files = [];
   let kind = 'measured';
   let thresholdFile;
+  let durationToleranceMs;
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (arg === '--synthetic' && kind === 'measured') {
@@ -153,6 +162,12 @@ async function main(args) {
     } else if (arg === '--thresholds' && !thresholdFile && args[index + 1]
       && !args[index + 1].startsWith('--')) {
       thresholdFile = args[++index];
+    } else if (arg === '--duration-tolerance-ms' && durationToleranceMs === undefined) {
+      const value = args[++index];
+      durationToleranceMs = Number(value);
+      if (!/^\d+$/u.test(value ?? '') || !Number.isSafeInteger(durationToleranceMs)) {
+        throw new Error('invalid duration tolerance');
+      }
     } else if (!arg.startsWith('--')) {
       files.push(arg);
     } else {
@@ -160,7 +175,7 @@ async function main(args) {
     }
   }
   if (files.length !== 2) {
-    throw new Error('usage: node perf/compare.mjs BASELINE.jsonl CANDIDATE.jsonl [--thresholds FILE] [--synthetic]');
+    throw new Error('usage: node perf/compare.mjs BASELINE.jsonl CANDIDATE.jsonl [--thresholds FILE] [--duration-tolerance-ms MS] [--synthetic]');
   }
 
   const [baseline, candidate, thresholds] = await Promise.all([
@@ -168,7 +183,7 @@ async function main(args) {
     load(files[1], 'candidate', kind),
     loadThresholds(thresholdFile),
   ]);
-  const groups = compare(baseline, candidate, thresholds);
+  const groups = compare(baseline, candidate, thresholds, durationToleranceMs ?? 0);
   const passed = groups.every(group => Object.values(group.metrics).every(metric => !metric.regressed));
   console.log(JSON.stringify({ kind, passed, groups }, null, 2));
   return passed ? 0 : 1;

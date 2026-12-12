@@ -1,11 +1,45 @@
 use crate::{
-    hardware_video_capabilities::{self, EncoderDiscovery, HardwareEncoderCapabilities},
+    hardware_video_capabilities::{
+        self, EncoderDiscovery, HardwareEncoderCapabilities, HardwareEncoderVerification, RoundTrip,
+    },
     tr,
 };
-use std::sync::{Once, OnceLock};
+use eframe::egui;
+use std::sync::{Mutex, Once, OnceLock};
 
 static START: Once = Once::new();
 static RESULT: OnceLock<Option<HardwareEncoderCapabilities>> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+enum Verification {
+    Idle,
+    Running,
+    Complete(HardwareEncoderVerification),
+    WorkerUnavailable,
+}
+
+static VERIFICATION: Mutex<Verification> = Mutex::new(Verification::Idle);
+
+fn start_verification() {
+    {
+        let mut state = VERIFICATION.lock().unwrap();
+        if matches!(*state, Verification::Running) {
+            return;
+        }
+        *state = Verification::Running;
+    }
+    if std::thread::Builder::new()
+        .name("hardware-encoder-verification".into())
+        .spawn(|| {
+            let result = hardware_video_capabilities::verify_round_trip();
+            *VERIFICATION.lock().unwrap() = Verification::Complete(result);
+            super::wake();
+        })
+        .is_err()
+    {
+        *VERIFICATION.lock().unwrap() = Verification::WorkerUnavailable;
+    }
+}
 
 pub(super) fn title() -> &'static str {
     tr!("本机硬件编码能力", "Local Hardware Encoder Capabilities")
@@ -47,6 +81,97 @@ pub(super) fn details() -> String {
         "This lists hardware encoders registered with Windows Media Foundation. RCRemote determines which codecs it can offer and stream.",
     );
     format!("{status}\n\n{note}")
+}
+
+pub(super) fn show(ui: &mut egui::Ui) {
+    ui.label(details());
+    ui.separator();
+    ui.label(tr!(
+        "使用 320 × 256、30 FPS 的 NV12 合成画面验证本机编码和解码。通过仅代表该验证格式可用，不能据此判断 RCRemote 能否用该编码串流。",
+        "Verify local encoding and decoding with synthetic 320 × 256 NV12 video at 30 FPS. Passing applies only to this test format and does not establish RCRemote streaming support.",
+    ));
+
+    let state = *VERIFICATION.lock().unwrap();
+    let label = match state {
+        Verification::Complete(_) | Verification::WorkerUnavailable => {
+            tr!("重新验证", "Verify Again")
+        }
+        _ => tr!("验证 HEVC 和 AV1", "Verify HEVC and AV1"),
+    };
+    if ui
+        .add_enabled(
+            !matches!(state, Verification::Running),
+            egui::Button::new(label),
+        )
+        .clicked()
+    {
+        start_verification();
+        ui.ctx().request_repaint();
+    }
+
+    match state {
+        Verification::Idle => {}
+        Verification::Running => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(tr!("正在验证…", "Verifying…"));
+            });
+        }
+        Verification::Complete(result) => {
+            for (codec, status) in [("HEVC", result.hevc), ("AV1", result.av1)] {
+                ui.label(format!("{codec}  {}", describe_verification(status)));
+            }
+        }
+        Verification::WorkerUnavailable => {
+            ui.label(tr!(
+                "无法启动后台验证。",
+                "Could not start background verification."
+            ));
+        }
+    }
+}
+
+pub(super) fn endfield_modal(ctx: &egui::Context) -> bool {
+    let palette = super::theme::palette();
+    let color = super::theme::color;
+    let response = egui::Modal::new(egui::Id::new("hardware-encoder-verification"))
+        .frame(
+            egui::Frame::new()
+                .inner_margin(16)
+                .fill(color(palette.panel))
+                .stroke(egui::Stroke::new(1.0_f32, color(palette.rule))),
+        )
+        .show(ctx, |ui| {
+            ui.set_width((ctx.screen_rect().width() - 56.0).clamp(180.0, 440.0));
+            ui.visuals_mut().override_text_color = Some(color(palette.ink));
+            ui.heading(title());
+            show(ui);
+            ui.button(tr!("关闭", "Close")).clicked()
+        });
+    response.inner || response.should_close()
+}
+
+fn describe_verification(result: RoundTrip) -> String {
+    match result {
+        RoundTrip::VerifiedHardwareDecode => tr!(
+            "硬件编码与硬件解码验证通过",
+            "Hardware encode and hardware decode passed",
+        )
+        .into(),
+        RoundTrip::VerifiedSoftwareDecode => tr!(
+            "硬件编码与软件解码验证通过",
+            "Hardware encode and software decode passed",
+        )
+        .into(),
+        RoundTrip::EncoderNotFound => tr!("未找到硬件编码器", "Hardware encoder not found").into(),
+        RoundTrip::MediaFoundationUnavailable => {
+            tr!("Media Foundation 不可用", "Media Foundation unavailable").into()
+        }
+        RoundTrip::Failed { hresult } => tr!(
+            format!("往返验证失败（0x{:08X}）", hresult as u32),
+            format!("Round-trip verification failed (0x{:08X})", hresult as u32),
+        ),
+    }
 }
 
 fn describe(result: EncoderDiscovery) -> String {

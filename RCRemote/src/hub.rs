@@ -244,6 +244,10 @@ pub struct SyncRequest {
     pub route_switches: BTreeMap<String, ConnectRequest>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub direct_checks: BTreeMap<String, Vec<SocketAddrV4>>,
+    /// Negative LAN checks can arrive before the host finishes STUN. A caller
+    /// advertising this flag can handle an empty address list via rendezvous.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_rendezvous: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

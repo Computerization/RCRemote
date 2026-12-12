@@ -1,7 +1,7 @@
 use crate::directory::Node;
 use crate::store::{QueueError, RelayUpdate};
 use crate::{bearer, database_error, require_admin, App};
-use axum::extract::{Path, State};
+use axum::extract::{rejection::JsonRejection, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
@@ -80,9 +80,10 @@ pub async fn queue(
     State(app): State<App>,
     Path(node): Path<String>,
     headers: HeaderMap,
-    Json(request): Json<QueueRequest>,
+    request: Result<Json<QueueRequest>, JsonRejection>,
 ) -> Result<Json<RelayUpdate>, AdminError> {
     require_admin(&app, &headers).map_err(|status| (status, "需要组织管理员密钥"))?;
+    let Json(request) = request.map_err(|error| (error.status(), "中继更新请求格式无效"))?;
     let version = Catalog::target_version(&request.version).map_err(catalog_error)?;
     {
         let directory = app.directory.lock().unwrap();

@@ -878,6 +878,13 @@ impl Controller {
         };
 
         let modal_active = close_modal || self.organization_page.confirming_logout() || snapshot.update_prompt.is_some();
+        #[cfg(windows)]
+        let hardware_dialog = !modal_active
+            && layout.page == Page::Settings
+            && snapshot.settings_platform == super::state::SettingsPlatform::Windows
+            && self.note_row == Some(super::layout::SettingRow::Update as u8);
+        #[cfg(windows)]
+        let modal_active = modal_active || hardware_dialog;
         let primary_press = ctx.input(|i| i.events.iter().find_map(|event| match event {
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
             _ => None,
@@ -970,6 +977,12 @@ impl Controller {
                     }
                 }
             });
+
+        #[cfg(windows)]
+        if hardware_dialog && super::hardware_encoder_settings::endfield_modal(ctx) {
+            self.note_row = None;
+            ctx.request_repaint();
+        }
 
         let confirming_logout = self.organization_page.confirming_logout();
         if !close_modal && confirming_logout {

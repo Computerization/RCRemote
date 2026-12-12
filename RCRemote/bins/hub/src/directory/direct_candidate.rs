@@ -11,8 +11,8 @@ use std::time::Instant;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CandidateRequest {
-    id: String,
-    address: SocketAddrV4,
+    pub(super) id: String,
+    pub(super) address: SocketAddrV4,
 }
 
 #[derive(Serialize)]
@@ -46,7 +46,7 @@ pub(crate) async fn exchange_direct_candidate(
 }
 
 impl Directory {
-    fn direct_candidate(
+    pub(super) fn direct_candidate(
         &mut self,
         token: &str,
         request: CandidateRequest,
@@ -83,7 +83,10 @@ impl Directory {
             .authorized_pair(&link.controller, &link.host)
             .ok_or(rejected)?;
         let participants = [(&link.controller, controller), (&link.host, host)];
-        if participants[side].1.owner != user.account {
+        if participants[side].1.owner != user.account
+            || !supports_nat_attempt(&controller.device.version)
+            || !supports_nat_attempt(&host.device.version)
+        {
             return Err(rejected);
         }
 

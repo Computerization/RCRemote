@@ -189,6 +189,15 @@ impl Session {
         self.modes = None;
     }
 
+    pub(super) fn restore_handover_display(&mut self) {
+        if let Some(saved) = &mut self.remembered {
+            // The session already holds the user's live settings. In particular
+            // a candidate with no device ID must not reload legacy defaults.
+            saved.restore =
+                (saved.monitor != 0 || saved.resolution.is_some()).then_some(Restore::Monitor);
+        }
+    }
+
     pub(super) fn restore_display(&mut self) {
         let (Some(saved), Some(handle)) = (&mut self.remembered, &self.handle) else {
             return;

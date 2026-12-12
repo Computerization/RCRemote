@@ -47,6 +47,10 @@ pub(crate) fn take(token: &str) -> Option<RequestBuilder> {
     request
 }
 
+pub(super) fn enabled() -> bool {
+    std::env::var_os("RCR_STUN_SERVER").is_none_or(|s| !s.to_string_lossy().trim().is_empty())
+}
+
 fn public(peer: SocketAddrV4) -> bool {
     let ip = peer.ip();
     peer.port() >= 1024
@@ -138,6 +142,15 @@ pub(super) fn rendezvous(
             .json(&serde_json::json!({"id":id,"address":address}))
             .send()
             .ok()?;
+        // The first host registration may race the Ready heartbeat. Retry
+        // only that narrow case, never authentication or policy denials.
+        if response.status() == reqwest::StatusCode::NOT_FOUND
+            && matches!(role, UdpProbeRole::Responder)
+            && limit.saturating_duration_since(Instant::now()) > Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
         if !response.status().is_success() {
             return None;
         }
@@ -163,7 +176,9 @@ pub(super) fn rendezvous(
         key: &key,
         attempt_id,
     };
-    let peer = nat::probe_udp_peer(&socket, &session, Duration::from_millis(1850)).ok()?;
+    let peer = session
+        .probe_cancellable(&socket, Duration::from_millis(1850), &cancelled)
+        .ok()?;
     (!cancelled()).then_some((socket, peer))
 }
 
@@ -176,4 +191,39 @@ pub(crate) fn dial(
         attempt.is_cancelled()
     })?;
     rcremote::quic::QuicTransport::connect_organization_on(socket, peer, id, token, attempt).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn candidate_tickets_are_single_use_and_revoked_on_job_drop() {
+        let http = reqwest::blocking::Client::new();
+        let request = || http.post("http://127.0.0.1:1/direct-candidate");
+        let old = Permit::new("fixture-first", request());
+        let current = Permit::new("fixture-first", request());
+        drop(old);
+        assert!(take("fixture-first").is_some());
+        assert!(take("fixture-first").is_none());
+        drop(current);
+        let unused = Permit::new("fixture-second", request());
+        drop(unused);
+        assert!(take("fixture-second").is_none());
+    }
+
+    #[test]
+    fn candidate_rejects_local_special_and_privileged_endpoints() {
+        for value in [
+            "127.0.0.1:4444",
+            "10.1.2.3:3478",
+            "100.64.0.1:3000",
+            "169.254.1.2:9876",
+            "192.0.2.2:8888",
+            "239.1.1.1:1300",
+            "8.8.8.8:53",
+        ] {
+            assert!(!public(value.parse().unwrap()), "{value}");
+        }
+        assert!(public("8.8.8.8:40000".parse().unwrap()));
+    }
 }

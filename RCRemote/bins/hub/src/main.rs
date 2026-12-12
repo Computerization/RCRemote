@@ -555,10 +555,13 @@ fn bearer(headers: &HeaderMap) -> Result<&str, StatusCode> {
 }
 
 fn bearer_value(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+    let values = headers.get_all(header::AUTHORIZATION);
+    let mut values = values.iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    value.to_str().ok()?.strip_prefix("Bearer ")
 }
 
 async fn refresh_authorizations(app: App) {

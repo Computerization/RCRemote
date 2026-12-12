@@ -99,11 +99,19 @@ pub fn run(address: &str) -> Result<(), String> {
     })?;
     attempt.finish();
 
-    let mut conn = Conn::new(Box::new(transport)).map_err(describe)?;
+    let conn = Conn::new(Box::new(transport)).map_err(describe)?;
     if conn.channel_binding().map_err(describe)?.is_none() {
         conn.shutdown();
         return Err("Sharing requires a channel-bound QUIC connection.".into());
     }
+    authenticate_and_share(conn, token, format)
+}
+
+fn authenticate_and_share(
+    mut conn: Conn,
+    token: String,
+    format: ShareFormat,
+) -> Result<(), String> {
     let authentication = session::authenticate_host(&mut conn, &Mutex::new(token), true);
     match authentication {
         Ok(Some(_)) => share(conn, format),
@@ -216,11 +224,12 @@ fn share(conn: Conn, ShareFormat { width, height, fps }: ShareFormat) -> Result<
                     Duration::from_millis(250),
                     false,
                 ) {
-                    Ok(_) => {
+                    Ok(report) if report.delivered => {
                         std::mem::swap(&mut previous, &mut rgb);
                         rgb.resize(pixels * 3, 0);
                         last_sent = Some(std::time::Instant::now());
                     }
+                    Ok(_) => {}
                     Err(_) if cancelled.load(Ordering::Acquire) => break,
                     Err(error) => return Err(describe(error)),
                 }
@@ -260,4 +269,118 @@ fn receive_controls(mut reader: ConnReader, writer: &Mutex<ConnWriter>, cancelle
     }
     cancelled.store(true, Ordering::Release);
     reader.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcremote::assembler::FrameAssembler;
+    use rcremote::proto::Reader;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "requires an isolated Xvfb, ffmpeg, zenity and local consent/stop actions"]
+    fn xvfb_read_only_share_delivers_a_decodable_frame() {
+        let display = std::env::var("DISPLAY").expect("set DISPLAY to an isolated Xvfb");
+        assert_eq!(
+            std::env::var("RCR_X11_TEST_DISPLAY").as_deref(),
+            Ok(display.as_str())
+        );
+        let key = relay::random_secret();
+        let service = quic::relay::Service::loopback(key.clone()).unwrap();
+        let address = format!("127.0.0.1:{}", service.port());
+        let (room, room_key) = relay::reserve_room(&key, 4_000);
+        let token = relay::random_secret();
+        let format = ShareFormat::parse("320x180@8").unwrap();
+        let (registered, ready) = mpsc::channel();
+        let host_address = address.clone();
+        let host_room = room.clone();
+        let host_token = token.clone();
+        let attempt = Arc::new(ConnectAttempt::default());
+        let host_attempt = Arc::clone(&attempt);
+        let host = thread::spawn(move || {
+            let transport = quic::relay::connect(
+                &host_address,
+                &host_room,
+                Some(&room_key),
+                true,
+                &host_attempt,
+                Duration::from_secs(5),
+                |_| {
+                    let _ = registered.send(());
+                },
+            )?;
+            let conn = Conn::new(Box::new(transport)).map_err(describe)?;
+            authenticate_and_share(conn, host_token, format)
+        });
+        if ready.recv_timeout(Duration::from_secs(5)).is_err() {
+            attempt.cancel();
+            panic!("test host did not register");
+        }
+        let transport = quic::relay::connect(
+            &address,
+            &room,
+            None,
+            false,
+            &ConnectAttempt::default(),
+            Duration::from_secs(5),
+            |_| {},
+        )
+        .unwrap();
+        let mut conn = Conn::new(Box::new(transport)).unwrap();
+        assert!(conn.channel_binding().unwrap().is_some());
+        session::authenticate_client(&mut conn, "Xvfb viewer", &token, true).unwrap();
+        let (mut reader, mut writer) = conn.into_split();
+        let mut video = reader.video_receiver().unwrap();
+
+        assert!(reader
+            .recv_timeout(Duration::from_millis(250))
+            .unwrap()
+            .is_none());
+        assert!(video.try_recv().is_none());
+        eprintln!("Xvfb test: approve the local share prompt");
+        let screen = reader
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .expect("ScreenInfo");
+        assert_eq!(screen.msg_type, MsgType::ScreenInfo as u16);
+        assert_eq!(screen.seq, EPOCH);
+        let mut info = Reader::new(&screen.payload);
+        assert_eq!((info.u16().unwrap(), info.u16().unwrap()), (320, 180));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let packet = loop {
+            if let Some(packet) = video.try_recv() {
+                break packet;
+            }
+            assert!(Instant::now() < deadline, "no QUIC video packet");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(packet.epoch, EPOCH);
+        assert_eq!(util::crc32(packet.payload()), packet.begin.crc);
+        let canvas = FrameAssembler::new()
+            .assemble(&packet.begin, &packet.tiles, packet.payload())
+            .unwrap()
+            .expect("complete desktop frame");
+        assert_eq!(canvas.len(), 320 * 180 * 4);
+        // Zenity is visible on the isolated server, so captured pixels must
+        // include actual non-black X11 content.
+        assert!(canvas.chunks_exact(4).any(|pixel| pixel[..3] != [0, 0, 0]));
+
+        writer
+            .send(&Frame::new(MsgType::Ping, 42, Vec::new()))
+            .unwrap();
+        let pong = reader
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .expect("Pong");
+        assert_eq!((pong.msg_type, pong.seq), (MsgType::Pong as u16, 42));
+
+        eprintln!("Xvfb test: close the local Stop sharing dialog");
+        assert!(
+            reader.recv_timeout(Duration::from_secs(10)).is_err(),
+            "local stop must close the viewer connection"
+        );
+        host.join().unwrap().unwrap();
+    }
 }

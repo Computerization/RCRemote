@@ -25,7 +25,46 @@ The comparator requires the following fields. This example is tagged synthetic a
 - `duration_ms` is the measured interval after warm-up. `fps` is average delivered frames per second, `rtt_ms` is average round-trip time in milliseconds, `kbps` is average bitrate in decimal kilobits per second, and `drops` is the count of dropped frames in that interval. Use the same measurement points and drop definition in both runs.
 - Aggregated logs that omit a required dimension, trial ID or metric cannot establish a valid pair on their own. Supply dimensions from the run configuration and derive metrics from the trial window when the source data supports it.
 
-The comparator rejects missing or extra groups or trials, duplicate trials within a group, differing paired durations, unexpected fields, invalid values and mixed provenance. A trial identifier may be reused across groups. Input order has no effect.
+The comparator rejects missing or extra groups or trials, duplicate trials within a group, paired durations outside the configured tolerance, unexpected fields, invalid values and mixed provenance. A trial identifier may be reused across groups. Input order has no effect.
+
+## Extract receiver logs locally
+
+```sh
+node perf/extract.mjs /local/run/baseline.json > /local/run/baseline.jsonl
+node perf/extract.mjs /local/run/candidate.json > /local/run/candidate.jsonl
+node perf/compare.mjs /local/run/baseline.jsonl /local/run/candidate.jsonl --duration-tolerance-ms 100
+```
+
+Create a local JSON manifest for each run using this structure. Set the kind to `measured` only for captured RCRemote logs. For authored or generated fixtures use `"kind": "synthetic"` and pass `--synthetic` to both commands. The extractor checks the declaration and cannot independently establish the file's origin.
+
+```json
+{
+  "kind": "measured",
+  "trials": [
+    {
+      "file": "viewer-trial-1.log",
+      "trial": "trial-1",
+      "source": "host-a",
+      "destination": "viewer-a",
+      "width": 1920,
+      "height": 1080,
+      "codec": "desktop",
+      "target_fps": 60,
+      "transport": "Direct",
+      "path": "direct-lan",
+      "scenario": "desktop-motion",
+      "first_window": 3,
+      "windows": 10
+    }
+  ]
+}
+```
+
+- `file` is relative to the manifest directory unless absolute. For a log with more than one client session, add the 16-character lowercase hex `session` tag from the desired `[client:…]` record. Window numbering starts at 1 within that session and counts only `receive` records. Choose consecutive windows after warm-up. Use the same window count for paired trials and at least three distinct trials per comparison group.
+- Supply pseudonyms for endpoints, path, scenario and trial. They use lowercase letters, digits and single hyphens, up to 24 characters. The CLI copies those aliases verbatim. The output omits log paths, raw session IDs, timestamps, free-form messages and unrelated fields. Keep manifests and raw logs local.
+- The declared transport is one of `Direct`, `Relay` or `UdpPunch`. The receiver codec is `desktop` or `h264`. The extractor verifies codec in every selected record, and checks transport, ScreenInfo size and target FPS when the corresponding log context is present. ScreenInfo describes the advertised viewport. For resolution-controlled comparisons, ensure the setup holds the actual transmitted resolution fixed and matches that viewport. The logs cannot prove that there were no unreported changes within a window.
+- FPS comes from total `frames` divided by the sum of `window_ms`. Bitrate and application ping RTT are time-weighted averages of the logged `kbps` and `rtt_ms`. A missing ping RTT invalidates a selected window. For this adapter, `drops` means receiver discards, computed from `invalid + replaced` as in RCRemote's client statistics. Use that same definition on both sides. `gap_recoveries` counts recovery events and is excluded.
+- The output preserves the actual duration. Comparisons require exact paired durations by default. With `--duration-tolerance-ms`, a pair may differ by at most the requested milliseconds and 5% of the shorter duration. For accepted unequal pairs, the candidate discard count is scaled to the baseline interval. FPS, RTT and bitrate already have the same units in both trials.
 
 ## Thresholds and reporting
 

@@ -105,6 +105,7 @@ impl State {
 }
 
 enum Command {
+    DirectChecked(String),
     Apply(Settings),
     Login(Option<(String, Option<String>)>, Option<(PersonalSession, u64)>),
     CancelLogin,
@@ -427,31 +428,41 @@ impl Drop for Agent {
 
 struct DirectCheck {
     id: String,
-    attempt: std::sync::Arc<rcremote::transport::ConnectAttempt>,
-    result: std::sync::Arc<std::sync::Mutex<Option<Vec<SocketAddrV4>>>>,
+    attempts: Vec<Arc<rcremote::transport::ConnectAttempt>>,
+    result: Arc<std::sync::Mutex<Option<Vec<SocketAddrV4>>>>,
 }
 
 impl DirectCheck {
-    fn start(id: String, addresses: Vec<SocketAddrV4>) -> Self {
+    fn start(id: String, addresses: Vec<SocketAddrV4>, wake: Sender<Command>) -> Self {
+        let mut unique = Vec::with_capacity(4);
+        for address in addresses.into_iter().take(4) {
+            if !unique.contains(&address) { unique.push(address); }
+        }
         let check = Self {
-            id,
-            attempt: Default::default(),
+            id, attempts: (0..unique.len()).map(|_| Arc::default()).collect(),
             result: Default::default(),
         };
-        let attempt = check.attempt.clone();
+        let attempts = check.attempts.clone();
         let result = check.result.clone();
+        let offer = check.id.clone();
+        // Each preview needs its own cancellation handle. Publish the first
+        // compatible route without waiting for unrelated silent interfaces.
         std::thread::spawn(move || {
-            let mut reachable = Vec::new();
-            for address in addresses.into_iter().take(4) {
-                if attempt.is_cancelled() {
-                    break;
-                }
-                if crate::connection::direct_reachable(address, &attempt) {
-                    reachable.push(address);
-                }
-                attempt.finish();
+            let (tx, rx) = mpsc::channel();
+            for (address, attempt) in unique.into_iter().zip(attempts.iter().cloned()) {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    if !attempt.is_cancelled() && crate::connection::direct_reachable(address, &attempt) {
+                        let _ = tx.send(address);
+                    }
+                    attempt.finish();
+                });
             }
+            drop(tx);
+            let reachable = rx.recv().ok().into_iter().collect();
+            for attempt in attempts { attempt.cancel(); }
             *result.lock().unwrap() = Some(reachable);
+            let _ = wake.send(Command::DirectChecked(offer));
         });
         check
     }
@@ -459,7 +470,7 @@ impl DirectCheck {
 
 impl Drop for DirectCheck {
     fn drop(&mut self) {
-        self.attempt.cancel();
+        for attempt in &self.attempts { attempt.cancel(); }
     }
 }
 
@@ -492,7 +503,6 @@ struct Worker {
     state: State,
     #[cfg(windows)]
     hosting: host::Hosting,
-    #[cfg(windows)]
     sender: Sender<Command>,
     addresses: Vec<SocketAddrV4>,
     login_at: Option<(Instant, Instant)>,
@@ -517,7 +527,7 @@ impl Worker {
         sender: Sender<Command>,
     ) -> Self {
         #[cfg(not(windows))]
-        let _ = (platform_host, sender);
+        let _ = platform_host;
         Self {
             http,
             profile,
@@ -525,7 +535,6 @@ impl Worker {
             state,
             #[cfg(windows)]
             hosting: host::Hosting::new(platform_host),
-            #[cfg(windows)]
             sender,
             addresses: Vec::new(),
             login_at: None,
@@ -578,6 +587,11 @@ impl Worker {
 
     fn command(&mut self, command: Command) {
         match command {
+            Command::DirectChecked(id) => {
+                if self.jobs.values().any(|job| job.check.as_ref().is_some_and(|c| c.id == id)) {
+                    self.next_sync = Instant::now();
+                }
+            }
             Command::Apply(settings) => {
                 self.state.status = match self.apply(settings) {
                     Ok(()) => tr!("组织接入设置已保存", "Organization settings saved").into(),
@@ -1110,6 +1124,7 @@ impl Worker {
             usage: Vec::new(),
             route_switches,
             direct_checks,
+            can_rendezvous: self.direct_candidates && punch::enabled(),
             name: self.profile.name.clone(),
             can_host,
             allow_cross_account: can_host && self.profile.allow_cross_account,
@@ -1237,7 +1252,7 @@ impl Worker {
                 self.failed(&slot, tr!("当前组织服务版本不支持切换连接方式", "This organization service version cannot change connection methods").into());
             }
         }
-        self.direct_candidates = reply.supports_direct_candidates;
+        self.direct_candidates = reply.supports_direct_candidates && punch::enabled();
         self.state.service_version = reply.version;
         self.state.devices = reply.devices;
         self.state.boot_devices = reply.boot_devices;
@@ -1351,7 +1366,7 @@ impl Worker {
                 if job.method == ConnectionMethod::Direct
                     && job.check.as_ref().is_none_or(|c| c.id != id)
                 {
-                    job.check = Some(DirectCheck::start(id, addresses));
+                    job.check = Some(DirectCheck::start(id, addresses, self.sender.clone()));
                 }
             }
             Some(Outgoing::Ready { mut route }) if job.id.as_ref() != Some(&route.id) => {

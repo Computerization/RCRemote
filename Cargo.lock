@@ -3061,6 +3061,7 @@ dependencies = [
  "eframe",
  "flate2",
  "fontdb",
+ "half",
  "image",
  "raw-window-handle",
  "rcremote",

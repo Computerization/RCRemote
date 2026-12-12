@@ -2219,3 +2219,310 @@ fn missing_method_uses_auto_and_legacy_relay_only_still_skips_direct() {
     );
     assert!(matches!(reply.outgoing, Some(Outgoing::Failed {message}) if message.contains("中继")));
 }
+
+struct CandidateFixture {
+    directory: Directory,
+    controller: String,
+    host: String,
+    offer: String,
+    host_id: String,
+}
+
+fn candidate_sync(
+    directory: &mut Directory,
+    token: &str,
+    version: &str,
+    mut request: SyncRequest,
+) -> SyncReply {
+    request.version = version.into();
+    request.protocol = rcremote::quic::VERSION;
+    directory
+        .sync(token, request, Instant::now(), |_| true)
+        .unwrap()
+        .unwrap()
+}
+
+impl CandidateFixture {
+    fn new(controller_version: &str, host_version: &str) -> Self {
+        let mut directory = directory(
+            vec![],
+            vec![AccessRule {
+                controller: 1,
+                host_owner: 2,
+                controller_device: None,
+                host_device: None,
+            }],
+        );
+        let controller = token(&mut directory, 1);
+        let host_token = token(&mut directory, 2);
+        let host_sync = |reports| SyncRequest {
+            allow_cross_account: true,
+            ..host(true, reports)
+        };
+        candidate_sync(&mut directory, &host_token, host_version, host_sync(vec![]));
+        let host_id = directory
+            .store
+            .user(&token_hash(&host_token))
+            .unwrap()
+            .unwrap()
+            .id;
+        candidate_sync(
+            &mut directory,
+            &controller,
+            controller_version,
+            SyncRequest {
+                connect_to: Some(ConnectRequest {
+                    connection_method: ConnectionMethod::Direct,
+                    ..request(host_id.clone(), &SessionKey::new(), 20_000)
+                }),
+                ..Default::default()
+            },
+        );
+        let offer = candidate_sync(&mut directory, &host_token, host_version, host_sync(vec![]))
+            .offers
+            .remove(0)
+            .id;
+        candidate_sync(
+            &mut directory,
+            &host_token,
+            host_version,
+            host_sync(vec![Report {
+                offer_id: offer.clone(),
+                phase: Phase::Ready,
+                public_key: Some(SessionKey::new().public_key()),
+            }]),
+        );
+        Self {
+            directory,
+            controller,
+            host: host_token,
+            offer,
+            host_id,
+        }
+    }
+
+    fn exchange(
+        &mut self,
+        host_side: bool,
+        address: SocketAddrV4,
+    ) -> Result<Option<SocketAddrV4>, axum::http::StatusCode> {
+        let token = if host_side {
+            &self.host
+        } else {
+            &self.controller
+        };
+        self.directory.direct_candidate(
+            token,
+            direct_candidate::CandidateRequest {
+                id: self.offer.clone(),
+                address,
+            },
+            Some(*address.ip()),
+            |_| true,
+        )
+    }
+
+    fn empty_check(&mut self, controller_version: &str, can_rendezvous: bool) -> SyncReply {
+        candidate_sync(
+            &mut self.directory,
+            &self.controller,
+            controller_version,
+            SyncRequest {
+                direct_checks: BTreeMap::from([(self.offer.clone(), Vec::new())]),
+                can_rendezvous,
+                ..Default::default()
+            },
+        )
+    }
+}
+
+#[test]
+fn direct_candidate_requires_the_link_participants_and_current_authorization() {
+    use axum::http::StatusCode;
+
+    let mut f = CandidateFixture::new("1.8.40", "1.8.40");
+    let address: SocketAddrV4 = "1.1.1.1:43210".parse().unwrap();
+    let outsider = token(&mut f.directory, 1);
+    for (credential, denied_owner, expected) in [
+        (random_secret(), None, StatusCode::UNAUTHORIZED),
+        (outsider, None, StatusCode::NOT_FOUND),
+        (f.controller.clone(), Some(1), StatusCode::UNAUTHORIZED),
+        (f.controller.clone(), Some(2), StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(
+            f.directory.direct_candidate(
+                &credential,
+                direct_candidate::CandidateRequest {
+                    id: f.offer.clone(),
+                    address
+                },
+                Some(*address.ip()),
+                |owner| Some(owner) != denied_owner,
+            ),
+            Err(expected)
+        );
+    }
+    assert_eq!(f.directory.links[0].direct_candidates, [None; 2]);
+
+    assert_eq!(f.exchange(true, address), Ok(None));
+    let caller_address = "8.8.8.8:53210".parse().unwrap();
+    assert_eq!(f.exchange(false, caller_address), Ok(Some(address)));
+    // Revoke directly in the store to leave the in-memory sync lease stale.
+    assert!(f
+        .directory
+        .store
+        .revoke(&f.host_id, "device_revoked")
+        .unwrap());
+    assert_eq!(
+        f.exchange(false, caller_address),
+        Err(StatusCode::NOT_FOUND)
+    );
+    assert_eq!(f.exchange(true, address), Err(StatusCode::UNAUTHORIZED));
+    f.directory.refresh_authorizations(Instant::now(), |_| true);
+    assert!(f.directory.links.is_empty());
+}
+
+#[test]
+fn direct_candidate_rejects_wrong_source_and_pins_the_first_port_per_side() {
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+
+    let mut f = CandidateFixture::new("1.8.40", "1.8.40");
+    let address: SocketAddrV4 = "1.1.1.1:43210".parse().unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("x-rcremote-client-ip", HeaderValue::from_static("1.1.1.1"));
+    for (source, trust_proxy) in [("8.8.8.8:443", true), ("127.0.0.1:443", false)] {
+        let observed =
+            crate::location::observed_public_ipv4(source.parse().unwrap(), &headers, trust_proxy);
+        assert_eq!(
+            f.directory.direct_candidate(
+                &f.host,
+                direct_candidate::CandidateRequest {
+                    id: f.offer.clone(),
+                    address
+                },
+                observed,
+                |_| true,
+            ),
+            Err(StatusCode::FORBIDDEN)
+        );
+    }
+    assert_eq!(f.directory.links[0].direct_candidates, [None; 2]);
+    let observed =
+        crate::location::observed_public_ipv4("127.0.0.1:443".parse().unwrap(), &headers, true);
+    assert_eq!(
+        f.directory.direct_candidate(
+            &f.host,
+            direct_candidate::CandidateRequest {
+                id: f.offer.clone(),
+                address
+            },
+            observed,
+            |_| true,
+        ),
+        Ok(None)
+    );
+    assert_eq!(
+        f.exchange(true, "1.1.1.1:43211".parse().unwrap()),
+        Err(StatusCode::CONFLICT)
+    );
+    assert_eq!(f.exchange(false, address), Err(StatusCode::CONFLICT));
+    let other_port = "1.1.1.1:43212".parse().unwrap();
+    assert_eq!(f.exchange(false, other_port), Ok(Some(address)));
+    assert_eq!(f.exchange(true, address), Ok(Some(other_port)));
+}
+
+#[test]
+fn direct_candidate_rejects_legacy_peers_and_preserves_empty_check_failure() {
+    use axum::http::StatusCode;
+    let address = "1.1.1.1:43210".parse().unwrap();
+    for (controller, host) in [("1.8.39", "1.8.40"), ("1.8.40", "1.8.39")] {
+        let mut f = CandidateFixture::new(controller, host);
+        assert_eq!(f.exchange(true, address), Err(StatusCode::NOT_FOUND));
+        assert_eq!(f.exchange(false, address), Err(StatusCode::NOT_FOUND));
+        assert!(matches!(
+            f.empty_check(controller, true).outgoing,
+            Some(Outgoing::Failed { .. })
+        ));
+        assert!(f.directory.links.is_empty());
+    }
+
+    let mut f = CandidateFixture::new("1.8.40", "1.8.40");
+    assert!(matches!(
+        f.empty_check("1.8.40", false).outgoing,
+        Some(Outgoing::Failed { .. })
+    ));
+}
+
+#[test]
+fn direct_candidate_rendezvous_survives_empty_check_before_host_stun() {
+    use axum::http::StatusCode;
+    let mut f = CandidateFixture::new("1.8.40", "1.8.40");
+    let controller_address = "8.8.8.8:53210".parse().unwrap();
+    let host_address = "1.1.1.1:43210".parse().unwrap();
+    let reply = f.empty_check("1.8.40", true);
+    let Some(Outgoing::Ready { route }) = reply.outgoing else {
+        panic!("expected an empty direct route while the host is still probing");
+    };
+    assert_eq!(route.id, f.offer);
+    assert!(matches!(route.path, Path::Direct { addresses } if addresses.is_empty()));
+    assert_eq!(f.directory.links[0].direct_candidates, [None; 2]);
+
+    assert_eq!(f.exchange(false, controller_address), Ok(None));
+    assert_eq!(f.exchange(true, host_address), Ok(Some(controller_address)));
+    assert_eq!(
+        f.exchange(false, controller_address),
+        Ok(Some(host_address))
+    );
+
+    candidate_sync(
+        &mut f.directory,
+        &f.host,
+        "1.8.40",
+        SyncRequest {
+            allow_cross_account: true,
+            ..host(
+                true,
+                vec![Report {
+                    offer_id: f.offer.clone(),
+                    phase: Phase::Active,
+                    public_key: None,
+                }],
+            )
+        },
+    );
+    assert_eq!(f.directory.links[0].direct_candidates, [None; 2]);
+    assert_eq!(
+        f.exchange(false, controller_address),
+        Err(StatusCode::NOT_FOUND)
+    );
+}
+
+#[test]
+fn direct_candidate_host_first_allows_empty_check_but_cannot_extend_the_deadline() {
+    use axum::http::StatusCode;
+
+    let mut f = CandidateFixture::new("1.8.40", "1.8.40");
+    let host_address = "1.1.1.1:43210".parse().unwrap();
+    let controller_address = "8.8.8.8:53210".parse().unwrap();
+    assert_eq!(f.exchange(true, host_address), Ok(None));
+    let Some(Outgoing::Ready { route }) = f.empty_check("1.8.40", false).outgoing else {
+        panic!("expected the trusted host candidate to allow rendezvous");
+    };
+    assert!(matches!(route.path, Path::Direct { addresses } if addresses.is_empty()));
+    let deadline = f.directory.links[0].deadline;
+    assert_eq!(
+        f.exchange(false, controller_address),
+        Ok(Some(host_address))
+    );
+    assert_eq!(f.directory.links[0].deadline, deadline);
+
+    let expired = Instant::now();
+    f.directory.links[0].deadline = expired;
+    assert_eq!(
+        f.exchange(false, controller_address),
+        Err(StatusCode::NOT_FOUND)
+    );
+    assert_eq!(f.exchange(true, host_address), Err(StatusCode::NOT_FOUND));
+    f.directory.tick(expired);
+    assert!(f.directory.links.is_empty());
+}

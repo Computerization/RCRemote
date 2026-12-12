@@ -12,6 +12,7 @@ const CHALLENGE_START: usize = SESSION_START + 16;
 const BODY_LEN: usize = CHALLENGE_START + 16;
 const PACKET_LEN: usize = BODY_LEN + 32;
 const TICK: Duration = Duration::from_millis(150);
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 const LINGER: Duration = Duration::from_millis(450);
 const MAX_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_RECEIVED: usize = 256;
@@ -81,41 +82,59 @@ pub fn probe_udp_peer(
     session: &UdpProbeSession<'_>,
     timeout: Duration,
 ) -> io::Result<SocketAddr> {
-    let expected_peer = canonical_endpoint(session.peer);
-    let peer_ip = expected_peer.ip();
-    if !(LINGER..=MAX_TIMEOUT).contains(&timeout)
-        || expected_peer.port() == 0
-        || peer_ip.is_unspecified()
-        || peer_ip.is_multicast()
-        || matches!(peer_ip, IpAddr::V4(ip) if ip.is_broadcast())
-        || socket.peer_addr().is_ok()
-        || canonical_endpoint(socket.local_addr()?) == expected_peer
-    {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "invalid UDP probe parameters",
-        ));
+    session.probe_cancellable(socket, timeout, || false)
+}
+
+impl UdpProbeSession<'_> {
+    /// Like [`probe_udp_peer`], with cooperative cancellation. The predicate
+    /// should return quickly. Cancellation returns `ErrorKind::Interrupted`
+    /// after restoring socket options.
+    pub fn probe_cancellable(
+        &self,
+        socket: &UdpSocket,
+        timeout: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<SocketAddr> {
+        if cancelled() {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        let expected_peer = canonical_endpoint(self.peer);
+        let peer_ip = expected_peer.ip();
+        if !(LINGER..=MAX_TIMEOUT).contains(&timeout)
+            || expected_peer.port() == 0
+            || peer_ip.is_unspecified()
+            || peer_ip.is_multicast()
+            || matches!(peer_ip, IpAddr::V4(ip) if ip.is_broadcast())
+            || socket.peer_addr().is_ok()
+            || canonical_endpoint(socket.local_addr()?) == expected_peer
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid UDP probe parameters",
+            ));
+        }
+
+        let mut local_challenge = [0; 16];
+        getrandom::getrandom(&mut local_challenge)
+            .map_err(|e| io::Error::other(format!("cannot generate UDP probe challenge: {e}")))?;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, self.key);
+        let read_timeout = socket.read_timeout()?;
+        let write_timeout = socket.write_timeout()?;
+
+        let result = exchange(
+            socket,
+            self,
+            expected_peer,
+            &key,
+            &local_challenge,
+            timeout,
+            &cancelled,
+        );
+        let read_restored = socket.set_read_timeout(read_timeout);
+        let write_restored = socket.set_write_timeout(write_timeout);
+        read_restored.and(write_restored)?;
+        result.map(|()| self.peer)
     }
-
-    let mut local_challenge = [0; 16];
-    getrandom::getrandom(&mut local_challenge)
-        .map_err(|e| io::Error::other(format!("cannot generate UDP probe challenge: {e}")))?;
-    let key = hmac::Key::new(hmac::HMAC_SHA256, session.key);
-    let read_timeout = socket.read_timeout()?;
-    let write_timeout = socket.write_timeout()?;
-
-    let result = exchange(
-        socket,
-        session,
-        expected_peer,
-        &key,
-        &local_challenge,
-        timeout,
-    );
-    let read_restored = socket.set_read_timeout(read_timeout);
-    let write_restored = socket.set_write_timeout(write_timeout);
-    read_restored.and(write_restored)?;
-    result.map(|()| session.peer)
 }
 
 fn exchange(
@@ -125,6 +144,7 @@ fn exchange(
     key: &hmac::Key,
     local_challenge: &[u8; 16],
     timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     let start = Instant::now();
     let deadline = start + timeout;
@@ -145,7 +165,15 @@ fn exchange(
     let mut buffer = [0; PACKET_LEN + 1];
 
     loop {
+        if cancelled() {
+            return Err(ErrorKind::Interrupted.into());
+        }
         let now = Instant::now();
+        // Count an authenticated ACK even when it was the last datagram in
+        // the receive budget or arrived just before the attempt deadline.
+        if replied && acknowledged && success_deadline.is_none() {
+            success_deadline = Some(deadline.min(now + LINGER));
+        }
         let finish = success_deadline.unwrap_or(deadline);
         if now >= finish || received == MAX_RECEIVED {
             if success_deadline.is_some() {
@@ -166,7 +194,7 @@ fn exchange(
             }
         }
         if replied && acknowledged && success_deadline.is_none() {
-            success_deadline = Some(deadline.min(Instant::now() + LINGER));
+            continue;
         }
 
         let finish = success_deadline.unwrap_or(deadline);
@@ -179,7 +207,7 @@ fn exchange(
         if wait.is_zero() {
             continue;
         }
-        socket.set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+        socket.set_read_timeout(Some(wait.min(CANCEL_POLL).max(Duration::from_millis(1))))?;
         match socket.recv_from(&mut buffer) {
             Ok((length, source)) => {
                 received += 1;
@@ -223,7 +251,9 @@ fn send(
     if remaining.is_zero() {
         return Ok(false);
     }
-    socket.set_write_timeout(Some(remaining.min(TICK).max(Duration::from_millis(1))))?;
+    socket.set_write_timeout(Some(
+        remaining.min(CANCEL_POLL).max(Duration::from_millis(1)),
+    ))?;
     match socket.send_to(bytes, peer) {
         Ok(size) if size == bytes.len() => Ok(true),
         Ok(_) => Err(io::Error::new(

@@ -687,7 +687,7 @@ impl Directory {
             self.report(&id, report, now);
         }
         for (offer, reachable) in request.direct_checks.iter().take(MAX_OUTGOING_SESSIONS * 2) {
-            self.confirm_direct(&id, offer, reachable, now);
+            self.confirm_direct(&id, offer, reachable, request.can_rendezvous, now);
         }
         if request.multi_session {
             self.reconcile_switches(&id, &request.route_switches, now, &mut terminated_slots);
@@ -811,6 +811,7 @@ impl Directory {
         controller: &str,
         id: &str,
         reachable: &[SocketAddrV4],
+        can_rendezvous: bool,
         now: Instant,
     ) {
         let Some(i) = self.links.iter().position(|l| {
@@ -824,7 +825,9 @@ impl Directory {
         };
         let link = &self.links[i];
         let allow_nat_attempt = reachable.is_empty()
-            && link.direct_candidates[1].is_some()
+            // An empty route does not grant access or disclose any endpoint.
+            // Both sides still have to pass the authenticated candidate checks.
+            && (can_rendezvous || link.direct_candidates[1].is_some())
             && self.authorized_pair(&link.controller, &link.host).is_some_and(|(controller, host)| {
                 direct_candidate::supports_nat_attempt(&controller.device.version)
                     && direct_candidate::supports_nat_attempt(&host.device.version)

@@ -27,6 +27,7 @@ arboard = { version = "3.6", default-features = false, features = ["image-data",
 cc = "1"
 
 [target.'cfg(windows)'.dependencies]
+half = "2.7"
 raw-window-handle = "0.6"
 windows = { version = "0.58", features = [
   "Win32_Foundation",
