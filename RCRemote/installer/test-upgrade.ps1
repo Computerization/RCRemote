@@ -136,6 +136,7 @@ function Uninstall-Fixture {
 
 New-Item -ItemType Directory -Path $root | Out-Null
 $testFailed = $false
+$uninstallCompleted = $false
 try {
     $first = New-Setup '1.0.0' $false
     $second = New-Setup '1.0.1' $false
@@ -167,6 +168,7 @@ try {
         (Test-Path -LiteralPath (Join-Path $app 'rcr.exe'))) {
         throw 'The uninstaller left behind a service, key or executable.'
     }
+    $uninstallCompleted = $true
     Write-Host 'Machine install, protected upgrade, both rollback paths, and uninstall passed.'
 } catch {
     $testFailed = $true
@@ -177,7 +179,7 @@ try {
     throw
 } finally {
     try {
-        if (-not $CompileOnly) { Uninstall-Fixture }
+        if (-not $CompileOnly -and -not $uninstallCompleted) { Uninstall-Fixture }
         $resolved = (Resolve-Path -LiteralPath $root).ProviderPath
         if ($resolved -eq [IO.Path]::GetFullPath($root) -and (Split-Path -Leaf $resolved) -eq $name) {
             Remove-Item -LiteralPath $resolved -Recurse -Force
