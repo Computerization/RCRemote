@@ -107,8 +107,8 @@ impl Controller {
             ui.set_max_width(320.0);
             ui.heading(tr!("退出组织服务？", "Leave this organization?"));
             ui.label(tr!(
-                "本机将从组织设备列表下线。",
-                "This device will go offline in the organization’s device list."
+                "本机立即退出，个人 GitHub 登录保留。",
+                "This device leaves immediately. Your personal GitHub sign-in stays active."
             ));
             ui.horizontal(|ui| {
                 let cancel = button(ui, tr!("取消", "Cancel"), true, false).clicked();

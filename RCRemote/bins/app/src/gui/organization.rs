@@ -232,7 +232,9 @@ impl Page {
             .show(ctx, |ui| {
                 configure(ui);
                 ui.label(text(title, 20, true));
-                if joined {
+                if matches!(scope, SignOut::Organization) {
+                    ui.label(text(tr!("本机立即退出，个人 GitHub 登录保留。", "This device leaves immediately. Your personal GitHub sign-in stays active."), 15, false));
+                } else if joined {
                     ui.label(text(tr!("本机将从组织设备列表下线。", "This device will go offline in the organization’s device list."), 15, false));
                 }
                 ui.add_space(8.0);

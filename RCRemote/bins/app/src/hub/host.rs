@@ -47,6 +47,7 @@ impl DirectGrants {
     }
 }
 
+#[derive(Default)]
 pub(super) struct Hosting {
     host: PlatformHost,
     running: HashMap<String, HostedOffer>,
@@ -174,8 +175,11 @@ impl Hosting {
         );
     }
 
-    pub fn report(&mut self, report: &Report) {
+    pub fn report(&mut self, report: &Report) -> bool {
         let id = &report.offer_id;
+        if !self.running.contains_key(id) && !self.completed.contains(id) {
+            return false;
+        }
         match report.phase {
             Phase::Active => {
                 if let Some(hosted) = self.running.get_mut(id) {
@@ -189,6 +193,7 @@ impl Hosting {
             }
             Phase::Ready => {}
         }
+        true
     }
 
     pub fn has_active_offer(&self) -> bool {

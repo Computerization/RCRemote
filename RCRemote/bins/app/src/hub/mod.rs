@@ -17,8 +17,12 @@ pub struct PlatformHost {
 }
 #[cfg(not(windows))]
 pub type PlatformHost = ();
+#[cfg(windows)]
+type Hosting = Arc<std::sync::Mutex<host::Hosting>>;
+#[cfg(not(windows))]
+type Hosting = ();
 
-use profile::{normalize_url, Profile};
+use profile::{normalize_url, LocalProfile, Profile};
 use rcremote::hub::{
     switch_slot, BootDevice, ConnectRequest, ConnectionMethod, Device, DeviceUpdateReport, Dial,
     EgressLocation, LoginChallenge, LoginPoll, LoginReply, Outgoing, Path, Phase, RelayLoad,
@@ -127,7 +131,7 @@ enum Command {
     Apply(Settings),
     Login(Option<(String, Option<String>)>, Option<(PersonalSession, u64)>),
     CancelLogin,
-    Logout,
+    Logout(Profile),
     RequestUpdate(String),
     ReportUpdate(DeviceUpdateReport),
     Connect {
@@ -181,7 +185,6 @@ pub(crate) enum Event {
     SwitchFailed(String, Switch, String),
     Dial(String, Dial, String),
     Stop(String, String),
-    LogoutFinished(bool),
     RemoteUpdate(String),
     PersonalSessionExpired,
 }
@@ -205,6 +208,7 @@ enum Update {
     RelayNodes(Option<Vec<RelayStatus>>),
     EgressLocation(Option<EgressLocation>),
     State(Box<State>),
+    LeftOrganization,
     Event(Event),
 }
 
@@ -215,15 +219,24 @@ pub(crate) struct Agent {
     pub egress_location: Option<EgressLocation>,
     commands: Sender<Command>,
     updates: Receiver<Update>,
+    local_profile: Arc<LocalProfile>,
+    awaiting_logout: bool,
     #[cfg(windows)]
     addresses: Vec<SocketAddrV4>,
+    #[cfg(windows)]
+    hosting: Hosting,
 }
 
 impl Agent {
     pub fn new(platform_host: PlatformHost) -> Self {
+        #[cfg(windows)]
+        let hosting = Arc::new(std::sync::Mutex::new(host::Hosting::new(platform_host)));
+        #[cfg(not(windows))]
+        let hosting = platform_host;
         let (tx, rx) = mpsc::channel();
         let (out, updates) = mpsc::channel();
-        let (profile, status) = match Profile::load() {
+        let local_profile = Arc::new(LocalProfile::default());
+        let (profile, status) = match local_profile.load() {
             Ok(profile) => {
                 let status = if profile.token.is_some() {
                     tr!("正在连接组织服务", "Connecting to the organization service…")
@@ -248,9 +261,12 @@ impl Agent {
             .build()
         {
             Ok(http) => {
+                let local_profile = local_profile.clone();
+                #[cfg(windows)]
+                let hosting = hosting.clone();
                 std::thread::spawn(move || {
                     let state = State::new(&profile, status);
-                    Worker::new(http, profile, state, out, platform_host, sender).run(rx);
+                    Worker::new(http, profile, state, out, hosting, sender, local_profile).run(rx);
                 });
             }
             Err(_) => state.status = tr!("无法初始化组织服务的 HTTPS 客户端", "Could not initialize the HTTPS client").into(),
@@ -262,8 +278,12 @@ impl Agent {
             commands: tx,
             updates,
             state,
+            local_profile,
+            awaiting_logout: false,
             #[cfg(windows)]
             addresses: Vec::new(),
+            #[cfg(windows)]
+            hosting,
         }
     }
 
@@ -276,8 +296,14 @@ impl Agent {
             egress_location: None,
             commands: mpsc::channel().0,
             updates: mpsc::channel().1,
+            local_profile: Arc::new(LocalProfile::new(
+                std::env::temp_dir().join(format!("rcr-isolated-{}", rcremote::crypto::gen_token())),
+            )),
+            awaiting_logout: false,
             #[cfg(windows)]
             addresses: Vec::new(),
+            #[cfg(windows)]
+            hosting: Hosting::default(),
         }
     }
 
@@ -285,6 +311,8 @@ impl Agent {
         let mut events = Vec::new();
         while let Ok(update) = self.updates.try_recv() {
             match update {
+                Update::LeftOrganization => self.awaiting_logout = false,
+                _ if self.awaiting_logout => continue,
                 Update::RouteSupport(supported) => self.supports_route_switch = supported,
                 Update::RelayNodes(nodes) => self.relay_nodes = nodes.map(Arc::from),
                 Update::EgressLocation(location) => self.egress_location = location,
@@ -338,9 +366,21 @@ impl Agent {
         self.send(Command::CancelLogin);
     }
 
-    pub fn logout(&mut self) {
-        self.state.busy = true;
-        self.send(Command::Logout);
+    pub fn logout(&mut self) -> Result<(), String> {
+        let profile = self.local_profile.leave(&self.state.settings).map_err(local_profile_error)?;
+        #[cfg(windows)]
+        self.hosting.lock().unwrap().reconcile(Vec::new(), &self.commands, None);
+        crate::telemetry::policy(false);
+        crate::telemetry::logs::policy(false);
+        self.state = State::new(&profile, String::new());
+        self.supports_route_switch = false;
+        self.relay_nodes = None;
+        self.egress_location = None;
+        self.awaiting_logout = self.commands.send(Command::Logout(profile)).is_ok();
+        if !self.awaiting_logout {
+            self.local_profile.finish_leave();
+        }
+        Ok(())
     }
 
     pub fn request_update(&self, target: String) {
@@ -536,10 +576,11 @@ struct RelaySample {
 struct Worker {
     http: Client,
     profile: Profile,
+    local_profile: Arc<LocalProfile>,
     output: Sender<Update>,
     state: State,
     #[cfg(windows)]
-    hosting: host::Hosting,
+    hosting: Hosting,
     sender: Sender<Command>,
     addresses: Vec<SocketAddrV4>,
     login_at: Option<(Instant, Instant)>,
@@ -565,18 +606,20 @@ impl Worker {
         profile: Profile,
         state: State,
         out: Sender<Update>,
-        platform_host: PlatformHost,
+        hosting: Hosting,
         sender: Sender<Command>,
+        local_profile: Arc<LocalProfile>,
     ) -> Self {
         #[cfg(not(windows))]
-        let _ = platform_host;
+        let _ = hosting;
         Self {
             http,
             profile,
+            local_profile,
             output: out,
             state,
             #[cfg(windows)]
-            hosting: host::Hosting::new(platform_host),
+            hosting,
             sender,
             addresses: Vec::new(),
             login_at: None,
@@ -601,11 +644,11 @@ impl Worker {
         self.publish();
         loop {
             let now = Instant::now();
-            if self.login_at.is_some_and(|(next, _)| now >= next) {
+            if !self.local_profile.is_leaving() && self.login_at.is_some_and(|(next, _)| now >= next) {
                 self.poll_login();
                 self.publish();
             }
-            if self.profile.token.is_some() && now >= self.next_sync {
+            if !self.local_profile.is_leaving() && self.profile.token.is_some() && now >= self.next_sync {
                 self.sync();
                 self.publish();
             }
@@ -624,6 +667,9 @@ impl Worker {
                     break;
                 }
                 Ok(command) => {
+                    if self.local_profile.is_leaving() && !matches!(command, Command::Logout(_)) {
+                        continue;
+                    }
                     self.command(command);
                     self.publish();
                 }
@@ -657,15 +703,7 @@ impl Worker {
                 self.state.challenge = None;
                 self.state.status = tr!("已取消登录", "Sign-in cancelled").into();
             }
-            Command::Logout => {
-                let result = self.logout();
-                let success = result.is_ok();
-                self.state.status = match result {
-                    Ok(()) => tr!("已退出组织服务", "Signed out of the organization service").into(),
-                    Err(error) => error,
-                };
-                self.emit(Event::LogoutFinished(success));
-            }
+            Command::Logout(profile) => self.logout(profile),
             Command::RequestUpdate(target) => {
                 if self.profile.token.is_some() && !self.update_targets.contains(&target) {
                     self.update_targets.push_back(target);
@@ -793,9 +831,10 @@ impl Worker {
             }
             #[cfg(windows)]
             Command::HostReport(report) => {
-                self.hosting.report(&report);
-                self.reports.push(report);
-                self.next_sync = Instant::now();
+                if self.hosting.lock().unwrap().report(&report) {
+                    self.reports.push(report);
+                    self.next_sync = Instant::now();
+                }
             }
             Command::Shutdown => unreachable!(),
         }
@@ -929,8 +968,7 @@ impl Worker {
             allow_cross_account: host && settings.allow_cross_account,
             ..self.profile.clone()
         };
-        profile
-            .save()
+        self.local_profile.save(&profile)
             .map_err(|error| tr!(format!("无法保存组织设置 / {error}"), format!("Could not save organization settings / {error}")))?;
         self.profile = profile;
         if !host {
@@ -1040,7 +1078,7 @@ impl Worker {
         self.profile.account = account;
         self.profile.display_name = display_name;
         self.profile.github_id = github_id;
-        if let Err(error) = self.profile.save() {
+        if let Err(error) = self.local_profile.save(&self.profile) {
             let _ = self.request("/logout").send();
             self.profile.token = None;
             return Err(tr!(format!("无法保存登录凭据 / {error}"), format!("Could not save sign-in credentials / {error}")));
@@ -1082,20 +1120,18 @@ impl Worker {
         self.state.challenge = None;
     }
 
-    fn logout(&mut self) -> Result<(), String> {
-        if self.profile.token.is_some() {
-            let response = self
-                .request("/logout")
-                .timeout(Duration::from_secs(4))
-                .send()
-                .map_err(|_| tr!("无法连接组织服务", "Could not connect to the organization service"))?;
-            if !response.status().is_success()
-                && response.status() != reqwest::StatusCode::UNAUTHORIZED
-            {
-                return Err(http_message(response.status()));
-            }
+    fn logout(&mut self, profile: Profile) {
+        let revoke = self.profile.token.as_ref().map(|_| self.request("/logout"));
+        self.profile = profile;
+        self.clear_session();
+        self.state = State::new(&self.profile, String::new());
+        self.local_profile.finish_leave();
+        let _ = self.output.send(Update::LeftOrganization);
+        if let Some(request) = revoke {
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _ = request.timeout(Duration::from_secs(4)).send();
+            });
         }
-        self.forget_login()
     }
 
     fn reset_diagnostics(&mut self) {
@@ -1105,14 +1141,22 @@ impl Worker {
     }
 
     fn forget_login(&mut self) -> Result<(), String> {
-        crate::telemetry::policy(false);
-        self.reset_diagnostics();
         self.profile.token = None;
         self.profile.can_host = false;
         self.profile.allow_cross_account = false;
         self.profile.account.clear();
         self.profile.display_name.clear();
         self.profile.github_id = 0;
+        self.clear_session();
+        self.local_profile.save(&self.profile).map_err(local_profile_error)
+    }
+
+    fn clear_session(&mut self) {
+        crate::telemetry::policy(false);
+        self.reset_diagnostics();
+        self.login_at = None;
+        self.last_sync = None;
+        self.state.challenge = None;
         self.update_identity();
         self.state.service_version.clear();
         self.state.administrator = false;
@@ -1135,9 +1179,7 @@ impl Worker {
         self.cancels.clear();
         self.set_offers(Vec::new());
         self.stop_all(tr!("组织登录已结束", "Organization sign-in ended"));
-        self.profile
-            .save()
-            .map_err(|error| tr!(format!("无法更新本机登录记录 / {error}"), format!("Could not update the local sign-in record / {error}")))
+        self.direct_candidates = false;
     }
 
     fn sync_request(&self) -> SyncRequest {
@@ -1200,7 +1242,7 @@ impl Worker {
             codec_diagnostics: Vec::new(),
             diagnostic_logs: None,
             #[cfg(windows)]
-            controlled: self.hosting.is_controlled(),
+            controlled: self.hosting.lock().unwrap().is_controlled(),
             #[cfg(not(windows))]
             controlled: false,
             accepts_updates: cfg!(all(windows, target_arch = "x86_64")),
@@ -1295,6 +1337,9 @@ impl Worker {
             .json(&request)
             .send();
         self.next_sync = Instant::now() + HEARTBEAT;
+        if self.local_profile.is_leaving() {
+            return;
+        }
         let reply = match response {
             Ok(response) if response.status() == reqwest::StatusCode::UNAUTHORIZED => {
                 self.state.status = self
@@ -1306,6 +1351,9 @@ impl Worker {
             Ok(response) if response.status().is_success() => response.json::<SyncReply>().ok(),
             _ => None,
         };
+        if self.local_profile.is_leaving() {
+            return;
+        }
         crate::telemetry::policy(reply.as_ref().is_some_and(|r| r.telemetry_enabled));
         self.codec_diagnostics_supported =
             reply.as_ref().is_some_and(|r| r.supports_codec_diagnostics && r.telemetry_enabled);
@@ -1357,7 +1405,7 @@ impl Worker {
             if reply.github_id != 0 {
                 self.profile.github_id = reply.github_id;
             }
-            let _ = self.profile.save();
+            let _ = self.local_profile.save(&self.profile);
             self.update_identity();
         }
         let _ = self
@@ -1595,9 +1643,11 @@ impl Worker {
         #[cfg(windows)]
         {
             let candidate = self.direct_candidates.then(|| self.request("/direct-candidate"));
-            self.hosting.reconcile(offers, &self.sender, candidate.as_ref());
+            let mut hosting = self.hosting.lock().unwrap();
+            let offers = if self.local_profile.is_leaving() { Vec::new() } else { offers };
+            hosting.reconcile(offers, &self.sender, candidate.as_ref());
             // Replacement grants arrive on the host's next sync.
-            if self.hosting.has_active_offer() {
+            if hosting.has_active_offer() {
                 self.next_sync = self.next_sync.min(Instant::now() + ACTIVE_HOST_POLL_INTERVAL);
             }
         }
@@ -1707,6 +1757,10 @@ fn response_json<T: serde::de::DeserializeOwned>(
         .map_err(|_| tr!("组织服务返回了无效响应，请核对客户端和服务端版本", "Invalid organization service response. Check the client and server versions.").into())
 }
 
+fn local_profile_error(error: String) -> String {
+    tr!(format!("无法更新本机登录记录 / {error}"), format!("Could not update the local sign-in record / {error}"))
+}
+
 fn http_message(status: reqwest::StatusCode) -> String {
     match status.as_u16() {
         403 => tr!("组织服务拒绝授权。请确认接入码有效，且账号未被停用或限制接入。", "The organization denied authorization. Check that the join code is valid and the account is not suspended or restricted.").into(),
@@ -1757,6 +1811,7 @@ mod route_tests {
             out,
             Default::default(),
             mpsc::channel().0,
+            Arc::default(),
         );
         worker.start_job(
             "pc".into(),

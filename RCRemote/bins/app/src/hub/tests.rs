@@ -1,5 +1,94 @@
 use super::*;
 
+#[test]
+fn leaving_clears_local_credentials_before_the_worker_can_reply() {
+    let path = std::env::temp_dir().join(format!("rcr-leave-{}", rcremote::crypto::gen_token()));
+    let disk = Arc::new(LocalProfile::new(path.clone()));
+    let still_joined = Profile {
+        url: "https://hub.example".into(),
+        name: "Office PC".into(),
+        region: "JP".into(),
+        token: Some("previous-credential".into()),
+        join_secret: Some("previous-invitation".into()),
+        can_host: true,
+        github_id: 19,
+        ..Profile::default()
+    };
+    disk.save(&still_joined).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (updates_tx, updates_rx) = mpsc::channel();
+    let mut agent = Agent::isolated();
+    agent.state = State::new(&still_joined, String::new());
+    agent.state.administrator = true;
+    agent.commands = tx;
+    agent.updates = updates_rx;
+    agent.local_profile = disk.clone();
+
+    agent.logout().unwrap();
+    assert!(!agent.state.signed_in && !agent.state.online && !agent.state.administrator);
+    assert!(agent.state.settings.url.is_empty());
+    assert_eq!(agent.state.settings.name, "Office PC");
+    assert_eq!(agent.state.settings.region, "JP");
+    assert!(disk.save(&still_joined).is_err());
+    let saved = LocalProfile::new(path.clone()).load().unwrap();
+    assert!(saved.url.is_empty() && saved.token.is_none() && saved.join_secret.is_none());
+    assert!(!saved.can_host);
+
+    updates_tx.send(Update::State(Box::new(State::new(&still_joined, String::new())))).unwrap();
+    updates_tx.send(Update::Event(Event::RemoteUpdate("stale".into()))).unwrap();
+    assert!(agent.poll().is_empty());
+    assert!(!agent.state.signed_in);
+    assert!(matches!(rx.try_recv().unwrap(), Command::Logout(profile) if profile.token.is_none()));
+    disk.finish_leave();
+    updates_tx.send(Update::LeftOrganization).unwrap();
+    agent.poll();
+    assert!(!agent.awaiting_logout);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn online_logout_notifies_the_old_hub_without_waiting_for_it() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (mut worker, updates) = worker();
+    worker.http = Client::builder().no_proxy().build().unwrap();
+    worker.profile.url = format!("http://{}", listener.local_addr().unwrap());
+    worker.profile.token = Some("old-session".into());
+
+    worker.command(Command::Logout(Profile::default()));
+    assert!(!worker.state.signed_in && worker.profile.token.is_none());
+    assert!(updates.try_iter().any(|update| matches!(update, Update::LeftOrganization)));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut peer = loop {
+        match listener.accept() {
+            Ok((peer, _)) => break peer,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("Hub did not receive a logout request: {error}"),
+        }
+    };
+    peer.set_nonblocking(false).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut headers = BufReader::new(&peer);
+    let mut line = String::new();
+    headers.read_line(&mut line).unwrap();
+    assert_eq!(line, format!("POST {API}/logout HTTP/1.1\r\n"));
+    let mut authenticated = false;
+    loop {
+        line.clear();
+        if headers.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+            break;
+        }
+        authenticated |= line.trim_end().eq_ignore_ascii_case("authorization: Bearer old-session");
+    }
+    assert!(authenticated);
+    peer.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n").unwrap();
+}
+
 fn worker() -> (Worker, Receiver<Update>) {
     let (output, updates) = mpsc::channel();
     let profile = Profile::default();
@@ -10,8 +99,9 @@ fn worker() -> (Worker, Receiver<Update>) {
         profile,
         state,
         output,
-        PlatformHost::default(),
+        Hosting::default(),
         mpsc::channel().0,
+        Arc::default(),
     );
     (worker, updates)
 }

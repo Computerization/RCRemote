@@ -162,7 +162,6 @@ pub struct Controller {
     relay_from: Page,
     native_styles: theme::NativeStyles,
     pending_update: Option<organization::UpdateConfirmation>,
-    logout_account_after_organization: bool,
     sessions: BTreeMap<Target, Session>,
     next_session: u64,
     preview: Preview,
@@ -196,7 +195,6 @@ impl Controller {
             relay_from: Page::Home,
             native_styles: theme::NativeStyles::default(),
             pending_update: None,
-            logout_account_after_organization: false,
             sessions: BTreeMap::new(),
             next_session: 0,
             preview: Preview::default(),
@@ -407,13 +405,6 @@ impl Controller {
                         self.organization.report_update(id, "failed");
                     }
                 }
-                hub::Event::LogoutFinished(success) => {
-                    if std::mem::take(&mut self.logout_account_after_organization) && success {
-                        if let Err(error) = self.account.logout() {
-                            self.status = error.into();
-                        }
-                    }
-                }
                 hub::Event::Dial(id, route, token) => {
                     if let Some(window) = self.sessions.get(&Target::Organization(id)) {
                         window.lock().dial(route, token);
@@ -478,12 +469,19 @@ impl Controller {
             Org::Logout(scope) => {
                 let account_logout = matches!(scope, organization::SignOut::Account);
                 if self.organization.state.signed_in {
-                    self.logout_account_after_organization = account_logout;
-                    self.organization_from = Page::Home;
-                    self.set_page(Page::Organization);
+                    if let Err(error) = self.organization.logout() {
+                        self.toast.push(&error);
+                        return;
+                    }
                     self.backend.cancel_remote_update();
-                    self.organization.logout();
-                } else if account_logout {
+                    self.pending_update = None;
+                    self.organization_page.prefill("");
+                    self.sessions.retain(|target, _| !matches!(target, Target::Organization(_)));
+                    self.status.clear();
+                    self.toast.push(tr!("已退出组织服务", "Left the organization"));
+                    self.set_page(Page::Home);
+                }
+                if account_logout {
                     self.set_page(Page::Home);
                     self.status = self.account.logout().err().unwrap_or_default().into();
                 }

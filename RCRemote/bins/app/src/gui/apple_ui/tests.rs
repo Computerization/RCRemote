@@ -42,7 +42,6 @@ impl Window {
             relay_from: Page::Home,
             native_styles: Default::default(),
             pending_update: None,
-            logout_account_after_organization: false,
             sessions: Default::default(),
             next_session: 0,
             preview: Default::default(),

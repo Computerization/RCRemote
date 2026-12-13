@@ -2,6 +2,7 @@ pub(super) use rcremote::hub::service_url as normalize_url;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -37,21 +38,36 @@ impl Default for Profile {
     }
 }
 
-fn path() -> PathBuf {
-    let name = if cfg!(windows) {
-        "organization.dpapi"
-    } else {
-        "organization.json"
-    };
-    crate::paths::data_root().join(name)
+#[derive(Debug)]
+pub(super) struct LocalProfile {
+    path: PathBuf,
+    leaving: Mutex<bool>,
 }
 
-impl Profile {
-    pub fn load() -> Result<Self, String> {
-        let Some(bytes) = read_private(&path(), 32 * 1024)? else {
-            return Ok(Self::default());
+impl Default for LocalProfile {
+    fn default() -> Self {
+        let name = if cfg!(windows) {
+            "organization.dpapi"
+        } else {
+            "organization.json"
         };
-        let mut profile: Self =
+        Self::new(crate::paths::data_root().join(name))
+    }
+}
+
+impl LocalProfile {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            leaving: Mutex::new(false),
+        }
+    }
+
+    pub(super) fn load(&self) -> Result<Profile, String> {
+        let Some(bytes) = read_private(&self.path, 32 * 1024)? else {
+            return Ok(Profile::default());
+        };
+        let mut profile: Profile =
             serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
         if !profile.url.is_empty() {
             profile.url = normalize_url(&profile.url)?;
@@ -59,9 +75,39 @@ impl Profile {
         Ok(profile)
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        let bytes = serde_json::to_vec(self).map_err(|error| error.to_string())?;
-        write_private(path(), &bytes)
+    pub(super) fn save(&self, profile: &Profile) -> Result<(), String> {
+        let leaving = self.leaving.lock().unwrap();
+        if *leaving {
+            return Err(crate::tr!("本机已退出组织服务", "This device has left the organization").into());
+        }
+        self.write(profile)
+    }
+
+    pub(super) fn leave(&self, settings: &super::Settings) -> Result<Profile, String> {
+        let mut leaving = self.leaving.lock().unwrap();
+        let profile = Profile {
+            name: settings.name.clone(),
+            region: settings.region.clone(),
+            ..Profile::default()
+        };
+        self.write(&profile)?;
+        // In-flight worker responses may write the old identity. Refuse all
+        // ordinary saves until it has consumed the local logout command.
+        *leaving = true;
+        Ok(profile)
+    }
+
+    pub(super) fn is_leaving(&self) -> bool {
+        *self.leaving.lock().unwrap()
+    }
+
+    pub(super) fn finish_leave(&self) {
+        *self.leaving.lock().unwrap() = false;
+    }
+
+    fn write(&self, profile: &Profile) -> Result<(), String> {
+        let bytes = serde_json::to_vec(profile).map_err(|error| error.to_string())?;
+        write_private(self.path.clone(), &bytes)
     }
 }
 
