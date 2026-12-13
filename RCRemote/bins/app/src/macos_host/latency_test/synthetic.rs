@@ -116,6 +116,10 @@ pub(super) struct Desktop {
     surfaces: Vec<Surface>,
     motion: bool,
     clock: Option<CaptureClock>,
+    capture_rate_limit: u32,
+    reject_faster_capture: bool,
+    stall_faster_capture: bool,
+    capture_stalled: bool,
     interval: Duration,
     next: Instant,
     motion_frame: usize,
@@ -158,6 +162,14 @@ impl Desktop {
             surfaces,
             motion,
             clock,
+            capture_rate_limit: std::env::var("RCR_LATENCY_TEST_CAPTURE_LIMIT")
+                .ok()
+                .and_then(|limit| limit.parse::<u32>().ok())
+                .filter(|limit| *limit > 0)
+                .unwrap_or(u32::MAX),
+            reject_faster_capture: std::env::var_os("RCR_LATENCY_TEST_CAPTURE_REJECT").is_some(),
+            stall_faster_capture: std::env::var_os("RCR_LATENCY_TEST_CAPTURE_STALL").is_some(),
+            capture_stalled: false,
             interval,
             next: Instant::now(),
             motion_frame: 0,
@@ -191,7 +203,11 @@ impl super::Desktop for Desktop {
         if format == CaptureFormat::SrgbBgra {
             return Err("the offscreen fixture provides NV12 hardware surfaces".into());
         }
-        self.interval = Duration::from_secs(1) / fps;
+        if fps > 60 && self.reject_faster_capture {
+            return Err("the offscreen fixture rejected capture above 60 Hz".into());
+        }
+        self.interval = Duration::from_secs(1) / fps.min(self.capture_rate_limit);
+        self.capture_stalled = fps > 60 && self.stall_faster_capture;
         if let Some(clock) = &self.clock {
             clock.rate.as_ref().unwrap().send(self.interval).map_err(|error| error.to_string())?;
         }
@@ -242,7 +258,7 @@ impl super::Desktop for Desktop {
             }
             let now = Instant::now();
             if self.clock.is_some() {
-                if let Some(frame) = state.latest.filter(|_| state.frame) {
+                if let Some(frame) = state.latest.filter(|_| state.frame && !self.capture_stalled) {
                     state.frame = false;
                     state.unread = false;
                     let pixel = &self.surfaces[frame.index * 2 + usize::from(frame.right)];

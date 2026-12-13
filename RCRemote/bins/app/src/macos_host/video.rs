@@ -35,6 +35,40 @@ const DATA_SAVER_VIDEO_KBPS: u32 = 950;
 const BALANCED_VIDEO_KBPS: u32 = 1_900;
 const TIGHT_VIDEO_CAP_KBPS: u32 = 2_000;
 const INPUT_ADVANCE_INTERVAL: Duration = Duration::from_millis(90);
+const DIRECT_HEVC_FPS: u32 = 60;
+
+struct CaptureCadence {
+    updated_at: Instant,
+    credit_ns: i64,
+}
+
+impl CaptureCadence {
+    fn new(now: Instant, interval: Duration) -> Self {
+        Self {
+            updated_at: now,
+            credit_ns: interval.as_nanos() as i64,
+        }
+    }
+
+    // Some(true) indicates a frame that used future credit to show input sooner.
+    fn admit(&mut self, now: Instant, interval: Duration, input: bool, recovery: bool) -> Option<bool> {
+        let period = interval.as_nanos() as i64;
+        let elapsed = now.saturating_duration_since(self.updated_at).min(interval * 2);
+        self.updated_at = now;
+        // Keep a quarter frame of credit for a source with jitter around 60 Hz.
+        self.credit_ns = (self.credit_ns + elapsed.as_nanos() as i64).min(period + period / 4);
+        // An input can borrow half a frame. Subsequent frames repay that credit.
+        let minimum = if input { period / 2 } else { period };
+        if !recovery && self.credit_ns < minimum {
+            return None;
+        }
+        self.credit_ns -= period;
+        if recovery {
+            self.credit_ns = self.credit_ns.max(0);
+        }
+        Some(self.credit_ns < 0)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Encoding {
@@ -294,11 +328,14 @@ impl Encoder {
         let h264_input_priority = true;
         let mut last_advance = None::<Instant>;
         #[cfg(test)]
-        let faster_capture = std::env::var_os("RCR_LATENCY_HEVC_CAPTURE_CLOCK").is_some();
+        let mut allow_faster_capture = std::env::var_os("RCR_LATENCY_HEVC_CAPTURE_CLOCK").is_some();
+        #[cfg(not(test))]
+        let mut allow_faster_capture = cfg!(target_arch = "aarch64");
         #[cfg(test)]
         let clock_input = std::env::var_os("RCR_LATENCY_HEVC_CLOCK_NO_INPUT").is_none();
-        #[cfg(test)]
-        let mut next_clock_slot = None::<Instant>;
+        #[cfg(not(test))]
+        let clock_input = true;
+        let mut capture_cadence = None::<CaptureCadence>;
         #[cfg(not(test))]
         let h264_pacing_enabled = true;
         let policy = &state.quality.policy;
@@ -393,17 +430,6 @@ impl Encoder {
             } else {
                 requested_fps
             };
-            #[cfg(test)]
-            let faster_capture = faster_capture && hevc && capture_wake && fps == 60;
-            #[cfg(not(test))]
-            let faster_capture = false;
-            let capture_fps = if faster_capture { fps * 2 } else { fps };
-            let input_priority = h264_input_priority && h264_pacer.kbps != 0;
-            #[cfg(test)]
-            let input_priority = input_priority || (faster_capture && clock_input);
-            if state.input_priority.configure(input_priority) {
-                last_advance = None;
-            }
             let video = if vt_mode {
                 let refined = allow_refined && (!state.direct || profile == Profile::Sharp);
                 let mut video = encoding(size, fps, cap, hevc, profile, refined, allow_nv12);
@@ -418,6 +444,20 @@ impl Encoder {
                     limit: 0,
                 }
             };
+            let faster_capture = allow_faster_capture
+                && state.direct
+                && capture_wake
+                && hevc
+                && fps == DIRECT_HEVC_FPS
+                && u32::from(size.0) * u32::from(size.1) <= 1920 * 1280
+                && (1..=TIGHT_VIDEO_CAP_KBPS).contains(&cap)
+                && video.format == CaptureFormat::Nv12;
+            let capture_fps = if faster_capture { fps * 2 } else { fps };
+            let input_priority = (h264_input_priority && h264_pacer.kbps != 0)
+                || (faster_capture && clock_input);
+            if state.input_priority.configure(input_priority) {
+                last_advance = None;
+            }
             let settings = (mode, size, video.format, requested_fps, fps, capture_fps, cap, video.kbps);
             if last_video_settings != Some(settings) {
                 last_video_settings = Some(settings);
@@ -455,6 +495,11 @@ impl Encoder {
                         capture = (capture_fps, video.format);
                         capture_ready = true;
                     }
+                    Err(error) if faster_capture => {
+                        rcremote::warn2!("[mac-host] faster capture unavailable: {error}");
+                        allow_faster_capture = false;
+                        continue;
+                    }
                     Err(error) if format_changed && video.format != CaptureFormat::Bgra => {
                         rcremote::warn2!("[mac-host] capture format unavailable: {error}");
                         if video.format == CaptureFormat::SrgbBgra {
@@ -474,6 +519,9 @@ impl Encoder {
             }
             let capture_driven = capture_ready && capture_wake && !full_chroma_mode;
             let interval = Duration::from_secs(1) / fps;
+            if !faster_capture || !capture_driven {
+                capture_cadence = None;
+            }
             if interval != previous_interval {
                 previous_interval = interval;
                 next_slot = now;
@@ -559,6 +607,7 @@ impl Encoder {
                 pending_recovery = None;
                 idr_gate = IdrGate::default();
                 full_chroma = crate::full_chroma_session::Encoder::default();
+                capture_cadence = None;
                 epoch = epoch.wrapping_add(1).max(1);
                 desktop.refresh();
                 surface = None;
@@ -628,7 +677,11 @@ impl Encoder {
                     && video.format != CaptureFormat::Bgra
                     && started.elapsed() >= CAPTURE_FORMAT_TIMEOUT
                 {
-                    if video.format == CaptureFormat::SrgbBgra {
+                    if faster_capture {
+                        rcremote::warn2!("[mac-host] faster capture delivered no frames; reverting to {fps} FPS");
+                        allow_faster_capture = false;
+                        started = Instant::now();
+                    } else if video.format == CaptureFormat::SrgbBgra {
                         allow_refined = false;
                     } else {
                         allow_nv12 = false;
@@ -653,26 +706,23 @@ impl Encoder {
                 continue;
             }
             let now = Instant::now();
-            // Try sampling twice as often without doubling the encode and send rate.
-            // An input can advance the phase by half a slot. The absolute send
-            // deadline still advances a full slot for every accepted capture.
-            #[cfg(test)]
-            if faster_capture && capture_driven {
-                let slot = next_clock_slot.unwrap_or(now);
-                let early = pending_input.is_some() && now + interval / 2 >= slot;
-                if !recovery && !early && now + Duration::from_micros(750) < slot {
+            let _hevc_advance = if faster_capture && capture_driven {
+                let cadence = capture_cadence.get_or_insert_with(|| CaptureCadence::new(now, interval));
+                let Some(advanced) = cadence.admit(now, interval, pending_input.is_some(), recovery) else {
                     pending_pixels = false;
                     surface = None;
                     continue;
-                }
-                next_clock_slot = Some((slot + interval).max(now + interval / 2));
+                };
+                advanced
             } else {
-                next_clock_slot = None;
-            }
-            let input_advance = advance && h264_due.is_some_and(|due| now < due);
+                false
+            };
+            let h264_advance = advance && h264_due.is_some_and(|due| now < due);
+            #[cfg(test)]
+            let input_advance = h264_advance || _hevc_advance;
             if let Some(input_generation) = pending_input.filter(|_| pending_pixels) {
                 state.input_priority.acknowledge(input_generation);
-                if input_advance {
+                if h264_advance {
                     last_advance = Some(now);
                 }
             }
@@ -1023,6 +1073,35 @@ mod tests {
     use rcremote::net::Conn;
     use rcremote::quic::{Listener, QuicTransport};
     use rcremote::transport::TransportKind;
+
+    #[test]
+    fn direct_hevc_cadence_follows_a_source_with_sixty_hz_jitter() {
+        let start = Instant::now();
+        let interval = Duration::from_secs(1) / DIRECT_HEVC_FPS;
+        let mut cadence = CaptureCadence::new(start, interval);
+        // Initial recovery establishes the phase. A slower source may still
+        // deliver subsequent frames slightly before their nominal deadlines.
+        assert_eq!(cadence.admit(start, interval, false, true), Some(false));
+        for frame in 1..240 {
+            let jitter = Duration::from_millis(u64::from(frame % 4));
+            let now = start + interval * frame + jitter;
+            assert_eq!(cadence.admit(now, interval, frame % 7 == 0, false), Some(false));
+        }
+    }
+
+    #[test]
+    fn direct_hevc_cadence_limits_a_fast_source_even_with_continuous_input() {
+        let start = Instant::now();
+        let interval = Duration::from_secs(1) / DIRECT_HEVC_FPS;
+        let mut cadence = CaptureCadence::new(start, interval);
+        assert_eq!(cadence.admit(start, interval, false, true), Some(false));
+        assert_eq!(cadence.admit(start + interval / 2, interval, true, false), Some(true));
+        assert_eq!(cadence.admit(start + interval, interval, true, false), None);
+        let admitted = (3..=240)
+            .filter(|tick| cadence.admit(start + interval / 2 * *tick, interval, true, false).is_some())
+            .count();
+        assert_eq!(admitted + 1, 120);
+    }
 
     #[test]
     fn direct_pressure_reduces_bitrate_without_reducing_capture_cadence() {
