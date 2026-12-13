@@ -1,6 +1,6 @@
 //! Organization codes identify a device already visible to this account.
 //! They never carry the organization invitation or a session credential.
-use super::{button, configure, control, tr, Action, Snapshot, State, TOUCH};
+use super::{button, configure, configure_popup, control, theme, tr, Action, Snapshot, State, TOUCH};
 use eframe::egui;
 use rcremote::hub::Device;
 
@@ -101,7 +101,10 @@ pub(crate) fn picker(
     } else {
         tr!("独立中继", "Standalone Relay")
     };
-    let width = (response.rect.width() - 18.0).clamp(162.0, 360.0);
+    let style = ui.style().clone();
+    configure_popup(ui, theme::palette());
+    let frame_width = egui::Frame::popup(ui.style()).total_margin().sum().x;
+    let width = (response.rect.width() - frame_width).max(0.0);
     let choice = egui::popup_above_or_below_widget(
         ui,
         popup_id(),
@@ -142,6 +145,7 @@ pub(crate) fn picker(
         },
     )
     .flatten();
+    ui.set_style(style);
     if choice.is_some() {
         close(ui.ctx());
     }

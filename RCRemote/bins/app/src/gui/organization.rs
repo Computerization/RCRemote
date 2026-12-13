@@ -137,13 +137,7 @@ impl Page {
         if response.clicked() {
             ui.memory_mut(|memory| memory.toggle_popup(popup));
         }
-        let visuals = ui.visuals_mut();
-        visuals.window_fill = theme::color(pal.panel);
-        visuals.window_stroke = egui::Stroke::new(1.0_f32, theme::color(pal.rule));
-        if !apple() {
-            visuals.menu_corner_radius = egui::CornerRadius::ZERO;
-            visuals.popup_shadow = egui::epaint::Shadow::NONE;
-        }
+        configure_popup(ui, pal);
         let menu_width = width.max(192.0);
         let frame_width = egui::Frame::popup(ui.style()).total_margin().sum().x;
         let mut anchor = response.clone();
@@ -1045,6 +1039,16 @@ fn configure(ui: &mut Ui) {
     ui.visuals_mut().selection.bg_fill = theme::color(pal.accent);
     ui.visuals_mut().selection.stroke.color = theme::color(pal.on_accent);
     ui.visuals_mut().widgets.noninteractive.bg_stroke.color = theme::color(pal.rule);
+}
+
+fn configure_popup(ui: &mut Ui, pal: theme::Palette) {
+    let visuals = ui.visuals_mut();
+    visuals.window_fill = theme::color(pal.panel);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, theme::color(pal.rule));
+    if !apple() {
+        visuals.menu_corner_radius = egui::CornerRadius::ZERO;
+        visuals.popup_shadow = egui::epaint::Shadow::NONE;
+    }
 }
 
 fn text(value: impl Into<String>, size: i32, bold: bool) -> RichText {

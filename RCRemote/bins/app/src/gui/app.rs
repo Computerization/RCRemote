@@ -1459,22 +1459,29 @@ mod tests {
         #[test]
         fn organization_picker_only_copies_after_selecting_a_route() {
             let mut w = Window::new(Page::Home, ThemeStyle::Endfield);
+            w.ctx.style_mut(|style| style.animation_time = 0.0);
             w.app.organization.state.signed_in = true;
             w.app.organization.state.online = true;
             w.app.organization.state.local_device_id = Some("device1".into());
             w.frame(vec![]);
-            let open = label_rect(&w.frame(vec![]), tr!("复制连接码", "Copy Code")).center();
-            w.pointer(open, true);
-            w.pointer(open, false);
+            let opener = label_rect(&w.frame(vec![]), tr!("复制连接码", "Copy Code"));
+            w.pointer(opener.center(), true);
+            w.pointer(opener.center(), false);
             assert!(copy_route::open(&w.ctx));
             w.frame(vec![]);
             let output = w.frame(vec![]);
-            label_rect(&output, tr!("局域网", "LAN"));
-            let org = label_rect(&output, tr!("组织服务", "Organization")).center();
+            let lan = label_rect(&output, tr!("局域网", "LAN"));
+            let org = label_rect(&output, tr!("组织服务", "Organization"));
+            assert_eq!(lan.x_range(), org.x_range());
+            assert!((lan.center().x - opener.center().x).abs() < 1.0);
+            assert!(lan.width() > opener.width() - 20.0);
+            let panel_fill = theme::color(theme::palette().panel);
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Rect(r) if r.fill == panel_fill && r.rect.contains_rect(lan) && r.rect.contains_rect(org))));
             assert!(!output.shapes.iter().any(|s| matches!(&s.shape,
                 egui::Shape::Text(t) if t.galley.text() == tr!("独立中继", "Standalone Relay"))));
-            w.pointer(org, true);
-            let selection = w.frame(vec![primary(org, false)]);
+            w.pointer(org.center(), true);
+            let selection = w.frame(vec![primary(org.center(), false)]);
             assert!(selection.platform_output.commands.iter().any(|cmd| matches!(cmd,
                 egui::OutputCommand::CopyText(code) if code == "RCR-DEV-device1")));
             assert!(!copy_route::open(&w.ctx));
