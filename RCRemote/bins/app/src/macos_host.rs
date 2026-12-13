@@ -15,7 +15,7 @@ pub(crate) use native::{permissions, privacy_settings, Permission};
 use crate::tr;
 use control::{receive_controls, Controls, Input, InputSink};
 use rcremote::codec;
-use rcremote::net::Conn;
+use rcremote::net::{Conn, ConnWriter};
 use rcremote::proto::{Frame, MsgType, Writer};
 use rcremote::quic::{self, Admission, Listener, QuicTransport};
 use rcremote::rate::adaptive::Policy;
@@ -23,7 +23,7 @@ use rcremote::transport::{ConnectAttempt, TransportKind};
 use rcremote::{conncode, nat, relay, session};
 use std::net::{IpAddr, SocketAddrV4};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use video::Encoder;
@@ -280,23 +280,16 @@ fn accept<D: Desktop>(
         conn.shutdown();
         return Ok(SessionEnd::Finished);
     }
-    if !authorized() {
-        conn.shutdown();
-        return Err(tr!(
-            "Mac 共享权限已失效。",
-            "Mac sharing permissions are no longer available."
-        )
-        .into());
-    }
-    update(shared, |status| status.connected = true);
-    let desktop = match capture() {
-        Ok(desktop) => desktop,
-        Err(error) => {
-            conn.shutdown();
-            return Err(error);
+    stream(conn, || {
+        if !authorized() {
+            return Err(tr!(
+                "Mac 共享权限已失效。",
+                "Mac sharing permissions are no longer available."
+            ).into());
         }
-    };
-    stream(conn, desktop, attempt, authorized, &SessionQuality::default())?;
+        update(shared, |status| status.connected = true);
+        capture()
+    }, attempt, authorized, &SessionQuality::default())?;
     Ok(SessionEnd::Finished)
 }
 
@@ -328,9 +321,11 @@ pub(crate) fn serve_organization(
     if attempt.is_cancelled() {
         return Ok(());
     }
-    let desktop = native::Capture::start(CaptureSize::default())?;
-    on_authenticated(&peer);
-    stream(conn, desktop, attempt, native_authorized, quality)
+    stream(conn, || {
+        let desktop = native::Capture::start(CaptureSize::default())?;
+        on_authenticated(&peer);
+        Ok(desktop)
+    }, attempt, native_authorized, quality)
 }
 
 /// Owned +1 Core Video reference, scoped to the capture/encode thread.
@@ -435,21 +430,58 @@ fn publish_display(
         .map_err(|err| err.to_string())
 }
 
-fn stream(
+fn stream<D: Desktop>(
     conn: Conn,
-    mut desktop: impl Desktop,
+    open: impl FnOnce() -> Result<D, String>,
     attempt: &ConnectAttempt,
     authorized: fn() -> bool,
     quality: &SessionQuality,
 ) -> Result<(), String> {
-    let (width, height) = desktop.dimensions();
     let direct = conn.kind == TransportKind::Direct;
     let (reader, writer) = conn.into_split();
     let video = writer.video_sender().ok_or("QUIC video is unavailable")?;
     let writer = Mutex::new(writer);
-    publish_display(&writer, &desktop, 1)?;
+    let (ready_tx, ready_rx) = mpsc::channel::<(Arc<Controls>, D::Input)>();
+    thread::scope(|scope| {
+        let controls = scope.spawn(|| {
+            if let Some((reader, pending, (state, input))) =
+                control::wait_for_desktop(reader, &writer, attempt, ready_rx)
+            {
+                receive_controls(reader, pending, &writer, &state, attempt, input, authorized);
+            }
+        });
+        let mut desktop = open();
+        let result = match &mut desktop {
+            Ok(desktop) => stream_desktop(desktop, direct, &writer, &video, attempt, quality, ready_tx),
+            Err(_) => {
+                drop(ready_tx);
+                Ok(())
+            }
+        };
+        writer.lock().unwrap().shutdown();
+        let _ = controls.join();
+        // Let the input sink release held keys while the capture is still alive.
+        drop(desktop?);
+        result
+    })
+}
+
+fn stream_desktop<D: Desktop>(
+    desktop: &mut D,
+    direct: bool,
+    writer: &Mutex<ConnWriter>,
+    video: &quic::video::Sender,
+    attempt: &ConnectAttempt,
+    quality: &SessionQuality,
+    ready: mpsc::Sender<(Arc<Controls>, D::Input)>,
+) -> Result<(), String> {
+    if attempt.is_cancelled() {
+        return Ok(());
+    }
+    let (width, height) = desktop.dimensions();
+    publish_display(writer, desktop, 1)?;
     let encoder = Encoder::new(width, height);
-    let state = Controls {
+    let state = Arc::new(Controls {
         direct,
         capture_wake: desktop.enable_capture_wake(direct),
         #[cfg(test)]
@@ -459,40 +491,33 @@ fn stream(
         kbps: quality.initial_kbps.min(1_000_000).into(),
         quality: quality.clone(),
         ..Controls::default()
-    };
-    control::announce(&writer, rcremote::proto::VIDEO_CODEC_LOSSLESS)?;
+    });
+    control::announce(writer, rcremote::proto::VIDEO_CODEC_LOSSLESS)?;
     if direct {
-        control::announce(&writer, rcremote::proto::VIDEO_CODEC_RAW)?;
+        control::announce(writer, rcremote::proto::VIDEO_CODEC_RAW)?;
     }
     if state.hevc {
-        control::announce(&writer, rcremote::proto::VIDEO_CODEC_HEVC)?;
+        control::announce(writer, rcremote::proto::VIDEO_CODEC_HEVC)?;
     }
     if state.vt {
-        control::announce(&writer, rcremote::proto::VIDEO_CODEC_H264)?;
+        control::announce(writer, rcremote::proto::VIDEO_CODEC_H264)?;
     }
     desktop.set_control_cursor_hidden(true);
-    let input = desktop.input();
-    thread::scope(|scope| {
-        let controls =
-            scope.spawn(|| receive_controls(reader, &writer, &state, attempt, input, authorized));
-        let result = (|| {
-            // Keep the control reader available while probing optional codecs.
-            // Ping and input do not depend on the full-chroma encoder.
-            let codecs = state.full_chroma_codecs();
-            if state.done.load(Ordering::Acquire) || attempt.is_cancelled() {
-                return Ok(());
+    let result = (|| {
+        ready.send((Arc::clone(&state), desktop.input()))
+            .map_err(|_| "Control connection closed during Mac desktop startup".to_owned())?;
+        let codecs = state.full_chroma_codecs();
+        if state.done.load(Ordering::Acquire) || attempt.is_cancelled() {
+            return Ok(());
+        }
+        for codec in control::FULL_CHROMA_CODECS {
+            if codecs & (1 << codec) != 0 {
+                control::announce(writer, codec)?;
             }
-            for codec in control::FULL_CHROMA_CODECS {
-                if codecs & (1 << codec) != 0 {
-                    control::announce(&writer, codec)?;
-                }
-            }
-            encoder.run(&video, &mut desktop, &state, attempt, &writer)
-        })();
-        state.done.store(true, Ordering::Release);
-        desktop.set_control_cursor_hidden(false);
-        writer.lock().unwrap().shutdown();
-        let _ = controls.join();
-        result
-    })
+        }
+        encoder.run(video, desktop, &state, attempt, writer)
+    })();
+    state.done.store(true, Ordering::Release);
+    desktop.set_control_cursor_hidden(false);
+    result
 }

@@ -10,7 +10,7 @@ use rcremote::transport::ConnectAttempt;
 use rcremote::util;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub(super) const MAX_FPS: u32 = 120;
@@ -290,8 +290,55 @@ impl Controls {
     }
 }
 
+fn reply_pong(writer: &Mutex<ConnWriter>, seq: u32) -> std::io::Result<()> {
+    let mut pong = Writer::new();
+    pong.u64(util::now_ms());
+    writer.lock().unwrap().send(&Frame::new(MsgType::Pong, seq, pong.finish()))
+}
+
+/// Only pings are processed before the authorized desktop is ready.
+pub(super) fn wait_for_desktop<T>(
+    mut reader: ConnReader,
+    writer: &Mutex<ConnWriter>,
+    attempt: &ConnectAttempt,
+    ready: mpsc::Receiver<T>,
+) -> Option<(ConnReader, VecDeque<Frame>, T)> {
+    let mut pending = VecDeque::new();
+    let mut bytes = 0;
+    while !attempt.is_cancelled() {
+        match ready.try_recv() {
+            Ok(desktop) => return Some((reader, pending, desktop)),
+            Err(mpsc::TryRecvError::Disconnected) => break,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        match reader.recv() {
+            Ok(Some(frame)) => match MsgType::from_u16(frame.msg_type) {
+                Some(MsgType::Ping) => {
+                    if reply_pong(writer, frame.seq).is_err() {
+                        break;
+                    }
+                }
+                Some(MsgType::Disconnect) => break,
+                _ => {
+                    bytes += frame.payload.len();
+                    pending.push_back(frame);
+                    // Preserve order and backpressure if a peer fills the startup buffer.
+                    if pending.len() >= 32 || bytes >= 16 * 1024 {
+                        return ready.recv().ok().map(|desktop| (reader, pending, desktop));
+                    }
+                }
+            },
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+    reader.shutdown();
+    None
+}
+
 pub(super) fn receive_controls(
     reader: ConnReader,
+    pending: VecDeque<Frame>,
     writer: &Mutex<ConnWriter>,
     state: &Controls,
     attempt: &ConnectAttempt,
@@ -318,7 +365,7 @@ pub(super) fn receive_controls(
         accepted
     };
     if state.capture_wake.is_none() {
-        read_controls(reader, writer, state, attempt, authorized, apply);
+        read_controls(reader, pending, writer, state, attempt, authorized, apply);
         return;
     }
 
@@ -356,13 +403,14 @@ pub(super) fn receive_controls(
                 }
             }
         });
-        read_controls(reader, writer, state, attempt, authorized, |command| queue.offer(command));
+        read_controls(reader, pending, writer, state, attempt, authorized, |command| queue.offer(command));
         queue.stop();
     });
 }
 
 fn read_controls(
     mut reader: ConnReader,
+    mut pending: VecDeque<Frame>,
     writer: &Mutex<ConnWriter>,
     state: &Controls,
     attempt: &ConnectAttempt,
@@ -371,7 +419,7 @@ fn read_controls(
 ) {
     let mut last = Instant::now();
     while !state.done.load(Ordering::Acquire) && !attempt.is_cancelled() {
-        let frame = match reader.recv() {
+        let frame = match pending.pop_front().map_or_else(|| reader.recv(), |frame| Ok(Some(frame))) {
             Ok(Some(frame)) => frame,
             Ok(None) if last.elapsed() < Duration::from_secs(35) => continue,
             Err(error) if !state.done.load(Ordering::Acquire) => {
@@ -387,14 +435,7 @@ fn read_controls(
         let mut payload = Reader::new(&frame.payload);
         match MsgType::from_u16(frame.msg_type) {
             Some(MsgType::Ping) => {
-                let mut pong = Writer::new();
-                pong.u64(util::now_ms());
-                if writer
-                    .lock()
-                    .unwrap()
-                    .send(&Frame::new(MsgType::Pong, frame.seq, pong.finish()))
-                    .is_err()
-                {
+                if reply_pong(writer, frame.seq).is_err() {
                     break;
                 }
             }
@@ -528,6 +569,41 @@ pub(super) fn decode_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_answers_ping_before_desktop_and_preserves_other_control_order() {
+        use rcremote::net::Conn;
+        use rcremote::quic::{Listener, QuicTransport};
+        use rcremote::transport::TransportKind;
+
+        let timeout = Duration::from_secs(3);
+        let listener = Listener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        std::thread::scope(|scope| {
+            let (ready, waiting) = mpsc::channel();
+            let server = scope.spawn(move || {
+                let incoming = listener.accept(timeout).unwrap();
+                let (transport, _) = incoming.establish(TransportKind::Direct).unwrap();
+                let (reader, writer) = Conn::new(Box::new(transport)).unwrap().into_split();
+                let (_, buffered, ()) = wait_for_desktop(
+                    reader, &Mutex::new(writer), &ConnectAttempt::default(), waiting,
+                ).expect("desktop handoff");
+                assert_eq!(
+                    buffered.iter().map(|f| (f.msg_type, f.seq)).collect::<Vec<_>>(),
+                    [(MsgType::VideoCodec as u16, 1), (MsgType::SetQuality as u16, 2)],
+                );
+            });
+            let transport = QuicTransport::connect(&address, timeout, &ConnectAttempt::default()).unwrap();
+            let (mut reader, mut writer) = Conn::new(Box::new(transport)).unwrap().into_split();
+            writer.send(&Frame::new(MsgType::VideoCodec, 1, vec![VIDEO_CODEC_H264])).unwrap();
+            writer.send(&Frame::new(MsgType::SetQuality, 2, Vec::new())).unwrap();
+            writer.send(&Frame::new(MsgType::Ping, 42, Vec::new())).unwrap();
+            let pong = reader.recv_timeout(timeout).unwrap().expect("startup ping must return before desktop readiness");
+            assert_eq!((pong.msg_type, pong.seq), (MsgType::Pong as u16, 42));
+            ready.send(()).unwrap();
+            server.join().unwrap();
+        });
+    }
 
     #[test]
     fn direct_input_keeps_latest_motion_without_reordering_buttons() {

@@ -151,7 +151,7 @@ fn input_trials<D: Desktop>(
     let cap = test_kbps();
     let (controller, direct, relay, route) = if std::env::var("RCR_LATENCY_ROUTE").as_deref() == Ok("relay") {
         let (relay, conn) = LocalRelay::start(one_way_delay(), move |conn, attempt| {
-            stream(conn, open_capture().unwrap(), attempt, authorized, &test_quality())
+            stream(conn, open_capture, attempt, authorized, &test_quality())
         });
         (client::start_authenticated_for_test(conn, env!("CARGO_PKG_VERSION").into(), events), None, Some(relay), "relay")
     } else {
@@ -590,11 +590,13 @@ fn direct_latency_real_screen() {
     };
     let (samples, measurements) = mpsc::channel();
     let serve = move |conn, attempt: &ConnectAttempt| {
-        let mut capture = native::Capture::start(capture_size).unwrap();
-        assert_eq!(capture.dimensions(), dimensions);
-        capture.measurements = Some(samples);
-        capture.keep_cursor_for_measurement = keep_cursor;
-        stream(conn, capture, attempt, native_authorized, &test_quality())
+        stream(conn, || {
+            let mut capture = native::Capture::start(capture_size)?;
+            assert_eq!(capture.dimensions(), dimensions);
+            capture.measurements = Some(samples);
+            capture.keep_cursor_for_measurement = keep_cursor;
+            Ok(capture)
+        }, attempt, native_authorized, &test_quality())
     };
     let (conn, host, link, relay, route) = if std::env::var("RCR_LATENCY_ROUTE").as_deref() == Ok("relay") {
         let (relay, conn) = LocalRelay::start(delay, serve);

@@ -1081,7 +1081,7 @@ mod tests {
             let (transport, _) = incoming.establish(TransportKind::Direct).unwrap();
             let conn = Conn::new(Box::new(transport)).unwrap();
             super::super::stream(
-                conn, TestDesktop, &ConnectAttempt::default(), || true,
+                conn, || Ok(TestDesktop), &ConnectAttempt::default(), || true,
                 &super::super::SessionQuality::default(),
             ).unwrap();
         });
