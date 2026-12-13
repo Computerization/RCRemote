@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HWND;
 
 mod update_checks;
+mod update_failure;
 mod remote_updates;
 
 pub struct WindowsBackend {
@@ -97,6 +98,10 @@ impl WindowsBackend {
             });
         let auto_update = preferences::auto_update().unwrap_or(false);
         let supported_updates = cfg!(target_arch = "x86_64");
+        let failed_install = update_failure::after_restart();
+        if let Some(message) = failed_install {
+            notice = message.into();
+        }
         Self {
             host,
             node_preview: Preview::default(),
@@ -104,7 +109,9 @@ impl WindowsBackend {
             startup,
             auto_update,
             close_behavior: preferences::CloseChoice::load(),
-            update_status: if supported_updates {
+            update_status: if failed_install.is_some() {
+                UpdateStatus::Failed
+            } else if supported_updates {
                 UpdateStatus::Idle
             } else {
                 UpdateStatus::Unsupported
@@ -114,7 +121,8 @@ impl WindowsBackend {
             tray,
             close_prompt: false,
             closing: false,
-            update_checks: supported_updates.then(|| update_checks::Checks::start(auto_update)),
+            update_checks: supported_updates
+                .then(|| update_checks::Checks::start(auto_update, failed_install.is_some())),
             downloads: None,
             available_update: None,
             ready_update: None,

@@ -37,7 +37,11 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-### v1.8.58 当前支持 / Current support
+### v1.8.60 当前支持 / Current support
+
+- **Windows 更新恢复 / Windows update recovery.** 安装失败并重新打开旧版时，客户端会提示失败阶段。设置中的更新项提供重新检查和下载安装包两个入口。首次恢复启动会推迟自动检查，定时检查仍会继续。 When Setup fails and reopens the previous version, the app identifies the failed stage. Settings offers a manual check and a Setup download. Automatic checks resume on the regular schedule after recovery.
+
+### v1.8.58
 
 - **组织设备诊断 / Organization device diagnostics.** 在启用组织诊断后，管理员可按设备查看编解码探测阶段、GPU 型号标识、错误码、回退和客户端各级日志记录。Windows、macOS 和 Linux 客户端均支持日志上报，Windows 额外提供 Media Foundation 诊断。需升级 Hub 和客户端。[诊断字段及保留规则](RCRemote/bins/hub/README.md#组织性能诊断)。 When organization diagnostics are enabled, admins can inspect codec probe stages, GPU model identifiers, error codes, fallbacks and log records by device. Log reporting is available on Windows, macOS and Linux, with additional Media Foundation diagnostics on Windows. Update both Hub and clients.
 

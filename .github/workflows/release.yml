@@ -39,7 +39,7 @@ jobs:
         run: |
           cargo test --locked -p rcr-updater
           if ($LASTEXITCODE) { throw 'Native updater tests failed.' }
-          cargo test --locked -p rcr --lib -- updater:: gui::windows::remote_updates:: gui::windows::update_checks:: --test-threads=1
+          cargo test --locked -p rcr --lib -- updater:: gui::windows::remote_updates:: gui::windows::update_checks:: gui::windows::update_failure:: --test-threads=1
 
   windows-x64:
     runs-on: windows-latest

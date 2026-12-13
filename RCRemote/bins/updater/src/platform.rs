@@ -17,6 +17,7 @@ const MACHINE_SETUP: &str = "rcr-windows-x64-machine-setup.exe";
 const HELPER: &str = "rcr-updater.exe";
 const MACHINE: &str = "RCR_MACHINE_UPDATE";
 const CANDIDATE: &str = "RCR_MACHINE_CANDIDATE";
+const MACHINE_FAILURE: &str = "RCR_MACHINE_UPDATE_FAILURE";
 const REMOTE: &str = "RCR_REMOTE_UPDATE_ID";
 const RECOVERY: &str = "RCR_RECOVERY_INSTALL_PATH";
 const VARIABLES: &[&str] = &[
@@ -30,11 +31,37 @@ const VARIABLES: &[&str] = &[
     "RCR_SETUP_LOG",
     MACHINE,
     CANDIDATE,
+    MACHINE_FAILURE,
     REMOTE,
     RECOVERY,
 ];
 
 type Result<T> = io::Result<T>;
+
+// The restored desktop accepts these values for display only.
+#[derive(Clone, Copy)]
+enum MachineStage {
+    LaunchSetup = 1,
+    PrepareSetup = 2,
+    StartCandidate = 3,
+    CandidateReadiness = 4,
+    CommitSetup = 5,
+}
+
+struct MachineFailure {
+    stage: MachineStage,
+    code: u32,
+}
+
+impl MachineStage {
+    fn failed(self, code: u32) -> MachineFailure {
+        MachineFailure { stage: self, code }
+    }
+
+    fn io(self, error: io::Error) -> MachineFailure {
+        self.failed(error.raw_os_error().unwrap_or_default() as u32)
+    }
+}
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
@@ -242,15 +269,15 @@ impl Config {
     }
 
     fn start_rcr(&self, path: &Path, hash: &str, emergency: bool) -> Result<Child> {
-        self.start_rcr_with_state(path, hash, emergency, false)
+        self.start_rcr_with_env(path, hash, emergency, None)
     }
 
-    fn start_rcr_with_state(
+    fn start_rcr_with_env(
         &self,
         path: &Path,
         hash: &str,
         emergency: bool,
-        candidate: bool,
+        state: Option<(&str, &str)>,
     ) -> Result<Child> {
         let _image = verified(path, hash)?;
         let mut command = self.command(path);
@@ -263,8 +290,8 @@ impl Config {
         if emergency {
             command.env(RECOVERY, &self.current);
         }
-        if candidate {
-            command.env(CANDIDATE, "1");
+        if let Some((key, value)) = state {
+            command.env(key, value);
         }
         command.spawn()
     }
@@ -327,67 +354,81 @@ impl Config {
 
     // The Inno launcher requests consent and owns every privileged write.
     // The helper stays in the original account and only votes on GUI startup.
-    fn install_machine(&self, setup: &Path, expect_listener: bool) -> Result<()> {
+    fn install_machine(
+        &self,
+        setup: &Path,
+        expect_listener: bool,
+    ) -> std::result::Result<(), MachineFailure> {
+        use MachineStage::*;
         let token = self
             .stage
             .file_name()
             .and_then(|s| s.to_str())
             .and_then(|s| s.strip_prefix(".rcr-update-"))
-            .ok_or_else(invalid)?;
-        let target = local_path(win::machine_exe()?)?;
-        let installer = win::ElevatedSetup::start(setup, token)?;
+            .ok_or_else(|| LaunchSetup.failed(0))?;
+        let target = win::machine_exe()
+            .and_then(local_path)
+            .map_err(|e| LaunchSetup.io(e))?;
+        let installer = win::ElevatedSetup::start(setup, token).map_err(|e| LaunchSetup.io(e))?;
         let mut updated = None;
         let ready = loop {
-            if let Some(status) = installer.try_wait()? {
-                self.log(&format!(
-                    "machine_setup_exited_before_startup code={status}"
-                ));
-                return Err(io::Error::other("machine Setup exited before startup"));
+            if let Some(status) = installer.try_wait().map_err(|e| PrepareSetup.io(e))? {
+                return Err(PrepareSetup.failed(status));
             }
             if let Ok(events) = win::UpdateEvents::open(token) {
-                if events.ready()? {
+                if events.ready().map_err(|e| PrepareSetup.io(e))? {
                     break events;
                 }
             }
             sleep(Duration::from_millis(150));
         };
-        let accepted = match self.start_rcr_with_state(&target, &self.installed_hash, false, true) {
-            Ok(mut child) => {
-                if win::wait_startup(&mut child, expect_listener).unwrap_or(false) {
+        let startup = (|| {
+            let mut child = self
+                .start_rcr_with_env(&target, &self.installed_hash, false, Some((CANDIDATE, "1")))
+                .map_err(|e| StartCandidate.io(e))?;
+            match win::wait_startup(&mut child, expect_listener) {
+                Ok(true) => {
                     updated = Some(child);
-                    true
-                } else {
-                    stop_child(&mut child)?;
-                    false
+                    Ok(())
+                }
+                outcome => {
+                    let code = child.try_wait().ok().flatten().and_then(|status| status.code());
+                    stop_child(&mut child).map_err(|e| CandidateReadiness.io(e))?;
+                    Err(match outcome {
+                        Err(error) => CandidateReadiness.io(error),
+                        _ => CandidateReadiness.failed(code.unwrap_or_default() as u32),
+                    })
                 }
             }
-            Err(_) => false,
-        };
-        let vote = ready.vote(accepted);
-        let status = loop {
-            if let Some(status) = installer.try_wait()? {
-                break status;
-            }
-            if ready.rollback_requested().unwrap_or(false) {
-                if let Some(mut child) = updated.take() {
-                    stop_child(&mut child)?;
+        })();
+        let vote = ready.vote(startup.is_ok()).map_err(|e| CommitSetup.io(e));
+        let outcome = (|| {
+            let status = loop {
+                if let Some(status) = installer.try_wait().map_err(|e| CommitSetup.io(e))? {
+                    break status;
                 }
-                ready.vote(false)?;
-                break installer.wait()?;
+                if ready.rollback_requested().unwrap_or(false) {
+                    if let Some(mut child) = updated.take() {
+                        stop_child(&mut child).map_err(|e| CommitSetup.io(e))?;
+                    }
+                    ready.vote(false).map_err(|e| CommitSetup.io(e))?;
+                    break installer.wait().map_err(|e| CommitSetup.io(e))?;
+                }
+                sleep(Duration::from_millis(150));
+            };
+            startup?;
+            vote?;
+            if status != 0 || updated.is_none() {
+                return Err(CommitSetup.failed(status));
             }
-            sleep(Duration::from_millis(150));
-        };
-        if vote.is_ok() && updated.is_some() && status == 0 {
+            Ok(())
+        })();
+        if outcome.is_ok() {
             self.log("machine_restarted");
-            return Ok(());
+        } else if let Some(mut child) = updated {
+            stop_child(&mut child).map_err(|e| CommitSetup.io(e))?;
         }
-        if let Some(mut child) = updated {
-            stop_child(&mut child)?;
-        }
-        self.log(&format!("machine_setup_failed code={status}"));
-        Err(io::Error::other(
-            "machine Setup was canceled or rolled back",
-        ))
+        outcome
     }
 
     fn machine_transaction(&self, stage_pin: File) -> Result<bool> {
@@ -413,7 +454,8 @@ impl Config {
         win::wait_parent(&parent)?;
         drop((_installed_helper, original, marker));
 
-        let installed = self.install_machine(&setup, expect_listener).is_ok();
+        let outcome = self.install_machine(&setup, expect_listener);
+        let installed = outcome.is_ok();
         if installed && self.migration {
             if win::retarget_legacy_startup(&self.current).is_err() {
                 self.log("machine_startup_retarget_deferred");
@@ -429,10 +471,22 @@ impl Config {
                 .write(true)
                 .create_new(true)
                 .open(self.app.join("rcr-machine-migrated"));
-        } else if !installed {
+        } else if let Err(failure) = outcome {
+            let status = failure.stage as u8;
+            let code = failure.code;
+            self.log(&format!("machine_setup_failed status={status} code={code}"));
             // A denied consent or a successful elevated rollback leaves the verified
             // previous version at its normal path. Never launch a writable backup.
-            if self.start_rcr(&self.current, &old_hash, false).is_err() {
+            let details = format!("{status}:{code}");
+            if self
+                .start_rcr_with_env(
+                    &self.current,
+                    &old_hash,
+                    false,
+                    Some((MACHINE_FAILURE, &details)),
+                )
+                .is_err()
+            {
                 self.log("machine_reopen_failed protected_recovery_may_be_pending");
             }
         }

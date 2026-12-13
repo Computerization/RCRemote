@@ -46,11 +46,11 @@ pub(super) struct Checks {
 }
 
 impl Checks {
-    pub fn start(enabled: bool) -> Self {
+    pub fn start(enabled: bool, recovered_from_rollback: bool) -> Self {
         let (commands, input) = mpsc::channel();
         let (output, events) = mpsc::channel();
         std::thread::spawn(move || {
-            run(enabled, INTERVAL, input, |destination| {
+            run(enabled, recovered_from_rollback, INTERVAL, input, |destination| {
                 let sent = match destination {
                     Destination::Ordinary(automatic) => {
                         output.send((automatic, updater::check_release())).is_ok()
@@ -100,11 +100,14 @@ impl Checks {
 
 fn run(
     enabled: bool,
+    recovered_from_rollback: bool,
     interval: Duration,
     commands: Receiver<Command>,
     mut check: impl FnMut(Destination),
 ) {
-    let mut next = enabled.then(Instant::now);
+    let mut next = enabled.then(|| {
+        Instant::now() + if recovered_from_rollback { interval } else { Duration::ZERO }
+    });
     loop {
         let command = match next {
             Some(deadline) => {
@@ -133,7 +136,7 @@ mod tests {
         let (commands, input) = mpsc::channel();
         let (checked, results) = mpsc::channel();
         let task = std::thread::spawn(move || {
-            run(true, Duration::from_millis(20), input, |destination| {
+            run(true, false, Duration::from_millis(20), input, |destination| {
                 let Destination::Ordinary(automatic) = destination else { panic!("expected ordinary check") };
                 checked.send(automatic).unwrap()
             });
@@ -149,7 +152,7 @@ mod tests {
         let (commands, input) = mpsc::channel();
         let (checked, results) = mpsc::channel();
         let task = std::thread::spawn(move || {
-            run(false, INTERVAL, input, |destination| {
+            run(false, false, INTERVAL, input, |destination| {
                 let Destination::Ordinary(automatic) = destination else { panic!("expected ordinary check") };
                 checked.send(automatic).unwrap()
             });
@@ -162,5 +165,22 @@ mod tests {
         drop(commands);
         task.join().unwrap();
         assert!(results.try_recv().is_err());
+    }
+
+    #[test]
+    fn rollback_defers_the_startup_check_but_allows_a_manual_retry() {
+        let (commands, input) = mpsc::channel();
+        let (checked, results) = mpsc::channel();
+        let task = std::thread::spawn(move || {
+            run(true, true, INTERVAL, input, |destination| {
+                let Destination::Ordinary(automatic) = destination else { panic!("expected ordinary check") };
+                checked.send(automatic).unwrap();
+            });
+        });
+        assert_eq!(results.recv_timeout(Duration::from_millis(50)), Err(RecvTimeoutError::Timeout));
+        commands.send(Command::Check).unwrap();
+        assert!(!results.recv_timeout(Duration::from_secs(2)).unwrap());
+        drop(commands);
+        task.join().unwrap();
     }
 }
