@@ -112,7 +112,21 @@ impl Controller {
             }
             #[cfg(target_os = "macos")]
             if self.snapshot.macos_host {
-                self.apple_button(ui, tr!("共享 Mac", "Share Mac"), Action::MacHost, true, true);
+                let organization = organization::mac_organization_host_labels(&self.organization.state);
+                ui.horizontal_wrapped(|ui| {
+                    self.apple_button(ui, tr!("共享 Mac", "Share Mac"), Action::MacHost, true, true);
+                    if let Some((label, _)) = organization {
+                        if button(ui, label, !self.organization.state.busy, false).clicked() {
+                            self.organization_action(ui.ctx(), Org::ToggleMacOrganizationHost);
+                        }
+                    }
+                });
+                if let Some((_, status)) = organization {
+                    ui.label(status);
+                }
+                if !self.status.is_empty() {
+                    notice(ui, &self.status);
+                }
             }
             if host {
                 if let Some(addr) = self.snapshot.host_address {

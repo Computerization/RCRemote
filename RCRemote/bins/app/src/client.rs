@@ -1513,6 +1513,18 @@ pub(crate) fn start_organization_with_frame_wake(
 
 type Established = (Conn, rcremote::peer::PeerInfo, Option<(DeviceId, SessionLease)>);
 
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn start_authenticated_for_test(
+    conn: Conn,
+    version: String,
+    events: Sender<NetEvent>,
+) -> ClientHandle {
+    start_with(events, None, move |_, _| {
+        let peer = rcremote::peer::PeerInfo::new(version, conn.wire_protocol());
+        Ok((conn, peer, None))
+    })
+}
+
 fn authenticate(mut conn: Conn, token: &str, encrypt: bool) -> Result<Established, String> {
     let (version, identity) = rcremote::session::authenticate_client_with_identity(
         &mut conn,

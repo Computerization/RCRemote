@@ -34,8 +34,7 @@ pub const FIELD_NODE_PORT: usize = 1;
 pub const FIELD_NODE_ADDRESS: usize = 2;
 pub const FIELD_INVITATION: usize = 3;
 
-/// What a platform provides behind the shared interface. Windows answers
-/// every question; the other desktops answer the controller-only ones.
+/// What a platform provides behind the shared interface.
 pub trait Backend {
     fn root_hidden(&self) -> bool { false }
     fn request_remote_update(&mut self, _id: String) {}
@@ -513,6 +512,22 @@ impl Controller {
             }
             #[cfg(target_os = "macos")]
             Org::MacHost => self.run(ctx, Action::MacHost, None),
+            #[cfg(target_os = "macos")]
+            Org::ToggleMacOrganizationHost => {
+                let state = &self.organization.state;
+                if state.signed_in && !state.busy {
+                    let enabled = !state.settings.can_host;
+                    if enabled {
+                        if let Err(permission) = crate::macos_host::permissions(true) {
+                            self.status = permission.message().into();
+                            crate::macos_host::privacy_settings(permission);
+                            return;
+                        }
+                    }
+                    self.status.clear();
+                    self.organization.set_mac_host(enabled);
+                }
+            }
         }
     }
 

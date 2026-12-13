@@ -5,10 +5,12 @@ use rcremote::proto::{
     VIDEO_CODEC_H264_444, VIDEO_CODEC_AVC444, VIDEO_CODEC_AV1, VIDEO_CODEC_DESKTOP, VIDEO_CODEC_H264, VIDEO_CODEC_HEVC, VIDEO_CODEC_LOSSLESS,
     VIDEO_CODEC_RAW, VIDEO_DECODER_CAPABILITIES, VIDEO_DECODER_MASK,
 };
+use rcremote::rate::adaptive::Profile;
 use rcremote::transport::ConnectAttempt;
 use rcremote::util;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub(super) const MAX_FPS: u32 = 120;
@@ -16,6 +18,13 @@ const DEFAULT_FPS: u32 = 60;
 
 pub(super) trait InputSink: Send {
     fn send(&mut self, input: Input);
+    fn send_authorized(&mut self, input: Input, authorized: fn() -> bool) -> bool {
+        if !authorized() {
+            return false;
+        }
+        self.send(input);
+        true
+    }
     fn resize(&mut self, _: Resolution) {}
 }
 
@@ -28,6 +37,118 @@ pub(super) enum Input {
     Text(Vec<u16>),
 }
 
+const MAX_PENDING_INPUTS: usize = 128;
+
+struct QueuedInput {
+    command: Input,
+    #[cfg(test)]
+    received_at: Instant,
+}
+
+impl From<Input> for QueuedInput {
+    fn from(command: Input) -> Self {
+        Self {
+            command,
+            #[cfg(test)]
+            received_at: Instant::now(),
+        }
+    }
+}
+
+struct InputQueue {
+    wake: Condvar,
+    inner: Mutex<Option<VecDeque<QueuedInput>>>,
+}
+
+impl InputQueue {
+    fn new() -> Self {
+        Self {
+            wake: Condvar::new(),
+            inner: Mutex::new(Some(VecDeque::new())),
+        }
+    }
+
+    fn offer(&self, input: QueuedInput) -> bool {
+        let mut queue = self.inner.lock().unwrap();
+        let Some(queue) = queue.as_mut() else {
+            return false;
+        };
+        if let (Input::Move(..), Some(last @ QueuedInput { command: Input::Move(..), .. })) =
+            (&input.command, queue.back_mut())
+        {
+            // Retain the newest position without crossing a click, key or wheel event.
+            *last = input;
+            return true;
+        }
+        if queue.len() == MAX_PENDING_INPUTS {
+            return false;
+        }
+        queue.push_back(input);
+        self.wake.notify_one();
+        true
+    }
+
+    fn take(&self) -> Option<QueuedInput> {
+        let mut guard = self.inner.lock().unwrap();
+        loop {
+            if let Some(input) = guard.as_mut()?.pop_front() {
+                return Some(input);
+            }
+            guard = self.wake.wait(guard).unwrap();
+        }
+    }
+
+    fn stop(&self) {
+        *self.inner.lock().unwrap() = None;
+        self.wake.notify_one();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct InputPriority(AtomicU64);
+
+impl InputPriority {
+    const ENABLED: u64 = 1;
+    const PENDING: u64 = 2;
+    const GENERATION_STEP: u64 = 4;
+
+    fn enabled(&self) -> bool {
+        self.0.load(Ordering::Acquire) & Self::ENABLED != 0
+    }
+
+    pub(super) fn configure(&self, enabled: bool) -> bool {
+        if self.enabled() == enabled {
+            return false;
+        }
+        // Only the video thread changes the enabled bit.
+        if enabled {
+            self.0.fetch_or(Self::ENABLED, Ordering::AcqRel);
+        } else {
+            self.0.fetch_and(!(Self::ENABLED | Self::PENDING), Ordering::AcqRel);
+        }
+        true
+    }
+
+    fn mark(&self) -> bool {
+        self.0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            (state & Self::ENABLED != 0)
+                .then(|| state.wrapping_add(Self::GENERATION_STEP) | Self::PENDING)
+        }).is_ok_and(|previous| previous & Self::PENDING == 0)
+    }
+
+    pub(super) fn pending(&self) -> Option<u64> {
+        let state = self.0.load(Ordering::Acquire);
+        (state & Self::PENDING != 0).then_some(state)
+    }
+
+    pub(super) fn acknowledge(&self, generation: u64) {
+        // Taking a surface must not clear a newer event posted during the read.
+        let _ = self.0.compare_exchange(
+            generation, generation & !Self::PENDING, Ordering::AcqRel, Ordering::Acquire,
+        );
+    }
+}
+
 pub(super) fn announce(writer: &Mutex<ConnWriter>, codec: u8) -> Result<(), String> {
     writer
         .lock()
@@ -38,6 +159,8 @@ pub(super) fn announce(writer: &Mutex<ConnWriter>, codec: u8) -> Result<(), Stri
 
 pub(super) struct Controls {
     pub(super) direct: bool,
+    pub(super) capture_wake: Option<super::native::CaptureWake>,
+    pub(super) pacing_wake: (Mutex<u64>, Condvar),
     pub(super) vt: bool,
     pub(super) hevc: bool,
     pub(super) full_chroma: u8,
@@ -46,8 +169,13 @@ pub(super) struct Controls {
     // requests and rapid A -> B -> A transitions.
     pub(super) selection: Mutex<Selection>,
     pub(super) kbps: AtomicU32,
+    pub(super) quality: super::SessionQuality,
+    pub(super) profile: AtomicU8,
     pub(super) done: AtomicBool,
     pub(super) keyframe: AtomicBool,
+    pub(super) input_priority: InputPriority,
+    #[cfg(test)]
+    pub(super) input_measurement: Option<std::sync::mpsc::Sender<super::latency_test::InputSample>>,
     pub(super) fps: AtomicU32,
     // Only the capture thread may apply a mode. Rapid selections coalesce.
     pub(super) requested: Mutex<Option<Resolution>>,
@@ -92,7 +220,29 @@ impl Controls {
         selection.request = request;
         selection.revision = selection.revision.wrapping_add(1);
         self.keyframe.store(true, Ordering::Release);
+        drop(selection);
+        self.wake_capture();
         Some(supported)
+    }
+
+    fn wake_capture(&self) {
+        let (revision, wake) = &self.pacing_wake;
+        let mut revision = revision.lock().unwrap();
+        *revision = revision.wrapping_add(1);
+        wake.notify_one();
+        drop(revision);
+        if let Some(wake) = &self.capture_wake {
+            wake.notify();
+        }
+    }
+
+    pub(super) fn pacing_revision(&self) -> u64 {
+        *self.pacing_wake.0.lock().unwrap()
+    }
+
+    pub(super) fn wait_while_paced(&self, revision: u64, wait: Duration) {
+        let (current, wake) = &self.pacing_wake;
+        drop(wake.wait_timeout_while(current.lock().unwrap(), wait, |current| *current == revision));
     }
 }
 
@@ -100,14 +250,21 @@ impl Default for Controls {
     fn default() -> Self {
         Self {
             direct: false,
+            capture_wake: None,
+            pacing_wake: Default::default(),
             vt: false,
             hevc: false,
             full_chroma: 0,
             codec: AtomicU8::new(VIDEO_CODEC_DESKTOP),
             selection: Mutex::default(),
             kbps: AtomicU32::new(20_000),
+            quality: super::SessionQuality::default(),
+            profile: AtomicU8::new(Profile::Balanced as u8),
             done: AtomicBool::new(false),
             keyframe: AtomicBool::new(true),
+            input_priority: InputPriority::default(),
+            #[cfg(test)]
+            input_measurement: None,
             fps: AtomicU32::new(DEFAULT_FPS),
             requested: Mutex::default(),
             applied: Mutex::default(),
@@ -115,19 +272,100 @@ impl Default for Controls {
     }
 }
 
+impl Controls {
+    pub(super) fn profile(&self) -> Profile {
+        Profile::from_wire(self.profile.load(Ordering::Relaxed)).unwrap_or(Profile::Balanced)
+    }
+}
+
 pub(super) fn receive_controls(
-    mut reader: ConnReader,
+    reader: ConnReader,
     writer: &Mutex<ConnWriter>,
     state: &Controls,
     attempt: &ConnectAttempt,
     mut input: impl InputSink,
     authorized: fn() -> bool,
 ) {
+    let mut apply = |queued: QueuedInput| {
+        if let Some(mode) = state.applied.lock().unwrap().take() {
+            input.resize(mode);
+        }
+        #[cfg(test)]
+        let measured = state.input_measurement.as_ref().and_then(|tx| {
+            super::latency_test::InputProbe::from_input(&queued.command).map(|probe| (tx, probe))
+        });
+        let accepted = input.send_authorized(queued.command, authorized);
+        #[cfg(test)]
+        if let Some((tx, probe)) = measured.filter(|_| accepted) {
+            let _ = tx.send(super::latency_test::InputSample {
+                probe,
+                received_at: queued.received_at,
+                posted_at: Instant::now(),
+            });
+        }
+        accepted
+    };
+    if state.capture_wake.is_none() {
+        read_controls(reader, writer, state, attempt, authorized, apply);
+        return;
+    }
+
+    // Quartz checks and event posting can block on WindowServer. Keep decoding
+    // controls and servicing recovery even when a high-rate pointer fills the input queue.
+    let queue = InputQueue::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut last_pointer = None::<(i32, i32)>;
+            while let Some(command) = queue.take() {
+                if state.done.load(Ordering::Acquire) || attempt.is_cancelled() {
+                    break;
+                }
+                let interaction = if state.input_priority.enabled() {
+                    match &command.command {
+                        Input::Move(x, y) => last_pointer.replace((*x, *y))
+                            .is_some_and(|(px, py)| x.abs_diff(px) >= 24 || y.abs_diff(py) >= 24),
+                        Input::Key(_, true) | Input::Button(_, true)
+                        | Input::Wheel(..) | Input::Text(_) => true,
+                        _ => false,
+                    }
+                } else {
+                    last_pointer = None;
+                    false
+                };
+                if !apply(command) {
+                    rcremote::warn2!("[mac-host] input stopped: capture or input authorization failed");
+                    state.done.store(true, Ordering::Release);
+                    state.wake_capture();
+                    writer.lock().unwrap().shutdown();
+                    break;
+                }
+                if interaction && state.input_priority.mark() {
+                    state.wake_capture();
+                }
+            }
+        });
+        read_controls(reader, writer, state, attempt, authorized, |command| queue.offer(command));
+        queue.stop();
+    });
+}
+
+fn read_controls(
+    mut reader: ConnReader,
+    writer: &Mutex<ConnWriter>,
+    state: &Controls,
+    attempt: &ConnectAttempt,
+    authorized: fn() -> bool,
+    mut submit: impl FnMut(QueuedInput) -> bool,
+) {
     let mut last = Instant::now();
     while !state.done.load(Ordering::Acquire) && !attempt.is_cancelled() {
         let frame = match reader.recv() {
             Ok(Some(frame)) => frame,
             Ok(None) if last.elapsed() < Duration::from_secs(35) => continue,
+            Err(error) if !state.done.load(Ordering::Acquire) => {
+                rcremote::dbg2!("[mac-host] control stream ended: {error}");
+                break;
+            }
             _ => break,
         };
         last = Instant::now();
@@ -148,11 +386,15 @@ pub(super) fn receive_controls(
                     break;
                 }
             }
-            Some(MsgType::RequestKeyFrame) => state.keyframe.store(true, Ordering::Release),
+            Some(MsgType::RequestKeyFrame) => {
+                state.keyframe.store(true, Ordering::Release);
+                state.wake_capture();
+            }
             Some(MsgType::SetDisplayMode) if frame.payload.len() == 5 => {
                 if payload.u8().ok() == Some(0) && authorized() {
                     if let Ok(mode) = Resolution::read(&mut payload) {
                         *state.requested.lock().unwrap() = Some(mode);
+                        state.wake_capture();
                     }
                 }
             }
@@ -178,8 +420,17 @@ pub(super) fn receive_controls(
                         Ordering::Relaxed,
                     );
                     if let Ok(kbps) = payload.u32() {
-                        state.kbps.store(kbps, Ordering::Relaxed);
+                        let kbps = state.quality.max_kbps.map_or(kbps, |cap| {
+                            if kbps == 0 { cap } else { kbps.min(cap) }
+                        });
+                        state.kbps.store(kbps.min(1_000_000), Ordering::Relaxed);
                     }
+                    if payload.take(2).is_ok() {
+                        if let Some(profile) = payload.u8().ok().and_then(Profile::from_wire) {
+                            state.profile.store(profile as u8, Ordering::Relaxed);
+                        }
+                    }
+                    state.wake_capture();
                 }
             }
             Some(MsgType::AudioMode) if frame.payload == [1] => {
@@ -192,19 +443,17 @@ pub(super) fn receive_controls(
             Some(MsgType::Disconnect) => break,
             Some(kind) => {
                 if let Ok(Some(command)) = decode_input(kind, payload) {
-                    if !authorized() {
+                    if !submit(command.into()) {
+                        rcremote::warn2!("[mac-host] input submission stopped");
                         break;
                     }
-                    if let Some(mode) = state.applied.lock().unwrap().take() {
-                        input.resize(mode);
-                    }
-                    input.send(command);
                 }
             }
             None => {}
         }
     }
     state.done.store(true, Ordering::Release);
+    state.wake_capture();
     // Interrupt an in-flight raw frame as soon as the control session ends.
     reader.shutdown();
 }
@@ -267,6 +516,48 @@ pub(super) fn decode_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_input_keeps_latest_motion_without_reordering_buttons() {
+        let queue = InputQueue::new();
+        let take = || queue.take().map(|event| event.command);
+        assert!(queue.offer(Input::Move(1, 2).into()));
+        assert!(queue.offer(Input::Move(3, 4).into()));
+        assert!(queue.offer(Input::Button(0, true).into()));
+        assert!(queue.offer(Input::Move(5, 6).into()));
+        assert!(queue.offer(Input::Move(7, 8).into()));
+        assert!(queue.offer(Input::Button(0, false).into()));
+        assert_eq!(take(), Some(Input::Move(3, 4)));
+        assert_eq!(take(), Some(Input::Button(0, true)));
+        assert_eq!(take(), Some(Input::Move(7, 8)));
+        assert_eq!(take(), Some(Input::Button(0, false)));
+        for _ in 0..MAX_PENDING_INPUTS {
+            assert!(queue.offer(Input::Key(0x41, true).into()));
+        }
+        assert!(!queue.offer(Input::Key(0x41, false).into()));
+        queue.stop();
+        assert_eq!(take(), None);
+    }
+
+    #[test]
+    fn completing_a_capture_keeps_newer_input_priority() {
+        let priority = InputPriority::default();
+        assert!(!priority.mark());
+        assert!(priority.configure(true));
+        assert!(priority.mark());
+        let captured = priority.pending().unwrap();
+        assert!(!priority.mark(), "no second wake while the first is pending");
+        priority.acknowledge(captured);
+        let newer = priority.pending().unwrap();
+        assert_ne!(captured, newer);
+        priority.acknowledge(newer);
+        assert_eq!(priority.pending(), None);
+        assert!(priority.mark());
+        assert!(priority.configure(false));
+        assert!(!priority.mark());
+        assert!(priority.configure(true));
+        assert_eq!(priority.pending(), None);
+    }
 
     #[test]
     fn decoder_caps_are_optional_and_aba_advances_revision() {

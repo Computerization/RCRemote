@@ -66,6 +66,7 @@ impl Controller {
                 )
                 .labelled_by(caption.id);
             }
+            #[cfg(windows)]
             if draft.edited.can_host {
                 let r = ui.add_enabled(
                     enabled,

@@ -52,6 +52,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RCR_ACCOUNT_ISSUER");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=native/macos_host.m");
+        println!("cargo:rerun-if-changed=native/macos_chroma.m");
         println!("cargo:rerun-if-changed=native/macos_encoder.m");
         println!("cargo:rerun-if-changed=native/macos_decoder.m");
         println!("cargo:rerun-if-changed=native/macos_video_present.m");
@@ -61,6 +62,7 @@ fn main() {
             .file("native/macos_encoder.m")
             .file("native/macos_decoder.m")
             .file("native/macos_host.m")
+            .file("native/macos_chroma.m")
             .flag("-fobjc-arc")
             .compile("rcr_macos_host");
         for framework in ["AppKit", "CoreGraphics", "CoreMedia", "CoreVideo", "Foundation", "VideoToolbox", "Metal", "OpenGL", "IOSurface"] {

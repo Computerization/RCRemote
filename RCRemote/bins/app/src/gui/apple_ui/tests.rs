@@ -97,6 +97,46 @@ fn control_center(out: &egui::FullOutput, label: &str) -> Pos2 {
     egui::pos2((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0)
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn organization_hosting_matches_the_existing_mac_sharing_controls() {
+    with_language(Language::English, || {
+        for style in [theme::ThemeStyle::Endfield, theme::ThemeStyle::Apple] {
+            let mut w = Window::new(560.0, 540.0);
+            w.app.backend = Box::new(crate::gui::macos::MacBackend::default());
+            w.app.organization.state.signed_in = true;
+            w.app.apple_navigation.current(true, false);
+            w.app.apple_navigation.home = Some(Home::Local);
+            let screen = Rect::from_min_size(Pos2::ZERO, w.size);
+            let draw = |w: &mut Window| {
+                w.ctx.run(
+                    RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ctx| w.app.frame(ctx, style),
+                )
+            };
+            draw(&mut w);
+            let output = draw(&mut w);
+            let bounds = ["Share Mac", "Enable Organization Hosting"].map(|label| {
+                let control = node(&output, label);
+                assert_eq!(control.role(), accesskit::Role::Button);
+                let text = text_bounds(&output, label);
+                assert!(screen.contains_rect(text));
+                control.bounds().unwrap()
+            });
+            assert!(bounds.iter().all(|rect| rect.y1 - rect.y0 >= f64::from(TOUCH)));
+            assert!(
+                bounds[0].x1 <= bounds[1].x0 || bounds[0].y1 <= bounds[1].y0,
+                "the organization control must not overlap the existing Share Mac button"
+            );
+            w.app.organization.state.settings.can_host = true;
+            w.app.organization.state.mac_host_available = true;
+            let output = draw(&mut w);
+            node(&output, "Stop Organization Hosting");
+            node(&output, "Share Mac");
+        }
+    });
+}
+
 #[test]
 fn switching_to_english_preserves_the_connection_editor_and_localizes_navigation() {
     for width in [560.0, 980.0] {

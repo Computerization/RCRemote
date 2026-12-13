@@ -1,4 +1,4 @@
-use super::{Desktop, Input, InputSink};
+use super::{CaptureFormat, CaptureRead, Desktop, Input, InputSink};
 use crate::{display::Resolution, tr};
 use std::collections::BTreeSet;
 use std::ffi::c_void;
@@ -17,6 +17,27 @@ struct Display {
     pixels_high: u16,
     backing_width: u32,
     backing_height: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub(super) struct CaptureTiming {
+    pub(super) display_time: u64,
+    pub(super) received_at: u64,
+    pub(super) captured: u64,
+    pub(super) overwritten: u64,
+}
+
+#[cfg(test)]
+impl CaptureTiming {
+    pub(super) fn age_us(self) -> Option<u64> {
+        Self::timestamp_age_us(self.display_time)
+    }
+
+    pub(super) fn timestamp_age_us(ticks: u64) -> Option<u64> {
+        let elapsed = unsafe { rcr_macos_capture_age_us(ticks) };
+        (elapsed != u64::MAX).then_some(elapsed)
+    }
 }
 
 impl Display {
@@ -47,9 +68,26 @@ extern "C" {
     fn rcr_macos_host_permissions(request: bool) -> i32;
     fn rcr_macos_privacy_settings(input: bool);
     fn rcr_macos_capture_start(display: *mut Display, long_edge: u32, fps: u32) -> *mut c_void;
-    fn rcr_macos_capture_resize(handle: *mut c_void, width: u16, height: u16) -> bool;
+    fn rcr_macos_capture_configure(
+        handle: *mut c_void, width: u16, height: u16, fps: u32, format: CaptureFormat,
+    ) -> bool;
     fn rcr_macos_capture_refresh(handle: *mut c_void);
-    fn rcr_macos_capture_read_surface(handle: *mut c_void, surface: *mut *mut c_void) -> i32;
+    fn rcr_macos_capture_wake(handle: *mut c_void);
+    fn rcr_macos_capture_enable_wake(handle: *mut c_void, reuse_input_authorization: bool,
+                                     separate_input_lock: bool);
+    #[cfg(test)]
+    fn rcr_macos_capture_test_input_lock() -> bool;
+    fn rcr_macos_capture_begin_frame_check(handle: *mut c_void);
+    fn rcr_macos_capture_finish_frame_check(handle: *mut c_void) -> bool;
+    fn rcr_macos_capture_read_surface(
+        handle: *mut c_void,
+        surface: *mut *mut c_void,
+        timing: *mut CaptureTiming,
+        sequence: *mut u64,
+        wait_micros: u64,
+    ) -> i32;
+    #[cfg(test)]
+    fn rcr_macos_capture_age_us(display_time: u64) -> u64;
     fn rcr_macos_capture_read(
         handle: *mut c_void,
         pixels: *mut u8,
@@ -58,6 +96,7 @@ extern "C" {
         height: usize,
     ) -> i32;
     fn rcr_macos_capture_stop(handle: *mut c_void);
+    fn rcr_macos_capture_set_cursor_hidden(handle: *mut c_void, hidden: bool) -> bool;
     fn rcr_macos_capture_release(handle: *mut c_void);
     fn rcr_macos_input_begin(handle: *mut c_void) -> bool;
     fn rcr_macos_input_end(handle: *mut c_void);
@@ -66,6 +105,13 @@ extern "C" {
     fn rcr_macos_mouse(x: f64, y: f64, button: u8, action: u8, clicks: u8, modifiers: u8) -> bool;
     fn rcr_macos_scroll(amount: i16, horizontal: bool, modifiers: u8);
     fn rcr_macos_double_click_interval() -> f64;
+    #[cfg(test)]
+    fn CGCursorIsVisible() -> i32;
+}
+
+#[cfg(test)]
+pub(super) fn local_cursor_visible() -> bool {
+    unsafe { CGCursorIsVisible() != 0 }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,6 +165,31 @@ impl Drop for CaptureHandle {
     }
 }
 
+pub(super) struct CaptureWake {
+    source: WakeSource,
+}
+
+enum WakeSource {
+    Native(Arc<CaptureHandle>),
+    #[cfg(test)]
+    Synthetic(Box<dyn Fn() + Send + Sync>),
+}
+
+impl CaptureWake {
+    pub(super) fn notify(&self) {
+        match &self.source {
+            WakeSource::Native(handle) => unsafe { rcr_macos_capture_wake(handle.0.as_ptr()) },
+            #[cfg(test)]
+            WakeSource::Synthetic(wake) => wake(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn synthetic(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self { source: WakeSource::Synthetic(Box::new(wake)) }
+    }
+}
+
 struct InputGuard<'a> {
     handle: &'a CaptureHandle,
 }
@@ -142,14 +213,26 @@ impl Drop for InputGuard<'_> {
 pub(super) struct Capture {
     handle: Arc<CaptureHandle>,
     display: Display,
+    fps: u32,
+    format: CaptureFormat,
+    separate_checks: bool,
+    #[cfg(test)]
+    pub(super) measurements: Option<std::sync::mpsc::Sender<super::latency_test::Sample>>,
+    #[cfg(test)]
+    pub(super) input_measurements: Option<std::sync::mpsc::Sender<super::latency_test::InputSample>>,
+    #[cfg(test)]
+    pub(super) keep_cursor_for_measurement: bool,
+    #[cfg(test)]
+    timing: CaptureTiming,
 }
 
 impl Capture {
     pub(super) fn start(size: super::CaptureSize) -> Result<Self, String> {
         permissions(false).map_err(|permission| permission.message())?;
         let mut display = Display::default();
+        let fps = super::control::MAX_FPS;
         let handle = NonNull::new(unsafe {
-            rcr_macos_capture_start(&mut display, size.long_edge(), super::control::MAX_FPS)
+            rcr_macos_capture_start(&mut display, size.long_edge(), fps)
         })
         .ok_or_else(|| {
             tr!(
@@ -160,7 +243,22 @@ impl Capture {
         Ok(Self {
             handle: Arc::new(CaptureHandle(handle)),
             display,
+            fps,
+            format: CaptureFormat::Bgra,
+            separate_checks: false,
+            #[cfg(test)]
+            measurements: None,
+            #[cfg(test)]
+            input_measurements: None,
+            #[cfg(test)]
+            keep_cursor_for_measurement: false,
+            #[cfg(test)]
+            timing: CaptureTiming::default(),
         })
+    }
+
+    fn configure(&self, mode: Resolution, fps: u32, format: CaptureFormat) -> bool {
+        unsafe { rcr_macos_capture_configure(self.handle.0.as_ptr(), mode.0, mode.1, fps, format) }
     }
 }
 
@@ -184,7 +282,7 @@ impl Desktop for Capture {
         if !self.modes().contains(&mode) {
             return Err(tr!("不支持该 Mac 采集分辨率。", "Unsupported Mac capture resolution.").into());
         }
-        if !unsafe { rcr_macos_capture_resize(self.handle.0.as_ptr(), mode.0, mode.1) } {
+        if !self.configure(mode, self.fps, self.format) {
             return Err(tr!("无法更新 Mac 采集分辨率。", "Could not update the Mac capture resolution.").into());
         }
         self.display.set_mode(mode);
@@ -195,6 +293,7 @@ impl Desktop for Capture {
         QuartzInput {
             handle: Arc::clone(&self.handle),
             display: self.display,
+            separate_checks: self.separate_checks,
             pointer: None,
             buttons: [None; 5],
             last_click: None,
@@ -208,16 +307,76 @@ impl Desktop for Capture {
         true
     }
 
+    fn supports_capture_formats(&self) -> bool {
+        true
+    }
+
+    fn configure_capture(&mut self, fps: u32, format: CaptureFormat) -> Result<(), String> {
+        if !self.configure(Resolution(self.display.pixels_wide, self.display.pixels_high), fps, format) {
+            return Err("ScreenCaptureKit rejected the capture rate or pixel format".into());
+        }
+        self.fps = fps;
+        self.format = format;
+        Ok(())
+    }
+
     fn refresh(&mut self) {
         unsafe { rcr_macos_capture_refresh(self.handle.0.as_ptr()) };
     }
 
-    fn read_surface(&mut self) -> Result<Option<super::Surface>, String> {
+    fn set_control_cursor_hidden(&self, hidden: bool) {
+        #[cfg(test)]
+        if self.keep_cursor_for_measurement {
+            return;
+        }
+        if !unsafe { rcr_macos_capture_set_cursor_hidden(self.handle.0.as_ptr(), hidden) } {
+            rcremote::warn2!("[mac-host] could not set local cursor hidden={hidden}");
+        }
+    }
+
+    fn enable_capture_wake(&mut self, direct: bool) -> Option<CaptureWake> {
+        #[cfg(test)]
+        let separate_input_lock = std::env::var_os("RCR_LATENCY_SHARED_INPUT_LOCK").is_none();
+        #[cfg(not(test))]
+        let separate_input_lock = true;
+        unsafe { rcr_macos_capture_enable_wake(self.handle.0.as_ptr(), direct, separate_input_lock) };
+        self.separate_checks = true;
+        Some(CaptureWake {
+            source: WakeSource::Native(Arc::clone(&self.handle)),
+        })
+    }
+
+    fn encode_with_frame_check<T>(&self, encode: impl FnOnce() -> T) -> Result<T, String> {
+        if !self.separate_checks {
+            return Ok(encode());
+        }
+        let handle = self.handle.0.as_ptr();
+        // Check every frame before publishing it, with the TCC calls running
+        // alongside encoding and outside ScreenCaptureKit's frame lock.
+        unsafe { rcr_macos_capture_begin_frame_check(handle) };
+        let result = encode();
+        if unsafe { rcr_macos_capture_finish_frame_check(handle) } {
+            Ok(result)
+        } else {
+            Err(tr!("Mac 共享权限或采集显示器已变化。", "Mac sharing permissions or the captured display changed.").into())
+        }
+    }
+
+    fn read_surface(&mut self, wait: Duration) -> Result<CaptureRead<super::Surface>, String> {
         let mut surface = std::ptr::null_mut();
-        match unsafe { rcr_macos_capture_read_surface(self.handle.0.as_ptr(), &mut surface) } {
+        let mut sequence = 0;
+        let timing = std::ptr::null_mut();
+        #[cfg(test)]
+        let timing = self.measurements.as_ref().map_or(timing, |_| &raw mut self.timing);
+        match unsafe {
+            rcr_macos_capture_read_surface(
+                self.handle.0.as_ptr(), &mut surface, timing, &mut sequence, wait.as_micros() as u64,
+            )
+        } {
             // A successful native read transfers one reference to Surface.
-            1 if !surface.is_null() => Ok(Some(super::Surface(surface))),
-            0 => Ok(None),
+            1 if !surface.is_null() => Ok(CaptureRead::Frame(super::Surface(surface, sequence))),
+            0 => Ok(CaptureRead::Idle),
+            2 => Ok(CaptureRead::Interrupted),
             _ => Err(tr!(
                 "Mac 主显示器的采集已停止。请检查显示器和系统权限后重新共享。",
                 "Capture of the Mac primary display stopped. Check the display and permissions, then share again."
@@ -225,7 +384,17 @@ impl Desktop for Capture {
         }
     }
 
-    fn read(&mut self, pixels: &mut [u8]) -> Result<bool, String> {
+    #[cfg(test)]
+    fn input_measurement(&self) -> Option<std::sync::mpsc::Sender<super::latency_test::InputSample>> {
+        self.input_measurements.clone()
+    }
+
+    #[cfg(test)]
+    fn measurement(&self) -> Option<(&std::sync::mpsc::Sender<super::latency_test::Sample>, CaptureTiming)> {
+        self.measurements.as_ref().map(|samples| (samples, self.timing))
+    }
+
+    fn read(&mut self, pixels: &mut [u8]) -> Result<CaptureRead<()>, String> {
         let (width, height) = self.dimensions();
         match unsafe {
             rcr_macos_capture_read(
@@ -236,8 +405,9 @@ impl Desktop for Capture {
                 height.into(),
             )
         } {
-            1 => Ok(true),
-            0 => Ok(false),
+            1 => Ok(CaptureRead::Frame(())),
+            0 => Ok(CaptureRead::Idle),
+            2 => Ok(CaptureRead::Interrupted),
             _ => Err(tr!(
                 "Mac 主显示器的采集已停止。请检查显示器和系统权限后重新共享。",
                 "Capture of the Mac primary display stopped. Check the display and permissions, then share again.",
@@ -307,6 +477,7 @@ impl HeldKeys {
 pub(super) struct QuartzInput {
     handle: Arc<CaptureHandle>,
     display: Display,
+    separate_checks: bool,
     pointer: Option<(f64, f64)>,
     buttons: [Option<u8>; 5],
     last_click: Option<Click>,
@@ -390,20 +561,11 @@ impl QuartzInput {
             self.key(key, false);
         }
     }
-}
-
-impl InputSink for QuartzInput {
-    fn resize(&mut self, mode: Resolution) {
-        if mode.0 != 0 && mode.1 != 0 {
-            self.display.set_mode(mode);
-        }
-    }
-
-    fn send(&mut self, input: Input) {
+    fn inject(&mut self, input: Input) -> bool {
         let handle = Arc::clone(&self.handle);
         let Some(_guard) = InputGuard::begin(&handle) else {
             self.release_all();
-            return;
+            return false;
         };
         match input {
             Input::Move(x, y) => self.motion(x, y),
@@ -427,6 +589,31 @@ impl InputSink for QuartzInput {
                     start = end;
                 }
             }
+        }
+        true
+    }
+}
+
+impl InputSink for QuartzInput {
+    fn resize(&mut self, mode: Resolution) {
+        if mode.0 != 0 && mode.1 != 0 {
+            self.display.set_mode(mode);
+        }
+    }
+
+    fn send(&mut self, input: Input) {
+        self.inject(input);
+    }
+
+    fn send_authorized(&mut self, input: Input, authorized: fn() -> bool) -> bool {
+        if self.separate_checks {
+            // The native scope checks screen/input authorization and display geometry.
+            self.inject(input)
+        } else if authorized() {
+            self.send(input);
+            true
+        } else {
+            false
         }
     }
 }
@@ -514,6 +701,11 @@ fn quartz_key(vk: u16) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn separate_input_lock_preserves_capture_wake_and_waits_for_input_on_stop() {
+        assert!(unsafe { super::rcr_macos_capture_test_input_lock() });
+    }
+
     use super::*;
 
     #[test]

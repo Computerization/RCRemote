@@ -23,8 +23,12 @@ fn leaving_clears_local_credentials_before_the_worker_can_reply() {
     agent.commands = tx;
     agent.updates = updates_rx;
     agent.local_profile = disk.clone();
+    #[cfg(target_os = "macos")]
+    agent.mac_host.set_enabled(true);
 
     agent.logout().unwrap();
+    #[cfg(target_os = "macos")]
+    assert!(!agent.mac_host.enabled());
     assert!(!agent.state.signed_in && !agent.state.online && !agent.state.administrator);
     assert!(agent.state.settings.url.is_empty());
     assert_eq!(agent.state.settings.name, "Office PC");
@@ -104,6 +108,30 @@ fn worker() -> (Worker, Receiver<Update>) {
         Arc::default(),
     );
     (worker, updates)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires an unlocked Mac with Screen Recording and Accessibility permissions"]
+fn mac_organization_presence_follows_hosting_consent() {
+    let (mut worker, _) = worker();
+    worker.profile.token = Some("test-token".into());
+    worker.refresh_mac_host();
+    assert!(!worker.sync_request().can_host);
+
+    worker.profile.can_host = true;
+    worker.profile.allow_cross_account = true;
+    worker.hosting.lock().unwrap().set_enabled(true);
+    worker.refresh_mac_host();
+    let advertised = worker.sync_request();
+    assert!(advertised.can_host);
+    assert!(!advertised.allow_cross_account);
+
+    worker.hosting.lock().unwrap().set_enabled(false);
+    worker.refresh_mac_host();
+    let withdrawn = worker.sync_request();
+    assert!(!withdrawn.can_host);
+    assert!(withdrawn.direct_addresses.is_empty());
 }
 
 fn update_reply(id: Option<&str>) -> SyncReply {

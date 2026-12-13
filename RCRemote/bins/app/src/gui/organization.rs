@@ -37,6 +37,8 @@ pub enum Action {
     CopyOrganization,
     #[cfg(target_os = "macos")]
     MacHost,
+    #[cfg(target_os = "macos")]
+    ToggleMacOrganizationHost,
 }
 
 #[derive(Clone, Copy)]
@@ -482,6 +484,8 @@ pub(super) fn localize_status(message: &str) -> Cow<'_, str> {
         "无法初始化组织服务的 HTTPS 客户端" => "Could not initialize HTTPS for the organization service.",
         "正在连接设备" => "Connecting to device",
         "组织接入设置已保存" => "Organization settings saved",
+        "已开启组织被控" => "Organization hosting enabled",
+        "已关闭组织被控" => "Organization hosting disabled",
         "已取消登录" => "Sign-in canceled",
         "已退出组织服务" => "Left the organization",
         "已取消连接" => "Connection canceled",
@@ -641,8 +645,21 @@ pub fn dashboard(
         } else {
             ui.label(text(&snapshot.host_status, 15, false));
             #[cfg(target_os = "macos")]
-            if snapshot.macos_host && button(ui, tr!("共享 Mac", "Share Mac"), width.min(150.0), false, true) {
-                action = Some(Action::MacHost);
+            if snapshot.macos_host {
+                let organization = mac_organization_host_labels(state);
+                ui.horizontal_wrapped(|ui| {
+                    if button(ui, tr!("共享 Mac", "Share Mac"), width.min(150.0), false, true) {
+                        action = Some(Action::MacHost);
+                    }
+                    if let Some((label, _)) = organization {
+                        if button(ui, label, width.min(250.0), false, !state.busy) {
+                            action = Some(Action::ToggleMacOrganizationHost);
+                        }
+                    }
+                });
+                if let Some((_, status)) = organization {
+                    ui.label(text(status, 14, false));
+                }
             }
         }
         ui.add_space(12.0);
@@ -683,6 +700,29 @@ pub fn dashboard(
         }
     });
     action
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn mac_organization_host_labels(state: &State) -> Option<(&'static str, &'static str)> {
+    if !state.signed_in {
+        return None;
+    }
+    let enabled = state.settings.can_host;
+    let status = if state.mac_host_active {
+        tr!("正在接受组织设备控制", "An organization device is connected")
+    } else if enabled && !state.mac_host_available {
+        tr!("等待 macOS 共享权限", "Waiting for macOS sharing permissions")
+    } else if !enabled {
+        tr!("开启后，同一 GitHub 账号的设备可以连接这台 Mac。", "Enable hosting to let devices signed in to the same GitHub account connect to this Mac.")
+    } else {
+        tr!("同一 GitHub 账号的设备可以连接这台 Mac。", "Devices signed in to the same GitHub account can connect to this Mac.")
+    };
+    let label = if enabled {
+        tr!("关闭组织被控", "Stop Organization Hosting")
+    } else {
+        tr!("开启组织被控", "Enable Organization Hosting")
+    };
+    Some((label, status))
 }
 
 fn column(ui: &mut Ui, rect: egui::Rect, id: &'static str, draw: impl FnOnce(&mut Ui)) {
@@ -903,6 +943,10 @@ mod tests {
                 can_host: false,
                 allow_cross_account: false,
             },
+            #[cfg(target_os = "macos")]
+            mac_host_available: false,
+            #[cfg(target_os = "macos")]
+            mac_host_active: false,
             signed_in: false,
             administrator: false,
             account: "org-user".into(),

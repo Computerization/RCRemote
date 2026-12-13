@@ -7,7 +7,7 @@ use crate::codec::{FrameBegin, FrameMode, TileDesc, FMT_BGRA};
 use std::borrow::Cow;
 use std::future::Future;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, Notify};
@@ -90,7 +90,21 @@ impl Packet {
 
 pub struct Sender {
     connection: quinn::Connection,
-    acks: Arc<Mutex<SendAcks>>,
+    acks: Arc<AckState>,
+}
+
+#[derive(Default)]
+struct AckState {
+    outcomes: Mutex<SendAcks>,
+    changed: Condvar,
+}
+
+impl AckState {
+    fn observe_epoch(&self, epoch: u32) {
+        if self.outcomes.lock().unwrap().observe_epoch(epoch) {
+            self.changed.notify_all();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -101,12 +115,15 @@ struct SendAcks {
 }
 
 impl SendAcks {
-    fn observe_epoch(&mut self, epoch: u32) {
+    fn observe_epoch(&mut self, epoch: u32) -> bool {
         if self.epoch.is_none_or(|current| newer(epoch, current)) {
             *self = Self {
                 epoch: Some(epoch),
                 ..Self::default()
             };
+            true
+        } else {
+            false
         }
     }
 
@@ -133,6 +150,16 @@ impl SendAcks {
             (self.confirmed_keyframe, self.failed.take())
         } else {
             (None, None)
+        }
+    }
+
+    fn keyframe_confirmation(&self, epoch: u32, id: u32) -> Option<bool> {
+        if self.epoch != Some(epoch) || self.failed == Some(id) {
+            Some(false)
+        } else if self.confirmed_keyframe == Some(id) {
+            Some(true)
+        } else {
+            None
         }
     }
 }
@@ -175,14 +202,16 @@ impl FrameAck {
         stream: quinn::SendStream,
         start: Instant,
         budget: Duration,
-        acks: &Mutex<SendAcks>,
+        acks: &AckState,
         report_failure: bool,
     ) -> bool {
         let delivered = complete(stream, start, budget).await;
         if delivered && self.keyframe {
-            acks.lock().unwrap().confirm_keyframe(self.epoch, self.id);
+            acks.outcomes.lock().unwrap().confirm_keyframe(self.epoch, self.id);
+            acks.changed.notify_all();
         } else if !delivered && report_failure {
-            acks.lock().unwrap().fail(self.epoch, self.id);
+            acks.outcomes.lock().unwrap().fail(self.epoch, self.id);
+            acks.changed.notify_all();
         }
         delivered
     }
@@ -208,13 +237,22 @@ impl Sender {
     }
 
     pub fn needs_keyframe(&self) -> bool {
-        self.acks.lock().unwrap().failed.take().is_some()
+        self.acks.outcomes.lock().unwrap().failed.take().is_some()
     }
 
     /// Snapshot the latest confirmed keyframe and consume the latest failed
     /// frame together so an old failure cannot outlive a recovery in this read.
     pub fn take_frame_status(&self, epoch: u32) -> (Option<u32>, Option<u32>) {
-        self.acks.lock().unwrap().take_status(epoch)
+        self.acks.outcomes.lock().unwrap().take_status(epoch)
+    }
+
+    /// Wait for an asynchronously queued keyframe before sending a frame that depends on it.
+    pub fn wait_for_keyframe(&self, epoch: u32, id: u32, timeout: Duration) -> bool {
+        let outcomes = self.acks.outcomes.lock().unwrap();
+        let (outcomes, _) = self.acks.changed.wait_timeout_while(outcomes, timeout, |state| {
+            state.keyframe_confirmation(epoch, id).is_none()
+        }).unwrap();
+        outcomes.keyframe_confirmation(epoch, id) == Some(true)
     }
 
     pub fn rtt(&self) -> Duration {
@@ -261,7 +299,7 @@ impl Sender {
         confirm: bool,
     ) -> io::Result<OfferReport> {
         let start = Instant::now();
-        self.acks.lock().unwrap().observe_epoch(epoch);
+        self.acks.observe_epoch(epoch);
         let mut open = std::pin::pin!(self.connection.open_uni());
         let stream = match open.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(result) => result.map_err(io::Error::other)?,
@@ -290,7 +328,7 @@ impl Sender {
         confirm: bool,
     ) -> io::Result<SendReport> {
         let start = Instant::now();
-        self.acks.lock().unwrap().observe_epoch(epoch);
+        self.acks.observe_epoch(epoch);
         let stream = match block(within_budget(start, budget, self.connection.open_uni())) {
             Ok(stream) => stream,
             Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(expired(start)),

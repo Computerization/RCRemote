@@ -251,7 +251,7 @@ pub fn authenticate_host(
     token: &Mutex<String>,
     encrypt: bool,
 ) -> Result<Option<PeerInfo>, String> {
-    authenticate_inbound(conn, token, encrypt, None::<Registration<'_, '_, ()>>)
+    authenticate_inbound(conn, token, encrypt, None::<Registration<'_, '_, ()>>, false)
         .map(|peer| peer.map(|(info, _)| info))
 }
 
@@ -262,7 +262,18 @@ pub fn authenticate_host_with_identity<'key, T>(
     load_key: impl Fn() -> Result<&'key DeviceKey, String>,
     mut register: impl FnMut(DeviceId) -> Result<T, String>,
 ) -> Result<Option<(PeerInfo, Option<T>)>, String> {
-    authenticate_inbound(conn, token, encrypt, Some((&load_key, &mut register)))
+    authenticate_inbound(conn, token, encrypt, Some((&load_key, &mut register)), true)
+}
+
+/// Verifies device identities for a host that only handles the control stream.
+pub fn authenticate_host_with_identity_without_bulk<'key, T>(
+    conn: &mut Conn,
+    token: &Mutex<String>,
+    encrypt: bool,
+    load_key: impl Fn() -> Result<&'key DeviceKey, String>,
+    mut register: impl FnMut(DeviceId) -> Result<T, String>,
+) -> Result<Option<(PeerInfo, Option<T>)>, String> {
+    authenticate_inbound(conn, token, encrypt, Some((&load_key, &mut register)), false)
 }
 
 fn authenticate_inbound<T>(
@@ -270,6 +281,7 @@ fn authenticate_inbound<T>(
     token: &Mutex<String>,
     encrypt: bool,
     registration: Option<Registration<'_, '_, T>>,
+    allow_bulk: bool,
 ) -> Result<Option<(PeerInfo, Option<T>)>, String> {
     let hello = recv(conn, MsgType::Hello)?;
     let mut r = Reader::new(&hello.payload);
@@ -307,7 +319,7 @@ fn authenticate_inbound<T>(
         conn.set_cipher_pair(rx, tx);
     }
     let frame = recv(conn, MsgType::Auth)?;
-    let bulk = cfg!(feature = "quic") && binding.is_some() && registration.is_some()
+    let bulk = allow_bulk && cfg!(feature = "quic") && binding.is_some() && registration.is_some()
         && frame.seq == BULK_STREAM_CAPABILITY;
     let mut auth = Reader::new(&frame.payload);
     let controller_proof =

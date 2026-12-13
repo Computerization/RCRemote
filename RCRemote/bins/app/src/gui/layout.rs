@@ -142,6 +142,8 @@ pub struct Layout {
     pub relay_inputs: [Option<RECT>; 3],
     /// Relay pages: where the explanation appears.
     pub relay_note: RECT,
+    /// Full-width address line when the public buttons leave too little room.
+    pub(super) public_address_line: Option<RECT>,
     pub footer: RECT,
 }
 
@@ -243,6 +245,7 @@ impl Layout {
         let footer = rc(0, h, w, h);
         let mut input = RECT::default();
         let mut panels = [RECT::default(); 2];
+        let mut public_address_line = None;
         let mut settings_rows = [RECT::default(); 6];
         let mut language_row = RECT::default();
         let mut diagnostics_row = RECT::default();
@@ -532,7 +535,16 @@ impl Layout {
             let split = left + (column - gap) * if apple { 46 } else { 54 } / 100;
             let button_h = button_h.max(TOUCH);
             let row_step = home_row_step(dpi);
-            let card_h = p(116) + 4 * row_step + 6;
+            let public_button_w = p(60).max(TOUCH);
+            let host_text_width = right - split - gap - p(28) * 2 - p(22);
+            let address_below_actions = english
+                && !apple
+                && state.settings_platform == SettingsPlatform::Windows
+                && matches!(state.public_status, PublicStatus::Open)
+                && state.public_address.is_some()
+                && host_text_width - (2 * public_button_w + p(8) + 4) < p(200);
+            let extra = if address_below_actions { p(24) } else { 0 };
+            let card_h = p(116) + 4 * row_step + 6 + extra;
             let footer = if matches!(state.public_status, PublicStatus::Unavailable(_)) { p(78) } else { 0 };
             let top = bar_h + 6 + ((h - bar_h - 6 - card_h - footer) / 2).max(0);
             let bottom = top + card_h;
@@ -564,6 +576,15 @@ impl Layout {
             // Right panel: one row per access route, each with its action.
             let hright = panels[1].right - p(28);
             let row_top = top + p(116);
+            if address_below_actions {
+                let address_top = row_top + 2 * row_step + button_h + p(4);
+                public_address_line = Some(rc(
+                    panels[1].left + p(28) + p(22),
+                    address_top,
+                    hright,
+                    address_top + p(20),
+                ));
+            }
             let route_w = if apple { p(124).max(116) } else { p(124) };
             let lan_button = (Copy, tr!("复制连接码", "Copy Code"), !state.host_code.is_empty() || state.relay_registration.as_ref().is_some_and(|r| r.code.is_some()));
             #[cfg(target_os = "macos")]
@@ -585,7 +606,7 @@ impl Layout {
                 (SettingsPlatform::Linux | SettingsPlatform::MacOS, _) => {}
                 (_, PublicStatus::Open) => {
                     let (copy_w, close_w) = if english && !apple {
-                        (p(60), p(60))
+                        (public_button_w, public_button_w)
                     } else {
                         (route_w, TOUCH)
                     };
@@ -677,6 +698,7 @@ impl Layout {
             relay_inputs,
             relay_note,
             input,
+            public_address_line,
             buttons,
             footer,
             dpi,
