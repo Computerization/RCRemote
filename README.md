@@ -37,7 +37,7 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-### v1.8.61 当前支持 / Current support
+### v1.8.62 当前支持 / Current support
 
 - **退出组织服务 / Leave an organization.** 客户端立即清除本机组织凭据并结束组织会话，保留个人 GitHub 登录。Hub 在线时，客户端会在后台注销原组织会话。 The client clears local organization credentials and ends organization sessions immediately while keeping personal GitHub sign-in. When the Hub is reachable, the client signs out the old organization session in the background.
 

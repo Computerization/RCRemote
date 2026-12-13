@@ -287,7 +287,17 @@ jobs:
       - name: Build and verify controller
         run: |
           rustup target add "$TARGET"
-          cargo test --locked -p rcr --lib
+          if [[ "$RUNNER_OS" == 'macOS' ]]; then
+            # A raw 4K keyframe must fit the production send deadline. Run
+            # that hardware-independent loopback with production optimization
+            # and no other test load on the shared runner.
+            raw_4k=macos_host::tests::mac_host_sends_raw_4k_frames_and_updates_over_existing_quic
+            native_target="$(rustc -vV | sed -n 's/^host: //p')"
+            cargo test --locked -p rcr --lib -- --skip "$raw_4k"
+            cargo test --locked --release --target "$native_target" -p rcr --lib "$raw_4k" -- --exact
+          else
+            cargo test --locked -p rcr --lib
+          fi
           cargo build --locked --release -p rcr-client --target "$TARGET"
           binary="target/$TARGET/release/rcr-client"
           if [[ "$RUNNER_OS" == 'macOS' && "$RUNNER_ARCH" != 'ARM64' ]]; then
