@@ -19,9 +19,9 @@ RCRemote lets you control a Windows computer or a Mac that has enabled sharing u
 
 [Windows x64 系统级安装包 / Machine-wide Setup](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64-machine-setup.exe)
 
-**Windows 新安装与迁移 / New Windows installs and migration.** 新安装请运行上方系统级安装包，并批准本次安装的 Windows 管理员提示。已有按用户安装的 v1.8.52 或更早版本可通过支持的应用内更新先升级到按用户安装的 v1.8.57。v1.8.57 随后会提示迁移到同版本的系统级安装。迁移需要管理员确认，现有配置默认保留。 Windows 后续执行系统级更新时仍可能要求管理员确认。 For a new installation, run the machine-wide Setup above and approve the Windows administrator prompt for that installation. Existing per-user installations of v1.8.52 or earlier can use the in-app updater where available to reach the per-user v1.8.57 bridge. v1.8.57 then offers migration to a machine-wide installation of the same version. Migration requires administrator approval and keeps your existing settings by default. Windows may prompt for administrator approval again when applying future machine-wide updates.
+**Windows 安装与升级。** 只需下载 `rcr-windows-x64-machine-setup.exe`。如果仍在使用按用户安装的 v1.8.52 或更早版本，请先从托盘退出 RCRemote，再运行上方安装包并确认 Windows 管理员提示，无需先卸载。系统级安装后可继续使用应用内更新。`.sha256` 和 `.manifest` 分别用于校验和自动更新，不需要手动下载。
 
-发布页中的 `rcr-windows-x64-setup.exe` 是供旧版应用内更新器使用的按用户安装桥接包。新版应用内更新使用 `rcr-windows-x64-machine.manifest` 和系统级安装包。 The `rcr-windows-x64-setup.exe` release asset is a per-user bridge for older in-app updaters. The current updater uses `rcr-windows-x64-machine.manifest` with the machine-wide Setup.
+**Windows installation and updates.** Download only `rcr-windows-x64-machine-setup.exe`. For per-user installations of v1.8.52 or earlier, quit RCRemote from the tray and run the installer above with administrator approval. No prior uninstall is needed. Use in-app updates after migration. The `.sha256` and `.manifest` files are for verification and automatic updates.
 
 桌面客户端 / Desktop clients: [Linux x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-client-linux-x64.tar.gz) · [macOS Apple Silicon](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-client-macos-arm64.zip)
 
