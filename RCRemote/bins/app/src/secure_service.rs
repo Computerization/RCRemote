@@ -23,8 +23,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Security::{
     AdjustTokenPrivileges, DuplicateTokenEx, LookupPrivilegeValueW, SecurityImpersonation,
     SetTokenInformation, TokenPrimary, TokenSessionId, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
-    TOKEN_ADJUST_PRIVILEGES, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-    TOKEN_PRIVILEGES, TOKEN_QUERY,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
+    TOKEN_DUPLICATE, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSQueryUserToken,
@@ -309,6 +309,32 @@ fn terminate_all(bridges: &mut HashMap<u32, Bridge>) {
     }
 }
 
+fn duplicate_bridge_primary_token() -> Result<secure_desktop::Pipe, String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_QUERY,
+            &mut token,
+        )
+        .map_err(|e| format!("打开进程令牌失败: {e}"))?;
+        let token = secure_desktop::Pipe(token);
+        let mut primary = HANDLE::default();
+        // SetTokenInformation(TokenSessionId) checks both adjustment rights.
+        DuplicateTokenEx(
+            token.0,
+            TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID | TOKEN_ASSIGN_PRIMARY
+                | TOKEN_DUPLICATE | TOKEN_QUERY,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary,
+        )
+        .map_err(|e| format!("复制令牌失败: {e}"))?;
+        Ok(secure_desktop::Pipe(primary))
+    }
+}
+
 /// 以目标会话的 SYSTEM 身份启动桥接进程。
 fn spawn_bridge(session: u32) -> Result<Bridge, String> {
     unsafe {
@@ -329,34 +355,14 @@ fn spawn_bridge(session: u32) -> Result<Bridge, String> {
             return Err("桥接停止事件已存在".into());
         }
         let exe = std::env::current_exe().map_err(|e| format!("定位自身路径失败: {e}"))?;
-        let mut token = HANDLE::default();
-        OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY,
-            &mut token,
-        )
-        .map_err(|e| format!("打开进程令牌失败: {e}"))?;
-        let mut primary = HANDLE::default();
-        let dup = DuplicateTokenEx(
-            token,
-            TOKEN_ADJUST_SESSIONID | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY,
-            None,
-            SecurityImpersonation,
-            TokenPrimary,
-            &mut primary,
-        );
-        let _ = CloseHandle(token);
-        dup.map_err(|e| format!("复制令牌失败: {e}"))?;
-        let set = SetTokenInformation(
-            primary,
+        let primary = duplicate_bridge_primary_token()?;
+        SetTokenInformation(
+            primary.0,
             TokenSessionId,
-            &session as *const u32 as *const c_void,
+            (&session as *const u32).cast(),
             std::mem::size_of::<u32>() as u32,
-        );
-        if let Err(e) = set {
-            let _ = CloseHandle(primary);
-            return Err(format!("设置令牌会话失败: {e}"));
-        }
+        )
+        .map_err(|e| format!("设置令牌会话失败: {e}"))?;
         let mut desktop = wide(r"winsta0\default");
         let mut command = wide(&format!(
             "\"{}\" --secure-desktop-bridge {session} {parent}",
@@ -368,8 +374,8 @@ fn spawn_bridge(session: u32) -> Result<Bridge, String> {
             ..Default::default()
         };
         let mut info = PROCESS_INFORMATION::default();
-        let created = CreateProcessAsUserW(
-            primary,
+        CreateProcessAsUserW(
+            primary.0,
             PCWSTR::null(),
             PWSTR(command.as_mut_ptr()),
             None,
@@ -380,9 +386,8 @@ fn spawn_bridge(session: u32) -> Result<Bridge, String> {
             PCWSTR::null(),
             &startup,
             &mut info,
-        );
-        let _ = CloseHandle(primary);
-        created.map_err(|e| format!("CreateProcessAsUserW 失败: {e}"))?;
+        )
+        .map_err(|e| format!("CreateProcessAsUserW 失败: {e}"))?;
         let _ = CloseHandle(info.hThread);
         // 校验子进程确实落在目标会话（令牌会话设置偶尔被策略拒绝）。
         let mut child_session = 0u32;
@@ -402,4 +407,33 @@ fn spawn_bridge(session: u32) -> Result<Bridge, String> {
 
 pub(crate) fn stop_event_name(parent: u32, session: u32) -> String {
     format!(r"Global\{SERVICE_NAME}-stop-{parent}-{session}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+
+    #[test]
+    fn bridge_token_grants_both_session_adjustment_rights() {
+        let primary = duplicate_bridge_primary_token().expect("duplicate the test process token");
+        let session = secure_desktop::current_session_id();
+        // The copy belongs to this test. Windows must reach the caller privilege
+        // check even when the test runner lacks the service's SeTcbPrivilege.
+        let result = unsafe {
+            SetTokenInformation(
+                primary.0,
+                TokenSessionId,
+                (&session as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if let Err(error) = result {
+            assert_eq!(
+                secure_desktop::win32_code(&error),
+                ERROR_PRIVILEGE_NOT_HELD.0,
+                "unexpected failure while setting the duplicate token session: {error}"
+            );
+        }
+    }
 }
