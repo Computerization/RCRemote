@@ -1,4 +1,7 @@
-use rcremote::hub::UsageSample;
+use rcremote::hub::{
+    CodecDiagnostic, DiagnosticLogBatch, DiagnosticLogEvent, UsageSample, LOG_NUMERIC_FIELDS,
+    MAX_CODEC_DIAGNOSTICS, MAX_LOG_EVENTS, MAX_LOG_TEMPLATE,
+};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -32,7 +35,31 @@ impl Store {
                 drops INTEGER NOT NULL,
                 target_fps INTEGER NOT NULL,
                 PRIMARY KEY (minute, platform, version, role, route, codec, target_fps)
-             ) WITHOUT ROWID;",
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS codec_diagnostics (
+                device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                codec TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                version TEXT NOT NULL,
+                report TEXT NOT NULL,
+                PRIMARY KEY (device_id, codec, stage)
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS codec_diagnostics_recent ON codec_diagnostics(updated_at DESC);
+             CREATE TABLE IF NOT EXISTS diagnostic_logs (
+                seq INTEGER PRIMARY KEY,
+                device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+                batch_id TEXT NOT NULL,
+                received_at INTEGER NOT NULL,
+                version TEXT NOT NULL,
+                batch TEXT NOT NULL,
+                UNIQUE (device_id, batch_id)
+             );
+             CREATE INDEX IF NOT EXISTS diagnostic_logs_recent ON diagnostic_logs(received_at DESC);
+             CREATE TRIGGER IF NOT EXISTS delete_device_diagnostics AFTER DELETE ON devices BEGIN
+                DELETE FROM codec_diagnostics WHERE device_id=OLD.id;
+                DELETE FROM diagnostic_logs WHERE device_id=OLD.id;
+             END;",
         )?;
         self.prune_telemetry(unix_time())
     }
@@ -58,8 +85,115 @@ impl Store {
     }
 
     pub(crate) fn clear_telemetry(&self) -> rusqlite::Result<()> {
-        self.0.execute("DELETE FROM telemetry_samples", [])?;
-        Ok(())
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute("DELETE FROM telemetry_samples", [])?;
+        tx.execute("DELETE FROM codec_diagnostics", [])?;
+        tx.execute("DELETE FROM diagnostic_logs", [])?;
+        tx.commit()
+    }
+
+    pub(crate) fn record_codec_diagnostics(
+        &self,
+        device: &str,
+        version: &str,
+        reports: &[CodecDiagnostic],
+    ) -> rusqlite::Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        {
+            // The payload comes from the typed wire format, never from a client log.
+            let now = unix_time();
+            let mut insert = tx.prepare_cached(
+                "INSERT INTO codec_diagnostics (device_id, codec, stage, updated_at, version, report)
+                 SELECT ?1, json_extract(?4, '$.codec'), json_extract(?4, '$.stage'), ?2, ?3, ?4
+                 WHERE EXISTS (SELECT 1 FROM telemetry_settings WHERE id = 1 AND enabled = 1)
+                 ON CONFLICT (device_id, codec, stage) DO UPDATE SET
+                   updated_at = excluded.updated_at, version = excluded.version, report = excluded.report
+                 WHERE version != excluded.version OR report != excluded.report",
+            )?;
+            for report in reports.iter().take(MAX_CODEC_DIAGNOSTICS).filter(|r| r.elapsed_ms <= 600_000) {
+                let payload = serde_json::to_value(report).expect("codec diagnostics serialize").to_string();
+                insert.execute(params![device, now, version, payload])?;
+            }
+        }
+        tx.commit()
+    }
+
+    pub(crate) fn codec_diagnostics(&self, device: Option<&str>) -> rusqlite::Result<Value> {
+        let mut statement = self.0.prepare_cached(
+            "SELECT device_id, devices.name, version, updated_at, report
+             FROM codec_diagnostics JOIN devices ON devices.id = device_id
+             WHERE (?1 IS NULL OR device_id = ?1 OR instr(lower(devices.name), lower(?1)) > 0)
+               AND updated_at >= ?2
+             ORDER BY updated_at DESC, device_id, codec, stage LIMIT 101",
+        )?;
+        let oldest = unix_time().saturating_sub(RETENTION_DAYS * DAY_SECONDS);
+        let rows = statement.query_map(params![device, oldest], |r| {
+            let payload: String = r.get(4)?;
+            let report: CodecDiagnostic = serde_json::from_str(&payload).map_err(|e|
+                rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+            )?;
+            Ok(json!({
+                "device_id": r.get::<_, String>(0)?, "device": r.get::<_, String>(1)?,
+                "version": r.get::<_, String>(2)?, "at": r.get::<_, u64>(3)?, "report": report,
+            }))
+        })?;
+        let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let truncated = rows.len() > 100;
+        rows.truncate(100);
+        Ok(json!({"rows": rows, "truncated": truncated}))
+    }
+
+    pub(crate) fn record_diagnostic_logs(
+        &self,
+        device: &str,
+        version: &str,
+        batch: &DiagnosticLogBatch,
+    ) -> rusqlite::Result<bool> {
+        if batch.id.len() != 14
+            || !batch.id.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+            || batch.events.len() > MAX_LOG_EVENTS
+            || (batch.events.is_empty() && batch.omitted == 0)
+            || !batch.events.iter().all(valid_log_event)
+        {
+            return Ok(false);
+        }
+        let payload = serde_json::to_value(batch).expect("diagnostic logs serialize").to_string();
+        self.0.execute(
+            "INSERT INTO diagnostic_logs (device_id, batch_id, received_at, version, batch)
+             SELECT ?1, ?2, ?3, ?4, ?5
+             WHERE EXISTS (SELECT 1 FROM telemetry_settings WHERE id = 1 AND enabled = 1)
+             ON CONFLICT(device_id, batch_id) DO NOTHING",
+            params![device, batch.id, unix_time(), version, payload],
+        )?;
+        Ok(true)
+    }
+
+    pub(crate) fn diagnostic_logs(&self, device: Option<&str>, before: Option<i64>) -> rusqlite::Result<Value> {
+        let mut stmt = self.0.prepare_cached(
+            "SELECT device_id, devices.name, version, received_at, batch, seq
+             FROM diagnostic_logs JOIN devices ON devices.id = device_id
+             WHERE (?1 IS NULL OR device_id = ?1 OR instr(lower(devices.name), lower(?1)) > 0)
+               AND received_at >= ?2 AND (?3 IS NULL OR seq < ?3)
+             ORDER BY seq DESC LIMIT 21",
+        )?;
+        let oldest = unix_time().saturating_sub(RETENTION_DAYS * DAY_SECONDS);
+        let rows = stmt.query_map(params![device, oldest, before], |row| {
+            let payload: String = row.get(4)?;
+            let batch: DiagnosticLogBatch = serde_json::from_str(&payload).map_err(|err|
+                rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(err))
+            )?;
+            let seq = row.get::<_, i64>(5)?;
+            Ok((seq, json!({
+                "device_id": row.get::<_, String>(0)?, "device": row.get::<_, String>(1)?,
+                "version": row.get::<_, String>(2)?, "received_at": row.get::<_, u64>(3)?, "batch": batch,
+            })))
+        })?;
+        let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let truncated = rows.len() > 20;
+        rows.truncate(20);
+        let next = if truncated { rows.last().map(|(seq, _)| seq.to_string()) } else { None };
+        let rows: Vec<_> = rows.into_iter().map(|(_, row)| row).collect();
+        Ok(json!({"rows": rows, "next": next}))
     }
 
     pub(crate) fn record_telemetry(&self, s: &UsageSample) -> rusqlite::Result<()> {
@@ -182,8 +316,29 @@ impl Store {
             "DELETE FROM telemetry_samples WHERE minute < ?",
             [(now - now % MINUTE_SECONDS).saturating_sub(RETENTION_DAYS * DAY_SECONDS)],
         )?;
+        self.0.execute(
+            "DELETE FROM codec_diagnostics WHERE updated_at < ?",
+            [now.saturating_sub(RETENTION_DAYS * DAY_SECONDS)],
+        )?;
+        self.0.execute(
+            "DELETE FROM diagnostic_logs WHERE received_at < ?",
+            [now.saturating_sub(RETENTION_DAYS * DAY_SECONDS)],
+        )?;
         Ok(())
     }
+}
+
+fn valid_log_event(event: &DiagnosticLogEvent) -> bool {
+    event.level <= 2
+        && (1..=160).contains(&event.module.len())
+        && event.module.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_'))
+        && event.line != 0
+        && event.count != 0
+        && event.first_ms <= event.last_ms
+        && event.last_ms <= 4_102_444_800_000
+        && event.template.len() <= MAX_LOG_TEMPLATE
+        && event.fields.iter().all(|(key, value)|
+            LOG_NUMERIC_FIELDS.contains(&key.as_str()) && DiagnosticLogEvent::numeric_value(value))
 }
 
 #[cfg(test)]

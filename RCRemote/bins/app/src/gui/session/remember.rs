@@ -155,7 +155,7 @@ impl Session {
             if let (Some(peer), Some((server, target))) = (peer, saved.organization.as_ref()) {
                 if session_preferences::alias(server, target) != Some(peer) {
                     if let Err(error) = session_preferences::bind_alias(server, target, peer) {
-                        eprintln!("Could not save remote device reference: {error}");
+                        rcremote::warn2!("Could not save remote device reference: {error}");
                     }
                 }
             }
@@ -273,7 +273,7 @@ impl Session {
         if current != previous {
             if let Some(key) = self.remembered.as_ref().and_then(|saved| saved.key) {
                 if let Err(error) = session_preferences::save(key, current) {
-                    eprintln!("Could not save remote session preferences: {error}");
+                    rcremote::warn2!("Could not save remote session preferences: {error}");
                 }
             }
         }

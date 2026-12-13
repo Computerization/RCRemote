@@ -216,6 +216,119 @@ pub struct UsageSample {
     pub drops: u32,
 }
 
+/// Structured diagnostics. No decoder messages, file paths, or packet contents.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticCodec {
+    H264,
+    Hevc,
+    Av1,
+    H264_444,
+    Avc444,
+    Delta,
+}
+
+impl DiagnosticCodec {
+    pub fn from_wire(codec: u8) -> Option<Self> {
+        use crate::proto::*;
+        match codec {
+            VIDEO_CODEC_H264 => Some(Self::H264),
+            VIDEO_CODEC_HEVC => Some(Self::Hevc),
+            VIDEO_CODEC_AV1 => Some(Self::Av1),
+            VIDEO_CODEC_H264_444 => Some(Self::H264_444),
+            VIDEO_CODEC_AVC444 => Some(Self::Avc444),
+            VIDEO_CODEC_DESKTOP => Some(Self::Delta),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodecStage {
+    EncoderDiscovery,
+    HardwareRoundTrip,
+    SoftwareDecodeRoundTrip,
+    DecoderAvailable,
+    DecoderInit,
+    DecoderFrame,
+    FfmpegLookup,
+    FfmpegEncode,
+    FfmpegDecode,
+    FfmpegValidate,
+    ControllerFallback,
+    HostFallback,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodecResult {
+    Passed,
+    Failed,
+    Unavailable,
+    Timeout,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodecDiagnostic {
+    pub codec: DiagnosticCodec,
+    pub stage: CodecStage,
+    pub result: CodecResult,
+    pub elapsed_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_error: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_vendor: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_device: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_codec: Option<DiagnosticCodec>,
+}
+
+pub const MAX_CODEC_DIAGNOSTICS: usize = 48;
+
+pub const MAX_LOG_EVENTS: usize = 12;
+pub const MAX_LOG_TEMPLATE: usize = 384;
+pub const LOG_NUMERIC_FIELDS: &[&str] = &[
+    "elapsed_ms", "rtt_ms", "fps", "target_fps", "kbps", "drops", "codec", "next",
+    "frames", "queue_ms", "width", "height", "status", "code", "hresult",
+];
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiagnosticLogEvent {
+    pub level: u8,
+    pub module: String,
+    pub line: u32,
+    pub template: String,
+    pub first_ms: u64,
+    pub last_ms: u64,
+    pub count: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
+}
+
+impl DiagnosticLogEvent {
+    pub fn numeric_value(value: &str) -> bool {
+        if let Some(hex) = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
+            (1..=8).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            value.len() <= 14 && value.bytes().any(|b| b.is_ascii_digit())
+                && value.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+                && value.parse::<f64>().is_ok()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiagnosticLogBatch {
+    pub id: String,
+    pub events: Vec<DiagnosticLogEvent>,
+    pub omitted: u32,
+}
+
 /// Progress reported by the device that received the opaque update request ID.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -237,6 +350,10 @@ pub struct SyncRequest {
     pub accepts_updates: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usage: Vec<UsageSample>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codec_diagnostics: Vec<CodecDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_logs: Option<DiagnosticLogBatch>,
     pub name: String,
     pub can_host: bool,
     pub allow_cross_account: bool,
@@ -332,6 +449,12 @@ pub struct SyncReply {
     pub update_request: Option<String>,
     #[serde(default)]
     pub telemetry_enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_codec_diagnostics: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codec_diagnostics_saved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_logs_received: Option<String>,
     pub account: String,
     #[serde(default)]
     pub github_id: u64,

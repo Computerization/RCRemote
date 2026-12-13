@@ -1,7 +1,12 @@
 //! Session diagnostics and the optional host timing extension to Stat.
 
 mod usage;
-pub(crate) use usage::{enabled_by_org, opted_out, policy, record_usage, set_opted_out, take_usage};
+pub(crate) mod codec;
+pub(crate) mod logs;
+pub fn install_log_capture() {
+    logs::install();
+}
+pub(crate) use usage::{codec_snapshot, enabled_by_org, opted_out, policy, record_usage, set_opted_out, take_usage};
 use rcremote::proto::Reader;
 #[cfg(any(windows, test))]
 use rcremote::proto::Writer;

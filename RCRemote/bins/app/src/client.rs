@@ -32,6 +32,13 @@ pub(crate) fn hardware_test_available(hevc: bool) -> bool {
     if hevc { video_decode::hevc_decode_available() } else { video_decode::h264_decode_available() }
 }
 mod video_mode;
+
+#[cfg(windows)]
+pub(crate) fn probe_video_decoders() {
+    for codec in [VIDEO_CODEC_AV1, VIDEO_CODEC_HEVC, VIDEO_CODEC_H264] {
+        video_mode::local_decoder(codec);
+    }
+}
 pub(crate) use video_mode::VideoMode;
 mod bulk;
 use frame_damage::{DamageHistory, FrameStamp};
@@ -616,6 +623,9 @@ impl Outbox {
             *self.modes.requested.lock().unwrap() = VideoMode::Desktop;
         }
         let source = if failed_attempt.is_some() { "decoder" } else { "host" };
+        crate::telemetry::codec::fallback(
+            codec, self.modes.wire.load(Ordering::Acquire), failed_attempt.is_some(), attempt.elapsed(),
+        );
         rcremote::warn2!("video_fallback source={source} codec={codec} elapsed_ms={} next={}",
             attempt.elapsed().as_millis(), self.modes.wire.load(Ordering::Acquire));
         if self.modes.wire.load(Ordering::Acquire) == VIDEO_CODEC_DESKTOP {

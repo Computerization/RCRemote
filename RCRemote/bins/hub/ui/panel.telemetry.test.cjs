@@ -57,7 +57,7 @@ function setup({ unlocked = true } = {}) {
   const hooks = {};
   vm.runInNewContext(collapseSource + source.replace(/\}\)\(\);\s*$/, `
     if (unlocked) session = current;
-    Object.assign(hooks, { paintForwardQuality, refreshTelemetry, telemetryTrend, renderTelemetry, request, refresh,
+    Object.assign(hooks, { paintForwardQuality, refreshTelemetry, refreshCodecDiagnostics, telemetryTrend, renderTelemetry, request, refresh,
       openAction, openQueue, getSession: () => session });
   })();`), {
     document, current, unlocked, hooks, AbortSignal, AbortController, window: element(), performance,
@@ -103,6 +103,35 @@ const row = {
   route: "direct", codec: "delta", samples: 2, fps: 30, rtt_ms: null, drops: 0, target_fps: 60,
 };
 const result = (hours, rows) => ({ hours, enabled: true, retention_days: 7, rows });
+
+test("device diagnostics show escaped templates and request older log pages within the device filter", async () => {
+  const { hooks, requests, byId } = setup();
+  byId("codec-device").value = "Office PC";
+  const refresh = hooks.refreshCodecDiagnostics();
+  assert.equal(requests[0].path, "./telemetry/logs?device=Office%20PC");
+  assert.equal(requests[1].path, "./telemetry/codecs?device=Office%20PC");
+  requests[0].complete({ next: "42", rows: [{
+    device: "Office PC", version: "1.8.58", batch: { omitted: 0, events: [{
+      level: 2, module: "rcr::client", line: 277, template: "<img> frame={}",
+      last_ms: first * 1000, fields: { fps: "60" }, count: 8,
+    }] },
+  }] });
+  requests[1].complete({ rows: [{
+    device: "Office PC", version: "1.8.58", at: first, report: {
+      codec: "av1", stage: "decoder_init", result: "failed", elapsed_ms: 12, native_error: 0x887a0027,
+    },
+  }] });
+  await refresh;
+  assert.equal(byId("device-log-body").children[0].children[0].children[5].textContent, "<img> frame={}");
+  assert.equal(byId("codec-body").children[0].children[0].children[7].textContent, "0x887A0027");
+  assert.equal(byId("device-log-older").hidden, false);
+  byId("device-log-older").click();
+  assert.equal(requests[2].path, "./telemetry/logs?device=Office%20PC&before=42");
+  requests[2].complete({ rows: [], next: null });
+  requests[3].complete({ rows: [] });
+  await new Promise(setImmediate);
+  assert.equal(byId("device-log-latest").hidden, false);
+});
 
 test("operations login only fetches scoped reads and locks on revoked access", async () => {
   const { hooks, requests, byId } = setup({ unlocked: false });

@@ -1,7 +1,7 @@
 //! 通用工具：日志、时间、限速、CRC
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_ms() -> u64 {
@@ -29,6 +29,12 @@ pub fn fmt_ts(ms: u64) -> String {
 
 static LOG_LEVEL: AtomicU64 = AtomicU64::new(1); // 0=quiet 1=info 2=debug
 static LOGFILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+type LogObserver = fn(u64, &'static str, u32, &'static str, std::fmt::Arguments<'_>, bool);
+static LOG_OBSERVER: OnceLock<LogObserver> = OnceLock::new();
+
+pub fn set_log_observer(observer: LogObserver) {
+    let _ = LOG_OBSERVER.set(observer);
+}
 
 pub fn set_log_level(l: u64) {
     LOG_LEVEL.store(l, Ordering::Relaxed);
@@ -63,8 +69,28 @@ pub fn log(level: u64, args: std::fmt::Arguments) {
     }
 }
 
+#[doc(hidden)]
+pub fn log_at(
+    level: u64,
+    module: &'static str,
+    line: u32,
+    template: &'static str,
+    args: std::fmt::Arguments,
+) {
+    let local = level <= LOG_LEVEL.load(Ordering::Relaxed);
+    if let Some(observer) = LOG_OBSERVER.get() {
+        observer(level, module, line, template, args, local);
+    }
+    if local {
+        log(level, args);
+    }
+}
+
 #[macro_export]
 macro_rules! rlog {
+    ($lvl:expr, $message:literal $($rest:tt)*) => {
+        $crate::util::log_at($lvl, module_path!(), line!(), $message, format_args!($message $($rest)*))
+    };
     ($lvl:expr, $($arg:tt)*) => { $crate::util::log($lvl, format_args!($($arg)*)) };
 }
 

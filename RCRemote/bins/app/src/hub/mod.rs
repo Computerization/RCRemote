@@ -545,6 +545,8 @@ struct Worker {
     login_at: Option<(Instant, Instant)>,
     next_sync: Instant,
     last_sync: Option<Instant>,
+    codec_diagnostics_supported: bool,
+    sent_codec_diagnostics: Vec<rcremote::hub::CodecDiagnostic>,
     direct_candidates: bool,
     next_probe: Instant,
     probes: Option<Receiver<BTreeMap<String, RelaySample>>>,
@@ -580,6 +582,8 @@ impl Worker {
             login_at: None,
             next_sync: Instant::now(),
             last_sync: None,
+            codec_diagnostics_supported: false,
+            sent_codec_diagnostics: Vec::new(),
             direct_candidates: false,
             next_probe: Instant::now(),
             probes: None,
@@ -616,6 +620,7 @@ impl Worker {
             match commands.recv_timeout(wait) {
                 Ok(Command::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     crate::telemetry::policy(false);
+                    crate::telemetry::logs::policy(false);
                     break;
                 }
                 Ok(command) => {
@@ -1029,6 +1034,7 @@ impl Worker {
             return Err(tr!("组织服务返回了无效的登录凭据", "The organization returned an invalid session credential").into());
         }
         crate::telemetry::policy(false);
+        self.reset_diagnostics();
         self.profile.token = Some(token);
         self.profile.can_host = cfg!(windows);
         self.profile.account = account;
@@ -1092,8 +1098,15 @@ impl Worker {
         self.forget_login()
     }
 
+    fn reset_diagnostics(&mut self) {
+        self.codec_diagnostics_supported = false;
+        self.sent_codec_diagnostics.clear();
+        crate::telemetry::logs::policy(false);
+    }
+
     fn forget_login(&mut self) -> Result<(), String> {
         crate::telemetry::policy(false);
+        self.reset_diagnostics();
         self.profile.token = None;
         self.profile.can_host = false;
         self.profile.allow_cross_account = false;
@@ -1184,6 +1197,8 @@ impl Worker {
             .collect();
         SyncRequest {
             usage: Vec::new(),
+            codec_diagnostics: Vec::new(),
+            diagnostic_logs: None,
             #[cfg(windows)]
             controlled: self.hosting.is_controlled(),
             #[cfg(not(windows))]
@@ -1251,7 +1266,26 @@ impl Worker {
         }
         let mut request = self.sync_request();
         request.usage = crate::telemetry::take_usage(&request.reports);
+        if self.codec_diagnostics_supported {
+            let diagnostics = crate::telemetry::codec_snapshot();
+            if diagnostics != self.sent_codec_diagnostics {
+                request.codec_diagnostics = diagnostics;
+            }
+            if !crate::telemetry::opted_out() {
+                request.diagnostic_logs = crate::telemetry::logs::batch();
+            }
+        }
         // Optional diagnostics must never displace routing reports.
+        if request.diagnostic_logs.is_some()
+            && serde_json::to_vec(&request).map_or(true, |v| v.len() > 16 * 1024)
+        {
+            request.diagnostic_logs = None;
+        }
+        if !request.codec_diagnostics.is_empty()
+            && serde_json::to_vec(&request).map_or(true, |v| v.len() > 16 * 1024)
+        {
+            request.codec_diagnostics.clear();
+        }
         if !request.usage.is_empty() && serde_json::to_vec(&request).map_or(true, |v| v.len() > 16 * 1024) {
             request.usage.clear();
         }
@@ -1273,6 +1307,21 @@ impl Worker {
             _ => None,
         };
         crate::telemetry::policy(reply.as_ref().is_some_and(|r| r.telemetry_enabled));
+        self.codec_diagnostics_supported =
+            reply.as_ref().is_some_and(|r| r.supports_codec_diagnostics && r.telemetry_enabled);
+        if !self.codec_diagnostics_supported || crate::telemetry::opted_out() {
+            self.sent_codec_diagnostics.clear();
+        } else if reply.as_ref().is_some_and(|r| r.codec_diagnostics_saved) {
+            self.sent_codec_diagnostics = std::mem::take(&mut request.codec_diagnostics);
+        }
+        if let Some(reply) = &reply {
+            crate::telemetry::logs::policy(
+                self.codec_diagnostics_supported && !crate::telemetry::opted_out(),
+            );
+            if let Some(received) = &reply.diagnostic_logs_received {
+                crate::telemetry::logs::acknowledge(received);
+            }
+        }
         let Some(mut reply) = reply else {
             self.state.administrator = false;
             self.state.online = false;

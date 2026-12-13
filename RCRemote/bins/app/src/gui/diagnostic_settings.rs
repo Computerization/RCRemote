@@ -15,7 +15,7 @@ pub(super) fn status() -> &'static str {
 
 pub(super) fn help() -> &'static str {
     tr!(
-        "上传字段包括会话标识、平台、应用版本、连接角色与路径、编解码器、目标与实际帧率、往返延迟、码率和丢帧数。诊断不含用户内容，组织保留 7 天。开启拒绝后，本机停止上传，组织设置保持独立。",
-        "Uploads include a session ID, platform, app version, connection role and route, codec, target and actual frame rates, round-trip latency, bitrate, and dropped frames. Diagnostics contain no user content. Your organization retains them for 7 days. Turning on this switch stops uploads from this device.",
+        "诊断包含会话性能、编解码探测及错误、信息与调试日志记录。组织管理员可按设备查询日志模板、位置、诊断数值和次数。记录保留 7 天。开启拒绝后，本机停止上传。",
+        "Diagnostics include session performance, codec probes and all log levels. Admins can view log templates, source locations, diagnostic numbers and counts by device. Your organization retains them for 7 days. Turn on this switch to stop uploads from this device.",
     )
 }

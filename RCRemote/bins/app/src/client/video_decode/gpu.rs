@@ -1,9 +1,18 @@
 use std::{ffi::c_void, ptr};
 use windows::{core::Interface, Win32::Graphics::Direct3D11::ID3D11Texture2D};
 
+#[derive(Default)]
+#[repr(C)]
+pub(super) struct MfDecoderProbe {
+    pub stage: u32,
+    pub native_error: u32,
+    pub gpu_vendor: u32,
+    pub gpu_device: u32,
+}
+
 extern "C" {
     pub(super) fn rcr_mf_hevc_decode_available() -> i32;
-    pub(super) fn rcr_mf_av1_decode_available() -> i32;
+    pub(super) fn rcr_mf_av1_decode_available(diagnostic: *mut MfDecoderProbe) -> i32;
     pub(super) fn rcr_mf_decoder_new_av1_gpu(
         width: u32,
         height: u32,

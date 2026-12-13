@@ -50,24 +50,35 @@ pub(super) struct Modes {
     pub(super) requested: Mutex<VideoMode>,
 }
 
-fn local_decoder(codec: u8) -> bool {
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn check_decoder(codec: rcremote::hub::DiagnosticCodec, check: impl FnOnce() -> bool) -> bool {
+    use crate::telemetry::codec::{diagnostic, probe};
+    use rcremote::hub::{CodecResult, CodecStage};
+    let start = Instant::now();
+    let available = check();
+    let result = if available { CodecResult::Passed } else { CodecResult::Unavailable };
+    probe(diagnostic(codec, CodecStage::DecoderAvailable, result, start.elapsed()));
+    available
+}
+
+pub(super) fn local_decoder(codec: u8) -> bool {
     match codec {
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         VIDEO_CODEC_H264 => {
             static AVAILABLE: std::sync::LazyLock<bool> =
-                std::sync::LazyLock::new(super::video_decode::h264_decode_available);
+                std::sync::LazyLock::new(|| check_decoder(rcremote::hub::DiagnosticCodec::H264, super::video_decode::h264_decode_available));
             *AVAILABLE
         }
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         VIDEO_CODEC_HEVC => {
             static AVAILABLE: std::sync::LazyLock<bool> =
-                std::sync::LazyLock::new(super::video_decode::hevc_decode_available);
+                std::sync::LazyLock::new(|| check_decoder(rcremote::hub::DiagnosticCodec::Hevc, super::video_decode::hevc_decode_available));
             *AVAILABLE
         }
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         VIDEO_CODEC_AV1 => {
             static AVAILABLE: std::sync::LazyLock<bool> =
-                std::sync::LazyLock::new(super::video_decode::av1_decode_available);
+                std::sync::LazyLock::new(|| check_decoder(rcremote::hub::DiagnosticCodec::Av1, super::video_decode::av1_decode_available));
             *AVAILABLE
         }
         VIDEO_CODEC_H264_444 | VIDEO_CODEC_AVC444 => crate::full_chroma::decode_available(codec),

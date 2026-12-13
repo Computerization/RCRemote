@@ -8,7 +8,7 @@ import { createListCollapse } from "./list-collapse.js";
   const byId = (id) => document.getElementById(id);
   const collapses = new Map([
     "relay-list", "session-list", "audit-body", "operations-relays",
-    "telemetry-body", "telemetry-trend-body", "latest-release",
+    "telemetry-body", "telemetry-trend-body", "codec-body", "device-log-body", "latest-release",
   ].map((id) => [id, createListCollapse(byId(id), byId(`${id}-collapse`))]));
   const key = byId("admin-key");
   const unlock = byId("unlock");
@@ -106,6 +106,17 @@ import { createListCollapse } from "./list-collapse.js";
   const relayPath = (id) => `./relays/${encodeURIComponent(id)}`;
   const relayRemovalPath = (id) => `${relayPath(id)}/removal`;
   const telemetryPath = "./telemetry";
+  const codecStages = new Map([
+    ["encoder_discovery", "编码器枚举"], ["hardware_round_trip", "硬件编解码验证"],
+    ["software_decode_round_trip", "硬件编码／软件解码验证"], ["decoder_available", "解码能力"],
+    ["decoder_init", "解码器初始化"], ["decoder_frame", "测试帧解码"],
+    ["ffmpeg_lookup", "查找 FFmpeg"], ["ffmpeg_encode", "FFmpeg 编码"],
+    ["ffmpeg_decode", "FFmpeg 解码"], ["ffmpeg_validate", "全色度验证"],
+    ["controller_fallback", "主控解码回退"], ["host_fallback", "被控端通知回退"],
+  ]);
+  const codecResults = new Map([
+    ["passed", "通过"], ["failed", "失败"], ["unavailable", "不可用"], ["timeout", "超时"],
+  ]);
   const operationsRelayPath = "./relays";
   const telemetryRefreshInterval = 30_000;
   const errorMessage = (error) => error instanceof Error ? error.message : "请求失败，请重试。";
@@ -397,6 +408,7 @@ import { createListCollapse } from "./list-collapse.js";
     byId("operations-navigation").hidden = !isUnlocked || !operations;
     byId("telemetry-toggle").hidden = operations;
     byId("telemetry-clear").hidden = operations;
+    byId("codec-diagnostics").hidden = !isUnlocked || operations;
     byId("toolbar").hidden = !isUnlocked;
   }
 
@@ -564,6 +576,98 @@ import { createListCollapse } from "./list-collapse.js";
     feedback("telemetry-feedback");
   }
 
+  async function refreshCodecDiagnostics(before = "") {
+    const current = session;
+    if (current?.role !== "admin") return;
+    const pending = {};
+    current.codecRequest = pending;
+    const button = byId("codec-refresh");
+    button.disabled = true;
+    const value = byId("codec-device").value.trim();
+    const query = value ? `?device=${encodeURIComponent(value)}` : "";
+    const isCurrent = () => current === session && current.codecRequest === pending;
+    const logQuery = before ? `${query}${query ? "&" : "?"}before=${encodeURIComponent(before)}` : query;
+    const logs = refreshDeviceLogs(current, logQuery, before, isCurrent);
+    const hex = (value, width) => Number.isInteger(value)
+      ? value.toString(16).toUpperCase().padStart(width, "0") : null;
+    try {
+      const data = await request(current, `${telemetryPath}/codecs${query}`);
+      if (!isCurrent()) return;
+      const fragment = document.createDocumentFragment();
+      for (const { device, version, at, report } of data.rows) {
+        const row = document.createElement("tr");
+        for (const value of [
+          timestamp(at), device, version, telemetryCodecs.get(report.codec) ?? report.codec,
+          codecStages.get(report.stage) ?? report.stage,
+          codecResults.get(report.result) ?? report.result, `${report.elapsed_ms} ms`,
+          hex(report.native_error, 8) ? `0x${hex(report.native_error, 8)}` : missing,
+          report.gpu_vendor != null ? `${hex(report.gpu_vendor, 4)}:${hex(report.gpu_device, 4) ?? missing}` : missing,
+          telemetryCodecs.get(report.next_codec) ?? report.next_codec ?? missing,
+        ]) appendText(row, "td", value);
+        fragment.append(row);
+      }
+      byId("codec-body").replaceChildren(fragment);
+      byId("codec-table").hidden = !data.rows.length;
+      collapses.get("codec-body").update();
+      feedback("codec-feedback", data.truncated ? "显示最近 100 条。可按设备筛选。"
+        : data.rows.length ? "" : "暂无匹配的设备诊断。");
+    } catch (error) {
+      if (!isCurrent()) return;
+      byId("codec-table").hidden = true;
+      byId("codec-body").replaceChildren();
+      collapses.get("codec-body").update();
+      feedback("codec-feedback", errorMessage(error), "error");
+    } finally {
+      await logs;
+      if (isCurrent()) button.disabled = false;
+    }
+  }
+
+  async function refreshDeviceLogs(current, query, before, isCurrent) {
+    const target = byId("device-log-body");
+    const table = byId("device-log-table");
+    const older = byId("device-log-older");
+    const latest = byId("device-log-latest");
+    older.hidden = true;
+    latest.hidden = true;
+    try {
+      const data = await request(current, `${telemetryPath}/logs${query}`);
+      if (!isCurrent()) return;
+      const fragment = document.createDocumentFragment();
+      const events = data.rows.flatMap(({ device, version, batch }) =>
+        batch.events.map(event => ({ device, version, ...event })));
+      events.sort((a, b) => b.last_ms - a.last_ms);
+      for (const event of events) {
+        const row = document.createElement("tr");
+        for (const value of [
+          timestamp(event.last_ms / 1000), event.device, event.version,
+          ["错误", "信息", "调试"][event.level] ?? missing,
+          `${event.module}:${event.line}`, event.template,
+          Object.entries(event.fields ?? {}).map(([key, value]) => `${key}=${value}`).join(" ") || missing,
+          event.count,
+        ]) appendText(row, "td", value);
+        fragment.append(row);
+      }
+      target.replaceChildren(fragment);
+      table.hidden = !events.length;
+      collapses.get("device-log-body").update();
+      const omitted = data.rows.reduce((count, row) => count + row.batch.omitted, 0);
+      const messages = [];
+      if (!events.length) messages.push("暂无匹配的设备日志。");
+      older.dataset.before = data.next ?? "";
+      older.hidden = !data.next;
+      latest.hidden = !before;
+      if (omitted) messages.push(`客户端队列已满，省略了 ${number.format(omitted)} 条日志。`);
+      feedback("device-log-feedback", messages.join(" "));
+    } catch (error) {
+      if (!isCurrent()) return;
+      target.replaceChildren();
+      table.hidden = true;
+      collapses.get("device-log-body").update();
+      feedback("device-log-feedback", errorMessage(error), "error");
+    }
+  }
+
   async function refreshTelemetry(current, manual = false) {
     const now = performance.now();
     if (current !== session || current.mutating || current.telemetryRequest
@@ -648,6 +752,16 @@ import { createListCollapse } from "./list-collapse.js";
     byId("telemetry-hours").value = "24";
     byId("telemetry-metric").value = "fps";
     byId("telemetry-trend-values").open = false;
+    byId("codec-device").value = "";
+    byId("codec-refresh").disabled = false;
+    byId("codec-body").replaceChildren();
+    byId("codec-table").hidden = true;
+    feedback("codec-feedback");
+    byId("device-log-body").replaceChildren();
+    byId("device-log-table").hidden = true;
+    byId("device-log-older").hidden = true;
+    byId("device-log-latest").hidden = true;
+    feedback("device-log-feedback");
     for (const field of telemetryGroups.keys()) byId(`telemetry-${field}`).value = "";
     renderTelemetry(null);
     feedback("telemetry-feedback");
@@ -1245,6 +1359,14 @@ import { createListCollapse } from "./list-collapse.js";
   byId("edit-policy").addEventListener("click", openPolicyEditor);
   byId("telemetry-toggle").addEventListener("click", () => openTelemetryAction());
   byId("telemetry-clear").addEventListener("click", () => openTelemetryAction(true));
+  byId("codec-refresh").addEventListener("click", () => refreshCodecDiagnostics());
+  byId("device-log-older").addEventListener("click", () => {
+    void refreshCodecDiagnostics(byId("device-log-older").dataset.before);
+  });
+  byId("device-log-latest").addEventListener("click", () => refreshCodecDiagnostics());
+  byId("codec-device").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") void refreshCodecDiagnostics();
+  });
   byId("telemetry-hours").addEventListener("change", (event) => {
     const hours = Number(event.target.value);
     if (!session || !telemetryHours.has(hours) || session.telemetryHours === hours) return;

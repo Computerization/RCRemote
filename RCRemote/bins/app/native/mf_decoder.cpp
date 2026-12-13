@@ -1106,7 +1106,7 @@ extern "C" void* rcr_mf_decoder_new_av1_gpu(uint32_t width, uint32_t height, voi
     return newAdvancedDecoder(width, height, device, VideoCodec::Av1);
 }
 
-extern "C" int rcr_mf_av1_decode_available() {
+extern "C" int rcr_mf_av1_decode_available(RcrMfDecoderProbe* diagnostic) {
     // libaom AV1 Main 8-bit, 320x256, one red keyframe with its sequence header.
     constexpr BYTE key[] = {
         0x12, 0x00, 0x0a, 0x0b, 0x00, 0x00, 0x00, 0x04, 0x3c, 0xff, 0xfc, 0xda, 0xf9,
@@ -1114,21 +1114,40 @@ extern "C" int rcr_mf_av1_decode_available() {
         0x01, 0xc5, 0x78, 0xa6, 0xff, 0x6d, 0x77, 0xe4, 0xdd, 0xa0, 0xf2, 0x10, 0x2d,
         0x8e, 0x2d, 0xd4, 0xbb, 0x93, 0xf5, 0x51, 0x9f, 0x80, 0x70, 0x10,
     };
+    *diagnostic = {};
     try {
-        std::unique_ptr<Decoder> probe(
-            static_cast<Decoder*>(rcr_mf_decoder_new_av1_gpu(320, 256, nullptr)));
-        if (!probe) return 0;
+        // This matches the default adapter selected by the probe's D3D11CreateDevice.
+        ComPtr<IDXGIFactory1> factory;
+        ComPtr<IDXGIAdapter1> adapter;
+        DXGI_ADAPTER_DESC1 adapterDesc{};
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))
+            && SUCCEEDED(factory->EnumAdapters1(0, &adapter))
+            && SUCCEEDED(adapter->GetDesc1(&adapterDesc))) {
+            diagnostic->gpuVendor = adapterDesc.VendorId;
+            diagnostic->gpuDevice = adapterDesc.DeviceId;
+        }
+        Decoder probe(320, 256, true, nullptr, VideoCodec::Av1);
+        const HRESULT startup = probe.start();
+        if (FAILED(startup)) {
+            diagnostic->nativeError = startup;
+            return 0;
+        }
+        diagnostic->stage = 1;
         int64_t pts = -1;
         void* texture = nullptr;
-        int status = probe->pushGpu(key, sizeof(key), 0, &texture, &pts);
+        int status = probe.pushGpu(key, sizeof(key), 0, &texture, &pts);
         const auto deadline = Clock::now() + std::chrono::milliseconds(250);
         while (status == NoOutput && Clock::now() < deadline) {
             Sleep(1);
-            status = probe->pushGpu(nullptr, 0, 0, &texture, &pts);
+            status = probe.pushGpu(nullptr, 0, 0, &texture, &pts);
         }
         if (texture) static_cast<ID3D11Texture2D*>(texture)->Release();
-        return status == FrameReady && texture && pts == 0;
+        if (status == FrameReady && texture && pts == 0) return 1;
+        if (status == NoOutput) return -1;
+        diagnostic->nativeError = status < 0 ? status : E_UNEXPECTED;
+        return 0;
     } catch (...) {
+        diagnostic->nativeError = E_FAIL;
         return 0;
     }
 }

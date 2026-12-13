@@ -1,5 +1,5 @@
 //! Small, volatile queue. The authenticated Hub worker is the only consumer.
-use rcremote::hub::{Phase, Report, UsageSample};
+use rcremote::hub::{CodecDiagnostic, Phase, Report, UsageSample};
 use std::{
     collections::VecDeque,
     sync::{LazyLock, Mutex},
@@ -18,6 +18,7 @@ struct Buffer {
     pending: VecDeque<Window>,
     sent: VecDeque<(Instant, String, String)>,
     closed: VecDeque<(Instant, String)>,
+    codec_fallbacks: super::codec::Checks,
 }
 struct Window {
     start: Instant,
@@ -42,6 +43,7 @@ impl Buffer {
         self.pending.clear();
         self.sent.clear();
         self.closed.clear();
+        self.codec_fallbacks.clear();
     }
 
     fn live(&self, now: Instant) -> bool {
@@ -180,11 +182,25 @@ pub(crate) fn enabled_by_org() -> bool {
 pub(crate) fn opted_out() -> bool {
     BUFFER.lock().unwrap().declined
 }
+pub(crate) fn codec_snapshot() -> Vec<CodecDiagnostic> {
+    let buffer = BUFFER.lock().unwrap();
+    if buffer.declined || !buffer.live(Instant::now()) {
+        return Vec::new();
+    }
+    super::codec::snapshot(&buffer.codec_fallbacks)
+}
+pub(super) fn record_codec_fallback(check: CodecDiagnostic) {
+    let mut buffer = BUFFER.lock().unwrap();
+    if !buffer.declined && buffer.live(Instant::now()) {
+        buffer.codec_fallbacks.insert((check.codec, check.stage), check);
+    }
+}
 pub(crate) fn set_opted_out(value: bool) -> Result<(), String> {
     let mut b = BUFFER.lock().unwrap();
     if value {
         b.clear();
         b.declined = true;
+        super::logs::policy(false);
         std::fs::write(marker(), b"1").map_err(|e| e.to_string())?;
     } else {
         match std::fs::remove_file(marker()) {

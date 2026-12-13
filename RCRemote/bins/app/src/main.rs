@@ -137,6 +137,9 @@ fn main() {
         1
     });
     rcremote::util::set_log_file(&paths::logs_dir().join("rcr.log"));
+    if mode.is_empty() {
+        rcr::telemetry::install_log_capture();
+    }
 
     if hide {
         hide_console();

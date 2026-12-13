@@ -24,6 +24,63 @@ pub(crate) struct Period {
     hours: Option<u32>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CodecFilter {
+    device: Option<String>,
+    before: Option<i64>,
+}
+
+impl CodecFilter {
+    fn device(&self) -> Result<Option<&str>, StatusCode> {
+        let device = self
+            .device
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        if device.is_some_and(|name| name.chars().count() > 128) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok(device)
+    }
+}
+
+pub async fn codecs(
+    State(app): State<App>,
+    headers: HeaderMap,
+    filter: Result<Query<CodecFilter>, QueryRejection>,
+) -> Response {
+    let directory = app.directory.lock().unwrap();
+    crate::require_admin_locked(&app, &headers, &directory)?;
+    let Query(filter) = filter.map_err(|error| error.status())?;
+    if filter.before.is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    directory
+        .store
+        .codec_diagnostics(filter.device()?)
+        .map(|v| ([(header::CACHE_CONTROL, "no-store")], Json(v)))
+        .map_err(database_error)
+}
+
+pub async fn logs(
+    State(app): State<App>,
+    headers: HeaderMap,
+    filter: Result<Query<CodecFilter>, QueryRejection>,
+) -> Response {
+    let directory = app.directory.lock().unwrap();
+    crate::require_admin_locked(&app, &headers, &directory)?;
+    let Query(filter) = filter.map_err(|error| error.status())?;
+    if filter.before.is_some_and(|before| before <= 0) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    directory
+        .store
+        .diagnostic_logs(filter.device()?, filter.before)
+        .map(|v| ([(header::CACHE_CONTROL, "no-store")], Json(v)))
+        .map_err(database_error)
+}
+
 pub async fn overview(
     State(app): State<App>,
     headers: HeaderMap,

@@ -22,7 +22,13 @@ extern "C" int rcr_mf_hevc_decode_available();
 // OBUs, with the sequence header carried in-band at each random-access frame.
 extern "C" void* rcr_mf_decoder_new_av1_gpu(uint32_t width, uint32_t height, void* device);
 // Decode a known AV1 keyframe through the GPU texture path.
-extern "C" int rcr_mf_av1_decode_available();
+struct RcrMfDecoderProbe {
+    uint32_t stage; // 0: initialization, 1: test frame
+    uint32_t nativeError;
+    uint32_t gpuVendor;
+    uint32_t gpuDevice;
+};
+extern "C" int rcr_mf_av1_decode_available(RcrMfDecoderProbe* diagnostic);
 
 // Calls on a decoder must be serialized. Submit one access unit or poll with
 // null/zero input. PTS is in 100 ns units. Returns 0 for no output, 1 for a

@@ -381,14 +381,16 @@ pub(crate) fn start_detection() {
         if let Err(err) = thread::Builder::new()
             .name("rcr-ffmpeg-detection".into())
             .spawn(|| {
-                let detection = match find_ffmpeg() {
+                use rcremote::hub::CodecStage::FfmpegLookup;
+                let detection = match probe_step(VIDEO_CODEC_H264_444, FfmpegLookup, find_ffmpeg) {
                     Ok(program) => Detection {
                         native: probe(&program, VIDEO_CODEC_H264_444).map(|()| program.clone()),
-                        paired: probe(&program, VIDEO_CODEC_AVC444).map(|()| program),
+                        paired: probe_step(VIDEO_CODEC_AVC444, FfmpegLookup, || Ok(program))
+                            .and_then(|program| probe(&program, VIDEO_CODEC_AVC444).map(|()| program)),
                     },
                     Err(err) => Detection {
                         native: Err(err.clone()),
-                        paired: Err(err),
+                        paired: probe_step(VIDEO_CODEC_AVC444, FfmpegLookup, || Err(err)),
                     },
                 };
                 publish_detection(detection);
@@ -486,9 +488,11 @@ fn find_ffmpeg() -> Result<PathBuf, String> {
 }
 
 fn probe(program: &Path, codec: u8) -> Result<(), String> {
+    use rcremote::hub::CodecStage::{FfmpegDecode, FfmpegEncode, FfmpegValidate};
+
     let size = [96, 64];
-    let mut encoder = Encoder::open(program, codec, size, 30, 6_000)?;
-    let mut decoder = Decoder::open(program, codec, size)?;
+    let mut encoder = probe_step(codec, FfmpegEncode, || Encoder::open(program, codec, size, 30, 6_000))?;
+    let mut decoder = probe_step(codec, FfmpegDecode, || Decoder::open(program, codec, size))?;
     let mut pixels = Vec::new();
     for x in 0..size[0] * size[1] {
         let step = if codec == VIDEO_CODEC_H264_444 { 1 } else { 8 };
@@ -500,16 +504,14 @@ fn probe(program: &Path, codec: u8) -> Result<(), String> {
         pixels.extend_from_slice(&color);
     }
     for keyframe in [true, false] {
-        let unit = encoder
-            .encode(&pixels, keyframe)
+        let unit = probe_step(codec, FfmpegEncode, || encoder.encode(&pixels, keyframe))
             .map_err(|err| format!("FFmpeg encode probe, IDR={keyframe}: {err}"))?;
         if unit.keyframe != keyframe {
-            return Err("FFmpeg did not produce the expected IDR and delta frames".into());
+            return probe_step(codec, FfmpegValidate, || Err("FFmpeg did not produce the expected IDR and delta frames".into()));
         }
-        let output = decoder
-            .decode(&unit.data, unit.keyframe)
-            .map_err(|err| format!("FFmpeg decode probe, IDR={keyframe}: {err}"))?
-            .ok_or("FFmpeg probe did not decode a picture")?;
+        let output = probe_step(codec, FfmpegDecode, || {
+            decoder.decode(&unit.data, unit.keyframe)?.ok_or_else(|| "FFmpeg probe did not decode a picture".into())
+        }).map_err(|err| format!("FFmpeg decode probe, IDR={keyframe}: {err}"))?;
         let offset = if codec == VIDEO_CODEC_H264_444 {
             4
         } else {
@@ -519,10 +521,32 @@ fn probe(program: &Path, codec: u8) -> Result<(), String> {
             || output[0].saturating_sub(output[2]) < 64
             || output[offset + 2].saturating_sub(output[offset]) < 64
         {
-            return Err("FFmpeg did not retain the chroma in the test picture".into());
+            return probe_step(codec, FfmpegValidate, || Err("FFmpeg did not retain the chroma in the test picture".into()));
         }
     }
-    Ok(())
+    probe_step(codec, FfmpegValidate, || Ok(()))
+}
+
+fn probe_step<T>(
+    codec: u8,
+    stage: rcremote::hub::CodecStage,
+    check: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    use rcremote::hub::{CodecResult, CodecStage, DiagnosticCodec};
+
+    let start = std::time::Instant::now();
+    let result = check();
+    let status = match &result {
+        Ok(_) => CodecResult::Passed,
+        Err(message) if message.contains("deadline elapsed") => CodecResult::Timeout,
+        Err(_) if stage == CodecStage::FfmpegLookup => CodecResult::Unavailable,
+        Err(_) => CodecResult::Failed,
+    };
+    if let Some(codec) = DiagnosticCodec::from_wire(codec) {
+        use crate::telemetry::codec::{diagnostic, probe};
+        probe(diagnostic(codec, stage, status, start.elapsed()));
+    }
+    result
 }
 
 #[cfg(test)]

@@ -302,6 +302,43 @@
           </table>
         </div>
         <p id="telemetry-empty" class="empty surface" hidden></p>
+        <section id="codec-diagnostics" class="surface telemetry-trend" aria-labelledby="codec-diagnostics-heading" hidden>
+          <h3 id="codec-diagnostics-heading">设备诊断</h3>
+          <div class="toolbar">
+            <label>设备名称或 ID <input id="codec-device" type="search" maxlength="128"></label>
+            <button id="codec-refresh" type="button">查询</button>
+          </div>
+          <h4>编解码记录</h4>
+          <p id="codec-feedback" class="feedback" role="status" hidden></p>
+          <button id="codec-body-collapse" data-list-name="编解码记录" type="button" hidden></button>
+          <div id="codec-table" class="table-scroll" role="region" tabindex="0" aria-labelledby="codec-diagnostics-heading" hidden>
+            <table>
+              <thead><tr>
+                <th scope="col">时间</th><th scope="col">设备</th><th scope="col">版本</th>
+                <th scope="col">编码</th><th scope="col">阶段</th><th scope="col">结果</th>
+                <th scope="col">耗时</th><th scope="col">错误码</th><th scope="col">GPU 型号标识</th><th scope="col">切换至</th>
+              </tr></thead>
+              <tbody id="codec-body"></tbody>
+            </table>
+          </div>
+          <h4>详细日志</h4>
+          <p id="device-log-feedback" class="feedback" role="status" hidden></p>
+          <div class="toolbar">
+            <button id="device-log-latest" type="button" hidden>返回最新</button>
+            <button id="device-log-older" type="button" hidden>更早的日志</button>
+          </div>
+          <button id="device-log-body-collapse" data-list-name="设备日志" type="button" hidden></button>
+          <div id="device-log-table" class="table-scroll" role="region" aria-label="设备日志" tabindex="0" hidden>
+            <table>
+              <thead><tr>
+                <th scope="col">最近时间</th><th scope="col">设备</th><th scope="col">版本</th>
+                <th scope="col">级别</th><th scope="col">位置</th><th scope="col">日志模板</th>
+                <th scope="col">数值</th><th scope="col">次数</th>
+              </tr></thead>
+              <tbody id="device-log-body"></tbody>
+            </table>
+          </div>
+        </section>
       </section>
     </div>
   </main>

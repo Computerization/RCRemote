@@ -37,7 +37,11 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-### v1.8.57 当前支持 / Current support
+### v1.8.58 当前支持 / Current support
+
+- **组织设备诊断 / Organization device diagnostics.** 在启用组织诊断后，管理员可按设备查看编解码探测阶段、GPU 型号标识、错误码、回退和客户端各级日志记录。Windows、macOS 和 Linux 客户端均支持日志上报，Windows 额外提供 Media Foundation 诊断。需升级 Hub 和客户端。[诊断字段及保留规则](RCRemote/bins/hub/README.md#组织性能诊断)。 When organization diagnostics are enabled, admins can inspect codec probe stages, GPU model identifiers, error codes, fallbacks and log records by device. Log reporting is available on Windows, macOS and Linux, with additional Media Foundation diagnostics on Windows. Update both Hub and clients.
+
+### v1.8.57
 
 - **编码恢复 / Codec recovery.** Windows 主控异步等待 GPU 输出。HEVC、AV1 短暂异常时优先尝试恢复；双方仍支持时，可在控制中心点击已回退的编码重试，无需重新连接。 Windows polls GPU output asynchronously. HEVC and AV1 can recover from transient errors. Retry a supported codec in Control Center without reconnecting.
 - **更新排障 / Update troubleshooting.** 若旧版已下载但无法开始安装，请退出 RCRemote，运行[系统级安装包](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64-machine-setup.exe)，无需先卸载。 If an older client downloads an update but Setup never starts, exit RCRemote and run the [machine installer](https://github.com/Computerization/RCRemote/releases/latest/download/rcr-windows-x64-machine-setup.exe) without uninstalling first.

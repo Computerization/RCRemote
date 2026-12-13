@@ -679,9 +679,26 @@ impl Directory {
         self.sessions.get_mut(&id).unwrap().requested_update = requested_update;
         // Attribute the final window before processing cancellations and route retirement.
         let telemetry_enabled = self.store.telemetry_enabled().unwrap_or(false);
+        let mut codec_diagnostics_saved = false;
+        let mut diagnostic_logs_received = None;
         if telemetry_enabled {
             for sample in request.usage.iter().take(4) {
                 self.accept_usage(&id, sample, now);
+            }
+            if !request.codec_diagnostics.is_empty() {
+                let version = &self.sessions[&id].device.version;
+                match self.store.record_codec_diagnostics(&id, version, &request.codec_diagnostics) {
+                    Ok(()) => codec_diagnostics_saved = true,
+                    Err(error) => { crate::database_error(error); }
+                }
+            }
+            if let Some(batch) = request.diagnostic_logs.as_ref() {
+                let version = &self.sessions[&id].device.version;
+                match self.store.record_diagnostic_logs(&id, version, batch) {
+                    Ok(true) => diagnostic_logs_received = Some(batch.id.clone()),
+                    Ok(false) => {}
+                    Err(error) => { crate::database_error(error); }
+                }
             }
         }
         let mut terminated_slots = HashMap::new();
@@ -817,6 +834,9 @@ impl Directory {
             update_status: updates.status,
             update_request: updates.request,
             telemetry_enabled,
+            supports_codec_diagnostics: true,
+            codec_diagnostics_saved,
+            diagnostic_logs_received,
             account: user.login,
             github_id: user.account,
             version: rcremote::VERSION_STR.into(),

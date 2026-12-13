@@ -5,7 +5,9 @@ use crate::{
     tr,
 };
 use eframe::egui;
+use rcremote::hub::{CodecResult, CodecStage, DiagnosticCodec};
 use std::sync::{Mutex, Once, OnceLock};
+use std::time::Instant;
 
 static START: Once = Once::new();
 static RESULT: OnceLock<Option<HardwareEncoderCapabilities>> = OnceLock::new();
@@ -27,9 +29,20 @@ pub(super) fn start_automatic_detection() {
         if std::thread::Builder::new()
             .name("hardware-encoder-probe".into())
             .spawn(|| {
-                let _ = RESULT.set(Some(hardware_video_capabilities::probe()));
+                let start = Instant::now();
+                let result = hardware_video_capabilities::probe();
+                for (codec, value) in [(DiagnosticCodec::Hevc, result.hevc), (DiagnosticCodec::Av1, result.av1)] {
+                    let (status, error) = match value {
+                        EncoderDiscovery::Enumerated => (CodecResult::Passed, None),
+                        EncoderDiscovery::Failed { hresult } => (CodecResult::Failed, Some(hresult)),
+                        _ => (CodecResult::Unavailable, None),
+                    };
+                    record_probe(codec, CodecStage::EncoderDiscovery, status, error, start);
+                }
+                let _ = RESULT.set(Some(result));
                 super::wake();
                 start_verification();
+                crate::client::probe_video_decoders();
             })
             .is_err()
         {
@@ -49,7 +62,17 @@ fn start_verification() {
     if std::thread::Builder::new()
         .name("hardware-encoder-verification".into())
         .spawn(|| {
+            let start = Instant::now();
             let result = hardware_video_capabilities::verify_round_trip();
+            for (codec, value) in [(DiagnosticCodec::Hevc, result.hevc), (DiagnosticCodec::Av1, result.av1)] {
+                let (stage, status, error) = match value {
+                    RoundTrip::VerifiedSoftwareDecode => (CodecStage::SoftwareDecodeRoundTrip, CodecResult::Passed, None),
+                    RoundTrip::VerifiedHardwareDecode => (CodecStage::HardwareRoundTrip, CodecResult::Passed, None),
+                    RoundTrip::Failed { hresult } => (CodecStage::HardwareRoundTrip, CodecResult::Failed, Some(hresult)),
+                    _ => (CodecStage::HardwareRoundTrip, CodecResult::Unavailable, None),
+                };
+                record_probe(codec, stage, status, error, start);
+            }
             *VERIFICATION.lock().unwrap() = Verification::Complete(result);
             super::wake();
         })
@@ -57,6 +80,13 @@ fn start_verification() {
     {
         *VERIFICATION.lock().unwrap() = Verification::WorkerUnavailable;
     }
+}
+
+fn record_probe(codec: DiagnosticCodec, stage: CodecStage, status: CodecResult, error: Option<i32>, start: Instant) {
+    use crate::telemetry::codec::{diagnostic, probe};
+    let mut report = diagnostic(codec, stage, status, start.elapsed());
+    report.native_error = error.map(|value| value as u32);
+    probe(report);
 }
 
 pub(super) fn title() -> &'static str {

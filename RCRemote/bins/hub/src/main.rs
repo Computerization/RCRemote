@@ -336,6 +336,8 @@ fn router_with_identity(app: App, identity: Router<App>) -> Router {
         .route("/logout", post(logout))
         .route("/admin/relays", get(relay_status))
         .route("/admin/telemetry", get(telemetry::overview).post(telemetry::change))
+        .route("/admin/telemetry/codecs", get(telemetry::codecs))
+        .route("/admin/telemetry/logs", get(telemetry::logs))
         .route("/admin/relay-versions", get(relay_updates::versions))
         .route("/relay/update/{node}", post(relay_updates::poll))
         .route("/relay/removal/{node}", post(relay_removals::relay_action))

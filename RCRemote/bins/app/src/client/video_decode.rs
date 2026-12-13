@@ -44,7 +44,28 @@ pub(super) fn av1_decode_available() -> bool {
 
 #[cfg(windows)]
 pub(super) fn av1_decode_available() -> bool {
-    unsafe { gpu::rcr_mf_av1_decode_available() > 0 }
+    use crate::telemetry::codec::{diagnostic, probe};
+    use rcremote::hub::{CodecResult, CodecStage, DiagnosticCodec};
+
+    let mut native = gpu::MfDecoderProbe::default();
+    let start = Instant::now();
+    if !crate::hardware_video::available() {
+        probe(diagnostic(DiagnosticCodec::Av1, CodecStage::DecoderInit, CodecResult::Unavailable, start.elapsed()));
+        return false;
+    }
+    let status = unsafe { gpu::rcr_mf_av1_decode_available(&mut native) };
+    let stage = if native.stage == 0 { CodecStage::DecoderInit } else { CodecStage::DecoderFrame };
+    let result = match status {
+        1 => CodecResult::Passed,
+        -1 => CodecResult::Timeout,
+        _ => CodecResult::Failed,
+    };
+    let mut report = diagnostic(DiagnosticCodec::Av1, stage, result, start.elapsed());
+    report.native_error = (native.native_error != 0).then_some(native.native_error);
+    report.gpu_vendor = u16::try_from(native.gpu_vendor).ok().filter(|id| *id != 0);
+    report.gpu_device = u16::try_from(native.gpu_device).ok().filter(|_| report.gpu_vendor.is_some());
+    probe(report);
+    status > 0
 }
 
 #[cfg(windows)]
