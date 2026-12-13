@@ -254,6 +254,11 @@ impl Encoder {
         let mut needs_keyframe = true;
         let mut pending_recovery = None::<PendingRecovery>;
         let mut retry_wait = None;
+        let mut last_sent_surface = None;
+        #[cfg(test)]
+        let immediate_static_retry = std::env::var_os("RCR_LATENCY_STATIC_RETRY_BASELINE").is_none();
+        #[cfg(not(test))]
+        let immediate_static_retry = true;
         let overlap_recovery = !cfg!(test) || std::env::var_os("RCR_LATENCY_SYNC_RECOVERY").is_none();
         #[cfg(test)]
         let retry_experiment = std::env::var("RCR_LATENCY_RECOVERY_RETRY").ok();
@@ -288,6 +293,12 @@ impl Encoder {
         #[cfg(not(test))]
         let h264_input_priority = true;
         let mut last_advance = None::<Instant>;
+        #[cfg(test)]
+        let faster_capture = std::env::var_os("RCR_LATENCY_HEVC_CAPTURE_CLOCK").is_some();
+        #[cfg(test)]
+        let clock_input = std::env::var_os("RCR_LATENCY_HEVC_CLOCK_NO_INPUT").is_none();
+        #[cfg(test)]
+        let mut next_clock_slot = None::<Instant>;
         #[cfg(not(test))]
         let h264_pacing_enabled = true;
         let policy = &state.quality.policy;
@@ -367,10 +378,6 @@ impl Encoder {
             let limit = adaptation.stage(policy).max_fps;
             let capture_wake = state.capture_wake.is_some() && (state.direct || vt_mode);
             h264_pacer.configure(mode, if h264_pacing_enabled { cap } else { 0 });
-            let input_priority = h264_input_priority && h264_pacer.kbps != 0;
-            if state.input_priority.configure(input_priority) {
-                last_advance = None;
-            }
             // A tight byte budget on a native video session should lower bits
             // per frame without adding a second wait for visible input feedback.
             let fps = if !state.direct && adaptive.is_some() && !(capture_wake && cap <= TIGHT_VIDEO_CAP_KBPS) {
@@ -386,6 +393,17 @@ impl Encoder {
             } else {
                 requested_fps
             };
+            #[cfg(test)]
+            let faster_capture = faster_capture && hevc && capture_wake && fps == 60;
+            #[cfg(not(test))]
+            let faster_capture = false;
+            let capture_fps = if faster_capture { fps * 2 } else { fps };
+            let input_priority = h264_input_priority && h264_pacer.kbps != 0;
+            #[cfg(test)]
+            let input_priority = input_priority || (faster_capture && clock_input);
+            if state.input_priority.configure(input_priority) {
+                last_advance = None;
+            }
             let video = if vt_mode {
                 let refined = allow_refined && (!state.direct || profile == Profile::Sharp);
                 let mut video = encoding(size, fps, cap, hevc, profile, refined, allow_nv12);
@@ -400,12 +418,12 @@ impl Encoder {
                     limit: 0,
                 }
             };
-            let settings = (mode, size, video.format, requested_fps, fps, cap, video.kbps);
+            let settings = (mode, size, video.format, requested_fps, fps, capture_fps, cap, video.kbps);
             if last_video_settings != Some(settings) {
                 last_video_settings = Some(settings);
                 let (width, height) = size;
                 rcremote::info!(
-                    "[mac-host] settings route={route} codec={codec} {width}x{height} source={:?} requested_fps={requested_fps} capture_fps={fps} cap_kbps={cap} encoder_kbps={}",
+                    "[mac-host] settings route={route} codec={codec} {width}x{height} source={:?} requested_fps={requested_fps} capture_fps={capture_fps} cap_kbps={cap} encoder_kbps={}",
                     video.format, video.kbps,
                 );
             }
@@ -431,10 +449,10 @@ impl Encoder {
                 recovery_gate_max = Duration::ZERO;
             }
             let format_changed = capture.1 != video.format;
-            if capture != (fps, video.format) {
-                match desktop.configure_capture(fps, video.format) {
+            if capture != (capture_fps, video.format) {
+                match desktop.configure_capture(capture_fps, video.format) {
                     Ok(()) => {
-                        capture = (fps, video.format);
+                        capture = (capture_fps, video.format);
                         capture_ready = true;
                     }
                     Err(error) if format_changed && video.format != CaptureFormat::Bgra => {
@@ -449,7 +467,7 @@ impl Encoder {
                     Err(error) if format_changed => return Err(error),
                     Err(error) => {
                         rcremote::warn2!("[mac-host] capture FPS update rejected: {error}");
-                        capture.0 = fps;
+                        capture.0 = capture_fps;
                         capture_ready = false;
                     }
                 }
@@ -550,6 +568,7 @@ impl Encoder {
                 sent_frame = false;
                 needs_keyframe = true;
                 retry_wait = None;
+                last_sent_surface = None;
                 started = Instant::now();
                 active = mode;
                 active_revision = selection.revision;
@@ -634,6 +653,22 @@ impl Encoder {
                 continue;
             }
             let now = Instant::now();
+            // Try sampling twice as often without doubling the encode and send rate.
+            // An input can advance the phase by half a slot. The absolute send
+            // deadline still advances a full slot for every accepted capture.
+            #[cfg(test)]
+            if faster_capture && capture_driven {
+                let slot = next_clock_slot.unwrap_or(now);
+                let early = pending_input.is_some() && now + interval / 2 >= slot;
+                if !recovery && !early && now + Duration::from_micros(750) < slot {
+                    pending_pixels = false;
+                    surface = None;
+                    continue;
+                }
+                next_clock_slot = Some((slot + interval).max(now + interval / 2));
+            } else {
+                next_clock_slot = None;
+            }
             let input_advance = advance && h264_due.is_some_and(|due| now < due);
             if let Some(input_generation) = pending_input.filter(|_| pending_pixels) {
                 state.input_priority.acknowledge(input_generation);
@@ -654,6 +689,7 @@ impl Encoder {
             let mut encode_time = Duration::ZERO;
             #[cfg(test)]
             let mut frame_check_wait = Duration::ZERO;
+            let captured_sequence = surface.as_ref().filter(|_| vt_mode).map(|surface| surface.1);
             let update = if full_chroma_mode {
                 let source = if pending_pixels { &pixels } else { &self.previous };
                 let encoded = desktop.encode_with_frame_check(|| full_chroma.encode(
@@ -730,7 +766,16 @@ impl Encoder {
                                 // A transient skip only needs a brief wait for a
                                 // newer capture. If the driver keeps skipping,
                                 // limit retries to the normal capture cadence.
-                                let delay = if retry_wait.is_none() { interval / 4 } else { interval };
+                                let first_retry = retry_wait.is_none();
+                                // The capture already repeated the last delivered surface.
+                                // Retry it immediately once, taking newer pixels if available.
+                                if immediate_static_retry && first_retry
+                                    && captured_sequence.is_some_and(|sequence| sequence != 0)
+                                    && captured_sequence == last_sent_surface
+                                {
+                                    desktop.refresh();
+                                }
+                                let delay = if first_retry { interval / 4 } else { interval };
                                 retry_wait = Some(delay.min(CAPTURE_IDLE_WAIT));
                             } else {
                                 state.keyframe.store(true, Ordering::Release);
@@ -918,6 +963,7 @@ impl Encoder {
                 sent_bytes += wire_bytes;
                 sent_frame = true;
                 needs_keyframe = false;
+                last_sent_surface = captured_sequence;
                 if pending_pixels && !vt_mode {
                     std::mem::swap(&mut self.previous, &mut pixels);
                 }

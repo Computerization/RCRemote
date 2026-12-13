@@ -5,6 +5,7 @@ use super::{
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::Duration;
 
 const WIDTH: u16 = 1920;
@@ -15,8 +16,74 @@ type Shared = Arc<(Mutex<Changes>, Condvar)>;
 #[derive(Default)]
 struct Changes {
     right: bool,
+    static_sequence: u64,
     frame: bool,
     control: bool,
+    clocked: bool,
+    latest: Option<CapturedMotion>,
+    unread: bool,
+    captured: u64,
+    overwritten: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CapturedMotion {
+    index: usize,
+    right: bool,
+    ticks: u64,
+}
+
+struct CaptureClock {
+    rate: Option<mpsc::Sender<Duration>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl CaptureClock {
+    fn start(shared: Shared, mut interval: Duration) -> Result<Self, String> {
+        let (rate, changes) = mpsc::channel();
+        let worker = thread::Builder::new().name("rcr-test-capture-clock".into()).spawn(move || {
+            let (lock, wake) = &*shared;
+            let origin = Instant::now();
+            let mut next = origin;
+            let animation_interval = Duration::from_secs(1) / 60;
+            loop {
+                match changes.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                    Ok(new_interval) => {
+                        interval = new_interval;
+                        next = Instant::now() + interval;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let mut state = lock.lock().unwrap();
+                        // Sampling faster must not speed up the source animation.
+                        let animation_tick = origin.elapsed().as_nanos() / animation_interval.as_nanos();
+                        state.latest = Some(CapturedMotion {
+                            index: (animation_tick % MOTION_SURFACES as u128) as usize,
+                            right: state.right,
+                            ticks: unsafe { mach_absolute_time() },
+                        });
+                        state.captured += 1;
+                        state.overwritten += u64::from(state.unread);
+                        state.unread = true;
+                        state.frame = true;
+                        wake.notify_one();
+                        let now = Instant::now();
+                        next = if now >= next + interval { now + interval } else { next + interval };
+                    }
+                }
+            }
+        }).map_err(|error| error.to_string())?;
+        Ok(Self { rate: Some(rate), worker: Some(worker) })
+    }
+}
+
+impl Drop for CaptureClock {
+    fn drop(&mut self) {
+        drop(self.rate.take());
+        if let Some(worker) = self.worker.take() {
+            worker.join().unwrap();
+        }
+    }
 }
 
 pub(super) struct InputTarget(Shared);
@@ -35,8 +102,11 @@ impl InputSink for InputTarget {
         let mut state = state.lock().unwrap();
         if right != state.right {
             state.right = right;
-            state.frame = true;
-            wake.notify_one();
+            if !state.clocked {
+                state.static_sequence += 1;
+                state.frame = true;
+                wake.notify_one();
+            }
         }
     }
 }
@@ -45,6 +115,7 @@ pub(super) struct Desktop {
     state: Shared,
     surfaces: Vec<Surface>,
     motion: bool,
+    clock: Option<CaptureClock>,
     interval: Duration,
     next: Instant,
     motion_frame: usize,
@@ -66,17 +137,28 @@ impl Desktop {
                 surfaces.push(pixel_buffer(frame, right)?);
             }
         }
+        let clocked = motion && std::env::var_os("RCR_LATENCY_CLOCKED_CAPTURE").is_some();
+        let interval = Duration::from_secs(1) / 60;
+        let state = Arc::new((
+            Mutex::new(Changes {
+                frame: !clocked,
+                static_sequence: 1,
+                clocked,
+                ..Changes::default()
+            }),
+            Condvar::new(),
+        ));
+        let clock = if clocked {
+            Some(CaptureClock::start(Arc::clone(&state), interval)?)
+        } else {
+            None
+        };
         Ok(Self {
-            state: Arc::new((
-                Mutex::new(Changes {
-                    frame: true,
-                    ..Changes::default()
-                }),
-                Condvar::new(),
-            )),
+            state,
             surfaces,
             motion,
-            interval: Duration::from_secs_f64(1.0 / 60.0),
+            clock,
+            interval,
             next: Instant::now(),
             motion_frame: 0,
             samples,
@@ -110,6 +192,9 @@ impl super::Desktop for Desktop {
             return Err("the offscreen fixture provides NV12 hardware surfaces".into());
         }
         self.interval = Duration::from_secs(1) / fps;
+        if let Some(clock) = &self.clock {
+            clock.rate.as_ref().unwrap().send(self.interval).map_err(|error| error.to_string())?;
+        }
         Ok(())
     }
 
@@ -156,6 +241,26 @@ impl super::Desktop for Desktop {
                 return Ok(CaptureRead::Interrupted);
             }
             let now = Instant::now();
+            if self.clock.is_some() {
+                if let Some(frame) = state.latest.filter(|_| state.frame) {
+                    state.frame = false;
+                    state.unread = false;
+                    let pixel = &self.surfaces[frame.index * 2 + usize::from(frame.right)];
+                    let retained = unsafe { CFRetain(pixel.0) }.cast_mut();
+                    self.timing = native::CaptureTiming {
+                        received_at: frame.ticks,
+                        display_time: frame.ticks,
+                        captured: state.captured,
+                        overwritten: state.overwritten,
+                    };
+                    return Ok(CaptureRead::Frame(Surface(retained, state.captured)));
+                }
+                if now >= end {
+                    return Ok(CaptureRead::Idle);
+                }
+                state = wake.wait_timeout(state, end.saturating_duration_since(now)).unwrap().0;
+                continue;
+            }
             if if self.motion {
                 now >= self.next
             } else {
@@ -174,7 +279,8 @@ impl super::Desktop for Desktop {
                 self.timing.received_at = ticks;
                 self.timing.display_time = ticks;
                 self.timing.captured += 1;
-                return Ok(CaptureRead::Frame(Surface(retained, 0)));
+                let sequence = if self.motion { self.timing.captured } else { state.static_sequence };
+                return Ok(CaptureRead::Frame(Surface(retained, sequence)));
             }
             let deadline = if self.motion { end.min(self.next) } else { end };
             if now >= end {
