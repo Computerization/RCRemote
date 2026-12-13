@@ -449,7 +449,6 @@ fn stream(
     let writer = Mutex::new(writer);
     publish_display(&writer, &desktop, 1)?;
     let encoder = Encoder::new(width, height);
-    crate::full_chroma::wait_detection(std::time::Duration::from_secs(5));
     let state = Controls {
         direct,
         capture_wake: desktop.enable_capture_wake(direct),
@@ -457,9 +456,6 @@ fn stream(
         input_measurement: desktop.input_measurement(),
         vt: desktop.supports_vt() && vt::supports_h264(),
         hevc: desktop.supports_vt() && vt::supports_hevc(),
-        full_chroma: [rcremote::proto::VIDEO_CODEC_H264_444, rcremote::proto::VIDEO_CODEC_AVC444]
-            .into_iter().filter(|&codec| crate::full_chroma::encode_available(codec))
-            .fold(0, |mask, codec| mask | (1 << codec)),
         kbps: quality.initial_kbps.min(1_000_000).into(),
         quality: quality.clone(),
         ..Controls::default()
@@ -471,9 +467,6 @@ fn stream(
     if state.hevc {
         control::announce(&writer, rcremote::proto::VIDEO_CODEC_HEVC)?;
     }
-    for codec in [rcremote::proto::VIDEO_CODEC_H264_444, rcremote::proto::VIDEO_CODEC_AVC444] {
-        if state.full_chroma & (1 << codec) != 0 { control::announce(&writer, codec)?; }
-    }
     if state.vt {
         control::announce(&writer, rcremote::proto::VIDEO_CODEC_H264)?;
     }
@@ -482,7 +475,20 @@ fn stream(
     thread::scope(|scope| {
         let controls =
             scope.spawn(|| receive_controls(reader, &writer, &state, attempt, input, authorized));
-        let result = encoder.run(&video, &mut desktop, &state, attempt, &writer);
+        let result = (|| {
+            // Keep the control reader available while probing optional codecs.
+            // Ping and input do not depend on the full-chroma encoder.
+            let codecs = state.full_chroma_codecs();
+            if state.done.load(Ordering::Acquire) || attempt.is_cancelled() {
+                return Ok(());
+            }
+            for codec in control::FULL_CHROMA_CODECS {
+                if codecs & (1 << codec) != 0 {
+                    control::announce(&writer, codec)?;
+                }
+            }
+            encoder.run(&video, &mut desktop, &state, attempt, &writer)
+        })();
         state.done.store(true, Ordering::Release);
         desktop.set_control_cursor_hidden(false);
         writer.lock().unwrap().shutdown();

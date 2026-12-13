@@ -10,11 +10,12 @@ use rcremote::transport::ConnectAttempt;
 use rcremote::util;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub(super) const MAX_FPS: u32 = 120;
 const DEFAULT_FPS: u32 = 60;
+pub(super) const FULL_CHROMA_CODECS: [u8; 2] = [VIDEO_CODEC_H264_444, VIDEO_CODEC_AVC444];
 
 pub(super) trait InputSink: Send {
     fn send(&mut self, input: Input);
@@ -163,7 +164,7 @@ pub(super) struct Controls {
     pub(super) pacing_wake: (Mutex<u64>, Condvar),
     pub(super) vt: bool,
     pub(super) hevc: bool,
-    pub(super) full_chroma: u8,
+    pub(super) full_chroma: OnceLock<u8>,
     pub(super) codec: AtomicU8,
     // Serialize selection metadata with codec updates, including same-codec
     // requests and rapid A -> B -> A transitions.
@@ -190,6 +191,15 @@ pub(super) struct Selection {
 }
 
 impl Controls {
+    pub(super) fn full_chroma_codecs(&self) -> u8 {
+        *self.full_chroma.get_or_init(|| {
+            crate::full_chroma::wait_detection(Duration::from_secs(5));
+            FULL_CHROMA_CODECS.into_iter()
+                .filter(|&codec| crate::full_chroma::encode_available(codec))
+                .fold(0, |mask, codec| mask | (1 << codec))
+        })
+    }
+
     pub(super) fn select_codec(&self, payload: &[u8], request: u32) -> Option<bool> {
         let mut selection = self.selection.lock().unwrap();
         if let [VIDEO_DECODER_CAPABILITIES, mask] = payload {
@@ -207,8 +217,10 @@ impl Controls {
             VIDEO_CODEC_HEVC => self.hevc,
             VIDEO_CODEC_RAW => self.direct,
             VIDEO_CODEC_AV1 => false,
-            VIDEO_CODEC_H264_444 | VIDEO_CODEC_AVC444 => self.full_chroma & (1 << requested) != 0
-                && selection.decoder_mask.unwrap_or(0) & (1 << requested) != 0,
+            VIDEO_CODEC_H264_444 | VIDEO_CODEC_AVC444 => {
+                selection.decoder_mask.unwrap_or(0) & (1 << requested) != 0
+                    && self.full_chroma_codecs() & (1 << requested) != 0
+            }
             _ => true,
         };
         let mode = if supported {
@@ -254,7 +266,7 @@ impl Default for Controls {
             pacing_wake: Default::default(),
             vt: false,
             hevc: false,
-            full_chroma: 0,
+            full_chroma: OnceLock::new(),
             codec: AtomicU8::new(VIDEO_CODEC_DESKTOP),
             selection: Mutex::default(),
             kbps: AtomicU32::new(20_000),
