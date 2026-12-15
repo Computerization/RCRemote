@@ -105,6 +105,52 @@ impl InputQueue {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PointerPolicy {
+    Legacy,
+    #[cfg(test)]
+    Immediate,
+    Filtered,
+}
+
+#[derive(Default)]
+struct PointerFeedback {
+    position: Option<(i32, i32)>,
+    last_change: Option<Instant>,
+    last_feedback: Option<(i32, i32)>,
+}
+
+impl PointerFeedback {
+    fn motion(&mut self, (x, y): (i32, i32), now: Instant, policy: PointerPolicy) -> bool {
+        let position = (x, y);
+        let previous = self.position.replace(position);
+        let distance = |(px, py)| x.abs_diff(px).max(y.abs_diff(py));
+        match policy {
+            PointerPolicy::Legacy => {
+                self.last_change = None;
+                self.last_feedback = None;
+                previous.is_some_and(|point| distance(point) >= 24)
+            }
+            #[cfg(test)]
+            PointerPolicy::Immediate => previous != Some(position),
+            PointerPolicy::Filtered => {
+                if previous == Some(position) {
+                    return false;
+                }
+                let was_idle = self.last_change.replace(now)
+                    .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(24));
+                let deliberate_step = previous.is_some_and(|point| distance(point) >= 4);
+                let accumulated = self.last_feedback.is_some_and(|point| distance(point) >= 8);
+                if was_idle || deliberate_step || accumulated {
+                    self.last_feedback = Some(position);
+                    return true;
+                }
+                false
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct InputPriority(AtomicU64);
 
@@ -150,6 +196,43 @@ impl InputPriority {
     }
 }
 
+#[derive(Default)]
+pub(super) struct FeedbackHistory {
+    enabled: bool,
+    posted: VecDeque<u64>,
+}
+
+impl FeedbackHistory {
+    const LIMIT: usize = 8;
+
+    pub(super) fn configure(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        self.posted.clear();
+    }
+
+    fn post(&mut self, ticks: u64) {
+        if !self.enabled {
+            return;
+        }
+        // Preserve the oldest outstanding posts plus the latest input under
+        // bursts. A frame acknowledges only the posts at or before its capture.
+        if self.posted.len() == Self::LIMIT {
+            self.posted.pop_back();
+        }
+        self.posted.push_back(ticks);
+    }
+
+    pub(super) fn represented_by(&self, capture_ticks: u64) -> bool {
+        self.posted.front().is_some_and(|ticks| *ticks <= capture_ticks)
+    }
+
+    pub(super) fn presented(&mut self, capture_ticks: u64) {
+        while self.represented_by(capture_ticks) {
+            self.posted.pop_front();
+        }
+    }
+}
+
 pub(super) fn announce(writer: &Mutex<ConnWriter>, codec: u8) -> Result<(), String> {
     writer
         .lock()
@@ -174,7 +257,12 @@ pub(super) struct Controls {
     pub(super) profile: AtomicU8,
     pub(super) done: AtomicBool,
     pub(super) keyframe: AtomicBool,
+    pub(super) peer_keyframe_requested: AtomicBool,
+    #[cfg(test)]
+    pub(super) peer_keyframe_received: Mutex<Option<Instant>>,
     pub(super) input_priority: InputPriority,
+    pub(super) input_priority_ticks: Option<AtomicU64>,
+    pub(super) feedback_history: Mutex<FeedbackHistory>,
     #[cfg(test)]
     pub(super) input_measurement: Option<std::sync::mpsc::Sender<super::latency_test::InputSample>>,
     pub(super) fps: AtomicU32,
@@ -274,7 +362,15 @@ impl Default for Controls {
             profile: AtomicU8::new(Profile::Balanced as u8),
             done: AtomicBool::new(false),
             keyframe: AtomicBool::new(true),
+            peer_keyframe_requested: AtomicBool::new(false),
+            #[cfg(test)]
+            peer_keyframe_received: Mutex::default(),
             input_priority: InputPriority::default(),
+            #[cfg(test)]
+            input_priority_ticks: std::env::var_os("RCR_LATENCY_HEVC_FRESH_INPUT").map(|_| AtomicU64::new(0)),
+            #[cfg(not(test))]
+            input_priority_ticks: Some(AtomicU64::new(0)),
+            feedback_history: Mutex::default(),
             #[cfg(test)]
             input_measurement: None,
             fps: AtomicU32::new(DEFAULT_FPS),
@@ -345,7 +441,7 @@ pub(super) fn receive_controls(
     mut input: impl InputSink,
     authorized: fn() -> bool,
 ) {
-    let mut apply = |queued: QueuedInput| {
+    let mut apply = |queued: QueuedInput, _prioritized: bool| {
         if let Some(mode) = state.applied.lock().unwrap().take() {
             input.resize(mode);
         }
@@ -360,46 +456,71 @@ pub(super) fn receive_controls(
                 probe,
                 received_at: queued.received_at,
                 posted_at: Instant::now(),
+                posted_ticks: unsafe { super::latency_test::mach_absolute_time() },
+                prioritized: _prioritized,
             });
         }
         accepted
     };
     if state.capture_wake.is_none() {
-        read_controls(reader, pending, writer, state, attempt, authorized, apply);
+        read_controls(reader, pending, writer, state, attempt, authorized, |command| apply(command, false));
         return;
     }
 
     // Quartz checks and event posting can block on WindowServer. Keep decoding
     // controls and servicing recovery even when a high-rate pointer fills the input queue.
     let queue = InputQueue::new();
+    let hevc_pointer_policy = PointerPolicy::Filtered;
+    #[cfg(test)]
+    let hevc_pointer_policy = if std::env::var_os("RCR_LATENCY_POINTER_PRIORITY_LEGACY").is_some() {
+        PointerPolicy::Legacy
+    } else if std::env::var_os("RCR_LATENCY_POINTER_PRIORITY_IMMEDIATE").is_some() {
+        PointerPolicy::Immediate
+    } else {
+        hevc_pointer_policy
+    };
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            let mut last_pointer = None::<(i32, i32)>;
+            let mut pointer = PointerFeedback::default();
             while let Some(command) = queue.take() {
                 if state.done.load(Ordering::Acquire) || attempt.is_cancelled() {
                     break;
                 }
                 let interaction = if state.input_priority.enabled() {
                     match &command.command {
-                        Input::Move(x, y) => last_pointer.replace((*x, *y))
-                            .is_some_and(|(px, py)| x.abs_diff(px) >= 24 || y.abs_diff(py) >= 24),
+                        Input::Move(x, y) => {
+                            let policy = if state.codec.load(Ordering::Relaxed) == VIDEO_CODEC_HEVC {
+                                hevc_pointer_policy
+                            } else {
+                                PointerPolicy::Legacy
+                            };
+                            pointer.motion((*x, *y), Instant::now(), policy)
+                        }
                         Input::Key(_, true) | Input::Button(_, true)
                         | Input::Wheel(..) | Input::Text(_) => true,
                         _ => false,
                     }
                 } else {
-                    last_pointer = None;
+                    pointer = PointerFeedback::default();
                     false
                 };
-                if !apply(command) {
+                if !apply(command, interaction) {
                     rcremote::warn2!("[mac-host] input stopped: capture or input authorization failed");
                     state.done.store(true, Ordering::Release);
                     state.wake_capture();
                     writer.lock().unwrap().shutdown();
                     break;
                 }
-                if interaction && state.input_priority.mark() {
-                    state.wake_capture();
+                if interaction {
+                    if let Some(ticks) = state.input_priority_ticks.as_ref() {
+                        // Publish the post timestamp before publishing the priority generation.
+                        let posted = unsafe { super::native::mach_absolute_time() };
+                        state.feedback_history.lock().unwrap().post(posted);
+                        ticks.store(posted, Ordering::Relaxed);
+                    }
+                    if state.input_priority.mark() {
+                        state.wake_capture();
+                    }
                 }
             }
         });
@@ -440,7 +561,11 @@ fn read_controls(
                 }
             }
             Some(MsgType::RequestKeyFrame) => {
-                state.keyframe.store(true, Ordering::Release);
+                #[cfg(test)]
+                {
+                    *state.peer_keyframe_received.lock().unwrap() = Some(Instant::now());
+                }
+                state.peer_keyframe_requested.store(true, Ordering::Release);
                 state.wake_capture();
             }
             Some(MsgType::SetDisplayMode) if frame.payload.len() == 5 => {
@@ -606,6 +731,32 @@ mod tests {
     }
 
     #[test]
+    fn filtered_hevc_pointer_preserves_deliberate_steps_and_suppresses_jitter() {
+        let mut pointer = PointerFeedback::default();
+        let now = Instant::now();
+        let mut move_at = |x, ms| pointer.motion((x, 620), now + Duration::from_millis(ms), PointerPolicy::Filtered);
+        assert!(move_at(100, 0));
+        assert!(!move_at(101, 4));
+        assert!(!move_at(100, 6));
+        assert!(!move_at(100, 30));
+        assert!(move_at(101, 31)); // Repeated coordinates leave the idle interval intact.
+        for step in 1..8 {
+            assert!(!move_at(101 + step, 31 + step as u64 * 10));
+        }
+        assert!(move_at(109, 111)); // Eight pixels from the last prioritized position.
+        assert!(move_at(113, 115)); // An explicit four-pixel step needs no accumulated movement.
+    }
+
+    #[test]
+    fn legacy_pointer_keeps_its_twenty_four_pixel_threshold() {
+        let mut pointer = PointerFeedback::default();
+        let now = Instant::now();
+        assert!(!pointer.motion((956, 620), now, PointerPolicy::Legacy));
+        assert!(!pointer.motion((964, 620), now, PointerPolicy::Legacy));
+        assert!(pointer.motion((988, 620), now, PointerPolicy::Legacy));
+    }
+
+    #[test]
     fn direct_input_keeps_latest_motion_without_reordering_buttons() {
         let queue = InputQueue::new();
         let take = || queue.take().map(|event| event.command);
@@ -625,6 +776,45 @@ mod tests {
         assert!(!queue.offer(Input::Key(0x41, false).into()));
         queue.stop();
         assert_eq!(take(), None);
+    }
+
+    #[test]
+    fn feedback_history_acknowledges_only_the_prefix_of_a_capture() {
+        let mut history = FeedbackHistory::default();
+        history.configure(true);
+        for posted in 100..140 {
+            history.post(posted);
+        }
+        assert!(!history.represented_by(99));
+        assert!(history.represented_by(100));
+        history.presented(105);
+        assert!(!history.represented_by(105));
+        assert!(history.represented_by(106));
+        history.presented(138);
+        assert!(!history.represented_by(138));
+        assert!(history.represented_by(139));
+        history.presented(139);
+        assert!(!history.represented_by(u64::MAX));
+    }
+
+    #[test]
+    fn feedback_history_discards_posts_across_capture_epochs() {
+        let mut history = FeedbackHistory::default();
+        history.post(100);
+        assert!(!history.represented_by(100));
+        history.configure(true);
+        history.post(110);
+        assert!(history.represented_by(110));
+        history.configure(false);
+        history.post(120);
+        history.configure(true);
+        assert!(!history.represented_by(120));
+        history.post(130);
+        assert!(history.represented_by(130));
+        history.configure(true);
+        assert!(!history.represented_by(130));
+        history.post(140);
+        assert!(history.represented_by(140));
     }
 
     #[test]

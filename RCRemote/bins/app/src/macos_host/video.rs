@@ -1,6 +1,7 @@
 use super::{
     control::{self, Controls},
     desktop::{self, Update},
+    encoder_recovery::EncoderRecovery,
     vt, CaptureFormat, CaptureRead, Desktop, CAPTURE_IDLE_WAIT,
 };
 use crate::full_chroma_session::{is_full_chroma, IdrGate, IdrStatus};
@@ -34,39 +35,132 @@ const CAPTURE_FORMAT_TIMEOUT: Duration = Duration::from_millis(500);
 const DATA_SAVER_VIDEO_KBPS: u32 = 950;
 const BALANCED_VIDEO_KBPS: u32 = 1_900;
 const TIGHT_VIDEO_CAP_KBPS: u32 = 2_000;
+const WIDE_HEVC_BUDGET_KBPS: std::ops::RangeInclusive<u32> = 5_000..=10_000;
 const INPUT_ADVANCE_INTERVAL: Duration = Duration::from_millis(90);
 const DIRECT_HEVC_FPS: u32 = 60;
+const DIRECT_FEEDBACK_CONFIRM_US: u32 = 5_000;
+const RELAY_FEEDBACK_CONFIRM_US: u32 = 4_000;
+const RELAY_ENCODE_LEAD: Duration = Duration::from_millis(4);
 
 struct CaptureCadence {
     updated_at: Instant,
     credit_ns: i64,
+    input_threshold_eighths: i64,
 }
 
 impl CaptureCadence {
-    fn new(now: Instant, interval: Duration) -> Self {
+    fn new(now: Instant, interval: Duration, full_input_credit: bool) -> Self {
         Self {
             updated_at: now,
             credit_ns: interval.as_nanos() as i64,
+            input_threshold_eighths: if full_input_credit { 0 } else { 4 },
         }
     }
 
-    // Some(true) indicates a frame that used future credit to show input sooner.
+    fn input_ready_at(&self, interval: Duration) -> Instant {
+        let minimum = interval.as_nanos() as i64 * self.input_threshold_eighths / 8;
+        self.updated_at + Duration::from_nanos((minimum - self.credit_ns).max(0) as u64)
+    }
+
+    #[cfg(test)]
     fn admit(&mut self, now: Instant, interval: Duration, input: bool, recovery: bool) -> Option<bool> {
+        self.reserve(now, interval, input, recovery, Duration::ZERO).map(|(advanced, _)| advanced)
+    }
+
+    // Rendering jitter can leave a frame ready just before its send slot.
+    // Begin encoding during that wait and keep the original send time and debit.
+    fn reserve(
+        &mut self,
+        now: Instant,
+        interval: Duration,
+        input: bool,
+        recovery: bool,
+        encode_lead: Duration,
+    ) -> Option<(bool, Option<Instant>)> {
         let period = interval.as_nanos() as i64;
         let elapsed = now.saturating_duration_since(self.updated_at).min(interval * 2);
         self.updated_at = now;
         // Keep a quarter frame of credit for a source with jitter around 60 Hz.
         self.credit_ns = (self.credit_ns + elapsed.as_nanos() as i64).min(period + period / 4);
-        // An input can borrow half a frame. Subsequent frames repay that credit.
-        let minimum = if input { period / 2 } else { period };
-        if !recovery && self.credit_ns < minimum {
+        // Borrow at most one frame's credit, then wait for it to be repaid.
+        let minimum = if input { period * self.input_threshold_eighths / 8 } else { period };
+        let lead = encode_lead.min(interval / 2);
+        let delay = Duration::from_nanos((minimum - self.credit_ns).max(0) as u64);
+        if !recovery && delay > lead {
             return None;
         }
         self.credit_ns -= period;
         if recovery {
             self.credit_ns = self.credit_ns.max(0);
         }
-        Some(self.credit_ns < 0)
+        let send_not_before = (!recovery && !delay.is_zero()).then(|| now + delay);
+        Some((self.credit_ns < 0, send_not_before))
+    }
+}
+
+fn priority_for_capture(pending: Option<u64>, post_ticks: u64, capture_ticks: u64) -> Option<u64> {
+    pending.filter(|_| post_ticks != 0 && capture_ticks >= post_ticks)
+}
+
+fn confirmed_capture_ticks(display: u64, callback: u64, guard: u64) -> u64 {
+    display.min(callback.saturating_sub(guard))
+}
+
+#[cfg(test)]
+struct CadenceTrace {
+    frames: Vec<CadenceDecision>,
+    omitted: usize,
+}
+
+#[cfg(test)]
+struct CadenceDecision {
+    sequence: u64,
+    capture: super::native::CaptureTiming,
+    decision_ticks: u64,
+    pending_before_read: Option<u64>,
+    pending_at_decision: Option<u64>,
+    eligible_pending: Option<u64>,
+    older_feedback: bool,
+    decision: Option<bool>,
+    credit_ns: i64,
+    recovery: bool,
+    probe_side: Option<bool>,
+}
+
+#[cfg(test)]
+impl CadenceTrace {
+    const LIMIT: usize = 8_192;
+
+    fn capture(&mut self, frame: CadenceDecision) {
+        if self.frames.len() < Self::LIMIT {
+            self.frames.push(frame);
+        } else {
+            self.omitted += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for CadenceTrace {
+    fn drop(&mut self) {
+        // Print outside the hot loop so a terminal or pipe cannot stall a frame.
+        for frame in &self.frames {
+            let decision = match frame.decision {
+                None => "defer",
+                Some(false) => "admit",
+                Some(true) => "advance",
+            };
+            let right = frame.probe_side.map_or("unknown", |side| if side { "true" } else { "false" });
+            eprintln!(
+                "cadence-frame sequence={} capture_ticks={} display_ticks={} decision_ticks={} pending_before={} pending_at_decision={} eligible_pending={} decision={decision} credit_ns={} recovery={} right={right} overwritten={} older_feedback={}",
+                frame.sequence, frame.capture.received_at, frame.capture.display_time,
+                frame.decision_ticks, frame.pending_before_read.unwrap_or(0),
+                frame.pending_at_decision.unwrap_or(0), frame.eligible_pending.unwrap_or(0),
+                frame.credit_ns, frame.recovery,
+                frame.capture.overwritten, frame.older_feedback,
+            );
+        }
+        eprintln!("cadence-trace recorded={} omitted={}", self.frames.len(), self.omitted);
     }
 }
 
@@ -139,17 +233,27 @@ fn encoding(
     }
 }
 
-fn video_cap(requested: u32, profile: Profile) -> u32 {
+fn video_cap(requested: u32, profile: Profile, hevc: bool) -> u32 {
     let ceiling = match profile {
         Profile::DataSaver => DATA_SAVER_VIDEO_KBPS,
+        Profile::Balanced if hevc && requested >= *WIDE_HEVC_BUDGET_KBPS.start() => {
+            *WIDE_HEVC_BUDGET_KBPS.end()
+        }
         Profile::Balanced => BALANCED_VIDEO_KBPS,
         Profile::Sharp => return requested,
     };
     if requested == 0 { ceiling } else { requested.min(ceiling) }
 }
 
-fn capped_video(mut video: Encoding, cap: u32) -> Encoding {
-    if (1..=TIGHT_VIDEO_CAP_KBPS).contains(&cap) {
+fn faster_capture_route(direct: bool, cap: u32) -> bool {
+    direct || (1..=TIGHT_VIDEO_CAP_KBPS).contains(&cap)
+}
+
+fn capped_video(mut video: Encoding, cap: u32, wide_hevc: bool) -> Encoding {
+    if wide_hevc && video.format == CaptureFormat::Nv12 {
+        video.kbps = cap * 85 / 100;
+    }
+    if (1..=TIGHT_VIDEO_CAP_KBPS).contains(&cap) || wide_hevc && video.format == CaptureFormat::Nv12 {
         // Leave room for frame headers and QUIC overhead. The hardware
         // average alone can overshoot this ceiling on dense motion.
         video.limit = (cap * 9 / 10).max(1);
@@ -288,6 +392,7 @@ impl Encoder {
         let mut needs_keyframe = true;
         let mut pending_recovery = None::<PendingRecovery>;
         let mut retry_wait = None;
+        let mut encoder_recovery = EncoderRecovery::default();
         let mut last_sent_surface = None;
         #[cfg(test)]
         let immediate_static_retry = std::env::var_os("RCR_LATENCY_STATIC_RETRY_BASELINE").is_none();
@@ -295,7 +400,15 @@ impl Encoder {
         let immediate_static_retry = true;
         let overlap_recovery = !cfg!(test) || std::env::var_os("RCR_LATENCY_SYNC_RECOVERY").is_none();
         #[cfg(test)]
+        let earlier_relay_overlap = std::env::var_os("RCR_LATENCY_RELAY_OVERLAP_BASELINE").is_none();
+        #[cfg(not(test))]
+        let earlier_relay_overlap = true;
+        #[cfg(test)]
         let retry_experiment = std::env::var("RCR_LATENCY_RECOVERY_RETRY").ok();
+        #[cfg(test)]
+        let restart_after_timeout = std::env::var_os("RCR_LATENCY_VT_TIMEOUT_BASELINE").is_none();
+        #[cfg(not(test))]
+        let restart_after_timeout = true;
         let mut started = Instant::now();
         let mut epoch = 1u32;
         let mut active_revision = 0;
@@ -311,7 +424,7 @@ impl Encoder {
                 vec![VIDEO_CODEC_EPOCH, 0],
             ))
             .map_err(|error| error.to_string())?;
-        let mut capture = (control::MAX_FPS, CaptureFormat::Bgra);
+        let mut capture = (control::MAX_FPS, CaptureFormat::Bgra, false);
         let mut capture_ready = true;
         let mut allow_nv12 = desktop.supports_capture_formats();
         let mut allow_refined = allow_nv12 && cfg!(target_arch = "aarch64");
@@ -332,10 +445,47 @@ impl Encoder {
         #[cfg(not(test))]
         let mut allow_faster_capture = cfg!(target_arch = "aarch64");
         #[cfg(test)]
+        let relay_clock_override = std::env::var("RCR_LATENCY_HEVC_RELAY_CLOCK").ok();
+        #[cfg(test)]
         let clock_input = std::env::var_os("RCR_LATENCY_HEVC_CLOCK_NO_INPUT").is_none();
         #[cfg(not(test))]
         let clock_input = true;
+        #[cfg(test)]
+        let full_input_credit = std::env::var_os("RCR_LATENCY_FULL_INPUT_CREDIT").is_some();
+        #[cfg(not(test))]
+        let full_input_credit = false;
+        #[cfg(test)]
+        let earlier_feedback = std::env::var_os("RCR_LATENCY_FEEDBACK_SLACK").is_some();
+        #[cfg(test)]
+        let test_refined_capture = std::env::var_os("RCR_LATENCY_REFINED_CAPTURE").is_some();
+        #[cfg(test)]
+        let test_h264_clock = std::env::var_os("RCR_LATENCY_H264_CAPTURE_CLOCK").is_some();
+        #[cfg(not(test))]
+        let test_refined_capture = false;
+        #[cfg(test)]
+        let test_capture_rate = desktop.test_capture_rate();
+        #[cfg(not(test))]
+        let test_capture_rate: Option<u32> = None;
         let mut capture_cadence = None::<CaptureCadence>;
+        #[cfg(test)]
+        let use_feedback_history = std::env::var_os("RCR_LATENCY_FEEDBACK_HISTORY").is_some();
+        #[cfg(not(test))]
+        let use_feedback_history = true;
+        let mut feedback_history_enabled = false;
+        #[cfg(test)]
+        let retain_early_feedback = std::env::var_os("RCR_LATENCY_RETAIN_EARLY_FEEDBACK").is_some();
+        #[cfg(not(test))]
+        let retain_early_feedback = false;
+        #[cfg(test)]
+        let encode_feedback_early = std::env::var_os("RCR_LATENCY_ENCODE_FEEDBACK_EARLY").is_some();
+        #[cfg(not(test))]
+        let encode_feedback_early = false;
+        let mut early_feedback_ready_at = None::<Instant>;
+        #[cfg(test)]
+        let mut cadence_trace = std::env::var_os("RCR_LATENCY_TRACE_CADENCE").map(|_| CadenceTrace {
+            frames: Vec::with_capacity(CadenceTrace::LIMIT),
+            omitted: 0,
+        });
         #[cfg(not(test))]
         let h264_pacing_enabled = true;
         let policy = &state.quality.policy;
@@ -343,6 +493,11 @@ impl Encoder {
         let mut pressure = (Instant::now(), 0u64, 0u64, 0u64);
         let mut pressure_settings = None;
         let route = if state.direct { "direct" } else { "relay" };
+        let feedback_guard = super::native::host_time_interval_ticks(if state.direct {
+            DIRECT_FEEDBACK_CONFIRM_US
+        } else {
+            RELAY_FEEDBACK_CONFIRM_US
+        });
         let mut last_video_settings = None;
         let mut report_at = Instant::now();
         let mut sent_count = 0u32;
@@ -352,7 +507,23 @@ impl Encoder {
         let mut queue_max = Duration::ZERO;
         let mut ack_max = Duration::ZERO;
         let mut overlapped_recoveries = 0u32;
+        #[cfg(test)]
+        let coalesce_peer_requests = std::env::var_os("RCR_LATENCY_DUPLICATE_RECOVERY_BASELINE").is_none();
+        #[cfg(not(test))]
+        let coalesce_peer_requests = true;
+        #[cfg(test)]
+        let duplicate_recovery_probe = std::env::var_os("RCR_LATENCY_DUPLICATE_RECOVERY").is_some();
         let mut recovery_gate_max = Duration::ZERO;
+        #[cfg(test)]
+        let mut recovery_received_at = None;
+        #[cfg(test)]
+        let enable_key_promotion = std::env::var_os("RCR_LATENCY_KEY_PROMOTION_BASELINE").is_none();
+        #[cfg(not(test))]
+        let enable_key_promotion = true;
+        #[cfg(test)]
+        let wake_paced_recovery = std::env::var_os("RCR_LATENCY_PACED_RECOVERY_BASELINE").is_none();
+        #[cfg(not(test))]
+        let wake_paced_recovery = true;
         while !state.done.load(Ordering::Acquire) && !attempt.is_cancelled() {
             let pacing_revision = state.pacing_revision();
             let requested = state.requested.lock().unwrap().take();
@@ -395,11 +566,28 @@ impl Encoder {
             };
             let requested_cap = state.kbps.load(Ordering::Relaxed);
             let profile = state.profile();
-            let cap = if vt_mode { video_cap(requested_cap, profile) } else { requested_cap };
+            let cap = if vt_mode { video_cap(requested_cap, profile, hevc) } else { requested_cap };
+            let size = (self.width, self.height);
+            let wide_hevc = hevc
+                && allow_nv12
+                && u32::from(size.0) * u32::from(size.1) <= 1920 * 1280
+                && WIDE_HEVC_BUDGET_KBPS.contains(&cap);
+            let requested_fps = state.fps.load(Ordering::Relaxed);
+            let capture_wake = state.capture_wake.is_some() && (state.direct || vt_mode);
+            let tight_timer_hevc = cfg!(target_arch = "aarch64")
+                && !state.direct && !capture_wake && hevc && requested_fps <= DIRECT_HEVC_FPS
+                && u32::from(size.0) * u32::from(size.1) <= 1920 * 1280
+                && (1..=TIGHT_VIDEO_CAP_KBPS).contains(&cap);
             let adaptive = (vt_mode && (state.direct || cap != 0)).then_some(profile);
             // On a direct connection a bitrate cap is a byte budget. Retain
             // the requested temporal cadence and reduce bits per frame first.
-            adaptation.configure(policy, adaptive, if state.direct { 0 } else { cap });
+            // With an explicit HEVC budget, start at the requested motion rate
+            // and let measured relay pressure select a lower stage.
+            // The timer fallback still has native HEVC rate control. Apply
+            // the configured limit to the encoder and adapt FPS to observed
+            // pressure, rather than applying the legacy bit-per-pixel floor.
+            let initial_pressure_budget = if state.direct || wide_hevc || tight_timer_hevc { 0 } else { cap };
+            adaptation.configure(policy, adaptive, initial_pressure_budget);
             if pressure_settings != Some((mode, adaptive, cap)) {
                 pressure_settings = Some((mode, adaptive, cap));
                 pressure = (now, 0, 0, 0);
@@ -410,14 +598,13 @@ impl Encoder {
                 adaptation.observe(policy, percent, pressure.3);
                 pressure = (now, 0, 0, 0);
             }
-            let size = (self.width, self.height);
-            let requested_fps = state.fps.load(Ordering::Relaxed);
             let limit = adaptation.stage(policy).max_fps;
-            let capture_wake = state.capture_wake.is_some() && (state.direct || vt_mode);
             h264_pacer.configure(mode, if h264_pacing_enabled { cap } else { 0 });
             // A tight byte budget on a native video session should lower bits
             // per frame without adding a second wait for visible input feedback.
-            let fps = if !state.direct && adaptive.is_some() && !(capture_wake && cap <= TIGHT_VIDEO_CAP_KBPS) {
+            let fps = if !state.direct && ((capture_wake && wide_hevc) || tight_timer_hevc) {
+                if limit == 0 { requested_fps } else { requested_fps.min(limit) }
+            } else if !state.direct && adaptive.is_some() && !(capture_wake && cap <= TIGHT_VIDEO_CAP_KBPS) {
                 budgeted_fps(
                     size,
                     if limit == 0 {
@@ -430,13 +617,27 @@ impl Encoder {
             } else {
                 requested_fps
             };
-            let video = if vt_mode {
-                let refined = allow_refined && (!state.direct || profile == Profile::Sharp);
-                let mut video = encoding(size, fps, cap, hevc, profile, refined, allow_nv12);
-                if state.direct && !(1..=TIGHT_VIDEO_CAP_KBPS).contains(&cap) {
-                    video.kbps = direct_bitrate(video.kbps, fps, limit, profile);
+            let test_hevc_budget = wide_hevc || (hevc && (1..=TIGHT_VIDEO_CAP_KBPS).contains(&cap));
+            let force_refined = test_refined_capture && test_hevc_budget && allow_refined && fps <= DIRECT_HEVC_FPS;
+            let video = if force_refined {
+                Encoding {
+                    format: CaptureFormat::SrgbBgra,
+                    kbps: cap * 85 / 100,
+                    limit: cap * 9 / 10,
                 }
-                capped_video(video, cap)
+            } else if vt_mode {
+                let refined = allow_refined && !wide_hevc && (!state.direct || profile == Profile::Sharp);
+                let mut video = capped_video(
+                    encoding(size, fps, cap, hevc, profile, refined, allow_nv12),
+                    cap,
+                    wide_hevc,
+                );
+                if state.direct && !(1..=TIGHT_VIDEO_CAP_KBPS).contains(&cap) {
+                    // An explicit HEVC cap already includes protocol headroom.
+                    let bitrate_profile = if wide_hevc { Profile::Sharp } else { profile };
+                    video.kbps = direct_bitrate(video.kbps, fps, limit, bitrate_profile);
+                }
+                video
             } else {
                 Encoding {
                     format: CaptureFormat::Bgra,
@@ -444,15 +645,26 @@ impl Encoder {
                     limit: 0,
                 }
             };
+            let clock_codec = hevc && ((1..=TIGHT_VIDEO_CAP_KBPS).contains(&cap) || wide_hevc);
+            #[cfg(test)]
+            let clock_codec = clock_codec || (test_h264_clock && mode == VIDEO_CODEC_H264
+                && state.direct && WIDE_HEVC_BUDGET_KBPS.contains(&cap));
+            let route_supports_faster_capture = faster_capture_route(state.direct, cap);
+            #[cfg(test)]
+            let route_supports_faster_capture = state.direct || match relay_clock_override.as_deref() {
+                Some("legacy") => false,
+                Some("1") => true,
+                _ => route_supports_faster_capture,
+            };
             let faster_capture = allow_faster_capture
-                && state.direct
+                && route_supports_faster_capture
                 && capture_wake
-                && hevc
+                && clock_codec
                 && fps == DIRECT_HEVC_FPS
                 && u32::from(size.0) * u32::from(size.1) <= 1920 * 1280
-                && (1..=TIGHT_VIDEO_CAP_KBPS).contains(&cap)
-                && video.format == CaptureFormat::Nv12;
-            let capture_fps = if faster_capture { fps * 2 } else { fps };
+                && (video.format == CaptureFormat::Nv12 || force_refined);
+            let capture_fps = if faster_capture { test_capture_rate.unwrap_or(fps * 2) } else { fps };
+            let fast_relay = faster_capture && !state.direct && hevc;
             let input_priority = (h264_input_priority && h264_pacer.kbps != 0)
                 || (faster_capture && clock_input);
             if state.input_priority.configure(input_priority) {
@@ -489,10 +701,10 @@ impl Encoder {
                 recovery_gate_max = Duration::ZERO;
             }
             let format_changed = capture.1 != video.format;
-            if capture != (capture_fps, video.format) {
-                match desktop.configure_capture(capture_fps, video.format) {
+            if capture != (capture_fps, video.format, fast_relay) {
+                match desktop.configure_capture(capture_fps, video.format, fast_relay) {
                     Ok(()) => {
-                        capture = (capture_fps, video.format);
+                        capture = (capture_fps, video.format, fast_relay);
                         capture_ready = true;
                     }
                     Err(error) if faster_capture => {
@@ -521,8 +733,15 @@ impl Encoder {
             let interval = Duration::from_secs(1) / fps;
             if !faster_capture || !capture_driven {
                 capture_cadence = None;
+                early_feedback_ready_at = None;
+            }
+            let feedback_enabled = use_feedback_history && hevc && faster_capture && capture_driven && clock_input;
+            if feedback_enabled != feedback_history_enabled {
+                state.feedback_history.lock().unwrap().configure(feedback_enabled);
+                feedback_history_enabled = feedback_enabled;
             }
             if interval != previous_interval {
+                early_feedback_ready_at = None;
                 previous_interval = interval;
                 next_slot = now;
             }
@@ -530,7 +749,12 @@ impl Encoder {
             let reset = selection_changed || format_changed || hardware_limit != video.limit;
             // ScreenCaptureKit drives native video. Keep the sender timer for
             // relay desktop updates and rejected capture configurations.
-            let mut send_at = if capture_driven {
+            let recovery_due = hevc && wake_paced_recovery && (
+                needs_keyframe
+                    || state.keyframe.load(Ordering::Acquire)
+                    || state.peer_keyframe_requested.load(Ordering::Acquire)
+            );
+            let mut send_at = if capture_driven || recovery_due {
                 now
             } else {
                 next_slot.checked_sub(interval / 8).unwrap_or(next_slot)
@@ -548,6 +772,7 @@ impl Encoder {
             } else if let Some(pending) = pending_recovery {
                 let (confirmed, failed) = video_sender.take_frame_status(pending.epoch);
                 if confirmed == Some(pending.frame_id) {
+                    encoder_recovery.keyframe_confirmed(pending.epoch, pending.frame_id);
                     pending_recovery = None;
                     false
                 } else if failed == Some(pending.frame_id) || pending.sent_at.elapsed() >= pending.budget {
@@ -568,6 +793,7 @@ impl Encoder {
             }
             let h264_due = h264_pacer.ready.filter(|_| {
                 !needs_keyframe && !state.keyframe.load(Ordering::Acquire)
+                    && !state.peer_keyframe_requested.load(Ordering::Acquire)
             });
             let pending_input = state.input_priority.pending();
             // A discrete input or a substantial pointer move can borrow a
@@ -592,6 +818,10 @@ impl Encoder {
                     // Input, configuration changes and recovery requests wake the sender.
                     // Recheck asynchronous transport failures at least once per frame.
                     state.wait_while_paced(pacing_revision, wait.min(interval).min(super::POLL));
+                } else if hevc && wake_paced_recovery {
+                    // A peer requesting a new decoding baseline can wake the
+                    // timer-driven path as well as the native capture path.
+                    state.wait_while_paced(pacing_revision, wait.min(super::POLL));
                 } else {
                     thread::sleep(wait.min(super::POLL));
                 }
@@ -599,6 +829,12 @@ impl Encoder {
             }
 
             let forced = state.keyframe.swap(false, Ordering::AcqRel);
+            let requested_by_peer = state.peer_keyframe_requested.swap(false, Ordering::AcqRel);
+            #[cfg(test)]
+            if requested_by_peer {
+                recovery_received_at = *state.peer_keyframe_received.lock().unwrap();
+            }
+            let forced = forced || requested_by_peer;
             needs_keyframe |= forced;
             epoch_pending |= reset;
             if epoch_pending {
@@ -608,6 +844,7 @@ impl Encoder {
                 idr_gate = IdrGate::default();
                 full_chroma = crate::full_chroma_session::Encoder::default();
                 capture_cadence = None;
+                early_feedback_ready_at = None;
                 epoch = epoch.wrapping_add(1).max(1);
                 desktop.refresh();
                 surface = None;
@@ -617,6 +854,10 @@ impl Encoder {
                 sent_frame = false;
                 needs_keyframe = true;
                 retry_wait = None;
+                encoder_recovery.reset_epoch();
+                if feedback_history_enabled {
+                    state.feedback_history.lock().unwrap().configure(true);
+                }
                 last_sent_surface = None;
                 started = Instant::now();
                 active = mode;
@@ -648,6 +889,10 @@ impl Encoder {
                     Some("one-frame") if retry_wait.is_some() => interval.min(CAPTURE_IDLE_WAIT),
                     _ => wait,
                 };
+                // Prefer a newer surface until the retained input frame can use its slot.
+                let wait = early_feedback_ready_at.map_or(wait, |ready| {
+                    wait.min(ready.saturating_duration_since(Instant::now()))
+                });
                 match desktop.read_surface(wait)? {
                     CaptureRead::Frame(latest) => {
                         surface = Some(latest);
@@ -701,26 +946,102 @@ impl Encoder {
                 }
                 continue;
             }
-            let recovery = needs_keyframe;
+            if hevc && coalesce_peer_requests {
+                // A request arriving during capture can use this surface.
+                let requested_by_peer = state.peer_keyframe_requested.swap(false, Ordering::AcqRel);
+                #[cfg(test)]
+                if requested_by_peer {
+                    recovery_received_at = *state.peer_keyframe_received.lock().unwrap();
+                }
+                needs_keyframe |= requested_by_peer;
+            }
+            let mut recovery = needs_keyframe;
+            let mut promoted_recovery = false;
             if !pending_pixels && !recovery {
                 continue;
             }
             let now = Instant::now();
-            let _hevc_advance = if faster_capture && capture_driven {
-                let cadence = capture_cadence.get_or_insert_with(|| CaptureCadence::new(now, interval));
-                let Some(advanced) = cadence.admit(now, interval, pending_input.is_some(), recovery) else {
-                    pending_pixels = false;
-                    surface = None;
+            #[cfg(test)]
+            let pending_before_read = pending_input;
+            let capture_ticks = (faster_capture && capture_driven).then(|| desktop.captured_display_ticks()).flatten();
+            let verified_ticks = capture_ticks.map(|display| {
+                if hevc {
+                    if let Some(callback) = desktop.captured_callback_ticks() {
+                        return confirmed_capture_ticks(display, callback, feedback_guard);
+                    }
+                }
+                display
+            });
+            let eligible_ticks = if state.direct { capture_ticks } else { verified_ticks };
+            let (pending_input, retire_input) = if let (Some(post_ticks), Some(eligible), Some(verified)) =
+                (&state.input_priority_ticks, eligible_ticks, verified_ticks)
+            {
+                // Allow early feedback on direct connections, but keep the input pending
+                // until a surface is likely to show it. Relay borrows through the same guard.
+                let pending = state.input_priority.pending();
+                let posted = post_ticks.load(Ordering::Relaxed);
+                (priority_for_capture(pending, posted, eligible), priority_for_capture(pending, posted, verified))
+            } else {
+                (pending_input, pending_input)
+            };
+            let feedback_ticks = verified_ticks.filter(|_| feedback_history_enabled && pending_pixels);
+            let older_feedback = pending_input.is_none() && feedback_history_enabled && pending_pixels
+                && eligible_ticks.is_some_and(|ticks| state.feedback_history.lock().unwrap().represented_by(ticks));
+            let (_hevc_advance, send_not_before) = if faster_capture && capture_driven {
+                let cadence = capture_cadence.get_or_insert_with(|| {
+                    let cadence = CaptureCadence::new(now, interval, full_input_credit);
+                    #[cfg(test)]
+                    if hevc && earlier_feedback && !full_input_credit {
+                        return CaptureCadence { input_threshold_eighths: 3, ..cadence };
+                    }
+                    cadence
+                });
+                let input_feedback = pending_input.is_some() || older_feedback;
+                let lead = if hevc && input_feedback && encode_feedback_early {
+                    interval / 2
+                } else if fast_relay {
+                    RELAY_ENCODE_LEAD
+                } else {
+                    Duration::ZERO
+                };
+                let decision = cadence.reserve(now, interval, input_feedback, recovery, lead);
+                #[cfg(test)]
+                if let Some(trace) = cadence_trace.as_mut() {
+                    if let (Some(pixel), Some((_, timing))) = (surface.as_ref(), desktop.measurement()) {
+                        trace.capture(CadenceDecision {
+                            sequence: pixel.1,
+                            capture: timing,
+                            decision_ticks: unsafe { super::latency_test::mach_absolute_time() },
+                            pending_before_read,
+                            pending_at_decision: state.input_priority.pending(),
+                            eligible_pending: pending_input,
+                            older_feedback,
+                            decision: decision.map(|(advanced, _)| advanced),
+                            credit_ns: cadence.credit_ns,
+                            recovery,
+                            probe_side: desktop.captured_input_probe_side(),
+                        });
+                    }
+                }
+                let Some(admission) = decision else {
+                    if retain_early_feedback && hevc && input_feedback && pending_pixels {
+                        early_feedback_ready_at = Some(cadence.input_ready_at(interval));
+                    } else {
+                        early_feedback_ready_at = None;
+                        pending_pixels = false;
+                        surface = None;
+                    }
                     continue;
                 };
-                advanced
+                early_feedback_ready_at = None;
+                admission
             } else {
-                false
+                (false, None)
             };
             let h264_advance = advance && h264_due.is_some_and(|due| now < due);
             #[cfg(test)]
             let input_advance = h264_advance || _hevc_advance;
-            if let Some(input_generation) = pending_input.filter(|_| pending_pixels) {
+            if let Some(input_generation) = retire_input.filter(|_| pending_pixels) {
                 state.input_priority.acknowledge(input_generation);
                 if h264_advance {
                     last_advance = Some(now);
@@ -740,6 +1061,12 @@ impl Encoder {
             #[cfg(test)]
             let mut frame_check_wait = Duration::ZERO;
             let captured_sequence = surface.as_ref().filter(|_| vt_mode).map(|surface| surface.1);
+            #[cfg(test)]
+            if duplicate_recovery_probe && hevc && recovery && sent_frame {
+                // Give the loopback controller a repeatable window for a
+                // second request while this recovery is still being prepared.
+                thread::sleep(Duration::from_millis(40));
+            }
             let update = if full_chroma_mode {
                 let source = if pending_pixels { &pixels } else { &self.previous };
                 let encoded = desktop.encode_with_frame_check(|| full_chroma.encode(
@@ -769,10 +1096,57 @@ impl Encoder {
                             video.limit,
                         )?);
                     }
-                    hardware
-                        .as_mut()
-                        .unwrap()
-                        .encode_capture(pixel.0, pixel.1, fps, video.kbps, recovery)
+                    let encoder = hardware.as_mut().unwrap();
+                    #[cfg(test)]
+                    if recovery && sent_frame && hevc && video.format == CaptureFormat::Nv12 {
+                        if let Some(faults) = desktop.encoder_timeout_injection()
+                            .filter(|faults| faults.remaining.load(Ordering::Acquire) != 0)
+                        {
+                            encoder.timeout_next_for_test();
+                            faults.started.store(true, Ordering::Release);
+                            let result = encoder.encode_capture(pixel.0, pixel.1, fps, video.kbps, recovery);
+                            if let Err(error) = &result {
+                                if error.is_timeout() {
+                                    faults.deadline_ms.fetch_add(error.output_deadline_ms(), Ordering::Relaxed);
+                                    faults.remaining.fetch_sub(1, Ordering::AcqRel);
+                                }
+                            }
+                            return result;
+                        }
+                    }
+                    #[cfg(test)]
+                    let prepared_probe = desktop.prepared_recovery_probe();
+                    #[cfg(test)]
+                    let probe_enabled = prepared_probe.is_some();
+                    #[cfg(not(test))]
+                    let probe_enabled = false;
+                    if hevc && sent_frame && !recovery && (enable_key_promotion || probe_enabled) {
+                        encoder.encode_capture_with_recovery(pixel.0, pixel.1, fps, video.kbps, || {
+                            #[cfg(test)]
+                            if prepared_probe.is_some_and(|probe| probe.enter()) {
+                                let deadline = Instant::now() + Duration::from_secs(1);
+                                loop {
+                                    let revision = state.pacing_revision();
+                                    let remaining = deadline.saturating_duration_since(Instant::now());
+                                    if state.peer_keyframe_requested.load(Ordering::Acquire)
+                                        || remaining.is_zero() || state.done.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    state.wait_while_paced(revision, remaining);
+                                }
+                            }
+                            promoted_recovery = enable_key_promotion
+                                && state.peer_keyframe_requested.load(Ordering::Acquire)
+                                && state.peer_keyframe_requested.swap(false, Ordering::AcqRel);
+                            #[cfg(test)]
+                            if promoted_recovery {
+                                recovery_received_at = *state.peer_keyframe_received.lock().unwrap();
+                            }
+                            promoted_recovery
+                        })
+                    } else {
+                        encoder.encode_capture(pixel.0, pixel.1, fps, video.kbps, recovery)
+                    }
                 };
                 let result = desktop.encode_with_frame_check(|| {
                     #[cfg(test)]
@@ -793,6 +1167,12 @@ impl Encoder {
                     frame_check_wait = now.elapsed().saturating_sub(encode_time);
                 }
                 surface = None;
+                // A request consumed at submission still needs a random-access
+                // frame if VideoToolbox skipped the frame or the send fails.
+                if promoted_recovery {
+                    recovery = true;
+                    needs_keyframe = true;
+                }
                 match result {
                     Ok(Some((packet, idr))) if idr || !recovery => {
                         retry_wait = None;
@@ -833,9 +1213,21 @@ impl Encoder {
                         }
                         continue;
                     }
+                    Err(error) if error.is_timeout() && restart_after_timeout && hevc && sent_frame
+                        && video.format == CaptureFormat::Nv12 && encoder_recovery.try_restart(Instant::now()) =>
+                    {
+                        rcremote::warn2!("[mac-host] restarting timed-out HEVC encoder in epoch {epoch}: {error}");
+                        dropped_count += 1;
+                        hardware = None;
+                        started = Instant::now();
+                        pending_pixels = false;
+                        retry_wait = None;
+                        state.keyframe.store(true, Ordering::Release);
+                        continue;
+                    }
                     other => {
                         let reason = match other {
-                            Err(error) => error,
+                            Err(error) => error.to_string(),
                             Ok(None) => "hardware kept dropping frames".into(),
                             Ok(Some(_)) => "IDR missing".into(),
                         };
@@ -876,21 +1268,55 @@ impl Encoder {
             if state.done.load(Ordering::Acquire) || attempt.is_cancelled() {
                 break;
             }
+            #[cfg(test)]
+            let mut recovery_gate_wait = Duration::ZERO;
             if let Some(pending) = pending_recovery.take() {
                 // Only the capture and encode may overlap the ACK. Hold the
                 // next frame until the previous recovery baseline is delivered.
                 let waiting = Instant::now();
                 let left = pending.budget.saturating_sub(pending.sent_at.elapsed());
                 let confirmed = video_sender.wait_for_keyframe(pending.epoch, pending.frame_id, left);
-                recovery_gate_max = recovery_gate_max.max(waiting.elapsed());
+                let gate_wait = waiting.elapsed();
+                recovery_gate_max = recovery_gate_max.max(gate_wait);
+                #[cfg(test)]
+                {
+                    recovery_gate_wait = gate_wait;
+                }
                 if !confirmed {
                     dropped_count += 1;
                     pending_pixels = false;
                     state.keyframe.store(true, Ordering::Release);
                     continue;
                 }
+                encoder_recovery.keyframe_confirmed(pending.epoch, pending.frame_id);
                 if state.done.load(Ordering::Acquire) || attempt.is_cancelled() {
                     break;
+                }
+            }
+            if let Some(ready) = send_not_before.filter(|_| !recovery) {
+                #[cfg(test)]
+                let waiting = Instant::now();
+                loop {
+                    let revision = state.pacing_revision();
+                    let Some(wait) = ready.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    if wait.is_zero() || state.done.load(Ordering::Acquire) || attempt.is_cancelled() {
+                        break;
+                    }
+                    state.wait_while_paced(revision, wait);
+                }
+                if state.done.load(Ordering::Acquire) || attempt.is_cancelled() {
+                    break;
+                }
+                #[cfg(test)]
+                if measurement.is_some() {
+                    eprintln!(
+                        "Mac early feedback encode route={route} frame={} lead_us={} gate_us={}",
+                        update.begin.frame_id,
+                        ready.duration_since(now).as_micros(),
+                        waiting.elapsed().as_micros(),
+                    );
                 }
             }
             let selection_changed = {
@@ -942,9 +1368,25 @@ impl Encoder {
                 FRAME_BUDGET + extra
             };
             let rtt = video_sender.rtt();
+            // A large relay keyframe can occupy the confirmation path for
+            // longer than its RTT. Allow the next capture and encode to run
+            // earlier on the relay while keeping the confirmation gate.
+            let overlap_floor = if !state.direct && earlier_relay_overlap { interval / 4 } else { interval / 2 };
             let defer_recovery = overlap_recovery && hevc && capture_driven && sent_frame && recovery
-                && (interval / 2..=interval * 4).contains(&rtt);
+                && (overlap_floor..=interval * 4).contains(&rtt);
             let confirm = recovery && !defer_recovery && !full_chroma_mode;
+            if hevc && coalesce_peer_requests && recovery && update.begin.is_keyframe() {
+                // A complete recovery frame is ready to go on the wire. It
+                // satisfies peer requests received before this send. Keep
+                // newer requests and internal recovery signals pending.
+                let merged = state.peer_keyframe_requested.swap(false, Ordering::AcqRel);
+                #[cfg(test)]
+                if merged && duplicate_recovery_probe {
+                    eprintln!("Mac merged duplicate keyframe request route={route} id={}", update.begin.frame_id);
+                }
+                #[cfg(not(test))]
+                let _ = merged;
+            }
             let result = match update.payload {
                 Cow::Borrowed(bytes) => {
                     video_sender.send(epoch, &update.begin, &update.tiles, bytes, budget, confirm)
@@ -959,6 +1401,9 @@ impl Encoder {
                 ),
             };
             let report = result.map_err(|error| format!("Mac video transport: {error}"))?;
+            if let Some(ticks) = feedback_ticks.filter(|_| report.delivered) {
+                state.feedback_history.lock().unwrap().presented(ticks);
+            }
             if report.delivered && defer_recovery {
                 overlapped_recoveries += 1;
                 pending_recovery = Some(PendingRecovery {
@@ -983,11 +1428,16 @@ impl Encoder {
                         epoch,
                         id: update.begin.frame_id,
                         queued_at: sent_at + report.queued_in,
+                        recovery_received_at: recovery.then_some(recovery_received_at).flatten(),
+                        promoted_recovery,
+                        recovery_ack_deferred: defer_recovery,
+                        recovery_gate_wait,
                         display_to_queue_us: timing.age_us().map(queue_age),
                         capture_to_queue_us: super::native::CaptureTiming::timestamp_age_us(timing.received_at).map(queue_age),
                         rtt: video_sender.rtt(),
                         delivered: report.delivered,
                         wire_bytes,
+                        fixture: desktop.captured_fixture(),
                     }),
                 });
             }
@@ -998,6 +1448,13 @@ impl Encoder {
             }
             self.frame_id = self.frame_id.wrapping_add(1);
             if report.delivered {
+                if recovery && update.begin.is_keyframe() {
+                    #[cfg(test)]
+                    {
+                        recovery_received_at = None;
+                    }
+                    encoder_recovery.keyframe_sent(epoch, update.begin.frame_id, report.confirmed_in.is_some());
+                }
                 if full_chroma_mode {
                     if update.begin.is_keyframe() {
                         idr_gate.sent_idr(
@@ -1075,10 +1532,28 @@ mod tests {
     use rcremote::transport::TransportKind;
 
     #[test]
+    fn faster_relay_capture_requires_a_tight_video_budget() {
+        assert!(faster_capture_route(true, 8_000));
+        assert!(faster_capture_route(false, BALANCED_VIDEO_KBPS));
+        assert!(faster_capture_route(false, TIGHT_VIDEO_CAP_KBPS));
+        assert!(!faster_capture_route(false, TIGHT_VIDEO_CAP_KBPS + 1));
+        assert!(!faster_capture_route(false, 0));
+    }
+
+    #[test]
+    fn direct_hevc_priority_waits_for_capture_at_or_after_input() {
+        assert_eq!(priority_for_capture(Some(7), 200, 199), None);
+        assert_eq!(priority_for_capture(Some(7), 200, 200), Some(7));
+        assert_eq!(priority_for_capture(Some(7), 200, 201), Some(7));
+        assert_eq!(priority_for_capture(None, 200, 201), None);
+        assert_eq!(priority_for_capture(Some(7), 0, 201), None);
+    }
+
+    #[test]
     fn direct_hevc_cadence_follows_a_source_with_sixty_hz_jitter() {
         let start = Instant::now();
         let interval = Duration::from_secs(1) / DIRECT_HEVC_FPS;
-        let mut cadence = CaptureCadence::new(start, interval);
+        let mut cadence = CaptureCadence::new(start, interval, false);
         // Initial recovery establishes the phase. A slower source may still
         // deliver subsequent frames slightly before their nominal deadlines.
         assert_eq!(cadence.admit(start, interval, false, true), Some(false));
@@ -1093,12 +1568,67 @@ mod tests {
     fn direct_hevc_cadence_limits_a_fast_source_even_with_continuous_input() {
         let start = Instant::now();
         let interval = Duration::from_secs(1) / DIRECT_HEVC_FPS;
-        let mut cadence = CaptureCadence::new(start, interval);
+        let mut cadence = CaptureCadence::new(start, interval, false);
         assert_eq!(cadence.admit(start, interval, false, true), Some(false));
         assert_eq!(cadence.admit(start + interval / 2, interval, true, false), Some(true));
         assert_eq!(cadence.admit(start + interval, interval, true, false), None);
         let admitted = (3..=240)
             .filter(|tick| cadence.admit(start + interval / 2 * *tick, interval, true, false).is_some())
+            .count();
+        assert_eq!(admitted + 1, 120);
+    }
+
+    #[test]
+    fn deferred_input_frame_can_use_its_slot_without_another_capture() {
+        let start = Instant::now();
+        let interval = Duration::from_secs(1) / DIRECT_HEVC_FPS;
+        let mut cadence = CaptureCadence::new(start, interval, false);
+        assert_eq!(cadence.admit(start, interval, false, true), Some(false));
+        assert_eq!(cadence.admit(start + interval / 4, interval, true, false), None);
+        let ready = cadence.input_ready_at(interval);
+        assert_eq!(ready, start + interval / 2);
+        assert_eq!(cadence.admit(ready - Duration::from_nanos(1), interval, true, false), None);
+        assert_eq!(cadence.admit(ready, interval, true, false), Some(true));
+        assert_eq!(cadence.admit(ready + interval / 2, interval, true, false), None);
+    }
+
+    #[test]
+    fn feedback_encoding_can_start_before_its_send_slot() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(16);
+        let lead = interval / 2;
+        let mut cadence = CaptureCadence::new(start, interval, false);
+        assert_eq!(cadence.reserve(start, interval, false, true, lead), Some((false, None)));
+        let first = start + interval / 4;
+        assert_eq!(cadence.reserve(first, interval, false, false, lead), None);
+        assert_eq!(
+            cadence.reserve(first, interval, true, false, lead),
+            Some((true, Some(start + interval / 2))),
+        );
+        assert_eq!(cadence.reserve(start + interval * 3 / 4, interval, true, false, lead), None);
+        for frame in 1..=60 {
+            let now = start + interval * frame;
+            assert_eq!(
+                cadence.reserve(now, interval, true, false, lead),
+                Some((true, Some(now + interval / 2))),
+            );
+        }
+        let recovery = start + interval * 60 + interval / 4;
+        assert_eq!(cadence.reserve(recovery, interval, true, true, lead), Some((false, None)));
+    }
+
+    #[test]
+    fn input_advance_with_full_credit_still_sustains_sixty_fps() {
+        let start = Instant::now();
+        let interval = Duration::from_secs(1) / DIRECT_HEVC_FPS;
+        let step = interval / 4;
+        let mut cadence = CaptureCadence::new(start, interval, true);
+        assert_eq!(cadence.admit(start, interval, false, true), Some(false));
+        assert_eq!(cadence.admit(start + step, interval, true, false), Some(true));
+        assert_eq!(cadence.admit(start + step * 2, interval, true, false), None);
+
+        let admitted = (3..=480)
+            .filter(|tick| cadence.admit(start + step * *tick, interval, true, false).is_some())
             .count();
         assert_eq!(admitted + 1, 120);
     }
@@ -1145,20 +1675,55 @@ mod tests {
     fn sub_megabit_video_reserves_room_for_overhead() {
         for hevc in [false, true] {
             let video = encoding((1920, 1246), 60, 950, hevc, Profile::Balanced, true, true);
-            let video = capped_video(video, 950);
+            let video = capped_video(video, 950, false);
             assert_eq!(video.format, CaptureFormat::Nv12);
             assert_eq!((video.kbps, video.limit), (807, 855));
         }
     }
 
     #[test]
+    fn capture_confirmation_waits_past_the_input_even_with_future_display_metadata() {
+        assert_eq!(confirmed_capture_ticks(112, 104, 5), 99);
+        assert_eq!(priority_for_capture(Some(7), 100, confirmed_capture_ticks(112, 104, 5)), None);
+        assert_eq!(priority_for_capture(Some(7), 100, confirmed_capture_ticks(112, 105, 5)), Some(7));
+        assert_eq!(confirmed_capture_ticks(100, 114, 5), 100);
+    }
+
+    #[test]
+    fn relay_encode_lead_reuses_the_original_send_slot() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(16);
+        let mut cadence = CaptureCadence::new(start, interval, false);
+        assert_eq!(cadence.admit(start, interval, false, true), Some(false));
+        assert_eq!(cadence.reserve(start + Duration::from_millis(13), interval, false, false,
+                                   RELAY_ENCODE_LEAD), Some((true, Some(start + interval))));
+        assert_eq!(cadence.reserve(start + Duration::from_millis(21), interval, false, false,
+                                   RELAY_ENCODE_LEAD), None);
+    }
+
+    #[test]
     fn video_profiles_cap_hardware_video_without_raising_a_smaller_request() {
-        assert_eq!(video_cap(0, Profile::Balanced), 1_900);
-        assert_eq!(video_cap(900, Profile::Balanced), 900);
-        assert_eq!(video_cap(20_000, Profile::Balanced), 1_900);
-        assert_eq!(video_cap(0, Profile::DataSaver), 950);
-        assert_eq!(video_cap(450, Profile::DataSaver), 450);
-        assert_eq!(video_cap(40_000, Profile::Sharp), 40_000);
+        assert_eq!(video_cap(0, Profile::Balanced, true), 1_900);
+        assert_eq!(video_cap(900, Profile::Balanced, true), 900);
+        assert_eq!(video_cap(20_000, Profile::Balanced, true), 10_000);
+        assert_eq!(video_cap(5_000, Profile::Balanced, false), 1_900);
+        assert_eq!(video_cap(0, Profile::Balanced, false), 1_900);
+        assert_eq!(video_cap(0, Profile::DataSaver, true), 950);
+        assert_eq!(video_cap(450, Profile::DataSaver, true), 450);
+        assert_eq!(video_cap(10_000, Profile::DataSaver, true), 950);
+        assert_eq!(video_cap(40_000, Profile::Sharp, true), 40_000);
+    }
+
+    #[test]
+    fn explicit_wide_hevc_budget_keeps_nv12_and_reserves_transport_headroom() {
+        for requested in [5_000, 10_000] {
+            let cap = video_cap(requested, Profile::Balanced, true);
+            assert_eq!(cap, requested);
+            let video = encoding((1920, 1246), 60, cap, true, Profile::Balanced, false, true);
+            let video = capped_video(video, cap, true);
+            assert_eq!(video.format, CaptureFormat::Nv12);
+            assert_eq!((video.kbps, video.limit), (cap * 85 / 100, cap * 9 / 10));
+        }
     }
 
     #[test]

@@ -3,6 +3,8 @@ use rcremote::proto::{VIDEO_CODEC_AV1, VIDEO_CODEC_H264, VIDEO_CODEC_HEVC};
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 
+type RecoveryQuery = unsafe extern "C" fn(*mut c_void) -> bool;
+
 #[derive(Default)]
 #[repr(C)]
 struct CallStatus {
@@ -16,6 +18,7 @@ struct CallStatus {
     previous_fps: u32,
     previous_kbps: u32,
     hint_fps: u32,
+    output_deadline_ms: u32,
 }
 
 impl std::fmt::Display for CallStatus {
@@ -37,8 +40,8 @@ impl std::fmt::Display for CallStatus {
         }
         write!(
             f,
-            "previous_fps={} previous_kbps={} new_hint_fps={}",
-            self.previous_fps, self.previous_kbps, self.hint_fps,
+            "previous_fps={} previous_kbps={} new_hint_fps={} output_deadline_ms={}",
+            self.previous_fps, self.previous_kbps, self.hint_fps, self.output_deadline_ms,
         )
     }
 }
@@ -78,8 +81,25 @@ extern "C" {
         calls: *mut CallStatus,
     ) -> i32;
 
+    fn rcr_macos_encoder_encode_capture_with_recovery(
+        handle: *mut c_void,
+        pixel: *mut c_void,
+        sequence: u64,
+        fps: u32,
+        kbps: u32,
+        key: bool,
+        take_recovery: RecoveryQuery,
+        context: *mut c_void,
+        bytes: *mut *const u8,
+        length: *mut usize,
+        random_access: *mut bool,
+        calls: *mut CallStatus,
+    ) -> i32;
+
     #[cfg(test)]
     fn rcr_macos_encoder_self_test(hevc: bool) -> i32;
+    #[cfg(test)]
+    fn rcr_macos_encoder_test_timeout_next(handle: *mut c_void);
     #[cfg(all(test, target_arch = "aarch64"))]
     fn rcr_macos_encoder_test_refined_cache() -> bool;
 }
@@ -91,6 +111,43 @@ pub(super) fn supports_h264() -> bool {
 /// Probes VideoToolbox hardware HEVC encoding without using screen capture.
 pub(super) fn supports_hevc() -> bool {
     unsafe { rcr_macos_encoder_supported(true) }
+}
+
+const CALLBACK_TIMEOUT: i32 = -200003;
+
+pub(super) struct EncodeError {
+    status: Option<i32>,
+    detail: String,
+    #[cfg(test)]
+    output_deadline_ms: u32,
+}
+
+impl EncodeError {
+    pub(super) fn is_timeout(&self) -> bool {
+        self.status == Some(CALLBACK_TIMEOUT)
+    }
+
+    #[cfg(test)]
+    pub(super) fn output_deadline_ms(&self) -> u32 {
+        self.output_deadline_ms
+    }
+}
+
+impl From<String> for EncodeError {
+    fn from(detail: String) -> Self {
+        Self {
+            status: None,
+            detail,
+            #[cfg(test)]
+            output_deadline_ms: 0,
+        }
+    }
+}
+
+impl std::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
 }
 
 pub(super) struct Encoder {
@@ -149,7 +206,12 @@ impl Encoder {
         kbps: u32,
         key: bool,
     ) -> Result<Option<(Vec<u8>, bool)>, String> {
-        self.encode_capture(pixel, 0, fps, kbps, key)
+        self.encode_capture(pixel, 0, fps, kbps, key).map_err(|error| error.to_string())
+    }
+
+    #[cfg(test)]
+    pub(super) fn timeout_next_for_test(&mut self) {
+        unsafe { rcr_macos_encoder_test_timeout_next(self.handle.as_ptr()) }
     }
 
     pub(super) fn encode_capture(
@@ -159,13 +221,50 @@ impl Encoder {
         fps: u32,
         kbps: u32,
         key: bool,
-    ) -> Result<Option<(Vec<u8>, bool)>, String> {
+    ) -> Result<Option<(Vec<u8>, bool)>, EncodeError> {
+        self.encode_frame(pixel, sequence, fps, kbps, key, None)
+    }
+
+    pub(super) fn encode_capture_with_recovery<F: FnOnce() -> bool>(
+        &mut self,
+        pixel: *mut c_void,
+        sequence: u64,
+        fps: u32,
+        kbps: u32,
+        take_recovery: F,
+    ) -> Result<Option<(Vec<u8>, bool)>, EncodeError> {
+        unsafe extern "C" fn query<F: FnOnce() -> bool>(context: *mut c_void) -> bool {
+            // The native caller queries synchronously while this stack value is alive.
+            unsafe { &mut *context.cast::<Option<F>>() }.take().is_some_and(|take| take())
+        }
+
+        let mut take_recovery = Some(take_recovery);
+        self.encode_frame(
+            pixel, sequence, fps, kbps, false,
+            Some((query::<F>, ptr::from_mut(&mut take_recovery).cast())),
+        )
+    }
+
+    fn encode_frame(
+        &mut self,
+        pixel: *mut c_void,
+        sequence: u64,
+        fps: u32,
+        kbps: u32,
+        key: bool,
+        query: Option<(RecoveryQuery, *mut c_void)>,
+    ) -> Result<Option<(Vec<u8>, bool)>, EncodeError> {
         let mut bytes = ptr::null();
         let mut length = 0;
         let mut random_access = false;
         let mut calls = CallStatus::default();
         let status = unsafe {
-            if sequence == 0 {
+            if let Some((take_recovery, context)) = query {
+                rcr_macos_encoder_encode_capture_with_recovery(
+                    self.handle.as_ptr(), pixel, sequence, fps, kbps, key, take_recovery, context,
+                    &mut bytes, &mut length, &mut random_access, &mut calls,
+                )
+            } else if sequence == 0 {
                 rcr_macos_encoder_encode(
                     self.handle.as_ptr(), pixel, fps, kbps, key,
                     &mut bytes, &mut length, &mut random_access, &mut calls,
@@ -193,19 +292,24 @@ impl Encoder {
             let reason = match status {
                 -200001 => "invalid encoder settings or pixel buffer dimensions",
                 -200002 => "invalid Annex B output",
-                -200003 => "hardware callback timed out",
+                CALLBACK_TIMEOUT => "hardware callback timed out",
                 -200005 => "hardware encoder unavailable",
                 -12902 => "parameter rejected",
                 _ => "encoding failed",
             };
             let (w, h) = self.size;
-            return Err(format!(
-                "VideoToolbox {}: {reason} ({status}) size={w}x{h} source={:?} fps={fps} kbps={kbps} limit_kbps={} key={key} {calls}",
-                self.codec, self.source, self.limit_kbps,
-            ));
+            return Err(EncodeError {
+                status: Some(status),
+                detail: format!(
+                    "VideoToolbox {}: {reason} ({status}) size={w}x{h} source={:?} fps={fps} kbps={kbps} limit_kbps={} key={key} {calls}",
+                    self.codec, self.source, self.limit_kbps,
+                ),
+                #[cfg(test)]
+                output_deadline_ms: calls.output_deadline_ms,
+            });
         }
         if bytes.is_null() || length == 0 || length > isize::MAX as usize {
-            return Err("VideoToolbox returned an invalid packet span".into());
+            return Err("VideoToolbox returned an invalid packet span".to_owned().into());
         }
         // The next call may replace the native packet. Copy it before returning.
         let packet = unsafe { std::slice::from_raw_parts(bytes, length) }.to_vec();

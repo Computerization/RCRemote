@@ -5,6 +5,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <dispatch/dispatch.h>
 #import <dlfcn.h>
+#import "macos_dirty_tiles.h"
 #include <mach/mach_time.h>
 #include <math.h>
 #include <os/lock.h>
@@ -49,7 +50,8 @@ API_AVAILABLE(macos(12.3))
     RCRCaptureTiming timing;
     BOOL measuring;
     BOOL freshPending;
-    BOOL reuseInputAuthorization;
+    BOOL directConnection;
+    BOOL fastRelayRequested;
     BOOL separateInputLock;
     os_unfair_lock inputLock;
     CGDirectDisplayID displayID;
@@ -58,6 +60,11 @@ API_AVAILABLE(macos(12.3))
     uint16_t outputWidth, outputHeight;
     uint64_t captureSequence;
     uint8_t format;
+#if defined(RCR_MACOS_CHROMA_EXPERIMENT) && defined(__aarch64__)
+    NSString *dirtyRectsKey;
+    NSMutableData *dirtyStamps;
+    BOOL resetDirty;
+#endif
     _Atomic(BOOL) stopped;
     BOOL cursorHidden;
 }
@@ -121,6 +128,103 @@ static void clear_frame(RCRCapture *capture) {
     }
     capture->framePending = NO;
     capture->freshPending = NO;
+#if defined(RCR_MACOS_CHROMA_EXPERIMENT) && defined(__aarch64__)
+    capture->resetDirty = YES;
+#endif
+}
+
+#if defined(RCR_MACOS_CHROMA_EXPERIMENT) && defined(__aarch64__)
+static void stamp_rect(uint64_t *stamps, uint64_t sequence, CGRect rect, CGRect bounds, size_t columns) {
+    rect = CGRectIntegral(CGRectIntersection(rect, bounds));
+    if (CGRectIsEmpty(rect)) return;
+    const size_t left = (size_t)CGRectGetMinX(rect) / RCRDirtyWidth;
+    const size_t right = ((size_t)CGRectGetMaxX(rect) - 1) / RCRDirtyWidth;
+    const size_t top = (size_t)CGRectGetMinY(rect) / RCRDirtyHeight;
+    const size_t bottom = ((size_t)CGRectGetMaxY(rect) - 1) / RCRDirtyHeight;
+    for (size_t y = top; y <= bottom; ++y)
+        for (size_t x = left; x <= right; ++x)
+            stamps[1 + y * columns + x] = sequence;
+}
+
+// Stamps remember changes in every capture, including frames overwritten
+// before the video thread reads them. Publish a copy with each surface.
+API_AVAILABLE(macos(12.3))
+static void publish_dirty_tiles(RCRCapture *capture, CVPixelBufferRef buffer, NSArray *rects) {
+    if (!capture->dirtyRectsKey || capture->format != CaptureSrgbBgra) return;
+    const size_t width = capture->outputWidth, height = capture->outputHeight;
+    const size_t count = rcr_dirty_tile_count(width, height);
+    if (count > RCRMaxDirtyTiles) return;
+    const size_t length = (count + 1) * sizeof(uint64_t);
+    if (capture->dirtyStamps.length != length) {
+        capture->dirtyStamps = [NSMutableData dataWithLength:length];
+        capture->resetDirty = YES;
+    }
+    uint64_t *stamps = capture->dirtyStamps.mutableBytes;
+    if (!stamps) return;
+
+    const uint64_t sequence = capture->captureSequence;
+    const size_t columns = (width + RCRDirtyWidth - 1) / RCRDirtyWidth;
+    const CGRect bounds = CGRectMake(0, 0, width, height);
+    BOOL valid = rects && !capture->resetDirty && sequence > 1;
+    for (id value in valid ? rects : @[]) {
+        CGRect rect = CGRectNull;
+        if ([value isKindOfClass:NSDictionary.class]) {
+            valid = CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)value, &rect);
+        } else if ([value isKindOfClass:NSValue.class] && !strcmp([value objCType], @encode(CGRect))) {
+            rect = [value rectValue];
+        } else {
+            valid = NO;
+        }
+        if (!valid || !isfinite(rect.origin.x) || !isfinite(rect.origin.y) ||
+            !isfinite(rect.size.width) || !isfinite(rect.size.height)) {
+            valid = NO;
+            break;
+        }
+        stamp_rect(stamps, sequence, rect, bounds, columns);
+    }
+    if (!valid)
+        for (size_t i = 1; i <= count; ++i) stamps[i] = sequence;
+    stamps[0] = sequence;
+    capture->resetDirty = NO;
+    NSData *snapshot = [capture->dirtyStamps copy];
+    if (snapshot)
+        CVBufferSetAttachment(buffer, RCRDirtyStampKey, (__bridge CFDataRef)snapshot,
+                              kCVAttachmentMode_ShouldNotPropagate);
+    else
+        CVBufferRemoveAttachment(buffer, RCRDirtyStampKey);
+}
+
+API_AVAILABLE(macos(12.3))
+static void invalidate_dirty_tiles(RCRCapture *capture) {
+    if (!capture->dirtyRectsKey) return;
+    [capture->condition lock];
+    capture->resetDirty = YES;
+    [capture->condition unlock];
+}
+#endif
+
+// The synthetic capture's moving regions are known for every source frame.
+void rcr_macos_capture_test_damage(CVPixelBufferRef buffer, uint64_t sequence,
+                                   const uint16_t *rects, size_t count) {
+#if defined(RCR_MACOS_CHROMA_EXPERIMENT) && defined(__aarch64__)
+    const size_t width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer);
+    const size_t tiles = rcr_dirty_tile_count(width, height);
+    if (tiles > RCRMaxDirtyTiles) return;
+    uint64_t stamps[RCRMaxDirtyTiles + 1] = {sequence};
+    const CGRect bounds = CGRectMake(0, 0, width, height);
+    const size_t columns = (width + RCRDirtyWidth - 1) / RCRDirtyWidth;
+    for (size_t i = 0; i < count; ++i) {
+        const uint16_t *r = rects + 4 * i;
+        stamp_rect(stamps, sequence, CGRectMake(r[0], r[1], r[2], r[3]), bounds, columns);
+    }
+    CFDataRef snapshot = CFDataCreate(NULL, (const uint8_t *)stamps, (tiles + 1) * sizeof(uint64_t));
+    if (snapshot) {
+        CVBufferSetAttachment(buffer, RCRDirtyStampKey, snapshot, kCVAttachmentMode_ShouldNotPropagate);
+        CFRelease(snapshot);
+    } else {
+        CVBufferRemoveAttachment(buffer, RCRDirtyStampKey);
+    }
+#endif
 }
 
 @implementation RCRCapture
@@ -138,20 +242,43 @@ static void clear_frame(RCRCapture *capture) {
 - (void)stream:(SCStream *)sender
     didOutputSampleBuffer:(CMSampleBufferRef)sample
     ofType:(SCStreamOutputType)type {
-    if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sample)) return;
+    if (type != SCStreamOutputTypeScreen) return;
+    if (!CMSampleBufferIsValid(sample)) {
+#if defined(RCR_MACOS_CHROMA_EXPERIMENT) && defined(__aarch64__)
+        invalidate_dirty_tiles(self);
+#endif
+        return;
+    }
     NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
     NSDictionary *metadata = attachments.firstObject;
     NSNumber *status = metadata[statusKey];
     if (!status || (status.integerValue != SCFrameStatusComplete &&
-                    status.integerValue != SCFrameStatusStarted)) return;
+                    status.integerValue != SCFrameStatusStarted)) {
+#if defined(RCR_MACOS_CHROMA_EXPERIMENT) && defined(__aarch64__)
+        if (!status || status.integerValue != SCFrameStatusIdle) invalidate_dirty_tiles(self);
+#endif
+        return;
+    }
     CVPixelBufferRef buffer = CMSampleBufferGetImageBuffer(sample);
-    if (!buffer) return;
+    if (!buffer) {
+#if defined(RCR_MACOS_CHROMA_EXPERIMENT) && defined(__aarch64__)
+        invalidate_dirty_tiles(self);
+#endif
+        return;
+    }
 
     [condition lock];
     if (!stopped && CVPixelBufferGetPixelFormatType(buffer) == capture_pixel_format(format) &&
         CVPixelBufferGetWidth(buffer) == outputWidth &&
         CVPixelBufferGetHeight(buffer) == outputHeight) {
         if (++captureSequence == 0) captureSequence = 1;
+#if defined(RCR_MACOS_CHROMA_EXPERIMENT) && defined(__aarch64__)
+        if (dirtyRectsKey) {
+            if (status.integerValue == SCFrameStatusStarted) resetDirty = YES;
+            id rects = metadata[dirtyRectsKey];
+            publish_dirty_tiles(self, buffer, [rects isKindOfClass:NSArray.class] ? rects : nil);
+        }
+#endif
         if (measuring) {
             timing.captured++;
             if (freshPending) timing.overwritten++;
@@ -164,6 +291,11 @@ static void clear_frame(RCRCapture *capture) {
         framePending = YES;
         [condition signal];
     }
+#if defined(RCR_MACOS_CHROMA_EXPERIMENT) && defined(__aarch64__)
+    else if (dirtyRectsKey) {
+        resetDirty = YES;
+    }
+#endif
     [condition unlock];
 }
 @end
@@ -225,7 +357,7 @@ static uint16_t scaled_axis(uint32_t axis, uint32_t backingEdge, uint32_t reques
 
 API_AVAILABLE(macos(12.3))
 static SCStreamConfiguration *stream_configuration(uint16_t width, uint16_t height, uint32_t fps,
-                                                    uint8_t format) {
+                                                    uint8_t format, bool systemCadence) {
     Class configClass = NSClassFromString(@"SCStreamConfiguration");
     SCStreamConfiguration *config = [configClass new];
     config.width = width;
@@ -233,13 +365,14 @@ static SCStreamConfiguration *stream_configuration(uint16_t width, uint16_t heig
     config.pixelFormat = capture_pixel_format(format);
     if (format == CaptureNv12) config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
     if (format != CaptureBgra) config.colorSpaceName = kCGColorSpaceSRGB;
-    config.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
+    config.minimumFrameInterval = systemCadence ? kCMTimeZero : CMTimeMake(1, (int32_t)fps);
     config.queueDepth = 3;
     config.showsCursor = YES;
     return config;
 }
 
-void *rcr_macos_capture_start(RCRDisplay *display, uint32_t longEdge, uint32_t fps) {
+static void *capture_start(RCRDisplay *display, uint32_t longEdge, uint32_t fps,
+                           CGWindowID fixtureWindow, pid_t fixtureOwner) {
     if (!display || longEdge < 2 || longEdge > 3840 || !fps || fps > 120) return NULL;
     @autoreleasepool {
         if (rcr_macos_capture_available()) {
@@ -257,7 +390,7 @@ void *rcr_macos_capture_start(RCRDisplay *display, uint32_t longEdge, uint32_t f
             dispatch_semaphore_t enumerated = dispatch_semaphore_create(0);
             __block SCShareableContent *content;
             Class contentClass = NSClassFromString(@"SCShareableContent");
-            [contentClass getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
+            [contentClass getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:fixtureWindow == 0
                 completionHandler:^(SCShareableContent *value, __unused NSError *error) {
                     content = value;
                     dispatch_semaphore_signal(enumerated);
@@ -303,14 +436,35 @@ void *rcr_macos_capture_start(RCRDisplay *display, uint32_t longEdge, uint32_t f
             capture->statusKey = *key;
             NSString *__unsafe_unretained *timeKey = (NSString *__unsafe_unretained *)dlsym(framework, "SCStreamFrameInfoDisplayTime");
             if (timeKey) capture->displayTimeKey = *timeKey;
+#if defined(RCR_MACOS_CHROMA_EXPERIMENT) && defined(__aarch64__)
+            if (getenv("RCR_LATENCY_SCK_DIRTY_TILES")) {
+                NSString *__unsafe_unretained *dirtyKey =
+                    (NSString *__unsafe_unretained *)dlsym(framework, "SCStreamFrameInfoDirtyRects");
+                if (dirtyKey) capture->dirtyRectsKey = *dirtyKey;
+            }
+#endif
             capture->backingWidth = sourceWidth;
             capture->backingHeight = sourceHeight;
             capture->outputWidth = width;
             capture->outputHeight = height;
             capture->fps = fps;
             Class filterClass = NSClassFromString(@"SCContentFilter");
-            SCContentFilter *filter = [[filterClass alloc] initWithDisplay:mainDisplay excludingWindows:@[]];
-            SCStreamConfiguration *config = stream_configuration(width, height, fps, CaptureBgra);
+            SCContentFilter *filter;
+            if (fixtureWindow) {
+                SCWindow *testWindow = nil;
+                for (SCWindow *window in content.windows) {
+                    if (window.windowID == fixtureWindow && window.owningApplication.processID == fixtureOwner) {
+                        testWindow = window;
+                        break;
+                    }
+                }
+                // Never substitute the user's desktop for a missing test fixture.
+                if (!testWindow) return NULL;
+                filter = [[filterClass alloc] initWithDisplay:mainDisplay includingWindows:@[testWindow]];
+            } else {
+                filter = [[filterClass alloc] initWithDisplay:mainDisplay excludingWindows:@[]];
+            }
+            SCStreamConfiguration *config = stream_configuration(width, height, fps, CaptureBgra, false);
             Class streamClass = NSClassFromString(@"SCStream");
             capture->stream = [[streamClass alloc] initWithFilter:filter configuration:config delegate:capture];
             dispatch_queue_t delivery = dispatch_queue_create("com.computerization.rcremote.capture", DISPATCH_QUEUE_SERIAL);
@@ -389,6 +543,21 @@ static void revoke_capture(RCRCapture *capture) {
 }
 
 API_AVAILABLE(macos(12.3))
+void *rcr_macos_capture_start(RCRDisplay *display, uint32_t longEdge, uint32_t fps) {
+    return capture_start(display, longEdge, fps, 0, 0);
+}
+
+void *rcr_macos_capture_start_test_window(RCRDisplay *display, uint32_t longEdge, uint32_t fps,
+                                        CGWindowID fixtureWindow, pid_t fixtureOwner) {
+#if defined(RCR_MACOS_CHROMA_EXPERIMENT)
+    return fixtureWindow && fixtureOwner > 0
+        ? capture_start(display, longEdge, fps, fixtureWindow, fixtureOwner) : NULL;
+#else
+    (void)display; (void)longEdge; (void)fps; (void)fixtureWindow; (void)fixtureOwner;
+    return NULL;
+#endif
+}
+
 bool rcr_macos_capture_set_cursor_hidden(void *handle, bool hidden) {
     @autoreleasepool {
         RCRCapture *capture = (__bridge RCRCapture *)handle;
@@ -416,11 +585,11 @@ static BOOL check_capture(RCRCapture *capture) {
 }
 
 API_AVAILABLE(macos(12.3))
-void rcr_macos_capture_enable_wake(void *handle, bool reuseInputAuthorization, bool separateInputLock) {
+void rcr_macos_capture_enable_wake(void *handle, bool direct, bool separateInputLock) {
     RCRCapture *capture = (__bridge RCRCapture *)handle;
     [capture->condition lock];
     capture->frameCheck = dispatch_group_create();
-    capture->reuseInputAuthorization = reuseInputAuthorization;
+    capture->directConnection = direct;
     capture->separateInputLock = separateInputLock && capture->frameCheck != nil;
     [capture->condition unlock];
 }
@@ -443,51 +612,100 @@ bool rcr_macos_capture_finish_frame_check(void *handle) {
     return active;
 }
 
+API_AVAILABLE(macos(12.3))
+static bool prefers_system_cadence(RCRCapture *capture, uint16_t width, uint16_t height,
+                                   uint32_t fps, uint8_t format) {
+    if (fps != 120 || format == CaptureBgra || (uint32_t)width * height > 1920 * 1280)
+        return false;
+#if defined(RCR_MACOS_CHROMA_EXPERIMENT)
+    const char *override = getenv("RCR_LATENCY_SYSTEM_CAPTURE_INTERVAL");
+    if (override) return strcmp(override, "1") == 0 || strcmp(override, "reject") == 0;
+#endif
+#if defined(__aarch64__)
+    // The HEVC sender still meters output at 60 FPS. For a direct session
+    // on the built-in display, follow ScreenCaptureKit's display cadence.
+    return capture->directConnection && CGDisplayIsBuiltin(capture->displayID) != 0;
+#else
+    (void)capture;
+    return false;
+#endif
+}
+
+API_AVAILABLE(macos(12.3))
+static bool apply_stream_configuration(RCRCapture *capture, uint16_t width, uint16_t height,
+                                       uint32_t fps, uint32_t intervalFps, uint8_t format,
+                                       BOOL newLayout, bool systemCadence) {
+#if defined(RCR_MACOS_CHROMA_EXPERIMENT)
+    const char *override = getenv("RCR_LATENCY_SYSTEM_CAPTURE_INTERVAL");
+    if (systemCadence && override && strcmp(override, "reject") == 0) {
+        fprintf(stderr, "Mac capture interval test: rejected system configuration\n");
+        return false;
+    }
+#endif
+    // Leave the current dimensions active until ScreenCaptureKit acknowledges
+    // the new configuration. Rust serializes these updates.
+    dispatch_semaphore_t updated = dispatch_semaphore_create(0);
+    __block BOOL applied = NO;
+    SCStreamConfiguration *config = stream_configuration(width, height, intervalFps, format, systemCadence);
+    [capture->stream updateConfiguration:config completionHandler:^(NSError *error) {
+        [capture->condition lock];
+        if (!error && session_active(capture)) {
+            capture->outputWidth = width;
+            capture->outputHeight = height;
+            capture->format = format;
+            capture->fps = fps;
+            if (newLayout) clear_frame(capture);
+            applied = YES;
+        }
+        dispatch_semaphore_signal(updated);
+        [capture->condition unlock];
+    }];
+
+    BOOL signalled = dispatch_semaphore_wait(updated, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) == 0;
+    [capture->condition lock];
+    // A late completion could change the stream after the caller has
+    // received a failure. End the session if its dimensions are uncertain.
+    if (!signalled) revoke_capture(capture);
+    BOOL usable = signalled && applied && session_active(capture);
+    [capture->condition unlock];
+#if defined(RCR_MACOS_CHROMA_EXPERIMENT)
+    if (usable && fps == 120)
+        fprintf(stderr, "Mac capture interval=%s width=%u height=%u format=%u\n",
+                systemCadence ? "system" : (intervalFps == 240 ? "fixed-240" : "fixed-120"),
+                (unsigned)width, (unsigned)height, (unsigned)format);
+#endif
+    return usable;
+}
+
 bool rcr_macos_capture_configure(void *handle, uint16_t width, uint16_t height, uint32_t fps,
-                                 uint8_t format) {
+                                 uint8_t format, bool fastRelay) {
     if (!handle || width < 2 || height < 2 || width > 3840 || height > 3840 ||
         (width & 1) || (height & 1) || !fps || fps > 120 || format > CaptureSrgbBgra ||
         !rcr_macos_capture_available()) return false;
     @autoreleasepool {
         RCRCapture *capture = (__bridge RCRCapture *)handle;
+        fastRelay = fastRelay && fps == 120 && format != CaptureBgra;
         [capture->condition lock];
         BOOL active = session_active(capture);
         BOOL newLayout = capture->outputWidth != width || capture->outputHeight != height ||
                          capture->format != format;
-        BOOL unchanged = !newLayout && capture->fps == fps;
+        BOOL unchanged = !newLayout && capture->fps == fps && capture->fastRelayRequested == fastRelay;
         [capture->condition unlock];
         if (!active || width > capture->backingWidth || height > capture->backingHeight) return false;
         if (unchanged) return true;
 
-        // Rust serializes capture resize calls. Leave the current dimensions
-        // active until ScreenCaptureKit acknowledges the new configuration.
-        dispatch_semaphore_t updated = dispatch_semaphore_create(0);
-        __block BOOL applied = NO;
-        SCStreamConfiguration *config = stream_configuration(width, height, fps, format);
-        [capture->stream updateConfiguration:config completionHandler:^(NSError *error) {
+        const bool systemCadence = prefers_system_cadence(capture, width, height, fps, format);
+        const uint32_t intervalFps = fastRelay && !systemCadence ? 240 : fps;
+        bool applied = apply_stream_configuration(capture, width, height, fps, intervalFps,
+                                                  format, newLayout, systemCadence);
+        if (!applied && !capture->stopped && (systemCadence || intervalFps != fps))
+            applied = apply_stream_configuration(capture, width, height, fps, fps, format, newLayout, false);
+        if (applied) {
             [capture->condition lock];
-            if (!error && session_active(capture)) {
-                capture->outputWidth = width;
-                capture->outputHeight = height;
-                capture->format = format;
-                capture->fps = fps;
-                if (newLayout) clear_frame(capture);
-                applied = YES;
-            }
-            dispatch_semaphore_signal(updated);
+            capture->fastRelayRequested = fastRelay;
             [capture->condition unlock];
-        }];
-
-        BOOL signalled = dispatch_semaphore_wait(updated, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) == 0;
-        [capture->condition lock];
-        // A late completion could change the stream after the caller has
-        // received a failure. End the session if its dimensions are uncertain.
-        if (!signalled) {
-            revoke_capture(capture);
         }
-        BOOL usable = signalled && applied && session_active(capture);
-        [capture->condition unlock];
-        return usable;
+        return applied;
     }
 }
 
@@ -499,7 +717,7 @@ bool rcr_macos_input_begin(void *handle) {
         if (!handle) return false;
         RCRCapture *capture = (__bridge RCRCapture *)handle;
         BOOL separateChecks = capture->frameCheck != nil;
-        BOOL authorized = !separateChecks || capture_authorized(capture, capture->reuseInputAuthorization);
+        BOOL authorized = !separateChecks || capture_authorized(capture, capture->directConnection);
         if (capture->separateInputLock && authorized) {
             os_unfair_lock_lock(&capture->inputLock);
             if (!capture->stopped) {
@@ -599,6 +817,10 @@ uint64_t rcr_macos_capture_age_us(uint64_t displayTime) {
     if (!displayTime || displayTime > now) return UINT64_MAX;
     CMTime age = CMClockMakeHostTimeFromSystemUnits(now - displayTime);
     return CMTimeConvertScale(age, 1000000, kCMTimeRoundingMethod_Default).value;
+}
+
+uint64_t rcr_macos_host_time_interval_ticks(uint32_t micros) {
+    return CMClockConvertHostTimeToSystemUnits(CMTimeMake(micros, 1000000));
 }
 
 int rcr_macos_capture_read(void *handle, uint8_t *pixels, size_t capacity, size_t width, size_t height) {

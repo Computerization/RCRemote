@@ -91,6 +91,7 @@ impl Packet {
 pub struct Sender {
     connection: quinn::Connection,
     acks: Arc<AckState>,
+    defer_hevc_predictions: bool,
 }
 
 #[derive(Default)]
@@ -233,7 +234,15 @@ impl Sender {
         Self {
             connection: connection.clone(),
             acks: Arc::default(),
+            defer_hevc_predictions: false,
         }
+    }
+
+    /// Let recovery video and control streams keep their default priority while
+    /// the connection has buffered HEVC prediction data.
+    pub fn with_deferred_hevc_predictions(mut self) -> Self {
+        self.defer_hevc_predictions = true;
+        self
     }
 
     pub fn needs_keyframe(&self) -> bool {
@@ -349,6 +358,9 @@ impl Sender {
         budget: Duration,
         confirm: bool,
     ) -> io::Result<SendReport> {
+        if self.defer_hevc_predictions && begin.mode == FrameMode::HevcDelta as u8 {
+            stream.set_priority(-1).map_err(io::Error::other)?;
+        }
         let queued = block(within_budget(start, budget, async {
             let mut header = Vec::with_capacity(4 + FRAME_HEADER + TILE_HEADER * tiles.len());
             header.extend_from_slice(&epoch.to_le_bytes());

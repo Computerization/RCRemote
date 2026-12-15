@@ -2,6 +2,7 @@
 
 mod control;
 mod desktop;
+mod encoder_recovery;
 #[cfg(test)]
 mod latency_test;
 mod native;
@@ -356,6 +357,26 @@ enum CaptureRead<T> {
 
 trait Desktop {
     #[cfg(test)]
+    fn test_capture_rate(&self) -> Option<u32> {
+        None
+    }
+    #[cfg(test)]
+    fn captured_input_probe_side(&self) -> Option<bool> {
+        None
+    }
+    #[cfg(test)]
+    fn captured_fixture(&self) -> Option<(usize, bool)> {
+        None
+    }
+    #[cfg(test)]
+    fn encoder_timeout_injection(&self) -> Option<&latency_test::EncoderTimeoutInjection> {
+        None
+    }
+    #[cfg(test)]
+    fn prepared_recovery_probe(&self) -> Option<&latency_test::PreparedRecoveryProbe> {
+        None
+    }
+    #[cfg(test)]
     fn input_measurement(&self) -> Option<std::sync::mpsc::Sender<latency_test::InputSample>> {
         None
     }
@@ -369,6 +390,12 @@ trait Desktop {
     fn read_surface(&mut self, _: Duration) -> Result<CaptureRead<Surface>, String> {
         Ok(CaptureRead::Idle)
     }
+    fn captured_display_ticks(&self) -> Option<u64> {
+        None
+    }
+    fn captured_callback_ticks(&self) -> Option<u64> {
+        None
+    }
     fn enable_capture_wake(&mut self, _: bool) -> Option<native::CaptureWake> {
         None
     }
@@ -380,7 +407,7 @@ trait Desktop {
         false
     }
     fn refresh(&mut self) {}
-    fn configure_capture(&mut self, _: u32, _: CaptureFormat) -> Result<(), String> {
+    fn configure_capture(&mut self, _: u32, _: CaptureFormat, _: bool) -> Result<(), String> {
         Ok(())
     }
     type Input: InputSink;
@@ -440,6 +467,13 @@ fn stream<D: Desktop>(
     let direct = conn.kind == TransportKind::Direct;
     let (reader, writer) = conn.into_split();
     let video = writer.video_sender().ok_or("QUIC video is unavailable")?;
+    #[cfg(test)]
+    let video = if !direct && std::env::var_os("RCR_LATENCY_RELAY_PREDICTION_PRIORITY").is_some() {
+        eprintln!("Mac relay HEVC prediction priority enabled");
+        video.with_deferred_hevc_predictions()
+    } else {
+        video
+    };
     let writer = Mutex::new(writer);
     let (ready_tx, ready_rx) = mpsc::channel::<(Arc<Controls>, D::Input)>();
     thread::scope(|scope| {
