@@ -451,7 +451,41 @@ pub fn local_ipv4_all() -> Vec<Ipv4Addr> {
     out
 }
 
-#[cfg(not(windows))]
+#[cfg(all(target_os = "macos", feature = "udp-relay"))]
+pub fn local_ipv4_all() -> Vec<Ipv4Addr> {
+    let mut interfaces = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut interfaces) } != 0 {
+        return Vec::new();
+    }
+    let mut addresses = Vec::new();
+    let mut current = interfaces;
+    // getifaddrs owns the list and sockaddr storage until freeifaddrs.
+    while let Some(interface) = unsafe { current.as_ref() } {
+        current = interface.ifa_next;
+        if interface.ifa_flags & (libc::IFF_UP as u32) == 0 {
+            continue;
+        }
+        let Some(address) = (unsafe { interface.ifa_addr.as_ref() }) else {
+            continue;
+        };
+        if i32::from(address.sa_family) != libc::AF_INET {
+            continue;
+        }
+        let address = unsafe { &*interface.ifa_addr.cast::<libc::sockaddr_in>() };
+        let ip = Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes());
+        if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local()
+            && !ip.is_multicast() && !is_tun_range(ip)
+        {
+            addresses.push(ip);
+        }
+    }
+    unsafe { libc::freeifaddrs(interfaces) };
+    addresses.sort_unstable_by_key(|ip| (!is_rfc1918(*ip), *ip));
+    addresses.dedup();
+    addresses
+}
+
+#[cfg(not(any(windows, all(target_os = "macos", feature = "udp-relay"))))]
 pub fn local_ipv4_all() -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
     use std::process::Command;

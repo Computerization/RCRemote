@@ -287,6 +287,15 @@ struct InputTiming {
     write: Timing,
 }
 
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) struct InputWriteSample {
+    pub(crate) kind: MsgType,
+    pub(crate) payload: Vec<u8>,
+    pub(crate) queued: Instant,
+    pub(crate) started: Instant,
+    pub(crate) finished: Instant,
+}
+
 #[derive(Default)]
 struct Outbox {
     queue: Mutex<VecDeque<Command>>,
@@ -294,6 +303,8 @@ struct Outbox {
     closed: AtomicBool,
     merged: AtomicU64,
     sent: Mutex<InputTiming>,
+    #[cfg(all(test, target_os = "macos"))]
+    input_writes: std::sync::OnceLock<Sender<InputWriteSample>>,
     clipboard_epoch: AtomicU64,
     cached_image_transfer: AtomicU32,
     video_codec: Mutex<VideoCodecSelection>,
@@ -941,6 +952,9 @@ impl Outbox {
             if message.kind == MsgType::Ping {
                 seq = u32::from_le_bytes(message.payload[..4].try_into().unwrap());
             }
+            #[cfg(all(test, target_os = "macos"))]
+            let measured = self.input_writes.get().filter(|_| is_input(message.kind))
+                .map(|samples| (samples, message.payload.clone()));
             let write_started = Instant::now();
             send(Frame::new(message.kind, seq, message.payload))?;
             if message.kind == MsgType::MouseMove {
@@ -965,6 +979,16 @@ impl Outbox {
             }
             if is_input(message.kind) {
                 let write_time = write_started.elapsed();
+                #[cfg(all(test, target_os = "macos"))]
+                if let Some((samples, payload)) = measured {
+                    let _ = samples.send(InputWriteSample {
+                        kind: message.kind,
+                        payload,
+                        queued: message.queued,
+                        started: write_started,
+                        finished: write_started + write_time,
+                    });
+                }
                 let mut sent = self.sent.lock().unwrap();
                 sent.moves += u64::from(message.kind == MsgType::MouseMove);
                 sent.queue.record(write_started.duration_since(message.queued));
@@ -1102,6 +1126,11 @@ static CLIPBOARD_FOCUS: std::sync::LazyLock<Arc<Mutex<ControllerClipboard>>> =
     std::sync::LazyLock::new(Default::default);
 
 impl ClientHandle {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn capture_input_writes(&self, samples: Sender<InputWriteSample>) {
+        assert!(self.out.input_writes.set(samples).is_ok());
+    }
+
     fn send(&self, kind: MsgType, payload: Vec<u8>) {
         self.out.send(kind, payload);
     }
@@ -1512,6 +1541,18 @@ pub(crate) fn start_organization_with_frame_wake(
 }
 
 type Established = (Conn, rcremote::peer::PeerInfo, Option<(DeviceId, SessionLease)>);
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn start_authenticated_for_test(
+    conn: Conn,
+    version: String,
+    events: Sender<NetEvent>,
+) -> ClientHandle {
+    start_with(events, None, move |_, _| {
+        let peer = rcremote::peer::PeerInfo::new(version, conn.wire_protocol());
+        Ok((conn, peer, None))
+    })
+}
 
 fn authenticate(mut conn: Conn, token: &str, encrypt: bool) -> Result<Established, String> {
     let (version, identity) = rcremote::session::authenticate_client_with_identity(

@@ -1,6 +1,6 @@
 use crate::account::{PersonalSession, TicketError};
 use crate::tr;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod host;
 pub(crate) mod profile;
 pub(crate) mod punch;
@@ -9,17 +9,19 @@ mod tests;
 
 #[cfg(windows)]
 pub use host::DirectGrants;
+#[cfg(target_os = "macos")]
+pub use host::macos::PlatformHost;
 #[cfg(windows)]
 #[derive(Default)]
 pub struct PlatformHost {
     pub grants: std::sync::Arc<DirectGrants>,
     pub controllers: std::sync::Arc<crate::server::ActiveControllers>,
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub type PlatformHost = ();
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 type Hosting = Arc<std::sync::Mutex<host::Hosting>>;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 type Hosting = ();
 
 use profile::{normalize_url, LocalProfile, Profile};
@@ -38,7 +40,7 @@ use std::time::{Duration, Instant};
 
 const HEARTBEAT: Duration = Duration::from_secs(2);
 const ROUTE_OFFER_POLL_INTERVAL: Duration = Duration::from_millis(500);
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 const ACTIVE_HOST_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const LEASE: Duration = Duration::from_secs(15);
 const ROUTE_TIMEOUT: Duration = Duration::from_secs(48);
@@ -69,6 +71,10 @@ impl From<&Profile> for Settings {
 #[derive(Clone)]
 pub(crate) struct State {
     pub settings: Settings,
+    #[cfg(target_os = "macos")]
+    pub mac_host_available: bool,
+    #[cfg(target_os = "macos")]
+    pub mac_host_active: bool,
     pub signed_in: bool,
     /// Granted only by the latest authenticated organization heartbeat.
     pub administrator: bool,
@@ -96,6 +102,10 @@ impl State {
     fn new(profile: &Profile, status: String) -> Self {
         Self {
             settings: profile.into(),
+            #[cfg(target_os = "macos")]
+            mac_host_available: false,
+            #[cfg(target_os = "macos")]
+            mac_host_active: false,
             signed_in: profile.token.is_some(),
             administrator: false,
             account: profile.account.clone(),
@@ -163,7 +173,9 @@ enum Command {
     },
     #[cfg(windows)]
     Addresses(Vec<SocketAddrV4>),
-    #[cfg(windows)]
+    #[cfg(target_os = "macos")]
+    MacHost(bool),
+    #[cfg(any(windows, target_os = "macos"))]
     HostReport(Report),
     Shutdown,
 }
@@ -221,6 +233,8 @@ pub(crate) struct Agent {
     updates: Receiver<Update>,
     local_profile: Arc<LocalProfile>,
     awaiting_logout: bool,
+    #[cfg(target_os = "macos")]
+    mac_host: PlatformHost,
     #[cfg(windows)]
     addresses: Vec<SocketAddrV4>,
     #[cfg(windows)]
@@ -229,10 +243,6 @@ pub(crate) struct Agent {
 
 impl Agent {
     pub fn new(platform_host: PlatformHost) -> Self {
-        #[cfg(windows)]
-        let hosting = Arc::new(std::sync::Mutex::new(host::Hosting::new(platform_host)));
-        #[cfg(not(windows))]
-        let hosting = platform_host;
         let (tx, rx) = mpsc::channel();
         let (out, updates) = mpsc::channel();
         let local_profile = Arc::new(LocalProfile::default());
@@ -250,6 +260,15 @@ impl Agent {
                 tr!(format!("无法读取组织接入配置 / {error}"), format!("Could not read the organization settings / {error}")),
             ),
         };
+        #[cfg(target_os = "macos")]
+        let mac_host = {
+            platform_host.set_enabled(profile.token.is_some() && profile.can_host);
+            platform_host.clone()
+        };
+        #[cfg(any(windows, target_os = "macos"))]
+        let hosting = Arc::new(std::sync::Mutex::new(host::Hosting::new(platform_host)));
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let hosting = platform_host;
         let mut state = State::new(&profile, status.clone());
         let sender = tx.clone();
         // All requests to the configured Hub, including pre-authentication, use this client.
@@ -277,6 +296,8 @@ impl Agent {
             egress_location: None,
             commands: tx,
             updates,
+            #[cfg(target_os = "macos")]
+            mac_host,
             state,
             local_profile,
             awaiting_logout: false,
@@ -300,6 +321,8 @@ impl Agent {
                 std::env::temp_dir().join(format!("rcr-isolated-{}", rcremote::crypto::gen_token())),
             )),
             awaiting_logout: false,
+            #[cfg(target_os = "macos")]
+            mac_host: PlatformHost::default(),
             #[cfg(windows)]
             addresses: Vec::new(),
             #[cfg(windows)]
@@ -344,6 +367,16 @@ impl Agent {
         self.send(Command::Apply(settings));
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn set_mac_host(&mut self, enable: bool) {
+        if !enable {
+            // Stop live and pending grants even while the worker is waiting for HTTP.
+            self.mac_host.set_enabled(false);
+        }
+        self.state.busy = true;
+        self.send(Command::MacHost(enable));
+    }
+
     pub fn login(&mut self, code: &str, session: Option<(PersonalSession, u64)>) {
         let code = if code.trim().is_empty() {
             None
@@ -370,6 +403,8 @@ impl Agent {
         let profile = self.local_profile.leave(&self.state.settings).map_err(local_profile_error)?;
         #[cfg(windows)]
         self.hosting.lock().unwrap().reconcile(Vec::new(), &self.commands, None);
+        #[cfg(target_os = "macos")]
+        self.mac_host.set_enabled(false);
         crate::telemetry::policy(false);
         crate::telemetry::logs::policy(false);
         self.state = State::new(&profile, String::new());
@@ -499,6 +534,8 @@ impl Agent {
 
 impl Drop for Agent {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.mac_host.set_enabled(false);
         self.send(Command::Shutdown);
     }
 }
@@ -579,7 +616,7 @@ struct Worker {
     local_profile: Arc<LocalProfile>,
     output: Sender<Update>,
     state: State,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     hosting: Hosting,
     sender: Sender<Command>,
     addresses: Vec<SocketAddrV4>,
@@ -610,7 +647,7 @@ impl Worker {
         sender: Sender<Command>,
         local_profile: Arc<LocalProfile>,
     ) -> Self {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = hosting;
         Self {
             http,
@@ -618,7 +655,7 @@ impl Worker {
             local_profile,
             output: out,
             state,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             hosting,
             sender,
             addresses: Vec::new(),
@@ -829,7 +866,15 @@ impl Worker {
                 self.addresses = addresses;
                 self.next_sync = Instant::now();
             }
-            #[cfg(windows)]
+            #[cfg(target_os = "macos")]
+            Command::MacHost(enabled) => {
+                self.state.status = match self.set_mac_host(enabled) {
+                    Ok(()) if enabled => tr!("已开启组织被控", "Organization hosting enabled").into(),
+                    Ok(()) => tr!("已关闭组织被控", "Organization hosting disabled").into(),
+                    Err(error) => error,
+                };
+            }
+            #[cfg(any(windows, target_os = "macos"))]
             Command::HostReport(report) => {
                 if self.hosting.lock().unwrap().report(&report) {
                     self.reports.push(report);
@@ -932,6 +977,10 @@ impl Worker {
     }
 
     fn publish(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.state.mac_host_active = self.hosting.lock().unwrap().is_controlled();
+        }
         self.state.settings = Settings::from(&self.profile);
         self.state.signed_in = self.profile.token.is_some();
         self.state.connecting = self.jobs.values().any(|job| job.opening && !job.active);
@@ -959,13 +1008,16 @@ impl Worker {
         if self.profile.token.is_some() && url != self.profile.url {
             return Err(tr!("更换组织服务前请先退出当前账号", "Sign out before switching organization services").into());
         }
+        #[cfg(target_os = "macos")]
+        let host = self.profile.can_host;
+        #[cfg(not(target_os = "macos"))]
         let host = cfg!(windows) && settings.can_host && self.profile.token.is_some();
         let profile = Profile {
             url,
             name: settings.name.trim().chars().take(64).collect(),
             region: settings.region.trim().chars().take(32).collect(),
             can_host: host,
-            allow_cross_account: host && settings.allow_cross_account,
+            allow_cross_account: cfg!(windows) && host && settings.allow_cross_account,
             ..self.profile.clone()
         };
         self.local_profile.save(&profile)
@@ -977,6 +1029,44 @@ impl Worker {
         }
         self.next_sync = Instant::now();
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_mac_host(&mut self, enabled: bool) -> Result<(), String> {
+        if self.profile.token.is_none() {
+            return Err(tr!("请先登录组织服务", "Sign in to your organization first").into());
+        }
+        if enabled {
+            crate::macos_host::permissions(false).map_err(|permission| permission.message().to_owned())?;
+        } else {
+            self.hosting.lock().unwrap().set_enabled(false);
+            self.refresh_mac_host();
+            self.next_sync = Instant::now();
+        }
+        let profile = Profile {
+            can_host: enabled,
+            allow_cross_account: false,
+            ..self.profile.clone()
+        };
+        self.local_profile.save(&profile).map_err(local_profile_error)?;
+        self.profile = profile;
+        self.hosting.lock().unwrap().set_enabled(enabled);
+        self.refresh_mac_host();
+        self.next_sync = Instant::now();
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn refresh_mac_host(&mut self) {
+        let enabled = !self.local_profile.is_leaving() && self.hosting.lock().unwrap().enabled();
+        let available = self.profile.token.is_some()
+            && enabled
+            && crate::macos_host::permissions(false).is_ok();
+        self.state.mac_host_available = available;
+        self.addresses = self.hosting.lock().unwrap().addresses(available);
+        if !available {
+            self.set_offers(Vec::new());
+        }
     }
 
     fn begin_login(
@@ -1177,12 +1267,20 @@ impl Worker {
         self.probes = None;
         self.next_probe = Instant::now();
         self.cancels.clear();
+        #[cfg(target_os = "macos")]
+        {
+            self.hosting.lock().unwrap().set_enabled(false);
+            self.refresh_mac_host();
+        }
         self.set_offers(Vec::new());
         self.stop_all(tr!("组织登录已结束", "Organization sign-in ended"));
         self.direct_candidates = false;
     }
 
     fn sync_request(&self) -> SyncRequest {
+        #[cfg(target_os = "macos")]
+        let can_host = self.state.mac_host_available;
+        #[cfg(not(target_os = "macos"))]
         let can_host = cfg!(windows) && self.profile.can_host;
         let multi_session = self.state.multi_session;
         let cancel_targets: Vec<_> = self
@@ -1243,7 +1341,9 @@ impl Worker {
             diagnostic_logs: None,
             #[cfg(windows)]
             controlled: self.hosting.lock().unwrap().is_controlled(),
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            controlled: can_host && self.hosting.lock().unwrap().is_controlled(),
+            #[cfg(not(any(windows, target_os = "macos")))]
             controlled: false,
             accepts_updates: cfg!(all(windows, target_arch = "x86_64")),
             update_target: self.update_targets.front().cloned(),
@@ -1253,7 +1353,7 @@ impl Worker {
             can_rendezvous: self.direct_candidates && punch::enabled(),
             name: self.profile.name.clone(),
             can_host,
-            allow_cross_account: can_host && self.profile.allow_cross_account,
+            allow_cross_account: cfg!(windows) && can_host && self.profile.allow_cross_account,
             version: rcremote::VERSION_STR.into(),
             protocol: rcremote::quic::VERSION,
             direct_addresses: if can_host {
@@ -1306,6 +1406,8 @@ impl Worker {
             self.relay_samples = result;
             self.probes = None;
         }
+        #[cfg(target_os = "macos")]
+        self.refresh_mac_host();
         let mut request = self.sync_request();
         request.usage = crate::telemetry::take_usage(&request.reports);
         if self.codec_diagnostics_supported {
@@ -1640,7 +1742,7 @@ impl Worker {
     }
 
     fn set_offers(&mut self, offers: Vec<rcremote::hub::HostOffer>) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let candidate = self.direct_candidates.then(|| self.request("/direct-candidate"));
             let mut hosting = self.hosting.lock().unwrap();
@@ -1651,7 +1753,7 @@ impl Worker {
                 self.next_sync = self.next_sync.min(Instant::now() + ACTIVE_HOST_POLL_INTERVAL);
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = offers;
     }
 

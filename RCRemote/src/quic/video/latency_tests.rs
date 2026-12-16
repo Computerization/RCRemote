@@ -70,6 +70,43 @@ fn send_frame(video: &Sender, id: u32, tiles: &[TileDesc], payload: &[u8]) {
     );
 }
 
+#[test]
+fn asynchronous_keyframe_confirmation_is_scoped_to_epoch_and_frame() {
+    let (host, _client) = loopback();
+    let video = Sender::new(host.quic_connection().unwrap());
+    let payload = vec![3; FRAME_BYTES];
+    let begin = frame_begin(7, &payload, 0);
+    assert!(video.send_owned(EPOCH, &begin, &[], payload, TIMEOUT, false).unwrap().delivered);
+    assert!(video.wait_for_keyframe(EPOCH, 7, TIMEOUT));
+    assert!(!video.wait_for_keyframe(EPOCH.wrapping_add(1), 7, TIMEOUT));
+    assert!(!video.wait_for_keyframe(EPOCH, 8, Duration::ZERO));
+}
+
+#[test]
+fn stopped_keyframe_stream_releases_the_confirmation_gate_as_failed() {
+    let (host, client) = loopback();
+    let connection = host.quic_connection().unwrap();
+    let peer = client.quic_connection().unwrap();
+    let video = Sender::new(connection);
+    video.acks.observe_epoch(EPOCH);
+    let (tx, mut rx) = block(async {
+        let mut tx = bounded(connection.open_uni(), TIMEOUT).await.unwrap();
+        bounded(tx.write_all(&[0]), TIMEOUT).await.unwrap();
+        let rx = bounded(peer.accept_uni(), TIMEOUT).await.unwrap();
+        (tx, rx)
+    });
+    rx.stop(EXPIRED.into()).unwrap();
+    std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let ack = FrameAck { epoch: EPOCH, id: 9, keyframe: true };
+            block(ack.wait(tx, Instant::now(), TIMEOUT, &video.acks, true))
+        });
+        assert!(!video.wait_for_keyframe(EPOCH, 9, TIMEOUT));
+        assert!(!watcher.join().unwrap());
+    });
+    assert_eq!(video.take_frame_status(EPOCH), (None, Some(9)));
+}
+
 fn open_available_streams(connection: &quinn::Connection) -> Vec<quinn::SendStream> {
     std::iter::from_fn(|| {
         let mut open = std::pin::pin!(connection.open_uni());
@@ -187,7 +224,7 @@ fn confirmed_idr_covers_earlier_quic_stops_in_either_completion_order() {
         let connection = host.quic_connection().unwrap();
         let peer = client.quic_connection().unwrap();
         let sender = Sender::new(connection);
-        sender.acks.lock().unwrap().observe_epoch(EPOCH);
+        sender.acks.observe_epoch(EPOCH);
 
         // Hold FIN on the delta streams so their ACK watchers can only see
         // STOP_SENDING when we inject it, even though the bytes arrived.
@@ -218,7 +255,7 @@ fn confirmed_idr_covers_earlier_quic_stops_in_either_completion_order() {
 
         early_rx.stop(EXPIRED.into()).unwrap();
         stop_delta(early, 10);
-        assert_eq!(sender.acks.lock().unwrap().failed, Some(10));
+        assert_eq!(sender.acks.outcomes.lock().unwrap().failed, Some(10));
 
         let payload = [0, 0, 0, 1, 0x65];
         let mut begin = frame_begin(12, &payload, 0);
@@ -229,15 +266,7 @@ fn confirmed_idr_covers_earlier_quic_stops_in_either_completion_order() {
                 .unwrap()
                 .delivered
         );
-        block(async {
-            tokio::time::timeout(TIMEOUT, async {
-                while sender.acks.lock().unwrap().confirmed_keyframe != Some(12) {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await
-            .unwrap();
-        });
+        assert!(sender.wait_for_keyframe(EPOCH, 12, TIMEOUT));
         assert!(!sender.needs_keyframe());
         late_rx.stop(EXPIRED.into()).unwrap();
         stop_delta(late, 11);

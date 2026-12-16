@@ -32,7 +32,7 @@ impl Desktop for TestDesktop {
         self.inputs.clone()
     }
 
-    fn read(&mut self, pixels: &mut [u8]) -> Result<bool, String> {
+    fn read(&mut self, pixels: &mut [u8]) -> Result<CaptureRead<()>, String> {
         thread::sleep(Duration::from_millis(15));
         for pixel in pixels.chunks_exact_mut(4) {
             pixel.copy_from_slice(&ORIGINAL_PIXEL);
@@ -40,7 +40,7 @@ impl Desktop for TestDesktop {
         if self.changed.load(Ordering::Acquire) {
             pixels[..4].copy_from_slice(&CHANGED_PIXEL);
         }
-        Ok(true)
+        Ok(CaptureRead::Frame(()))
     }
 }
 
@@ -461,10 +461,13 @@ fn mac_host_negotiates_lossless_on_direct_and_relay_and_rejects_unsupported_hevc
         });
         assert_eq!(
             (delta.begin.fmt, delta.begin.comp),
-            (codec::FMT_BGRA, 1),
+            (codec::FMT_BGRA, 0),
             "{route:?}"
         );
         assert_eq!(delta.tiles.len(), 1, "{route:?}");
+        let tile = &delta.tiles[0];
+        assert_eq!((tile.x, tile.y, tile.w, tile.h), (0, 0, 1, 1), "{route:?}");
+        assert_eq!(delta.payload().len(), 4, "{route:?}");
         let canvas = assembler
             .assemble(&delta.begin, &delta.tiles, delta.payload())
             .unwrap()
@@ -581,21 +584,68 @@ fn mac_host_sends_raw_4k_frames_and_updates_over_existing_quic() {
 
 #[test]
 #[ignore = "requires an unlocked desktop and a process granted Screen Recording and Accessibility"]
+fn direct_capture_wake_preserves_the_pending_frame() {
+    let mut capture = native::Capture::start(CaptureSize::Compact).unwrap();
+    let wake = capture.enable_capture_wake(true).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        assert!(Instant::now() < deadline, "no native frame to refresh");
+        if matches!(capture.read_surface(CAPTURE_IDLE_WAIT).unwrap(), CaptureRead::Frame(_)) {
+            break;
+        }
+    }
+    capture.refresh();
+    wake.notify();
+    assert!(matches!(capture.read_surface(CAPTURE_IDLE_WAIT).unwrap(), CaptureRead::Interrupted));
+    assert!(matches!(capture.read_surface(CAPTURE_IDLE_WAIT).unwrap(), CaptureRead::Frame(_)));
+}
+
+fn wait_for_cursor(visible: bool) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while native::local_cursor_visible() != visible {
+        assert!(Instant::now() < deadline, "local cursor visibility did not become {visible}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+#[ignore = "requires an unlocked desktop and a process granted Screen Recording and Accessibility"]
+fn local_cursor_restores_after_last_control_lease() {
+    wait_for_cursor(true);
+    let first = native::Capture::start(CaptureSize::Compact).unwrap();
+    let second = native::Capture::start(CaptureSize::Compact).unwrap();
+    first.set_control_cursor_hidden(true);
+    wait_for_cursor(false);
+    second.set_control_cursor_hidden(true);
+    drop(first);
+    thread::sleep(Duration::from_millis(150));
+    assert!(!native::local_cursor_visible(), "cursor restored while a second control lease was active");
+    drop(second);
+    wait_for_cursor(true);
+}
+
+#[test]
+#[ignore = "requires an unlocked desktop and a process granted Screen Recording and Accessibility"]
 fn mac_host_streams_real_primary_display() {
+    use crate::client::VideoMode;
+    use rcremote::rate::adaptive::Profile;
+
+    wait_for_cursor(true);
     let listener = Listener::bind(("127.0.0.1", 0)).unwrap();
     let host = Host::listen(
         listener,
-        || native::Capture::start(super::CaptureSize::Detail),
+        || native::Capture::start(super::CaptureSize::Compact),
         native_authorized,
     )
     .unwrap();
     let (address, token) = client::parse_target(&host.status().code.unwrap()).unwrap();
     let (tx, events) = mpsc::channel();
-    let _controller = client::start(address, token, true, tx);
+    let controller = client::start(address, token, true, tx);
     event(&events, |event| {
         matches!(event, NetEvent::ScreenInfo { w, h, monitor: 0, monitors: 1 }
         if (2..=3840).contains(&w) && (2..=3840).contains(&h))
     });
+    wait_for_cursor(false);
     event(&events, |event| {
         matches!(event, NetEvent::Frame(frame)
         if frame.lock().unwrap().take().is_some_and(|frame| {
@@ -603,7 +653,29 @@ fn mac_host_streams_real_primary_display() {
                 && frame.data.chunks_exact(4).any(|pixel| pixel[3] != 0)
         }))
     });
+    for (mode, label, fps, cap, available) in [
+        (VideoMode::Hevc, "hevc", 45, 40_000, vt::supports_hevc() && client::hardware_test_available(true)),
+        (VideoMode::H264, "h264", 30, 12_000, vt::supports_h264() && client::hardware_test_available(false)),
+        (VideoMode::Lossless, "lossless", 30, 20_000, true),
+    ] {
+        if !available {
+            continue;
+        }
+        if !controller.supports_mode(mode) {
+            event(&events, |_| controller.supports_mode(mode));
+        }
+        controller.set_quality(80, fps, cap, true, false, Profile::Balanced);
+        controller.set_video_mode(mode);
+        event(&events, |event| {
+            matches!(event, NetEvent::Frame(frame)
+            if frame.lock().unwrap().take().is_some_and(|frame| {
+                frame.codec_label == label && frame.data.len() == frame.stride * frame.height as usize
+            }))
+        });
+        eprintln!("ScreenCaptureKit {label} roundtrip: passed");
+    }
     host.stop();
+    wait_for_cursor(true);
 }
 
 #[test]
@@ -641,7 +713,7 @@ fn mac_host_changes_display_mode_without_reconnecting() {
             self.inputs.clone()
         }
 
-        fn read(&mut self, pixels: &mut [u8]) -> Result<bool, String> {
+        fn read(&mut self, pixels: &mut [u8]) -> Result<CaptureRead<()>, String> {
             thread::sleep(Duration::from_millis(15));
             assert_eq!(
                 pixels.len(),
@@ -657,7 +729,7 @@ fn mac_host_changes_display_mode_without_reconnecting() {
             for pixel in pixels.chunks_exact_mut(4) {
                 pixel.copy_from_slice(&color);
             }
-            Ok(true)
+            Ok(CaptureRead::Frame(()))
         }
     }
 
@@ -738,15 +810,14 @@ fn mac_host_changes_display_mode_without_reconnecting() {
     controller.request_keyframe();
     event(&events, |event| match event {
         NetEvent::ScreenInfo { w, h, .. } => {
-            assert_eq!((w, h), (u32::from(RESIZED.0), u32::from(RESIZED.1)));
-            false
+            panic!("recovering a keyframe must not republish the viewport ({w}x{h})");
         }
         NetEvent::Frame(slot) => slot.lock().unwrap().take().is_some_and(|frame| {
             assert_eq!(
                 (frame.width, frame.height),
                 (u32::from(RESIZED.0), u32::from(RESIZED.1))
             );
-            frame.epoch != resized.epoch && frame.data[..4] == [0, 255, 0, 255]
+            frame.epoch == resized.epoch && frame.data[..4] == [0, 255, 0, 255]
         }),
         _ => false,
     });
@@ -809,12 +880,12 @@ fn videotoolbox_round_trip_if_available() {
         fn input(&self) -> Self::Input {
             mpsc::channel().0
         }
-        fn read(&mut self, pixels: &mut [u8]) -> Result<bool, String> {
+        fn read(&mut self, pixels: &mut [u8]) -> Result<CaptureRead<()>, String> {
             thread::sleep(Duration::from_millis(16));
             pixels.fill(127);
-            Ok(true)
+            Ok(CaptureRead::Frame(()))
         }
-        fn read_surface(&mut self) -> Result<Option<Surface>, String> {
+        fn read_surface(&mut self, _: Duration) -> Result<CaptureRead<Surface>, String> {
             thread::sleep(Duration::from_millis(16));
             unsafe {
                 let mut ptr = std::ptr::null_mut();
@@ -829,7 +900,7 @@ fn videotoolbox_round_trip_if_available() {
                     ),
                     0
                 );
-                let surface = Surface(ptr);
+                let surface = Surface(ptr, 0);
                 assert_eq!(CVPixelBufferLockBaseAddress(ptr, 0), 0);
                 let base = CVPixelBufferGetBaseAddress(ptr);
                 let stride = CVPixelBufferGetBytesPerRow(ptr);
@@ -845,14 +916,14 @@ fn videotoolbox_round_trip_if_available() {
                     }
                 }
                 assert_eq!(CVPixelBufferUnlockBaseAddress(ptr, 0), 0);
-                Ok(Some(surface))
+                Ok(CaptureRead::Frame(surface))
             }
         }
     }
     for (mode, label) in [(VideoMode::H264, "h264"), (VideoMode::Hevc, "hevc")] {
         let hevc = mode == VideoMode::Hevc;
         let available = client::hardware_test_available(hevc);
-        if !available || vt::Encoder::new(320, 240, hevc).is_err() {
+        if !available || vt::Encoder::new((320, 240), hevc, CaptureFormat::Bgra, 0).is_err() {
             eprintln!("VT {label} roundtrip: hardware unavailable");
             assert!(std::env::var_os("RCR_REQUIRE_VT").is_none());
             continue;

@@ -1,5 +1,8 @@
 use super::{Command, PlatformHost};
+#[cfg(windows)]
 use crate::server::{self, ServerConfig};
+#[cfg(target_os = "macos")]
+use macos::Session as ServerConfig;
 use rcremote::hub::{direct_proof, HostOffer, Path, Phase, Report, SessionKey};
 use rcremote::quic::{self, QuicTransport};
 use rcremote::transport::ConnectAttempt;
@@ -8,6 +11,9 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc::Sender, Arc, Mutex};
 use std::time::Duration;
+
+#[cfg(target_os = "macos")]
+pub(super) mod macos;
 
 #[derive(Default)]
 pub struct DirectGrants(Mutex<HashMap<String, Grant>>);
@@ -52,6 +58,8 @@ pub(super) struct Hosting {
     host: PlatformHost,
     running: HashMap<String, HostedOffer>,
     completed: std::collections::HashSet<String>,
+    #[cfg(target_os = "macos")]
+    listener: Option<macos::Listener>,
 }
 
 struct HostedOffer {
@@ -65,11 +73,44 @@ impl Hosting {
             host,
             running: HashMap::new(),
             completed: Default::default(),
+            #[cfg(target_os = "macos")]
+            listener: None,
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn set_enabled(&self, enabled: bool) {
+        self.host.set_enabled(enabled);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn enabled(&self) -> bool {
+        self.host.enabled()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn addresses(&mut self, enabled: bool) -> Vec<std::net::SocketAddrV4> {
+        if !enabled {
+            self.listener = None;
+            return Vec::new();
+        }
+        if self.listener.is_none() {
+            match macos::Listener::start(self.host.grants.clone()) {
+                Ok(listener) => self.listener = Some(listener),
+                Err(error) => rcremote::warn2!("[mac-host] organization LAN listener unavailable: {error}"),
+            }
+        }
+        self.listener.as_ref().map_or_else(Vec::new, macos::Listener::addresses)
+    }
+
+    #[cfg(windows)]
     pub(super) fn is_controlled(&self) -> bool {
         self.host.controllers.status().is_some()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn is_controlled(&self) -> bool {
+        self.has_active_offer()
     }
 
     pub fn reconcile(
@@ -107,7 +148,9 @@ impl Hosting {
             self.completed.insert(offer.id);
             return;
         };
+        #[cfg(windows)]
         let relay_limit = matches!(offer.path, Path::Relay { .. }).then_some(offer.bitrate_kbps);
+        #[cfg(windows)]
         let config = Arc::new(ServerConfig {
             token: Arc::new(Mutex::new(token)),
             bitrate_kbps: relay_limit.map_or(0, |limit| {
@@ -118,7 +161,13 @@ impl Hosting {
             controllers: Some(self.host.controllers.clone()),
             ..Default::default()
         });
+        #[cfg(target_os = "macos")]
+        let config = Arc::new(ServerConfig::new(token, &offer));
         let attempt = Arc::new(ConnectAttempt::default());
+        #[cfg(target_os = "macos")]
+        if !self.host.track(&attempt) {
+            return;
+        }
         let id = offer.id.clone();
         let grant = Grant {
             offer,
@@ -197,7 +246,10 @@ impl Hosting {
     }
 
     pub fn has_active_offer(&self) -> bool {
-        self.running.values().any(|hosted| hosted.active)
+        #[cfg(windows)]
+        return self.running.values().any(|hosted| hosted.active);
+        #[cfg(target_os = "macos")]
+        self.running.values().any(|hosted| hosted.active && !hosted.attempt.is_cancelled())
     }
 }
 
@@ -239,18 +291,28 @@ fn accept_candidate(
     }
 }
 
-fn serve(grant: Grant, transport: impl rcremote::transport::Transport + 'static, path: &str) {
+fn serve(grant: Grant, transport: QuicTransport, path: &str) {
     let mut connected = false;
+    let on_authenticated = |_: &rcremote::peer::PeerInfo| {
+        connected = true;
+        send(&grant.sender, &grant.offer.id, Phase::Active, None);
+    };
+    #[cfg(windows)]
     let _ = server::handle_client_with_offer(
         Box::new(transport),
         path,
         grant.config.clone(),
         Some(&grant.offer.id),
-        |_| {
-            connected = true;
-            send(&grant.sender, &grant.offer.id, Phase::Active, None);
-        },
+        on_authenticated,
     );
+    #[cfg(target_os = "macos")]
+    if let Err(error) = crate::macos_host::serve_organization(
+        transport, &grant.config.token, &grant.attempt, &grant.config.quality, on_authenticated,
+    ) {
+        if !grant.attempt.is_cancelled() {
+            rcremote::warn2!("[mac-host] organization {path} session ended: {error}");
+        }
+    }
     grant.attempt.finish();
     let phase = if connected {
         Phase::Finished
@@ -268,7 +330,7 @@ fn send(sender: &Sender<Command>, id: &str, phase: Phase, public_key: Option<[u8
     }));
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use rcremote::net::Conn;

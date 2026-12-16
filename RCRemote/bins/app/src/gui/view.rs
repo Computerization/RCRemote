@@ -258,7 +258,7 @@ fn draw_home(
 
         let port = state.host_address.map(|address| address.port());
         let row_top = host.top + p(116);
-        let route = |y: i32, name: &str, status: &str, live: bool| {
+        let route = |y: i32, name: &str, status: &str, live: bool, status_line: Option<RECT>| {
             let text_right = layout.buttons.iter().filter(|b| b.rect.top == y && b.rect.left >= host.left)
                 .map(|b| b.rect.left - 4).min().unwrap_or(end);
             // State mark: filled when in effect, outlined when not. The fill
@@ -279,7 +279,7 @@ fn draw_home(
                 Align::Left,
             );
             dc.type_mixed(
-                rc(text_left, y + p(24), text_right, y + p(46)),
+                status_line.unwrap_or_else(|| rc(text_left, y + p(24), text_right, y + p(46))),
                 status,
                 pal.ink2,
                 p(14),
@@ -288,7 +288,7 @@ fn draw_home(
                 0,
                 Align::Left,
             );
-            dc.hline(x, end, y + p(50), pal.rule);
+            dc.hline(x, end, status_line.map_or(y + p(50), |line| line.bottom + p(2)), pal.rule);
         };
         let lan_live = state.host_kind == HOST_KIND_LISTEN;
         let lan_status = match (lan_live, port) {
@@ -299,7 +299,7 @@ fn draw_home(
             (true, Some(port)) => tr!(format!("正在监听 UDP {port}"), format!("Listening on UDP {port}")),
             _ => state.host_status.clone(),
         };
-        route(row_top, tr!("局域网直连", "LAN Direct"), &lan_status, lan_live);
+        route(row_top, tr!("局域网直连", "LAN Direct"), &lan_status, lan_live, None);
         let row_step = super::layout::home_row_step(layout.dpi);
         let (public_label, public_live) = match (state.settings_platform, &state.public_status) {
             #[cfg(target_os = "macos")]
@@ -320,7 +320,13 @@ fn draw_home(
             }
             (_, PublicStatus::Closed) => (tr!("未开启", "Off").to_owned(), false),
         };
-        route(row_top + 2 * row_step, tr!("公网直连", "Public Direct"), &public_label, public_live);
+        route(
+            row_top + 2 * row_step,
+            tr!("公网直连", "Public Direct"),
+            &public_label,
+            public_live,
+            layout.public_address_line,
+        );
 
     });
     for b in &layout.buttons {
@@ -1195,6 +1201,15 @@ mod tests {
             ] {
                 let state = Snapshot { page, ..state.clone() };
                 let layout = Layout::for_style(screen, 96, &state, ThemeStyle::Endfield);
+                if page == Page::Home {
+                    let address = layout.public_address_line.unwrap().rect();
+                    for button in layout.buttons.iter().filter(|b| {
+                        matches!(b.action, Action::CopyPublicCode | Action::PublicRoute)
+                    }) {
+                        assert!(!address.intersect(button.rect.rect()).is_positive());
+                        assert!(button.rect.width() >= super::super::layout::TOUCH);
+                    }
+                }
                 let hover = (page == Page::Settings).then_some((Action::ToggleDiagnosticOptOut, 0));
                 let raw = egui::RawInput { screen_rect: Some(screen.rect()), ..Default::default() };
                 let output = ctx.run(raw, |ctx| {
@@ -1207,6 +1222,7 @@ mod tests {
                 let mut saw_title = false;
                 let mut saw_diagnostics_help = false;
                 let mut relay_labels = [false; 2];
+                let mut saw_full_public_address = false;
                 for shape in &output.shapes {
                     if let egui::Shape::Text(text) = &shape.shape {
                         let label_text = text.galley.text();
@@ -1218,6 +1234,7 @@ mod tests {
                         relay_labels[0] |= label_text == "Relay Access";
                         relay_labels[1] |= label_text == "Run Relay";
                         saw_diagnostics_help |= label_text.contains("retains them for 7 days");
+                        saw_full_public_address |= label_text == "255.255.255.255:65535";
                         let bounds = text.visual_bounding_rect();
                         let visible = shape.clip_rect.intersect(screen.rect()).expand(1.5);
                         assert!(visible.contains_rect(bounds),
@@ -1225,6 +1242,9 @@ mod tests {
                     }
                 }
                 assert!(saw_title, "{page:?} must render {label}");
+                if page == Page::Home {
+                    assert!(saw_full_public_address);
+                }
                 if page == Page::Settings {
                     assert!(saw_diagnostics_help);
                     assert_eq!(relay_labels, [true; 2]);
