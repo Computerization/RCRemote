@@ -178,7 +178,7 @@ impl Controller {
             backend,
             snapshot: Snapshot::default(),
             layout: Layout::new(super::theme::rc(0, 0, 980, 610), 96, &Snapshot::default()),
-            motion: Motion::new(true),
+            motion: Motion::new(!theme::reduced_motion()),
             hover: None,
             menu: None,
             local_options_pressed: false,
@@ -692,9 +692,6 @@ impl Controller {
         (size.x.round() as i32, size.y.round() as i32)
     }
 
-    fn point(_: &Context, pos: egui::Pos2) -> (i32, i32) {
-        (pos.x.round() as i32, pos.y.round() as i32)
-    }
 
 }
 
@@ -709,7 +706,7 @@ impl Controller {
     // Native form controls supply their choice directly; canvas controls use hit testing.
     fn run_choice(&mut self, ctx: &Context, action: Action, group: u8, at: Option<(i32, i32)>) {
         use Action::*;
-        self.motion.press(action);
+        self.motion.press(action, group);
         self.motion.status();
 
         // Navigation belongs to the shared controller, so every platform has
@@ -874,6 +871,10 @@ impl Controller {
                 .vertical_align(egui::Align::Center)
                 .interactive(ui.is_enabled() && !read_only);
             let response = ui.put(area, edit);
+            if response.has_focus() && !read_only && layout.style == theme::ThemeStyle::Endfield {
+                let tint = if index == FIELD_CODE { pal.accent } else { pal.trace };
+                ui.painter().rect_stroke(area, 3, egui::Stroke::new(2.0_f32, theme::color(tint)), egui::StrokeKind::Inside);
+            }
             if response.changed() {
                 self.status.clear();
                 let text = self.fields[index].clone();
@@ -941,24 +942,13 @@ impl Controller {
             return;
         }
         let (width, height) = Self::surface(ctx);
-        let layout = Layout::for_style(theme::rc(0, 0, width, height), 96, &self.snapshot, style);
+        let mut layout = Layout::for_style(theme::rc(0, 0, width, height), 96, &self.snapshot, style);
         let snapshot = self.snapshot.clone();
-        let motion = self.motion.sample();
-        // Hover is sampled before painting, so the block under the pointer
-        // lights up in the same frame the pointer reaches it.
+        let mut canvas_click = None;
         let copy_was_open = copy_route::open(ctx);
         if !layout.home() || close_modal { copy_route::close(ctx); }
         let mut account_input = organization::Page::menu_open(ctx);
-        let hover = ctx
-            .input(|input| input.pointer.latest_pos())
-            .filter(|_| !close_modal && !account_input)
-            .map(|pos| Self::point(ctx, pos))
-            .and_then(|point| layout.block_at(point));
-        if hover != self.hover {
-            self.hover = hover;
-            self.motion.hover(hover);
-        }
-        let focus = None;
+        let popup_blocking = account_input || copy_was_open || self.menu.is_some();
         let account_area = {
             let width_to_right = width - 27 - scale(312, layout.dpi) - layout.crumb_width;
             let button_width = organization::Page::account_width(
@@ -996,6 +986,39 @@ impl Controller {
                 if modal_active {
                     ui.disable();
                 }
+                // Keep native click semantics on the hand-painted surface. A release
+                // outside the original target must never commit an action.
+                let copy = layout.buttons.iter()
+                    .find(|b| b.action == Action::Copy && b.enabled && self.menu.is_none())
+                    .map(|b| ui.interact(b.rect.rect(), egui::Id::new("standalone-copy-code"), egui::Sense::click()));
+                if !modal_active {
+                    let click = layout.interact_controls(ui);
+                    if popup_blocking || account_input {
+                        // Keep the hit regions registered for the first frame after
+                        // dismissal. The popup owns this entire press/release.
+                        layout.interaction = None;
+                    } else {
+                        canvas_click = click;
+                    }
+                }
+                let hover = if let Some(feedback) = &mut layout.interaction {
+                    if let Some(response) = &copy {
+                        let key = Some((Action::Copy, 0));
+                        if response.hovered() { feedback.hover = key; }
+                        if response.has_focus() { feedback.focus = key; }
+                        if response.is_pointer_button_down_on() && response.contains_pointer() { feedback.pressed = key; }
+                    }
+                    feedback.hover
+                } else { None };
+                if hover != self.hover {
+                    self.hover = hover;
+                    self.motion.hover(hover);
+                }
+                if hover.is_some() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let focus = layout.interaction.as_ref().and_then(|f| f.focus);
+                let motion = self.motion.sample();
                 let painter = ui.painter().clone();
                 let canvas = Canvas::for_page(painter, ctx, &layout, snapshot.organization_home);
                 view::chrome(&canvas, &layout, &snapshot, hover, focus, motion, account_area.left() as i32);
@@ -1011,6 +1034,8 @@ impl Controller {
                 account_input |= organization::Page::menu_open(ctx) || action.is_some();
                 if let Some(action) = action {
                     self.organization_action(ctx, action);
+                    // Retire the foreground menu hit regions before the next input.
+                    ctx.request_repaint();
                 }
                 if account_input {
                     ui.disable();
@@ -1060,9 +1085,8 @@ impl Controller {
                     });
                 }
                 // Editors share the page layer. Only their individual rectangles take input.
-                if layout.home() && !snapshot.organization_home && self.motion.input_ready() {
-                    if let Some(button) = layout.buttons.iter().find(|b| b.action == Action::Copy && b.enabled && self.menu.is_none()) {
-                        let response = ui.interact(button.rect.rect(), egui::Id::new("standalone-copy-code"), egui::Sense::click());
+                if layout.home() && !snapshot.organization_home {
+                    if let Some(response) = copy {
                         if let Some(action) = copy_route::picker(ui, response, &snapshot, &self.organization.state) {
                             self.organization_action(ctx, action);
                         }
@@ -1102,7 +1126,11 @@ impl Controller {
         }
         self.layout = layout;
         if !account_input && !modal_active && !confirming_logout && !copy_was_open && !copy_route::open(ctx) {
-            let local_options_click = self.local_options_click(ctx);
+            let local_options_click = self.local_options_click(ctx).or_else(|| {
+                if matches!(canvas_click, Some((Action::LocalOptions, _))) {
+                    self.layout.buttons.iter().find(|b| b.action == Action::LocalOptions).map(|b| b.rect)
+                } else { None }
+            });
             let menu_was_open = self.local_menu(ctx);
             // Draw an existing popup before applying a new click so the
             // release that opens it cannot dismiss it or activate a row.
@@ -1110,7 +1138,12 @@ impl Controller {
                 self.menu = (!menu_was_open).then_some(anchor);
                 ctx.request_repaint();
             } else if !menu_was_open {
-                self.input(ctx, primary_press);
+                if let Some((action, point)) = canvas_click {
+                    self.run(ctx, action, Some(point));
+                    ctx.request_repaint();
+                } else {
+                    self.escape(ctx);
+                }
             }
         } else {
             self.local_options_pressed = false;
@@ -1205,16 +1238,21 @@ impl Controller {
 
     fn local_menu(&mut self, ctx: &Context) -> bool {
         let Some(anchor) = self.menu else { return false };
+        let palette = theme::palette();
         let response = egui::Area::new(egui::Id::new("local-folders"))
             .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(anchor.left as f32, anchor.bottom as f32 + 4.0))
+            .default_size(egui::vec2(218.0, 108.0))
+            .pivot(egui::Align2::RIGHT_BOTTOM)
+            .fixed_pos(egui::pos2(anchor.left as f32 - 6.0, anchor.bottom as f32))
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                egui::Frame::popup(ui.style()).fill(theme::color(palette.panel))
+                    .corner_radius(3).stroke((1.0_f32, theme::color(palette.rule))).show(ui, |ui| {
+                    ui.set_width(204.0);
                     for (label, path) in [
                         (tr!("打开接收目录", "Open Received folder"), crate::paths::received_dir()),
                         (tr!("打开共享目录", "Open Shared folder"), crate::paths::shared_dir()),
                     ] {
-                        if ui.button(label).clicked() {
+                        if copy_route::menu_row(ui, label, 204.0, true, palette).clicked() {
                             if let Err(error) = super::open_folder(&path) {
                                 self.status = tr!(format!("无法打开目录 / {error}"), format!("Could not open folder / {error}"));
                             }
@@ -1224,7 +1262,9 @@ impl Controller {
                 });
             }).response;
         let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        if response.clicked_elsewhere() || escape {
+        let released_outside = ctx.input(|i| i.pointer.primary_released()
+            && i.pointer.interact_pos().is_some_and(|pos| !response.rect.contains(pos)));
+        if released_outside || response.clicked_elsewhere() || escape {
             self.menu = None;
         }
         if self.menu.is_none() {
@@ -1233,20 +1273,7 @@ impl Controller {
         true
     }
 
-    fn input(&mut self, ctx: &Context, primary_press: Option<egui::Pos2>) {
-        let point = primary_press.map(|pos| Self::point(ctx, pos));
-        if let Some((point, action)) = point.and_then(|point| self.layout.hit(point).map(|action| (point, action))) {
-            if !matches!(action, Action::LocalOptions | Action::Copy) {
-                self.run(ctx, action, Some(point));
-            }
-            return;
-        }
-        self.escape(ctx);
-    }
-
-    /// Escape backs out of the current connection or page. Apple controls do
-    /// not use the immediate pointer path, but they keep the same keyboard
-    /// behaviour.
+    /// Escape backs out of the current connection or page.
     fn escape(&mut self, ctx: &Context) {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             if self.code_pending() {
@@ -1392,13 +1419,36 @@ mod tests {
             }
 
             fn open_account_menu(&mut self) -> egui::FullOutput {
-                let chip = label_rect(&self.frame(vec![]), "⋯").center();
+                let chip = label_rect(&self.frame(vec![]), "菜单").center();
                 self.pointer(chip, true);
                 self.pointer(chip, false);
                 let output = self.frame(vec![]);
                 assert!(organization::Page::menu_open(&self.ctx));
                 output
             }
+        }
+
+        #[test]
+        fn launcher_switch_only_commits_a_complete_click() {
+            let mut w = Window::new(Page::Settings, ThemeStyle::Endfield);
+            let pos = w.button(Action::ToggleStartup).center();
+            w.pointer(pos, true);
+            assert!(w.backend.0.borrow().is_empty());
+            assert_eq!(w.app.layout.interaction.as_ref().unwrap().pressed, Some((Action::ToggleStartup, 0)));
+            w.pointer(egui::pos2(4.0, 4.0), false);
+            assert!(w.backend.0.borrow().is_empty());
+            w.pointer(pos, true);
+            w.pointer(pos, false);
+            assert_eq!(&*w.backend.0.borrow(), &[Action::ToggleStartup]);
+        }
+
+        #[test]
+        fn home_editor_and_labels_are_ready_on_entry() {
+            let mut w = Window::new(Page::Home, ThemeStyle::Endfield);
+            w.app.motion.enter();
+            let output = w.frame(vec![]);
+            assert!(label_rect(&output, "连接远端设备").is_positive());
+            assert!(label_rect(&output, "粘贴到这里").is_positive());
         }
 
         fn label_rect(output: &egui::FullOutput, label: &str) -> Rect {
@@ -1562,7 +1612,10 @@ mod tests {
             w.pointer(pos, false);
             assert_eq!(*w.backend.0.borrow(), [Action::Settings]);
             assert!(!organization::Page::menu_open(&w.ctx));
+            w.frame(vec![]);
             w.pointer(pos, true);
+            assert_eq!(*w.backend.0.borrow(), [Action::Settings]);
+            w.pointer(pos, false);
             assert_eq!(*w.backend.0.borrow(), [Action::Settings, Action::ToggleStartup]);
         }
 
@@ -1753,6 +1806,8 @@ mod tests {
 
             frame(&ctx, &mut app, false, vec![pointer(button, true)]);
             frame(&ctx, &mut app, false, vec![pointer(button, false)]);
+            // The release commits the operation, the next snapshot reflects it.
+            frame(&ctx, &mut app, false, vec![]);
             assert!(app.snapshot.relay_node_status.contains("监听端口"));
         }
 

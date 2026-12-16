@@ -24,9 +24,7 @@ pub const BAR_INK: u32 = rgb(0xED, 0xED, 0xED);
 /// keeps its own black level.
 pub const CANVAS: u32 = rgb(0x08, 0x09, 0x08);
 
-/// Tri-colour strip: magenta / accent / mint. Only under the command bar.
-pub const STRIP_A: u32 = rgb(0xFF, 0x00, 0xF0);
-pub const STRIP_C: u32 = rgb(0x00, 0xFF, 0xA2);
+pub(super) use apple::reduced_motion;
 pub const STRIP_H: i32 = 3;
 
 #[derive(Clone, Copy)]
@@ -77,7 +75,7 @@ const fn build(
         trace,
         bar: rgb(0x16, 0x16, 0x16),
         bar_ink: rgb(0xED, 0xED, 0xED),
-        bar_ink2: rgb(0xA3, 0xA3, 0xA3),
+        bar_ink2: rgb(0xCA, 0xCA, 0xC6),
         bar_chip: rgb(0x2E, 0x2E, 0x2E),
         bar_rule: rgb(0x35, 0x35, 0x35),
     }
@@ -430,14 +428,14 @@ pub struct Canvas {
 pub(super) fn info_icon(painter: &Painter, c: Pos2, radius: f32, active: bool, pal: Palette) {
     let ink = color_of(if active { pal.on_accent } else { pal.ink2 });
     let tint = color_of(if active { pal.accent } else { pal.panel });
-    painter.circle(c, radius, tint, Stroke::new(1.35_f32, if active { tint } else { ink }));
+    painter.circle(c, radius, tint, Stroke::new(1.35_f32, ink));
     painter.circle_filled(c - Vec2::new(0.0, radius * 0.42), radius * 0.115, ink);
     painter.rect_filled(egui::Rect::from_center_size(c + Vec2::new(0.0, radius * 0.19), Vec2::new(radius * 0.20, radius * 0.59)), 2, ink);
 }
 
 impl Canvas {
     pub fn info(&self, rect: RECT, active: bool, pal: Palette) {
-        info_icon(&self.painter, rect.rect().center() + self.offset, rect.width().min(rect.height()) as f32 * 0.42, active, pal);
+        info_icon(&self.painter, rect.rect().center() + self.offset, rect.width().min(rect.height()) as f32 * 0.34, active, pal);
     }
 
     pub fn surface(&self, rect: RECT, fill: u32, border: u32, radius: u8) {
@@ -647,22 +645,11 @@ impl Canvas {
         }
     }
 
-    /// Tri-colour strip drawn across `width` pixels starting at `left`.
-    pub fn strip(&self, left: i32, width: i32, y: i32, height: i32) {
-        if theme_style() == ThemeStyle::Apple {
-            self.hline(left, left + width, y, palette().bar_rule);
-            return;
+    pub fn switch_position(&self, action: super::layout::Action, on: bool, animated: bool) -> f32 {
+        if !animated {
+            return if on { 1.0 } else { 0.0 };
         }
-        if width <= 0 {
-            return;
-        }
-        let third = width / 3;
-        self.fill(rc(left, y, left + third, y + height), STRIP_A);
-        self.fill(
-            rc(left + third, y, left + third * 2, y + height),
-            palette().accent,
-        );
-        self.fill(rc(left + third * 2, y, left + width, y + height), STRIP_C);
+        self.painter.ctx().animate_bool_with_time(egui::Id::new(("setting-knob", action)), on, 0.12)
     }
 
     /// Segmented progress bar for work whose end is not known. A short run of

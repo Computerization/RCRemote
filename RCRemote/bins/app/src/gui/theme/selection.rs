@@ -38,6 +38,9 @@ impl NativeStyles {
     pub(in crate::gui) fn sync(&mut self, ctx: &egui::Context) {
         super::refresh_system_theme(ctx.system_theme());
         self.apply(ctx, theme_style(), super::DARK_MODE.load(Ordering::Relaxed));
+        if super::reduced_motion() && ctx.style().animation_time != 0.0 {
+            ctx.style_mut(|style| style.animation_time = 0.0);
+        }
     }
 
     fn apply(&mut self, ctx: &egui::Context, family: ThemeStyle, dark: bool) {

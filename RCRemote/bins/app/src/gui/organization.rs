@@ -16,6 +16,7 @@ const AVATAR_SIZE: f32 = 23.0;
 const ACCOUNT_PADDING: f32 = 11.0;
 const ACCOUNT_AVATAR_GAP: f32 = 8.0;
 const ACCOUNT_NAME_OFFSET: f32 = ACCOUNT_PADDING + AVATAR_SIZE + ACCOUNT_AVATAR_GAP;
+const ACCOUNT_CARET_SPACE: f32 = 18.0;
 const TOUCH: f32 = super::layout::TOUCH as f32;
 
 fn apple() -> bool {
@@ -77,12 +78,14 @@ impl Page {
         identity: Option<&Identity>,
         limit: f32,
     ) -> f32 {
-        let anonymous_width = 64.0 + 6.0 + TOUCH;
+        let anonymous_width = 64.0 + 6.0 + 56.0;
         account_label(state, identity).map_or(anonymous_width, |(name, _, _)| {
             let text = ctx.fonts(|fonts| {
                 fonts.layout_no_wrap(name.into(), Face::Bold.id(15), Color32::WHITE)
             });
-            (text.size().x.ceil() + ACCOUNT_NAME_OFFSET + ACCOUNT_PADDING).min(limit.max(106.0))
+            let caret = if apple() { 0.0 } else { ACCOUNT_CARET_SPACE };
+            (text.size().x.ceil() + ACCOUNT_NAME_OFFSET + ACCOUNT_PADDING + caret)
+                .min(limit.max(106.0))
         })
     }
 
@@ -98,31 +101,62 @@ impl Page {
         let slot = ui.max_rect();
         if slot.height() < TOUCH {
             let rect = egui::Rect::from_center_size(slot.center(), egui::vec2(slot.width(), TOUCH));
-            return ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                self.account_menu(ui, state, identity, width)
-            }).inner;
+            return ui
+                .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(rect));
+                    self.account_menu(ui, state, identity, width)
+                })
+                .inner;
         }
         self.account_menu(ui, state, identity, width)
     }
 
-    fn account_menu(&mut self, ui: &mut Ui, state: &State, identity: Option<&Identity>, width: f32) -> Option<Action> {
+    fn account_menu(
+        &mut self,
+        ui: &mut Ui,
+        state: &State,
+        identity: Option<&Identity>,
+        width: f32,
+    ) -> Option<Action> {
         let pal = theme::palette();
         let identity_label = account_label(state, identity);
         self.update_avatar(ui.ctx(), identity_label.map_or(0, |(_, _, id)| id));
         let response = if let Some((name, username, _)) = identity_label {
-            control(ui, name, width, false, true, true, Some((self.avatar.as_ref(), username)))
+            control(
+                ui,
+                name,
+                width,
+                false,
+                true,
+                true,
+                Some((self.avatar.as_ref(), username)),
+            )
         } else {
-            let (login, menu) = ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let login = control(ui, tr!("登录", "Sign In"), 64.0, false, !Self::menu_open(ui.ctx()), true, None);
-                let menu_label = tr!("组织服务和设置", "Organization and Settings");
-                let menu = control(ui, "⋯", TOUCH, false, true, true, None)
-                    .on_hover_text(menu_label);
-                menu.widget_info(|| egui::WidgetInfo::labeled(
-                    egui::WidgetType::Button, ui.is_enabled(), menu_label,
-                ));
-                (login, menu)
-            }).inner;
+            let (login, menu) = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let login = control(
+                        ui,
+                        tr!("登录", "Sign In"),
+                        64.0,
+                        !apple(),
+                        !Self::menu_open(ui.ctx()),
+                        true,
+                        None,
+                    );
+                    let menu_label = tr!("组织服务和设置", "Organization and Settings");
+                    let menu = control(ui, tr!("菜单", "Menu"), 56.0, false, true, true, None)
+                        .on_hover_text(menu_label);
+                    menu.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            ui.is_enabled(),
+                            menu_label,
+                        )
+                    });
+                    (login, menu)
+                })
+                .inner;
             if login.clicked() {
                 ui.memory_mut(|memory| memory.close_popup());
                 return Some(Action::Login);
@@ -136,14 +170,29 @@ impl Page {
             }
             return None;
         }
+        let was_open = Self::menu_open(ui.ctx());
         if response.clicked() {
             ui.memory_mut(|memory| memory.toggle_popup(popup));
         }
+        let opened = !was_open && Self::menu_open(ui.ctx());
+        let style = ui.style().clone();
         configure_popup(ui, pal);
-        let menu_width = width.max(192.0);
+        if !apple() {
+            ui.visuals_mut().window_stroke.color = theme::color(pal.ink);
+        }
         let frame_width = egui::Frame::popup(ui.style()).total_margin().sum().x;
+        let menu_width = if apple() {
+            width.max(192.0)
+        } else {
+            width
+                .max(224.0)
+                .min((ui.ctx().screen_rect().width() - frame_width).max(0.0))
+        };
         let mut anchor = response.clone();
         anchor.rect.min.x = anchor.rect.right() - menu_width - frame_width;
+        if !apple() {
+            anchor.rect.max.y += 4.0;
+        }
         let action = egui::popup_below_widget(
             ui,
             popup,
@@ -154,15 +203,30 @@ impl Page {
                 configure(ui);
                 ui.spacing_mut().interact_size.y = TOUCH;
                 ui.set_width(menu_width);
-                if let Some((_, username, id)) = identity_label {
-                    ui.label(text(format!("@{username}"), 15, true));
-                    if state.signed_in && state.github_id != id {
-                        let account = &state.account;
-                        ui.label(text(
-                            tr!(format!("组织账号 @{account}"), format!("Organization account @{account}")),
-                            15,
-                            false,
-                        ));
+                if let Some((name, username, id)) = identity_label {
+                    let details = |ui: &mut Ui| {
+                        if !apple() && name != username {
+                            ui.add(egui::Label::new(text(name, 19, true)).wrap());
+                        }
+                        ui.add(egui::Label::new(text(format!("@{username}"), 15, true)).wrap());
+                        if state.signed_in && state.github_id != id {
+                            let account = &state.account;
+                            ui.label(text(
+                                tr!(
+                                    format!("组织账号 @{account}"),
+                                    format!("Organization account @{account}")
+                                ),
+                                15,
+                                false,
+                            ));
+                        }
+                    };
+                    if apple() {
+                        details(ui);
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .max_height(88.0)
+                            .show(ui, details);
                     }
                     ui.separator();
                 }
@@ -171,23 +235,58 @@ impl Page {
                 } else {
                     tr!("接入组织服务", "Join Organization")
                 };
-                if button(ui, label, menu_width, !state.signed_in, true) {
+                let join = control(ui, label, menu_width, !state.signed_in, true, false, None);
+                if opened && !apple() {
+                    join.request_focus();
+                }
+                if join.clicked() {
                     action = Some(Action::Join);
                 }
                 if button(ui, tr!("设置", "Settings"), menu_width, false, true) {
                     action = Some(Action::Settings);
                 }
-                if identity_label.is_some()
-                    && button(ui, tr!("退出登录", "Sign Out"), menu_width, false, !state.busy)
-                {
-                    self.sign_out = Some(SignOut::Account);
+                if identity_label.is_some() {
+                    if !apple() {
+                        ui.separator();
+                    }
+                    if button(
+                        ui,
+                        tr!("退出登录", "Sign Out"),
+                        menu_width,
+                        false,
+                        !state.busy,
+                    ) {
+                        self.sign_out = Some(SignOut::Account);
+                    }
                 }
                 action
             },
         )
         .flatten();
+        ui.set_style(style);
         if action.is_some() || self.sign_out.is_some() {
             ui.memory_mut(|memory| memory.close_popup());
+        } else if !apple() && was_open && !Self::menu_open(ui.ctx()) {
+            response.request_focus();
+        }
+        if !apple() && identity_label.is_some() {
+            let center = response.rect.right_center() - egui::vec2(ACCOUNT_PADDING + 5.0, 0.0);
+            let direction = if Self::menu_open(ui.ctx()) { -1.0 } else { 1.0 };
+            let ink = theme::color(
+                if response.is_pointer_button_down_on() && response.contains_pointer() {
+                    pal.bar_chip
+                } else {
+                    pal.bar_ink
+                },
+            );
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    center + egui::vec2(-4.0, -2.0 * direction),
+                    center + egui::vec2(0.0, 2.0 * direction),
+                    center + egui::vec2(4.0, -2.0 * direction),
+                ],
+                egui::Stroke::new(1.5_f32, ink),
+            ));
         }
         action
     }
@@ -200,7 +299,7 @@ impl Page {
                 action = Some(Action::Back);
             }
             ui.add_space(12.0);
-            title(ui, "GITHUB", tr!("GitHub 登录", "GitHub Sign-In"));
+            title(ui, tr!("GitHub 登录", "GitHub Sign-In"));
             if !account.status.is_empty() {
                 status(ui, &account.status, !account.busy());
             }
@@ -225,10 +324,17 @@ impl Page {
         let frame = egui::Frame::new()
             .inner_margin(14)
             .fill(theme::color(pal.panel))
-            .stroke(egui::Stroke::new(1.0_f32, theme::color(pal.rule)));
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                theme::color(if apple() { pal.rule } else { pal.ink }),
+            ));
         let frame = if apple() {
-            frame.corner_radius(16).shadow(ctx.style().visuals.window_shadow)
-        } else { frame };
+            frame
+                .corner_radius(16)
+                .shadow(ctx.style().visuals.window_shadow)
+        } else {
+            frame
+        };
         let modal = egui::Modal::new(egui::Id::new("confirm-sign-out"))
             .frame(frame)
             .show(ctx, |ui| {
@@ -284,7 +390,7 @@ impl Page {
                 action = Some(Action::Back);
             }
             ui.add_space(12.0);
-            title(ui, "ORGANIZATION", tr!("组织服务", "Organization"));
+            title(ui, tr!("组织服务", "Organization"));
             if !agent.state.status.is_empty() {
                 status(ui, &agent.state.status, !agent.state.online);
             }
@@ -606,10 +712,22 @@ pub fn dashboard(
 ) -> Option<Action> {
     configure(ui);
     ui.spacing_mut().interact_size.y = TOUCH;
-    let mut action = None;
     let bounds = ui.max_rect();
-    let gap = 28.0;
-    let split = bounds.left() + (bounds.width() - gap) * 0.48;
+    if !apple() && bounds.width() < 450.0 {
+        return column(ui, bounds, "organization-compact", |ui| {
+            let device_action = dashboard_devices(ui, devices, state);
+            ui.add_space(14.0);
+            dashboard_access(ui, snapshot, state, code).or(device_action)
+        });
+    }
+    let gap = if apple() { 28.0 } else { 24.0 };
+    let usable = bounds.width() - gap;
+    let device_width = if apple() {
+        usable * 0.48
+    } else {
+        (usable * 0.57).min(usable - 214.0)
+    };
+    let split = bounds.left() + device_width;
     let left = egui::Rect::from_min_max(bounds.min, egui::pos2(split, bounds.bottom()));
     let right = egui::Rect::from_min_max(egui::pos2(split + gap, bounds.top()), bounds.max);
     ui.painter().vline(
@@ -617,88 +735,149 @@ pub fn dashboard(
         bounds.y_range(),
         egui::Stroke::new(1.0_f32, theme::color(theme::palette().rule)),
     );
-    column(ui, left, "organization-devices", |ui| {
-        dashboard_title(ui, "MY DEVICES", tr!("我的设备", "My Devices"));
-        status(ui, connection_status(state.online), !state.online);
-        if devices.is_empty() && state.online {
-            ui.label(text(
-                tr!("使用同一 GitHub 账号接入的其他设备会显示在这里。", "Other devices signed in with the same GitHub account appear here."),
-                15,
-                false,
-            ));
-        }
-        for row in devices {
-            if let Some(next) = ui.push_id(row.id, |ui| device_row(ui, row, state)).inner {
-                action = Some(next);
-            }
-        }
+    let device_action = column(ui, left, "organization-devices", |ui| {
+        dashboard_devices(ui, devices, state)
     });
     column(ui, right, "organization-connect", |ui| {
-        dashboard_title(ui, "LOCAL ACCESS", tr!("本机远程访问", "This Device’s Remote Access"));
-        control_banner(ui, snapshot);
-        let width = ui.available_width();
-        if cfg!(windows) {
-            let response = control(ui, tr!("复制连接码", "Copy Code"), width, true, true, false, None);
-            if let Some(next) = copy_route::picker(ui, response, snapshot, state) {
-                action = Some(next);
-            }
-        } else {
-            ui.label(text(&snapshot.host_status, 15, false));
-            #[cfg(target_os = "macos")]
-            if snapshot.macos_host {
-                let organization = mac_organization_host_labels(state);
-                ui.horizontal_wrapped(|ui| {
-                    if button(ui, tr!("共享 Mac", "Share Mac"), width.min(150.0), false, true) {
-                        action = Some(Action::MacHost);
-                    }
-                    if let Some((label, _)) = organization {
-                        if button(ui, label, width.min(250.0), false, !state.busy) {
-                            action = Some(Action::ToggleMacOrganizationHost);
-                        }
-                    }
-                });
-                if let Some((_, status)) = organization {
-                    ui.label(text(status, 14, false));
-                }
-            }
+        dashboard_access(ui, snapshot, state, code)
+    })
+    .or(device_action)
+}
+
+fn dashboard_devices(ui: &mut Ui, devices: &[ListedDevice<'_>], state: &State) -> Option<Action> {
+    if apple() {
+        dashboard_title(ui, tr!("我的设备", "My Devices"));
+    } else {
+        title(ui, tr!("我的设备", "My Devices"));
+    }
+    status(ui, connection_status(state.online), !state.online);
+    if devices.is_empty() && state.online {
+        ui.label(text(
+            tr!(
+                "使用同一 GitHub 账号接入的其他设备会显示在这里。",
+                "Other devices signed in with the same GitHub account appear here."
+            ),
+            15,
+            false,
+        ));
+    }
+    let mut action = None;
+    for row in devices {
+        if let Some(next) = ui
+            .push_id(row.id, |ui| {
+                device_card::dashboard_device_row(ui, row, state)
+            })
+            .inner
+        {
+            action = Some(next);
         }
-        ui.add_space(12.0);
-        ui.separator();
-        dashboard_title(ui, "CONNECT", tr!("通过连接码连接", "Connect with a Code"));
-        let field = paste_field(
+    }
+    action
+}
+
+fn dashboard_access(
+    ui: &mut Ui,
+    snapshot: &Snapshot,
+    state: &State,
+    code: &mut String,
+) -> Option<Action> {
+    let mut action = None;
+    let local_title = if apple() {
+        tr!("本机远程访问", "This Device’s Remote Access")
+    } else {
+        tr!("本机远程访问", "Access This Device")
+    };
+    dashboard_title(ui, local_title);
+    device_card::dashboard_control_banner(ui, snapshot);
+    let width = ui.available_width();
+    if cfg!(windows) {
+        let response = control(
             ui,
-            "dashboard-code",
-            code,
-            tr!("粘贴设备连接码", "Paste a device connection code"),
+            tr!("复制连接码", "Copy Code"),
             width,
-            !snapshot.connecting,
+            apple(),
+            true,
+            false,
+            None,
         );
-        let mut input_type = None;
-        let trimmed = code.trim();
-        if trimmed.starts_with(rcremote::hub::JOIN_PREFIX) {
-            input_type = Some(tr!("组织接入码", "Organization Join Code"));
-        } else if rcremote::relay::is_invitation(trimmed) {
-            input_type = Some(tr!("中继接入码", "Relay Join Code"));
+        if let Some(next) = copy_route::picker(ui, response, snapshot, state) {
+            action = Some(next);
         }
-        if let Some(label) = input_type {
-            ui.label(text(label, 15, true));
-        } else if !snapshot.connecting {
-            for line in &snapshot.preview {
-                ui.label(text(line, 15, true));
+    } else {
+        if apple() || !snapshot.host_status.is_empty() {
+            ui.label(text(&snapshot.host_status, 15, false));
+        }
+        #[cfg(target_os = "macos")]
+        if snapshot.macos_host {
+            let organization = mac_organization_host_labels(state);
+            ui.horizontal_wrapped(|ui| {
+                if button(
+                    ui,
+                    tr!("共享 Mac", "Share Mac"),
+                    width.min(150.0),
+                    false,
+                    true,
+                ) {
+                    action = Some(Action::MacHost);
+                }
+                if let Some((label, _)) = organization {
+                    if button(ui, label, width.min(250.0), false, !state.busy) {
+                        action = Some(Action::ToggleMacOrganizationHost);
+                    }
+                }
+            });
+            if let Some((_, status)) = organization {
+                ui.label(text(status, 14, false));
             }
         }
-        if snapshot.connecting {
-            if button(ui, tr!("取消连接", "Cancel Connection"), 125.0, true, true) {
-                action = Some(Action::Cancel);
-            }
+    }
+    ui.add_space(12.0);
+    ui.separator();
+    dashboard_title(ui, tr!("通过连接码连接", "Connect with a Code"));
+    let field = paste_field(
+        ui,
+        "dashboard-code",
+        code,
+        if apple() {
+            tr!("粘贴设备连接码", "Paste a device connection code")
         } else {
-            let label = if input_type.is_some() { tr!("接入", "Join") } else { tr!("连接", "Connect") };
-            let ready = !trimmed.is_empty();
-            if button(ui, label, 92.0, true, ready) || ready && submitted(ui, &field) {
-                action = Some(Action::Connect);
-            }
+            tr!("设备连接码", "Connection code")
+        },
+        width,
+        !snapshot.connecting,
+    );
+    let mut input_type = None;
+    let trimmed = code.trim();
+    if trimmed.starts_with(rcremote::hub::JOIN_PREFIX) {
+        input_type = Some(tr!("组织接入码", "Organization Join Code"));
+    } else if rcremote::relay::is_invitation(trimmed) {
+        input_type = Some(tr!("中继接入码", "Relay Join Code"));
+    }
+    if let Some(label) = input_type {
+        ui.label(text(label, 15, true));
+    } else if !snapshot.connecting {
+        for line in &snapshot.preview {
+            ui.label(text(line, 15, true));
         }
-    });
+    }
+    if snapshot.connecting {
+        let width = if apple() { 125.0 } else { width };
+        if button(ui, tr!("取消连接", "Cancel Connection"), width, true, true) {
+            action = Some(Action::Cancel);
+        }
+    } else {
+        let label = if input_type.is_some() {
+            tr!("接入", "Join")
+        } else {
+            tr!("连接", "Connect")
+        };
+        let ready = !trimmed.is_empty();
+        if button(ui, label, if apple() { 92.0 } else { width }, true, ready)
+            || ready && submitted(ui, &field)
+        {
+            action = Some(Action::Connect);
+        }
+    }
     action
 }
 
@@ -725,18 +904,27 @@ pub(super) fn mac_organization_host_labels(state: &State) -> Option<(&'static st
     Some((label, status))
 }
 
-fn column(ui: &mut Ui, rect: egui::Rect, id: &'static str, draw: impl FnOnce(&mut Ui)) {
+fn column<R>(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    id: &'static str,
+    draw: impl FnOnce(&mut Ui) -> R,
+) -> R {
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         ui.set_clip_rect(ui.clip_rect().intersect(rect));
-        egui::ScrollArea::vertical().id_salt(id).show(ui, draw);
-    });
+        egui::ScrollArea::vertical()
+            .id_salt(id)
+            .show(ui, draw)
+            .inner
+    })
+    .inner
 }
 
-fn dashboard_title(ui: &mut Ui, eyebrow: &str, heading: &str) {
-    if ui.available_width() < 300.0 {
-        ui.label(text(heading, 22, true));
+fn dashboard_title(ui: &mut Ui, heading: &str) {
+    if apple() && ui.available_width() >= 300.0 {
+        title(ui, heading);
     } else {
-        title(ui, eyebrow, heading);
+        ui.label(text(heading, 22, true));
     }
 }
 
@@ -788,22 +976,46 @@ mod tests {
             can_host: true,
         };
         let row = ListedDevice {
-            id: &device.id, name: &device.name, device: Some(&device), session: DeviceSession::Idle,
+            id: &device.id,
+            name: &device.name,
+            device: Some(&device),
+            session: DeviceSession::Idle,
             waiting_for_login: false,
         };
         let screen = theme::rc(0, 0, 560, 400);
         let snapshot = Snapshot::default();
-        let layout = super::super::layout::Layout::for_style(screen, 96, &snapshot, theme::ThemeStyle::Endfield);
+        let layout = super::super::layout::Layout::for_style(
+            screen,
+            96,
+            &snapshot,
+            theme::ThemeStyle::Endfield,
+        );
         let body = theme::rc(28, layout.header.bottom + theme::STRIP_H + 24, 532, 382).rect();
-        let frame = |time, events| ctx.run(egui::RawInput {
-            screen_rect: Some(screen.rect()), time: Some(time), events, ..Default::default()
-        }, |ctx| {
-            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-                ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
-                    dashboard(ui, &snapshot, &hub.state, &mut "test".into(), std::slice::from_ref(&row));
-                });
-            });
-        });
+        let frame = |time, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen.rect()),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+                                dashboard(
+                                    ui,
+                                    &snapshot,
+                                    &hub.state,
+                                    &mut "test".into(),
+                                    std::slice::from_ref(&row),
+                                );
+                            });
+                        });
+                },
+            )
+        };
         frame(0.0, vec![]);
         let out = frame(0.1, vec![]);
         let tree = out.platform_output.accesskit_update.as_ref().unwrap();
@@ -815,25 +1027,27 @@ mod tests {
                     egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
                     egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
                 );
-                assert!(rect.height() >= TOUCH && body.contains_rect(rect), "{:?} {rect:?}", node.label());
-                assert!(targets.iter().all(|other| !rect.intersect(*other).is_positive()));
+                assert!(
+                    rect.height() >= TOUCH && body.contains_rect(rect),
+                    "{:?} {rect:?}",
+                    node.label()
+                );
+                assert!(targets
+                    .iter()
+                    .all(|other| !rect.intersect(*other).is_positive()));
                 targets.push(rect);
             }
         }
         assert!(targets.len() >= 3, "device, paste and code-connect actions");
-        let detail = out.shapes.iter().find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.text() == "在线 · v1.8.1-rc.12" => {
-                let bounds = t.visual_bounding_rect();
-                assert!(!t.galley.elided && s.clip_rect.contains_rect(bounds) && body.contains_rect(bounds));
-                Some(bounds.center())
-            }
-            _ => None,
-        }).expect("visible version");
-        frame(0.2, vec![egui::Event::PointerMoved(detail)]);
-        frame(1.2, vec![]);
-        let hovered = frame(1.3, vec![]);
-        assert!(hovered.shapes.iter().any(|s| matches!(&s.shape,
-            egui::Shape::Text(t) if t.galley.text() == row.details("在线"))));
+        for label in ["在线 · v1.8.1-rc.12", "@long-organization-account-name"] {
+            assert!(
+                out.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text() == label && !t.galley.elided
+                    && s.clip_rect.contains_rect(t.visual_bounding_rect())
+                    && body.contains_rect(t.visual_bounding_rect()))),
+                "{label}"
+            );
+        }
     }
 
     #[test]
@@ -881,7 +1095,7 @@ mod tests {
                 _ => None,
             })
         };
-        let menu = label_clip(&output, "⋯").unwrap();
+        let menu = label_clip(&output, "菜单").unwrap();
         let login = label_clip(&output, "登录").unwrap();
         assert!(login.right() < menu.left());
         assert_eq!(menu.height(), TOUCH);
@@ -914,7 +1128,7 @@ mod tests {
         let mut identity = Identity { id: 0, login: "A".into(), name: None };
         let _ = ctx.run(Default::default(), |ctx| {
             let short = Page::account_width(ctx, &agent.state, Some(&identity), 160.0);
-            assert!(short < 70.0);
+            assert!(short < 90.0);
             identity.name = Some("A very long GitHub display name for a narrow window".into());
             let long = Page::account_width(ctx, &agent.state, Some(&identity), 160.0);
             assert_eq!(long, 160.0);
@@ -1101,38 +1315,63 @@ fn text(value: impl Into<String>, size: i32, bold: bool) -> RichText {
     RichText::new(value).font(if bold { Face::Bold } else { Face::Body }.id(size))
 }
 
-fn title(ui: &mut Ui, label: &str, title: &str) {
-    if !apple() {
-        ui.label(RichText::new(format!("// {label}")).font(Face::Field.id(13)));
-    }
-    ui.label(text(title, 26, true));
+fn title(ui: &mut Ui, title: &str) {
+    ui.label(text(title, if apple() { 26 } else { 28 }, true));
     ui.add_space(4.0);
 }
 
 fn help(ui: &mut Ui, message: &str) {
     let (rect, r) = ui.allocate_exact_size(egui::Vec2::splat(TOUCH), egui::Sense::click());
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr!("组织接入码说明", "About organization join codes")));
+    r.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            tr!("组织接入码说明", "About organization join codes"),
+        )
+    });
     let active = r.hovered() || r.has_focus();
-    let t = ui.ctx().animate_bool_with_time(r.id, active, ui.style().animation_time.min(0.12));
-    theme::info_icon(ui.painter(), rect.center(), 10.0 + t - f32::from(r.is_pointer_button_down_on()), active, theme::palette());
-    if r.clicked() { r.request_focus(); }
+    let t =
+        ui.ctx()
+            .animate_bool_with_time(r.id, active, ui.ctx().style().animation_time.min(0.12));
+    theme::info_icon(
+        ui.painter(),
+        rect.center(),
+        10.0 + t - f32::from(r.is_pointer_button_down_on()),
+        active,
+        theme::palette(),
+    );
+    if r.clicked() {
+        r.request_focus();
+    }
     if active || r.clicked() {
-        r.show_tooltip_ui(|ui| { ui.set_max_width(300.0); ui.label(text(message, 15, false)); });
+        r.show_tooltip_ui(|ui| {
+            ui.set_max_width(300.0);
+            ui.label(text(message, 15, false));
+        });
     }
 }
 
 fn status(ui: &mut Ui, message: &str, highlighted: bool) {
     let pal = theme::palette();
-    let progress = if apple() { 1.0 } else { ui
-        .ctx()
-        .animate_bool_with_time(ui.id().with(("status", message)), true, 0.18) };
     let message = localize_status(message);
+    if !apple() {
+        let fill = theme::color(if highlighted { pal.ink } else { pal.chip });
+        let ink = theme::color(if highlighted { pal.paper } else { pal.ink });
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .fill(fill)
+            .show(ui, |ui| {
+                ui.label(text(message, 15, highlighted).color(ink));
+            });
+        return;
+    }
     egui::Frame::NONE
-        .corner_radius(if apple() { 8 } else { 0 })
-        .fill(
-            theme::color(if highlighted { pal.accent } else { pal.chip })
-                .gamma_multiply(0.55 + progress * 0.45),
-        )
+        .corner_radius(8)
+        .fill(theme::color(if highlighted {
+            pal.accent
+        } else {
+            pal.chip
+        }))
         .inner_margin(8)
         .show(ui, |ui| {
             ui.label(text(message, 16, true).color(theme::color(if highlighted {
@@ -1154,7 +1393,8 @@ fn code_field(
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 44.0), egui::Sense::hover());
     let pal = theme::palette();
     let radius = if apple() { 10.0 } else { 0.0 };
-    ui.painter().rect_filled(rect, radius, theme::color(pal.panel));
+    ui.painter()
+        .rect_filled(rect, radius, theme::color(pal.panel));
     let edit = egui::TextEdit::singleline(code)
         .id(ui.id().with(id))
         .font(Face::Body.id(16))
@@ -1172,13 +1412,20 @@ fn code_field(
         radius,
         egui::Stroke::new(
             if response.has_focus() { 2.0_f32 } else { 1.0 },
-            theme::color(if apple() && (response.has_focus() || response.hovered() || response.is_pointer_button_down_on()) && enabled {
-                pal.trace
-            } else if response.has_focus() {
-                pal.ink
-            } else {
-                pal.rule
-            }),
+            theme::color(
+                if apple()
+                    && (response.has_focus()
+                        || response.hovered()
+                        || response.is_pointer_button_down_on())
+                    && enabled
+                {
+                    pal.trace
+                } else if response.has_focus() || !apple() && enabled {
+                    pal.ink
+                } else {
+                    pal.rule
+                },
+            ),
         ),
         egui::StrokeKind::Inside,
     );
@@ -1193,16 +1440,32 @@ fn paste_field(
     width: f32,
     enabled: bool,
 ) -> egui::Response {
+    let paste_width = if apple() { 72.0 } else { 68.0 };
+    let gap = ui.spacing().item_spacing.x;
+    if !apple() && width < 150.0 {
+        let field = code_field(ui, id, code, hint, width, enabled);
+        paste_button(ui, &field, paste_width, enabled);
+        return field;
+    }
     ui.horizontal(|ui| {
-        let field = code_field(ui, id, code, hint, (width - 80.0).max(72.0), enabled);
-        if button(ui, tr!("粘贴", "Paste"), 72.0, false, enabled) {
-            field.request_focus();
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-        }
+        let field_width = if apple() {
+            (width - 80.0).max(72.0)
+        } else {
+            width - paste_width - gap
+        };
+        let field = code_field(ui, id, code, hint, field_width, enabled);
+        paste_button(ui, &field, paste_width, enabled);
         field
     })
     .inner
+}
+
+fn paste_button(ui: &mut Ui, field: &egui::Response, width: f32, enabled: bool) {
+    if button(ui, tr!("粘贴", "Paste"), width, false, enabled) {
+        field.request_focus();
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+    }
 }
 
 fn submitted(ui: &Ui, field: &egui::Response) -> bool {
@@ -1211,6 +1474,21 @@ fn submitted(ui: &Ui, field: &egui::Response) -> bool {
 
 fn button(ui: &mut Ui, label: &str, width: f32, primary: bool, enabled: bool) -> bool {
     control(ui, label, width, primary, enabled, false, None).clicked()
+}
+
+fn cut_face(rect: egui::Rect, cut: f32, fill: Color32, stroke: egui::Stroke) -> egui::Shape {
+    let cut = cut.min(rect.width() / 3.0).min(rect.height() / 3.0);
+    egui::Shape::convex_polygon(
+        vec![
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom() - egui::vec2(0.0, cut),
+            rect.right_bottom() - egui::vec2(cut, 0.0),
+            rect.left_bottom(),
+        ],
+        fill,
+        stroke,
+    )
 }
 
 fn control(
@@ -1226,13 +1504,28 @@ fn control(
     let enabled = enabled && ui.is_enabled();
     let primary = primary && enabled;
     let apple = apple();
+    let width = width
+        .min(ui.available_width())
+        .max(if apple { TOUCH } else { 0.0 });
+    let inset = if width < 100.0 { 4.0 } else { 10.0 };
+    let wrapping_label = (!apple && !bar).then(|| {
+        ui.painter().layout(
+            label.to_owned(),
+            Face::Bold.id(15),
+            Color32::PLACEHOLDER,
+            (width - 2.0 * inset).max(1.0),
+        )
+    });
+    let height = if apple || bar {
+        TOUCH
+    } else {
+        ui.spacing().interact_size.y.max(36.0)
+    };
+    let height = wrapping_label
+        .as_ref()
+        .map_or(height, |label| height.max(label.size().y + 12.0));
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(
-            width
-                .min(ui.available_width())
-                .max(if apple { TOUCH } else { 16.0 }),
-            if apple || bar { TOUCH } else { ui.spacing().interact_size.y.max(36.0) },
-        ),
+        egui::vec2(width, height),
         if enabled {
             egui::Sense::click()
         } else {
@@ -1240,51 +1533,78 @@ fn control(
         },
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    let hover = enabled && (response.hovered() || response.has_focus());
     let fill = theme::color(if primary {
         pal.accent
     } else if bar {
         pal.bar_chip
-    } else {
+    } else if apple || !enabled {
         pal.chip
-    });
-    let travel = ui.ctx().animate_bool_with_time(response.id.with("travel"), enabled && response.is_pointer_button_down_on(), ui.style().animation_time.min(0.075));
-    let rect = rect.shrink(1.2 * travel).translate(egui::vec2(0.0, travel));
-    if apple {
-        paint_apple_face(ui, &response, rect, fill, enabled, primary, pal);
     } else {
-        let points = vec![
-            rect.left_top(),
-            rect.right_top(),
-            rect.right_bottom() - egui::vec2(0.0, 7.0),
-            rect.right_bottom() - egui::vec2(7.0, 0.0),
-            rect.left_bottom(),
-        ];
-        let shape = |color| egui::Shape::convex_polygon(points.clone(), color, egui::Stroke::NONE);
-        ui.painter().add(shape(fill.lerp_to_gamma(theme::color(pal.ink), travel * 0.14)));
-        let progress = ui.ctx().animate_bool_with_time(response.id, hover, ui.style().animation_time.min(0.12));
-        if progress > 0.0 && !primary {
-            let wipe = egui::Rect::from_min_max(
-                rect.min,
-                egui::pos2(rect.left() + progress * rect.width(), rect.bottom()),
-            );
-            ui.painter()
-                .with_clip_rect(wipe)
-                .add(shape(theme::color(pal.accent)));
-        }
-    }
-    let ink = theme::color(if primary || !apple && hover {
+        pal.panel
+    });
+    let ink = theme::color(if primary {
         pal.on_accent
     } else if bar {
         pal.bar_ink
-    } else if enabled {
-        pal.ink
-    } else {
+    } else if apple && !enabled {
         pal.ink2
+    } else {
+        pal.ink
     });
+    let (rect, ink) = if apple {
+        let travel = ui.ctx().animate_bool_with_time(
+            response.id.with("travel"),
+            enabled && response.is_pointer_button_down_on(),
+            ui.ctx().style().animation_time.min(0.075),
+        );
+        let rect = rect.shrink(1.2 * travel).translate(egui::vec2(0.0, travel));
+        paint_apple_face(ui, &response, rect, fill, enabled, primary, pal);
+        (rect, ink)
+    } else {
+        let pressed =
+            enabled && response.is_pointer_button_down_on() && response.contains_pointer();
+        let (surface, foreground) = if pressed { (ink, fill) } else { (fill, ink) };
+        let edge = if primary || pressed {
+            ink
+        } else if enabled {
+            fill.lerp_to_gamma(ink, 0.65)
+        } else {
+            theme::color(pal.rule)
+        };
+        ui.painter().add(cut_face(
+            rect.shrink(0.5),
+            8.0,
+            surface,
+            egui::Stroke::new(1.0_f32, edge),
+        ));
+        let progress = ui.ctx().animate_bool_with_time(
+            response.id.with("hover-rule"),
+            enabled && response.hovered(),
+            ui.ctx().style().animation_time.min(0.10),
+        );
+        if enabled && response.has_focus() {
+            ui.painter().add(cut_face(
+                rect.shrink(3.0),
+                6.0,
+                Color32::TRANSPARENT,
+                egui::Stroke::new(1.5_f32, foreground),
+            ));
+        } else if enabled && progress > 0.0 && rect.width() >= 24.0 {
+            let x = rect.left() + 7.0;
+            ui.painter().hline(
+                x..=x + (rect.width() - 22.0) * progress,
+                rect.bottom() - 4.0,
+                egui::Stroke::new(2.0_f32, foreground),
+            );
+        }
+        (rect, foreground)
+    };
     if let Some((texture, account)) = avatar {
         let at = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + ACCOUNT_PADDING + AVATAR_SIZE / 2.0, rect.center().y),
+            egui::pos2(
+                rect.left() + ACCOUNT_PADDING + AVATAR_SIZE / 2.0,
+                rect.center().y,
+            ),
             egui::Vec2::splat(AVATAR_SIZE),
         );
         if let Some(texture) = texture {
@@ -1301,18 +1621,25 @@ fn control(
                 );
             }
         } else {
+            let (background, letter) = if apple {
+                (theme::color(pal.accent), theme::color(pal.on_accent))
+            } else {
+                (theme::color(pal.bar_ink), theme::color(pal.bar))
+            };
             ui.painter()
-                .rect_filled(at, if apple { 12.0 } else { 0.0 }, theme::color(pal.accent));
+                .rect_filled(at, if apple { 12.0 } else { 0.0 }, background);
             ui.painter().text(
                 at.center(),
                 egui::Align2::CENTER_CENTER,
                 account.chars().next().unwrap_or('G').to_ascii_uppercase(),
                 Face::Bold.id(14),
-                theme::color(pal.on_accent),
+                letter,
             );
         }
-        let label_width = (rect.width() - ACCOUNT_NAME_OFFSET - ACCOUNT_PADDING).max(0.0);
-        let mut job = egui::text::LayoutJob::simple_singleline(label.into(), Face::Bold.id(15), ink);
+        let caret = if apple { 0.0 } else { ACCOUNT_CARET_SPACE };
+        let label_width = (rect.width() - ACCOUNT_NAME_OFFSET - ACCOUNT_PADDING - caret).max(0.0);
+        let mut job =
+            egui::text::LayoutJob::simple_singleline(label.into(), Face::Bold.id(15), ink);
         job.wrap = egui::text::TextWrapping::truncate_at_width(label_width);
         let name = ui.painter().layout_job(job);
         let elided = name.elided;
@@ -1327,15 +1654,19 @@ fn control(
             response
         };
     }
-    let inset = if rect.width() < 100.0 { 4.0 } else { 10.0 };
     let label_area = rect.shrink2(egui::vec2(inset, 0.0));
-    ui.painter().with_clip_rect(label_area).text(
-        label_area.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        Face::Bold.id(15),
-        ink,
-    );
+    let painter = ui.painter().with_clip_rect(label_area);
+    if let Some(label) = wrapping_label {
+        painter.galley(label_area.center() - label.size() / 2.0, label, ink);
+    } else {
+        painter.text(
+            label_area.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            Face::Bold.id(15),
+            ink,
+        );
+    }
     response
 }
 

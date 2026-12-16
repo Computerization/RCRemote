@@ -3,11 +3,10 @@
 use super::layout::Action;
 use std::time::{Duration, Instant};
 
-pub const HOME_INPUT_DELAY: u64 = 120;
-const SCENE_MS: u64 = 540;
+const SCENE_MS: u64 = 240;
 const HOVER_MS: u64 = 105;
-const PRESS_MS: u64 = 180;
-const STATUS_MS: u64 = 320;
+const PRESS_MS: u64 = 120;
+const STATUS_MS: u64 = 180;
 
 pub struct Motion {
     enabled: bool,
@@ -16,7 +15,7 @@ pub struct Motion {
     /// Which block the pointer is on: its action and, for a control with
     /// several parts, which part.
     hover: Option<((Action, u8), Instant)>,
-    press: Option<(Action, Instant)>,
+    press: Option<((Action, u8), Instant)>,
 }
 
 #[derive(Clone, Copy)]
@@ -25,7 +24,7 @@ pub struct MotionFrame {
     pub scene_ms: u64,
     pub status_ms: u64,
     hover: Option<((Action, u8), u64)>,
-    press: Option<(Action, u64)>,
+    press: Option<((Action, u8), u64)>,
 }
 
 impl Motion {
@@ -53,12 +52,8 @@ impl Motion {
         self.hover = target.map(|target| (target, Instant::now()));
     }
 
-    pub fn press(&mut self, action: Action) {
-        self.press = Some((action, Instant::now()));
-    }
-
-    pub fn input_ready(&self) -> bool {
-        !self.enabled || self.scene.elapsed() >= Duration::from_millis(HOME_INPUT_DELAY)
+    pub fn press(&mut self, action: Action, group: u8) {
+        self.press = Some(((action, group), Instant::now()));
     }
 
     pub fn active(&self, connecting: bool) -> bool {
@@ -112,9 +107,9 @@ impl MotionFrame {
         }
     }
 
-    pub fn press_band(self, action: Action) -> Option<f32> {
+    pub fn press_band(self, action: Action, group: u8) -> Option<f32> {
         match self.press {
-            Some((target, ms)) if target == action && ms < PRESS_MS => {
+            Some((target, ms)) if target == (action, group) && ms < PRESS_MS => {
                 Some(progress(ms, 0, PRESS_MS))
             }
             _ => None,
@@ -127,14 +122,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn motion_is_delayed_bounded_and_can_be_disabled() {
+    fn motion_is_bounded_and_can_be_disabled() {
         assert_eq!(progress(37, 38, 200), 0.0);
         assert!(progress(90, 38, 200) < progress(180, 38, 200));
         assert_eq!(progress(238, 38, 200), 1.0);
         let mut motion = Motion::new(false);
-        motion.press(Action::Connect);
+        motion.press(Action::Connect, 0);
         assert!(!motion.active(true));
-        assert!(motion.input_ready());
-        assert!(motion.sample().press_band(Action::Connect).is_none());
+        assert!(motion.sample().press_band(Action::Connect, 0).is_none());
+    }
+
+    #[test]
+    fn feedback_stays_on_one_segment_and_resets_on_navigation() {
+        let mut motion = Motion::new(true);
+        motion.press(Action::Language, 1);
+        motion.hover(Some((Action::Language, 1)));
+        let mut frame = motion.sample();
+        frame.press = Some(((Action::Language, 1), 20));
+        assert!(frame.press_band(Action::Language, 1).is_some());
+        assert_eq!(frame.press_band(Action::Language, 0), None);
+        assert_eq!(frame.hover_fill(Action::Language, 0), 0.0);
+        motion.enter();
+        assert!(motion.sample().press.is_none() && motion.sample().hover.is_none());
     }
 }

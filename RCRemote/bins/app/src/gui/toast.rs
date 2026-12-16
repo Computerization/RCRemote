@@ -1,9 +1,9 @@
 use super::theme;
-use eframe::egui::{self, FontId, Id, LayerId, Order, Rect, Stroke, StrokeKind};
+use eframe::egui::{self, FontId, Id, LayerId, Order, Rect, Shape, Stroke};
 use std::time::{Duration, Instant};
 
-const ENTER: Duration = Duration::from_millis(220);
-const EXIT_AT: Duration = Duration::from_millis(2700);
+const ENTER: Duration = Duration::from_millis(190);
+const EXIT_AT: Duration = Duration::from_millis(2840);
 const LIFETIME: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
@@ -43,12 +43,15 @@ impl Toast {
     fn draw_at(&mut self, ctx: &egui::Context, now: Instant) {
         let Some(active) = &self.active else { return };
         let elapsed = now.saturating_duration_since(active.started);
-        let Some((offset, opacity)) = animation(elapsed) else {
+        let animated = ctx.style().animation_time > 0.0;
+        let Some((offset, opacity)) = animation(elapsed, animated) else {
             self.active = None;
             return;
         };
 
-        if elapsed < ENTER || elapsed >= EXIT_AT {
+        if !animated {
+            ctx.request_repaint_after(LIFETIME - elapsed);
+        } else if elapsed < ENTER || elapsed >= EXIT_AT {
             ctx.request_repaint();
         } else {
             // Wake once to start the exit even when the rest of the UI is idle.
@@ -57,11 +60,13 @@ impl Toast {
 
         let screen = ctx.screen_rect();
         let margin = (screen.width() * 0.04).clamp(4.0, 20.0);
-        let horizontal_padding = 14.0;
-        let vertical_padding = 9.0;
+        let horizontal_padding = 16.0;
+        let vertical_padding = 11.0;
         let wrap_width = (screen.width() - 2.0 * margin).min(460.0) - 2.0 * horizontal_padding;
         let text_height = screen.height() - 2.0 * (margin + vertical_padding);
-        if wrap_width <= 0.0 || text_height < 18.0 {
+        let font = FontId::proportional(16.0);
+        let row_height = ctx.fonts(|fonts| fonts.row_height(&font));
+        if wrap_width <= 0.0 || text_height < row_height {
             return;
         }
 
@@ -70,15 +75,14 @@ impl Toast {
             .with_clip_rect(screen);
         painter.set_opacity(opacity);
         let palette = theme::palette();
-        let ink = theme::color(palette.bar_ink);
+        let ink = theme::color(palette.ink);
         let mut text = egui::text::LayoutJob::simple(
             active.message.clone(),
-            FontId::proportional(15.0),
-            ink,
+            font,
+            egui::Color32::PLACEHOLDER,
             wrap_width,
         );
-        text.wrap.max_rows = (text_height / 18.0) as usize;
-        text.wrap.break_anywhere = true;
+        text.wrap.max_rows = (text_height / row_height) as usize;
         let galley = painter.layout_job(text);
         let padding = egui::vec2(horizontal_padding, vertical_padding);
         let size = galley.size() + 2.0 * padding;
@@ -87,29 +91,38 @@ impl Toast {
             screen.top() + margin + offset,
         );
         let panel = Rect::from_min_size(origin, size);
-        painter.rect_filled(panel, 0, theme::color(palette.bar));
-        painter.rect_stroke(panel, 0, Stroke::new(1.0_f32, ink), StrokeKind::Inside);
-        painter.rect_filled(
-            Rect::from_min_size(origin, egui::vec2(4.0, size.y)),
-            0,
-            theme::color(palette.accent),
-        );
+        let cut = 10.0;
+        painter.add(Shape::convex_polygon(
+            vec![
+                panel.left_top(),
+                panel.right_top(),
+                panel.right_bottom() - egui::vec2(0.0, cut),
+                panel.right_bottom() - egui::vec2(cut, 0.0),
+                panel.left_bottom(),
+            ],
+            theme::color(palette.panel),
+            Stroke::new(1.0_f32, ink),
+        ));
         painter.galley(origin + padding, galley, ink);
     }
 }
 
-fn animation(elapsed: Duration) -> Option<(f32, f32)> {
+fn animation(elapsed: Duration, animated: bool) -> Option<(f32, f32)> {
+    if elapsed >= LIFETIME {
+        return None;
+    }
+    if !animated {
+        return Some((0.0, 1.0));
+    }
     if elapsed < ENTER {
         let progress = elapsed.as_secs_f32() / ENTER.as_secs_f32();
         let remaining = (1.0 - progress).powi(3);
-        Some((-24.0 * remaining, 1.0 - remaining))
-    } else if elapsed < EXIT_AT {
-        Some((0.0, 1.0))
-    } else if elapsed < LIFETIME {
+        Some((-10.0 * remaining, 1.0 - remaining))
+    } else if elapsed >= EXIT_AT {
         let progress = (elapsed - EXIT_AT).as_secs_f32() / (LIFETIME - EXIT_AT).as_secs_f32();
-        Some((-18.0 * progress * progress, 1.0 - progress))
+        Some((-6.0 * progress.powi(2), 1.0 - progress))
     } else {
-        None
+        Some((0.0, 1.0))
     }
 }
 
@@ -175,13 +188,16 @@ mod tests {
 
     #[test]
     fn animation_moves_and_fades_at_both_ends() {
-        assert_eq!(animation(Duration::ZERO), Some((-24.0, 0.0)));
-        assert_eq!(animation(ENTER), Some((0.0, 1.0)));
-        assert_eq!(animation(EXIT_AT), Some((0.0, 1.0)));
+        assert_eq!(animation(Duration::ZERO, true), Some((-10.0, 0.0)));
+        assert_eq!(animation(ENTER, true), Some((0.0, 1.0)));
+        assert_eq!(animation(EXIT_AT, true), Some((0.0, 1.0)));
         for elapsed in [ENTER / 2, (EXIT_AT + LIFETIME) / 2] {
-            let (offset, opacity) = animation(elapsed).unwrap();
+            let (offset, opacity) = animation(elapsed, true).unwrap();
             assert!(offset < 0.0 && opacity > 0.0 && opacity < 1.0);
+            assert_eq!(animation(elapsed, false), Some((0.0, 1.0)));
         }
-        assert_eq!(animation(LIFETIME), None);
+        assert_eq!(animation(Duration::ZERO, false), Some((0.0, 1.0)));
+        assert_eq!(animation(LIFETIME, true), None);
+        assert_eq!(animation(LIFETIME, false), None);
     }
 }

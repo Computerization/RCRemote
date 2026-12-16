@@ -1,10 +1,12 @@
 //! Organization codes identify a device already visible to this account.
 //! They never carry the organization invitation or a session credential.
-use super::{button, configure, configure_popup, control, theme, tr, Action, Snapshot, State, TOUCH};
+use super::{configure, configure_popup, cut_face, theme, tr, Action, Snapshot, State, TOUCH};
 use eframe::egui;
 use rcremote::hub::Device;
 
 pub(crate) const PREFIX: &str = "RCR-DEV-";
+const EXIT_SECONDS: f64 = 0.16;
+const TRAVEL: f32 = 6.0;
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -56,6 +58,70 @@ fn popup_id() -> egui::Id {
     egui::Id::new("copy-connection-route")
 }
 
+#[derive(Clone, Default)]
+struct MenuPaint {
+    shapes: Vec<egui::epaint::ClippedShape>,
+    closed_at: Option<f64>,
+    last_pass: u64,
+}
+
+impl MenuPaint {
+    fn capture(ctx: &egui::Context, opacity: f32) {
+        let layer = egui::LayerId::new(egui::Order::Foreground, popup_id());
+        let shapes = ctx.graphics_mut(|graphics| {
+            let list = graphics.entry(layer);
+            if opacity < 1.0 {
+                list.transform(egui::emath::TSTransform::from_translation(egui::vec2(
+                    0.0,
+                    TRAVEL * (1.0 - opacity),
+                )));
+            }
+            list.all_entries().cloned().collect()
+        });
+        let closed_at = (!open(ctx)).then(|| ctx.input(|input| input.time));
+        let paint = Self {
+            shapes,
+            closed_at,
+            last_pass: ctx.cumulative_pass_nr(),
+        };
+        ctx.data_mut(|data| data.insert_temp(popup_id(), paint));
+        if closed_at.is_some() {
+            ctx.request_repaint();
+        }
+    }
+
+    fn draw_exit(ctx: &egui::Context) {
+        let Some(mut paint) = ctx.data_mut(|data| data.remove_temp::<Self>(popup_id())) else {
+            return;
+        };
+        let pass = ctx.cumulative_pass_nr();
+        if pass.saturating_sub(paint.last_pass) > 1 {
+            return;
+        }
+        let now = ctx.input(|input| input.time);
+        let elapsed = now - *paint.closed_at.get_or_insert(now);
+        if elapsed >= EXIT_SECONDS {
+            return;
+        }
+        let progress = (elapsed / EXIT_SECONDS) as f32;
+        let offset = egui::vec2(0.0, TRAVEL * progress.powi(2));
+        // The closing image has no area or widgets and cannot receive input.
+        let layer = egui::LayerId::new(egui::Order::Foreground, popup_id().with("exit"));
+        let mut painter = ctx.layer_painter(layer);
+        painter.set_opacity(1.0 - progress);
+        for entry in &paint.shapes {
+            let mut shape = entry.shape.clone();
+            shape.translate(offset);
+            painter
+                .with_clip_rect(entry.clip_rect.translate(offset))
+                .add(shape);
+        }
+        paint.last_pass = pass;
+        ctx.data_mut(|data| data.insert_temp(popup_id(), paint));
+        ctx.request_repaint();
+    }
+}
+
 pub(crate) fn open(ctx: &egui::Context) -> bool {
     ctx.memory(|m| m.is_popup_open(popup_id()))
 }
@@ -64,6 +130,7 @@ pub(crate) fn close(ctx: &egui::Context) {
     if open(ctx) {
         ctx.memory_mut(|m| m.close_popup());
     }
+    ctx.data_mut(|data| data.remove::<MenuPaint>(popup_id()));
 }
 
 pub(crate) fn picker(
@@ -79,11 +146,19 @@ pub(crate) fn picker(
     if response.clicked() {
         ui.memory_mut(|m| m.toggle_popup(popup_id()));
     }
-    if !open(ui.ctx()) {
-        return None;
+    if open(ui.ctx()) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        ui.memory_mut(|m| m.close_popup());
     }
-    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-        close(ui.ctx());
+
+    let animated = ui.ctx().style().animation_time > 0.0;
+    if !animated {
+        ui.ctx()
+            .data_mut(|data| data.remove::<MenuPaint>(popup_id()));
+    }
+    if !open(ui.ctx()) {
+        if animated {
+            MenuPaint::draw_exit(ui.ctx());
+        }
         return None;
     }
     let org = state.signed_in;
@@ -102,10 +177,12 @@ pub(crate) fn picker(
         tr!("独立中继", "Standalone Relay")
     };
     let style = ui.style().clone();
-    configure_popup(ui, theme::palette());
+    let palette = theme::palette();
+    configure_popup(ui, palette);
+    ui.visuals_mut().window_stroke.color = theme::color(palette.ink);
     let frame_width = egui::Frame::popup(ui.style()).total_margin().sum().x;
     let width = (response.rect.width() - frame_width).max(0.0);
-    let choice = egui::popup_above_or_below_widget(
+    let result = egui::popup_above_or_below_widget(
         ui,
         popup_id(),
         &response,
@@ -114,17 +191,25 @@ pub(crate) fn picker(
         |ui| {
             configure(ui);
             ui.set_width(width);
-            ui.spacing_mut().interact_size.y = TOUCH;
-            if button(
+            let lan = menu_row(
                 ui,
                 tr!("局域网", "LAN"),
                 width,
-                false,
                 !snapshot.host_code.is_empty(),
-            ) {
-                return Some(Action::CopyHost);
-            }
-            let other = control(ui, label, width, false, ready, false, None);
+                palette,
+            );
+            let other = menu_row(ui, label, width, ready, palette);
+            let choice = if lan.clicked() {
+                Some(Action::CopyHost)
+            } else if ready && other.clicked() {
+                Some(if org {
+                    Action::CopyOrganization
+                } else {
+                    Action::CopyStandalone
+                })
+            } else {
+                None
+            };
             if !ready {
                 other.on_hover_text(if org {
                     tr!(
@@ -134,22 +219,90 @@ pub(crate) fn picker(
                 } else {
                     tr!("请先在设置中接入独立中继", "Join a relay in Settings first")
                 });
-            } else if other.clicked() {
-                return Some(if org {
-                    Action::CopyOrganization
-                } else {
-                    Action::CopyStandalone
-                });
             }
-            None
+            (choice, ui.painter().opacity())
         },
-    )
-    .flatten();
+    );
     ui.set_style(style);
-    if choice.is_some() {
-        close(ui.ctx());
+    let (choice, opacity) = result?;
+    if choice.is_some() && open(ui.ctx()) {
+        ui.memory_mut(|m| m.close_popup());
+    }
+    if animated {
+        MenuPaint::capture(ui.ctx(), opacity);
     }
     choice
+}
+
+pub(in crate::gui) fn menu_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    width: f32,
+    enabled: bool,
+    palette: theme::Palette,
+) -> egui::Response {
+    let width = width.min(ui.available_width()).max(16.0);
+    let inset = if width < 100.0 { 4.0 } else { 10.0 };
+    let ink = theme::color(palette.ink);
+    let galley = ui.painter().layout(
+        label.to_owned(),
+        theme::Face::Bold.id(15),
+        egui::Color32::PLACEHOLDER,
+        width - 2.0 * inset,
+    );
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, TOUCH.max(galley.size().y + 16.0)),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+
+    let pressed =
+        response.clicked() || (response.is_pointer_button_down_on() && response.contains_pointer());
+    let focused = enabled && response.has_focus();
+    let active = enabled && (response.hovered() || pressed);
+    let label_ink = if active {
+        theme::color(palette.on_accent)
+    } else {
+        ink
+    };
+    if enabled {
+        let fill = if active {
+            palette.accent
+        } else {
+            palette.paper
+        };
+        ui.painter().add(cut_face(
+            rect.shrink(1.0),
+            8.0,
+            theme::color(fill),
+            egui::Stroke::new(1.0_f32, label_ink),
+        ));
+        if focused {
+            ui.painter().add(cut_face(
+                rect.shrink(3.5),
+                6.0,
+                egui::Color32::TRANSPARENT,
+                egui::Stroke::new(1.5_f32, label_ink),
+            ));
+        }
+        if pressed {
+            let edge = egui::Rect::from_min_size(
+                rect.left_top() + egui::vec2(2.0, 2.0),
+                egui::vec2(3.0, rect.height() - 4.0),
+            );
+            ui.painter().rect_filled(edge, 0, label_ink);
+        }
+    }
+    let label_area = rect.shrink2(egui::vec2(inset, 0.0));
+    let origin = label_area.center() - galley.size() / 2.0;
+    ui.painter()
+        .with_clip_rect(label_area)
+        .galley(origin, galley, label_ink);
+    response
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 [package]
 name = "rcr-updater"
-version = "1.8.65"
+version = "1.8.66"
 edition = "2021"
 publish = false
 

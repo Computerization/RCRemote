@@ -1698,11 +1698,7 @@ impl Session {
         }
     }
 
-    fn draw(
-        &mut self,
-        ctx: &Context,
-        rates: Option<RelayRates<'_>>,
-    ) -> bool {
+    fn draw(&mut self, ctx: &Context, rates: Option<RelayRates<'_>>) -> bool {
         let pal = theme::palette();
         track_menu_navigation(ctx);
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -1718,31 +1714,100 @@ impl Session {
         let mut toggled = false;
         let mut menu_anchor = egui::Pos2::ZERO;
         egui::TopBottomPanel::top(self.id.0.with("session-bar"))
-            .frame(egui::Frame::NONE.fill(theme::color(pal.bar)).inner_margin(egui::Margin::symmetric(9, 4)))
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme::color(pal.bar))
+                    .inner_margin(egui::Margin::symmetric(8, 4)),
+            )
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 ui.horizontal(|ui| {
                     let open = self.menu.is_some();
+                    let show = tr!("控制中心", "Controls");
+                    let hide = tr!("收起控制", "Hide controls");
                     let (label, hint) = if open {
-                        (tr!("收起控制", "Hide controls"), tr!("收起控制中心。也可以按 Esc 或点击菜单外。", "Hide controls by pressing Esc or clicking outside."))
+                        (
+                            hide,
+                            tr!(
+                                "收起控制中心。也可以按 Esc 或点击菜单外。",
+                                "Hide controls by pressing Esc or clicking outside."
+                            ),
+                        )
                     } else {
-                        (tr!("控制中心", "Controls"), tr!("打开本次连接的画面、操作和文件设置。", "Open display, input, and file controls for this session."))
+                        (
+                            show,
+                            tr!(
+                                "打开本次连接的画面、操作和文件设置。",
+                                "Open display, input, and file controls for this session."
+                            ),
+                        )
                     };
-                    let menu = button(ui, label, hint, true, open, true);
+                    let menu = session_button(
+                        ui,
+                        label,
+                        "",
+                        hint,
+                        ButtonKind::Toolbar {
+                            primary: true,
+                            alternate: if open { show } else { hide },
+                        },
+                        open,
+                        true,
+                    );
                     menu_anchor = menu.rect.left_bottom();
+                    if escape {
+                        menu.request_focus();
+                    }
                     if menu.clicked() {
                         toggled = true;
-                        self.menu = if self.menu.is_some() { None } else { Some(Section::Display) };
+                        self.menu = if self.menu.is_some() {
+                            None
+                        } else {
+                            Some(Section::Display)
+                        };
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        close = button(ui, tr!("断开连接", "Disconnect"), tr!("关闭此画面窗口并结束本次连接。", "Close this window and end the session."), true, false, true)
-                            .clicked();
-                        if ui.available_width() >= 95.0 {
-                            let label = if fullscreen { tr!("退出全屏", "Exit full screen") } else { tr!("全屏", "Full screen") };
-                            if button(ui, label, tr!("切换此窗口的全屏显示。", "Toggle full screen for this window."), true, false, true)
-                                .clicked()
-                            {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
-                            }
+                        close = session_button(
+                            ui,
+                            tr!("断开连接", "Disconnect"),
+                            "",
+                            tr!(
+                                "关闭此画面窗口并结束本次连接。",
+                                "Close this window and end the session."
+                            ),
+                            ButtonKind::Toolbar {
+                                primary: false,
+                                alternate: "",
+                            },
+                            false,
+                            true,
+                        )
+                        .clicked();
+                        let enter = tr!("全屏", "Full screen");
+                        let exit = tr!("退出全屏", "Exit full screen");
+                        let (label, alternate) = if fullscreen {
+                            (exit, enter)
+                        } else {
+                            (enter, exit)
+                        };
+                        if session_button(
+                            ui,
+                            label,
+                            "",
+                            tr!(
+                                "切换此窗口的全屏显示。",
+                                "Toggle full screen for this window."
+                            ),
+                            ButtonKind::Toolbar {
+                                primary: false,
+                                alternate,
+                            },
+                            fullscreen,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
                         }
                     });
                 });
@@ -1761,24 +1826,51 @@ impl Session {
         // egui hit-tests the panel from the previous pass. Let a press on
         // the exposed picture dismiss it before drawing it again.
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(Color32::from_rgb(16, 17, 19)))
+            .frame(egui::Frame::NONE.fill(theme::color(theme::CANVAS)))
             .show(ctx, |ui| self.picture(ui, input));
 
-        if self.menu.is_some() {
-            let origin = menu_anchor + egui::vec2(0.0, 6.0);
-            let bounds = egui::Rect::from_min_max(origin, ctx.screen_rect().max - egui::vec2(6.0, 6.0));
-            let panel = egui::Area::new(self.id.0.with("session-controls"))
+        let panel_id = self.id.0.with("session-controls");
+        let open = self.menu.is_some();
+        let reveal = ctx.animate_bool_with_time(
+            panel_id.with("edge"),
+            open,
+            if open {
+                ctx.style().animation_time.min(0.18)
+            } else {
+                0.0
+            },
+        );
+        if open {
+            let origin = menu_anchor + egui::vec2(0.0, 4.0);
+            let bounds =
+                egui::Rect::from_min_max(origin, ctx.screen_rect().max - egui::vec2(16.0, 6.0));
+            let size = bounds.size().min(egui::vec2(480.0, 428.0));
+            let panel = egui::Area::new(panel_id)
                 .order(egui::Order::Foreground)
                 .fixed_pos(origin)
                 .constrain_to(bounds)
+                .default_size(size)
+                .fade_in(false)
                 .show(ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(theme::color(pal.panel))
-                        .stroke(egui::Stroke::new(1.0_f32, theme::color(pal.rule)))
-                        .inner_margin(8)
-                        .show(ui, |ui| {
-                            self.controls(ui, bounds.size() - egui::Vec2::splat(18.0), rates)
-                        })
+                    let background = ui.painter().add(egui::Shape::Noop);
+                    let surface = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                        self.controls(ui, size - egui::vec2(16.0, 12.0), rates);
+                    });
+                    let rect = surface.response.rect;
+                    let ink = theme::color(pal.ink);
+                    ui.painter().set(
+                        background,
+                        cut_surface(
+                            rect,
+                            12.0,
+                            theme::color(pal.paper),
+                            (1.0, theme::color(pal.rule)),
+                        ),
+                    );
+                    // Only the edge moves. The panel and its hit targets are live at their final positions.
+                    let start = rect.left_top();
+                    let end = egui::pos2(egui::lerp(start.x..=rect.right(), reveal), start.y);
+                    ui.painter().line_segment([start, end], (2.0_f32, ink));
                 })
                 .response;
             if panel.clicked_elsewhere() && !toggled {
@@ -1891,28 +1983,61 @@ impl Session {
         { false }
     }
 
-    fn controls(
-        &mut self,
-        ui: &mut Ui,
-        available: egui::Vec2,
-        rates: Option<RelayRates<'_>>,
-    ) {
+    fn controls(&mut self, ui: &mut Ui, available: egui::Vec2, rates: Option<RelayRates<'_>>) {
         let pal = theme::palette();
-        let width = available.x.clamp(1.0, 400.0);
-        let height = available.y.clamp(1.0, 400.0);
+        let width = available.x.max(1.0);
+        let height = available.y.max(1.0);
         ui.set_width(width);
-        ui.visuals_mut().override_text_color = Some(theme::color(pal.ink));
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+        let body_size = session_body_size(ui);
+        let ink = theme::color(pal.ink);
+        let rule = theme::color(pal.rule);
+        let style = ui.style_mut();
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, theme::Face::Body.id(body_size));
+        style.text_styles.insert(
+            egui::TextStyle::Heading,
+            theme::Face::Bold.id(body_size + 4),
+        );
+        style.visuals.override_text_color = Some(ink);
+        // Keep partially visible rows within the same region that receives the wheel.
+        style.visuals.clip_rect_margin = 0.0;
+        style.visuals.widgets.noninteractive.bg_stroke.color = rule;
+        style.visuals.extreme_bg_color = theme::color(pal.panel);
+        for widget in [
+            &mut style.visuals.widgets.inactive,
+            &mut style.visuals.widgets.hovered,
+            &mut style.visuals.widgets.active,
+        ] {
+            widget.bg_fill = theme::color(pal.chip);
+            widget.weak_bg_fill = widget.bg_fill;
+            widget.bg_stroke.color = rule;
+            widget.fg_stroke.color = ink;
+            widget.corner_radius = egui::CornerRadius::ZERO;
+        }
         ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width((width * 0.32).min(120.0));
-                egui::ScrollArea::vertical().id_salt("sections").max_height(height).show(ui, |ui| {
-                    for (section, label, hint) in Section::menu() {
-                        if row(ui, label, hint, self.menu == Some(section), true) {
-                            self.menu = Some(section);
-                        }
-                    }
-                });
-            });
+            let rail = ui
+                .vertical(|ui| {
+                    ui.set_width((width * 0.30).min(128.0));
+                    egui::ScrollArea::vertical()
+                        .id_salt("sections")
+                        .max_height(height)
+                        .show(ui, |ui| {
+                            for (section, label, hint) in Section::menu() {
+                                if section == Section::Controls {
+                                    ui.add_space(6.0);
+                                }
+                                if row(ui, label, hint, self.menu == Some(section), true) {
+                                    self.menu = Some(section);
+                                }
+                            }
+                        });
+                })
+                .response
+                .rect;
+            let divider = rail.right() + ui.spacing().item_spacing.x / 2.0;
+            ui.painter().vline(divider, rail.y_range(), (1.0_f32, rule));
             if let Some(section) = self.menu {
                 ui.vertical(|ui| {
                     ui.set_width(ui.available_width());
@@ -1921,18 +2046,28 @@ impl Session {
                         Section::VideoCodec => self.delta_menu_open,
                         _ => false,
                     };
-                    egui::ScrollArea::vertical().id_salt((section, submenu)).max_height(height).show(ui, |ui| {
-                        ui.push_id(section, |ui| match section {
-                            Section::Display => self.display_controls(ui),
-                            Section::FrameRate => self.fps_controls(ui),
-                            Section::Quality => self.quality_controls(ui),
-                            Section::VideoCodec => self.video_codec_controls(ui),
-                            Section::Bitrate => self.bitrate_controls(ui, rates),
-                            Section::Controls => self.operation_controls(ui),
-                            Section::Advanced => self.route_controls(ui),
-                            Section::Files => self.file_controls(ui),
+                    egui::ScrollArea::vertical()
+                        .id_salt((section, submenu))
+                        .max_height(height)
+                        .show(ui, |ui| {
+                            if section != Section::Advanced {
+                                if let Some((_, label, _)) =
+                                    Section::menu().into_iter().find(|entry| entry.0 == section)
+                                {
+                                    ui.heading(label);
+                                }
+                            }
+                            ui.push_id(section, |ui| match section {
+                                Section::Display => self.display_controls(ui),
+                                Section::FrameRate => self.fps_controls(ui),
+                                Section::Quality => self.quality_controls(ui),
+                                Section::VideoCodec => self.video_codec_controls(ui),
+                                Section::Bitrate => self.bitrate_controls(ui, rates),
+                                Section::Controls => self.operation_controls(ui),
+                                Section::Advanced => self.route_controls(ui),
+                                Section::Files => self.file_controls(ui),
+                            });
                         });
-                    });
                 });
             }
         });
@@ -1986,26 +2121,17 @@ impl Session {
             }
         }
         let selected = self.method() == ConnectionMethod::Relay;
-        let relay = button(
+        let relay = button_with_detail(
             ui,
             method_label(ConnectionMethod::Relay),
-            tr!("查看自动选路和各个中继节点。", "View automatic selection and individual relay nodes."),
-            false,
+            "›",
+            tr!(
+                "查看自动选路和各个中继节点。",
+                "View automatic selection and individual relay nodes."
+            ),
             selected,
             self.route_id.is_some(),
         );
-        let palette = theme::palette();
-        let ink = theme::color(if selected { palette.on_accent } else { palette.ink });
-        let ink = if relay.enabled() { ink } else { ink.gamma_multiply(0.5) };
-        let centre = egui::pos2(relay.rect.right() - 15.0, relay.rect.center().y);
-        ui.painter().add(egui::Shape::line(
-            vec![
-                centre + egui::vec2(-2.0, -4.0),
-                centre + egui::vec2(2.0, 0.0),
-                centre + egui::vec2(-2.0, 4.0),
-            ],
-            (1.5, ink),
-        ));
         if relay.clicked() {
             self.relay_menu_open = true;
         }
@@ -2014,7 +2140,9 @@ impl Session {
     fn handover_controls(&mut self, ui: &mut Ui) {
         let Some(h) = &self.handover else { return };
         ui.horizontal_wrapped(|ui| {
-            ui.spinner();
+            if ui.ctx().style().animation_time > 0.0 {
+                ui.spinner();
+            }
             ui.label(&h.progress);
         });
         let action = if h.refresh_reservation { tr!("取消申请", "Cancel request") } else { tr!("取消切换", "Cancel route change") };
@@ -2045,9 +2173,14 @@ impl Session {
         }
         for region in relay_catalog::groups(&nodes, &self.device_region, tr!(true, false)) {
             ui.add_space(6.0);
-            ui.heading(region.heading);
             for country in region.countries {
-                ui.label(RichText::new(country.heading).strong());
+                // Keep the region visible with each country as the list scrolls.
+                // Longer localized names can still wrap at the column edge.
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(region.heading.as_str()).strong());
+                    ui.separator();
+                    ui.label(RichText::new(country.heading).strong());
+                });
                 for entry in country.nodes {
                     self.relay_row(ui, entry.status, &entry.name);
                 }
@@ -2299,7 +2432,6 @@ impl Session {
                     tr!("差分压缩", "Delta compression"),
                     tr!("自适应 · 无损 ›", "Adaptive · Lossless ›"),
                     tr!("选择自适应桌面差分或无损全 RGB，并设置桌面差分的真彩色。", "Choose adaptive desktop delta or lossless full RGB, and configure true color for desktop delta."),
-                    false,
                     matches!(selected, Some(VideoMode::Desktop | VideoMode::Lossless)),
                     true,
                 ).clicked() {
@@ -2350,7 +2482,7 @@ impl Session {
             } else {
                 hint
             };
-            if button_with_detail(ui, label, detail, hint, false, selected == Some(mode), enabled).clicked() {
+            if button_with_detail(ui, label, detail, hint, selected == Some(mode), enabled).clicked() {
                 if let Some(handle) = handle {
                     handle.select_video_mode_from_menu(mode);
                     if mode != VideoMode::Raw {
@@ -2600,35 +2732,65 @@ impl Session {
             clipboard: self.clipboard,
         }.rows();
         // Paint between the video and the controls without registering any hit targets.
-        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, self.id.0.with("session-parameters")));
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            self.id.0.with("session-parameters"),
+        ));
         let style = ctx.style();
-        let mut font = egui::FontSelection::Default.resolve(&style);
-        if compact {
-            font = egui::TextStyle::Body.resolve(&style);
-            font.size = font.size.min(11.0);
-        }
+        let mut font = egui::TextStyle::Body.resolve(&style);
+        font.size = if compact {
+            font.size.min(11.0)
+        } else {
+            font.size.max(14.0)
+        };
+        let ink = theme::color(theme::palette().bar_ink);
         let inset = egui::Vec2::splat(12.0);
         let padding = egui::Vec2::splat(10.0);
-        let gap = if compact { egui::vec2(8.0, 2.0) } else { egui::vec2(12.0, 3.0) };
+        let gap = if compact {
+            egui::vec2(8.0, 2.0)
+        } else {
+            egui::vec2(12.0, 3.0)
+        };
         let max_width = (viewport.width() - 2.0 * (inset.x + padding.x)).max(gap.x + 2.0);
         let label_limit = (max_width - gap.x) / 2.0;
-        let labels: Vec<_> = rows.iter().map(|(label, _)| {
-            painter.layout((*label).into(), font.clone(), Color32::WHITE, label_limit)
-        }).collect();
-        let label_width = labels.iter().map(|label| label.size().x).fold(0.0, f32::max);
+        let labels: Vec<_> = rows
+            .iter()
+            .map(|(label, _)| painter.layout((*label).into(), font.clone(), ink, label_limit))
+            .collect();
+        let label_width = labels
+            .iter()
+            .map(|label| label.size().x)
+            .fold(0.0, f32::max);
         let value_offset = label_width + gap.x;
         let min_row_height: f32 = if compact { 0.0 } else { 18.0 };
-        let cells: Vec<_> = labels.into_iter().zip(rows).map(|(label, (_, value))| {
-            let value = painter.layout(value, font.clone(), Color32::WHITE, (max_width - value_offset).max(1.0));
-            let height = min_row_height.max(label.size().y).max(value.size().y);
-            (label, value, height)
-        }).collect();
-        let mut width = value_offset + cells.iter().map(|(_, value, _)| value.size().x).fold(0.0, f32::max);
+        let cells: Vec<_> = labels
+            .into_iter()
+            .zip(rows)
+            .map(|(label, (_, value))| {
+                let value = painter.layout(
+                    value,
+                    font.clone(),
+                    ink,
+                    (max_width - value_offset).max(1.0),
+                );
+                let height = min_row_height.max(label.size().y).max(value.size().y);
+                (label, value, height)
+            })
+            .collect();
+        let mut width = value_offset
+            + cells
+                .iter()
+                .map(|(_, value, _)| value.size().x)
+                .fold(0.0, f32::max);
         let mut height = cells.iter().map(|(_, _, height)| height).sum::<f32>()
             + gap.y * cells.len().saturating_sub(1) as f32;
         let notice = (self.limited && self.route == Some(TransportKind::Relay)).then(|| {
-            let color = theme::color(theme::palette().accent);
-            painter.layout(tr!("码率受限", "Bitrate limited").into(), font, color, max_width)
+            painter.layout(
+                tr!("码率受限", "Bitrate limited").into(),
+                font,
+                ink,
+                max_width,
+            )
         });
         let notice_y = height + style.spacing.item_spacing.y;
         if let Some(notice) = &notice {
@@ -2639,17 +2801,22 @@ impl Session {
         let size = egui::vec2(width, height) + 2.0 * padding;
         let rect = egui::Rect::from_min_size((viewport.max - inset - size).max(viewport.min), size);
         painter.rect_filled(rect, 0.0, Color32::from_black_alpha(205));
+        painter.hline(
+            rect.x_range(),
+            rect.top(),
+            (1.0_f32, Color32::from_white_alpha(150)),
+        );
         let origin = rect.min + padding;
         let mut y = origin.y;
         for (label, value, height) in cells {
             let label_y = y + (height - label.size().y) / 2.0;
             let value_y = y + (height - value.size().y) / 2.0;
-            painter.galley(egui::pos2(origin.x, label_y), label, Color32::WHITE);
-            painter.galley(egui::pos2(origin.x + value_offset, value_y), value, Color32::WHITE);
+            painter.galley(egui::pos2(origin.x, label_y), label, ink);
+            painter.galley(egui::pos2(origin.x + value_offset, value_y), value, ink);
             y += height + gap.y;
         }
         if let Some(notice) = notice {
-            painter.galley(origin + egui::vec2(0.0, notice_y), notice, Color32::WHITE);
+            painter.galley(origin + egui::vec2(0.0, notice_y), notice, ink);
         }
     }
 }
@@ -2712,17 +2879,33 @@ fn hint(response: egui::Response, message: &str) -> egui::Response {
         return response;
     }
     let screen = ctx.screen_rect().shrink(4.0);
-    let frame = egui::Frame::popup(&style);
     let pad = egui::vec2(10.0, 8.0);
-    let painter =
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, ctx.viewport_id().0.with("session-help")));
-    let ink = style.visuals.text_color();
-    let width = style.spacing.tooltip_width.min(screen.width() - 2.0 * pad.x).max(1.0);
-    let text = painter.layout(message.to_owned(), theme::Face::Body.id(14), ink, width);
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        ctx.viewport_id().0.with("session-help"),
+    ));
+    let palette = theme::palette();
+    let ink = theme::color(palette.ink);
+    let width = style
+        .spacing
+        .tooltip_width
+        .min(screen.width() - 2.0 * pad.x)
+        .max(1.0);
+    let body_size = egui::TextStyle::Body.resolve(&style).size.max(14.0).ceil() as i32;
+    let text = painter.layout(
+        message.to_owned(),
+        theme::Face::Body.id(body_size),
+        ink,
+        width,
+    );
     let size = text.size() + 2.0 * pad;
-    let panel = egui::AreaState::load(ctx, response.layer_id.id).map_or(response.rect, |area| area.rect());
-    let x =
-        if panel.right() + 6.0 + size.x <= screen.right() { panel.right() + 6.0 } else { response.rect.left() };
+    let panel =
+        egui::AreaState::load(ctx, response.layer_id.id).map_or(response.rect, |area| area.rect());
+    let x = if panel.right() + 6.0 + size.x <= screen.right() {
+        panel.right() + 6.0
+    } else {
+        response.rect.left()
+    };
     let y = if x > response.rect.right() {
         response.rect.top()
     } else if panel.bottom() + 6.0 + size.y <= screen.bottom() {
@@ -2734,74 +2917,226 @@ fn hint(response: egui::Response, message: &str) -> egui::Response {
     };
     let origin = egui::pos2(x, y).clamp(screen.min, (screen.max - size).max(screen.min));
     let rect = egui::Rect::from_min_size(origin + pad, text.size());
-    painter.add(frame.inner_margin(egui::Margin::symmetric(10, 8)).paint(rect));
+    painter.add(cut_surface(
+        egui::Rect::from_min_size(origin, size),
+        6.0,
+        theme::color(palette.paper),
+        (1.0_f32, ink),
+    ));
     painter.galley(rect.min, text, ink);
     response
 }
 
-fn button(ui: &mut Ui, label: &str, message: &str, bar: bool, selected: bool, enabled: bool) -> egui::Response {
-    button_with_detail(ui, label, "", message, bar, selected, enabled)
+enum ButtonKind<'a> {
+    Row,
+    Toolbar { primary: bool, alternate: &'a str },
 }
 
-fn button_with_detail(ui: &mut Ui, label: &str, detail: &str, message: &str, bar: bool, selected: bool, enabled: bool) -> egui::Response {
+fn session_body_size(ui: &Ui) -> i32 {
+    egui::TextStyle::Body
+        .resolve(ui.style())
+        .size
+        .max(14.0)
+        .ceil() as i32
+}
+
+fn cut_surface(
+    rect: egui::Rect,
+    corner: f32,
+    fill: Color32,
+    stroke: (f32, Color32),
+) -> egui::Shape {
+    let corner = corner.min(rect.width() / 2.0).min(rect.height() / 2.0);
+    egui::Shape::convex_polygon(
+        vec![
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom() - egui::vec2(0.0, corner),
+            rect.right_bottom() - egui::vec2(corner, 0.0),
+            rect.left_bottom(),
+        ],
+        fill,
+        stroke,
+    )
+}
+
+fn session_button(
+    ui: &mut Ui,
+    label: &str,
+    detail: &str,
+    message: &str,
+    kind: ButtonKind<'_>,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
     let pal = theme::palette();
-    let (fill, ink) = if selected {
-        (pal.accent, pal.on_accent)
-    } else if bar {
-        (pal.bar_chip, pal.bar_ink)
-    } else {
-        (pal.chip, pal.ink)
+    let toolbar = matches!(kind, ButtonKind::Toolbar { .. });
+    let body_size = session_body_size(ui);
+    let size = if toolbar { body_size + 1 } else { body_size };
+    let weight = match kind {
+        ButtonKind::Toolbar { primary: true, .. } => theme::Face::Bold,
+        _ => theme::Face::Body,
     };
-    let width = if bar { 0.0 } else { ui.available_width() };
-    let weight = if selected { theme::Face::Bold } else { theme::Face::Body };
-    let widget = egui::Button::new(RichText::new(label).color(theme::color(ink)).font(weight.id(14)))
-        .shortcut_text(RichText::new(detail).color(theme::color(ink)).font(theme::Face::Body.id(11)))
-        .fill(theme::color(fill))
-        .stroke(egui::Stroke::NONE)
-        .truncate()
-        .min_size(egui::vec2(width, 44.0));
-    let response = ui.add_enabled(enabled, widget);
-    if response.enabled() {
-        let pressed = response.is_pointer_button_down_on() || response.clicked();
-        let keyboard = using_menu_keyboard(ui.ctx());
-        if response.clicked() && !keyboard {
-            response.request_focus();
-        }
-        let focused = keyboard && response.has_focus();
-        let hovered = !keyboard && response.hovered();
-        if focused && response.gained_focus() {
-            response.scroll_to_me(None);
-        }
-        let amount = ui.ctx().animate_bool(response.id.with("hover"), hovered);
-        let outline = theme::color(if selected {
-            pal.on_accent
-        } else if bar {
-            pal.bar_ink
+    let font = weight.id(size);
+    let padding = egui::vec2(10.0, 4.0);
+    let placeholder = Color32::PLACEHOLDER;
+    let painter = ui.painter();
+    let width = if let ButtonKind::Toolbar { alternate, .. } = kind {
+        let label_width = painter
+            .layout_no_wrap(label.into(), font.clone(), placeholder)
+            .size()
+            .x;
+        let alternate_width = painter
+            .layout_no_wrap(alternate.into(), font.clone(), placeholder)
+            .size()
+            .x;
+        (label_width.max(alternate_width) + 2.0 * padding.x)
+            .clamp(44.0, ui.available_width().max(44.0))
+    } else {
+        ui.available_width().max(1.0)
+    };
+    let text_width = (width - 2.0 * padding.x).max(1.0);
+    let title = painter.layout(label.into(), font, placeholder, text_width);
+    let detail = (!detail.is_empty()).then(|| {
+        painter.layout(
+            detail.into(),
+            theme::Face::Body.id(size),
+            placeholder,
+            text_width,
+        )
+    });
+    let stacked = detail
+        .as_ref()
+        .is_some_and(|detail| title.size().x + detail.size().x + 10.0 > text_width);
+    let title_size = title.size();
+    let detail_size = detail
+        .as_ref()
+        .map_or(egui::Vec2::ZERO, |detail| detail.size());
+    let text_height = if stacked {
+        title_size.y + detail_size.y + 2.0
+    } else {
+        title_size.y.max(detail_size.y)
+    };
+    let height = (text_height + 2.0 * padding.y)
+        .max(44.0)
+        .max(ui.spacing().interact_size.y);
+    let response = ui
+        .add_enabled_ui(enabled, |ui| {
+            ui.allocate_response(egui::vec2(width, height), egui::Sense::click())
+        })
+        .inner;
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            response.enabled(),
+            selected,
+            label,
+        )
+    });
+    let keyboard = using_menu_keyboard(ui.ctx());
+    if response.clicked() && !keyboard {
+        response.request_focus();
+    }
+    let focused = keyboard && response.has_focus();
+    if focused && response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    let rect = response.rect;
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let hovered = response.enabled() && !keyboard && response.hovered();
+    let pressed =
+        response.clicked() || (response.is_pointer_button_down_on() && response.contains_pointer());
+    let (mut fill, mut ink, outline) = match kind {
+        ButtonKind::Toolbar { primary: true, .. } => (pal.accent, pal.on_accent, pal.bar_ink),
+        ButtonKind::Toolbar { .. } if selected => (pal.bar_ink, pal.bar, pal.bar_ink),
+        ButtonKind::Toolbar { .. } => (pal.bar_chip, pal.bar_ink, pal.bar_rule),
+        ButtonKind::Row if selected => (pal.ink, pal.paper, pal.ink),
+        ButtonKind::Row => (pal.panel, pal.ink, pal.rule),
+    };
+    if pressed {
+        std::mem::swap(&mut fill, &mut ink);
+    }
+    let ink = theme::color(ink);
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.add(cut_surface(
+        rect.shrink(1.0),
+        7.0,
+        theme::color(fill),
+        (1.0, theme::color(outline)),
+    ));
+    if selected && !toolbar {
+        let marker = egui::pos2(rect.left() + 4.0, rect.center().y);
+        painter.vline(marker.x, marker.y - 7.0..=marker.y + 7.0, (2.0_f32, ink));
+    }
+    if focused {
+        painter.add(cut_surface(
+            rect.shrink(4.0),
+            4.0,
+            Color32::TRANSPARENT,
+            (2.0, ink),
+        ));
+    }
+    let duration = ui.ctx().style().animation_time.min(0.10);
+    let hover = ui
+        .ctx()
+        .animate_bool_with_time(response.id.with("edge"), hovered, duration);
+    if pressed || hovered {
+        let fraction = if pressed { 1.0 } else { hover.max(0.15) };
+        let span = (rect.width() - 2.0 * padding.x).max(0.0);
+        let band = egui::Rect::from_min_size(
+            rect.left_bottom() + egui::vec2(padding.x, -5.0),
+            egui::vec2(span * fraction, 3.0),
+        );
+        painter.rect_filled(band, 0.0, ink);
+    }
+    let x = if toolbar {
+        rect.center().x - title_size.x / 2.0
+    } else {
+        rect.left() + padding.x
+    };
+    let y = rect.center().y - if stacked { text_height } else { title_size.y } / 2.0;
+    painter.galley(egui::pos2(x, y), title, ink);
+    if let Some(detail) = detail {
+        let position = if stacked {
+            egui::pos2(x, y + title_size.y + 2.0)
         } else {
-            pal.trace
-        });
-        if pressed || focused || hovered {
-            let rect = response.rect.shrink(if pressed { 2.0 } else { 1.0 });
-            let stroke = if pressed || focused { 2.0_f32 } else { 1.0 };
-            let radius = ui.style().visuals.widgets.inactive.corner_radius;
-            ui.painter().rect_stroke(rect, radius, (stroke, outline), egui::StrokeKind::Inside);
-            // A held touch is visible immediately. Only the current pointer target
-            // paints the animated edge, even while another row's animation decays.
-            if pressed || hovered {
-                let fraction = if pressed { 1.0 } else { amount };
-                let band = egui::Rect::from_min_size(
-                    rect.left_bottom() - egui::vec2(0.0, 3.0),
-                    egui::vec2(rect.width() * fraction, 3.0),
-                );
-                ui.painter().rect_filled(band, 1.0, outline);
-            }
-        }
+            egui::pos2(
+                rect.right() - padding.x - detail_size.x,
+                rect.center().y - detail_size.y / 2.0,
+            )
+        };
+        painter.galley(position, detail, ink);
+    }
+    if !response.enabled() {
+        let point = rect.right_top() + egui::vec2(-4.0, 4.0);
+        painter.line_segment([point, point + egui::vec2(-3.0, 3.0)], (1.5_f32, ink));
     }
     hint(response, message)
 }
 
+fn button_with_detail(
+    ui: &mut Ui,
+    label: &str,
+    detail: &str,
+    message: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    session_button(
+        ui,
+        label,
+        detail,
+        message,
+        ButtonKind::Row,
+        selected,
+        enabled,
+    )
+}
+
 fn row(ui: &mut Ui, label: &str, message: &str, selected: bool, enabled: bool) -> bool {
-    button(ui, label, message, false, selected, enabled).clicked()
+    button_with_detail(ui, label, "", message, selected, enabled).clicked()
 }
 
 #[derive(Default)]
@@ -4568,7 +4903,7 @@ pub(super) mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.vertical(|ui| {
                         ui.set_width(135.0);
-                        let response = button(ui, name, help, false, false, false);
+                        let response = button_with_detail(ui, name, "", help, false, false);
                         assert!(!response.enabled() && !response.clicked());
                         assert!(response.rect.width() <= 135.5, "{:?}", response.rect);
                         target = response.rect.center();
@@ -4597,7 +4932,7 @@ pub(super) mod tests {
                 track_menu_navigation(ctx);
                 egui::CentralPanel::default().show(ctx, |ui| {
                     for (i, label) in ["first", "second"].into_iter().enumerate() {
-                        let r = button(ui, label, label, false, false, true);
+                        let r = button_with_detail(ui, label, "", label, false, true);
                         rows[i] = r.rect;
                         if r.clicked() {
                             activated = Some(i);

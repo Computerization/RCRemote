@@ -117,7 +117,7 @@ pub struct Button {
 
 pub struct Layout {
     pub(super) style: ThemeStyle,
-    pub(super) interaction: Option<AppleInteraction>,
+    pub(super) interaction: Option<ControlInteraction>,
     pub window: RECT,
     pub input: RECT,
     pub buttons: Vec<Button>,
@@ -149,7 +149,7 @@ pub struct Layout {
 
 /// Feedback from egui's actual pointer capture and keyboard focus for this frame.
 #[derive(Default)]
-pub(super) struct AppleInteraction {
+pub(super) struct ControlInteraction {
     pub hover: Option<(Action, u8)>,
     pub focus: Option<(Action, u8)>,
     pub pressed: Option<(Action, u8)>,
@@ -238,7 +238,8 @@ impl Layout {
         let bar_h = if apple || page == Page::Home { p(BAR_H).max(46) } else { p(BAR_H) };
         let button_h = if apple { TOUCH } else { p(BUTTON_H) };
         let back_rect = |x| {
-            let y = if apple { (bar_h - button_h) / 2 } else { bar_h + p(10) };
+            let y = (bar_h - button_h) / 2;
+            let x = if apple { x } else { pad };
             rc(x, y, x + button_h, y + button_h)
         };
         let header = rc(0, 0, w, bar_h);
@@ -276,13 +277,13 @@ impl Layout {
                 // Fit six targets, status and a bottom inset.
                 (h - bar_h - 6 * TOUCH - p(48) - 4).clamp(1, 6)
             } else {
-                p(32)
+                p(16)
             };
             let row_height = if apple {
                 // Reserve space for the status line.
                 ((h - y - p(48) - 4) / 6).clamp(TOUCH, ROW_H)
             } else {
-                ((h - y - p(48) - 4) / settings.len() as i32).clamp(button_h, p(ROW_H))
+                ((h - y - p(16) - 4) / settings.len() as i32).clamp(button_h, p(ROW_H))
             };
             add(
                 Back,
@@ -404,6 +405,7 @@ impl Layout {
                     }
                 };
                 let x = control_right - reserved - gap - help_d;
+                let x = if apple { x } else { x.min(left + p(320)) };
                 let top = (row.top + row.bottom - help_d) / 2;
                 buttons.push(Button {
                     action: ToggleNote,
@@ -424,7 +426,7 @@ impl Layout {
             } else {
                 (tr!("中继接入", "Relay Access"), p(tr!(76, 120)))
             };
-            let top = bar_h + if apple { p(20) } else { p(32 + BUTTON_H + 24) };
+            let top = bar_h + if apple { p(20) } else { p(52) };
             relay_panel = rc(left, top, right, h - p(20));
             add(
                 Back,
@@ -532,7 +534,7 @@ impl Layout {
         } else if !state.organization_home {
             // Home before joining an organization.
             let gap = p(24);
-            let split = left + (column - gap) * if apple { 46 } else { 54 } / 100;
+            let split = left + (column - gap) * if apple { 46 } else { 52 } / 100;
             let button_h = button_h.max(TOUCH);
             let row_step = home_row_step(dpi);
             let public_button_w = p(60).max(TOUCH);
@@ -544,7 +546,7 @@ impl Layout {
                 && state.public_address.is_some()
                 && host_text_width - (2 * public_button_w + p(8) + 4) < p(200);
             let extra = if address_below_actions { p(24) } else { 0 };
-            let card_h = p(116) + 4 * row_step + 6 + extra;
+            let card_h = p(116) + 4 * row_step + if apple { 6 } else { p(24) } + extra;
             let footer = if matches!(state.public_status, PublicStatus::Unavailable(_)) { p(78) } else { 0 };
             let top = bar_h + 6 + ((h - bar_h - 6 - card_h - footer) / 2).max(0);
             let bottom = top + card_h;
@@ -567,7 +569,7 @@ impl Layout {
             let action_top = field_top + field_h + p(16);
             add(
                 if connecting { CancelConnect } else { Connect },
-                rc(x, action_top, x + p(132), action_top + button_h),
+                rc(x, action_top, if apple { x + p(132) } else { end }, action_top + button_h),
                 if connecting { tr!("取消连接", "Cancel") } else { tr!("连接", "Connect") },
                 Kind::Primary,
                 true,
@@ -672,9 +674,9 @@ impl Layout {
                 LocalOptions,
                 rc(
                     hright - route_w,
-                    bottom - 6 - button_h,
+                    bottom - if apple { 6 } else { p(20) } - button_h,
                     hright,
-                    bottom - 6,
+                    bottom - if apple { 6 } else { p(20) },
                 ),
                 tr!("本机选项", "Options"),
                 Kind::Menu,
@@ -739,13 +741,15 @@ impl Layout {
     /// Register the canvas controls on the page's egui layer before painting.
     /// The returned point routes both pointer and keyboard clicks through the
     /// controller's existing segment/help dispatch.
-    pub(super) fn interact_apple(&mut self, ui: &egui::Ui) -> Option<(Action, (i32, i32))> {
-        if self.style != ThemeStyle::Apple {
-            return None;
-        }
-        let mut feedback = AppleInteraction::default();
+    pub(super) fn interact_controls(&mut self, ui: &egui::Ui) -> Option<(Action, (i32, i32))> {
+        let launcher = self.style == ThemeStyle::Endfield;
+        let mut feedback = ControlInteraction::default();
         let mut click = None;
         for b in self.buttons.iter().filter(|b| b.enabled && ui.is_enabled()) {
+            // The copy picker registers this widget itself.
+            if launcher && b.action == Action::Copy {
+                continue;
+            }
             let rect = b.rect.rect();
             let key = (b.action, b.group);
             let response = ui.interact(rect, ui.id().with((self.page, key)), egui::Sense::click());
@@ -756,7 +760,9 @@ impl Layout {
                         WidgetType::Checkbox,
                         true,
                         b.on,
-                        if b.action == Action::ToggleStartup {
+                        if b.action == Action::ToggleDiagnosticOptOut {
+                            super::diagnostic_settings::label()
+                        } else if b.action == Action::ToggleStartup {
                             tr!("开机自启", "Start at Login")
                         } else {
                             tr!("自动检查更新", "Auto-check Updates")
@@ -775,10 +781,12 @@ impl Layout {
             if response.has_focus() {
                 feedback.focus = Some(key);
             }
-            if response.is_pointer_button_down_on() {
+            if response.is_pointer_button_down_on() && response.contains_pointer() {
                 feedback.pressed = Some(key);
             }
-            if response.clicked() {
+            // The local folder popup already handles pointer events (including
+            // drag-out cancellation). Only forward keyboard activation here.
+            if response.clicked() && !(launcher && b.action == Action::LocalOptions && response.interact_pointer_pos().is_some()) {
                 let center = rect.center();
                 click = Some((b.action, (center.x as i32, center.y as i32)));
             }
@@ -1032,7 +1040,7 @@ mod tests {
                                     m.request_focus(ui.id().with((Page::Settings, (Action::CloseBehavior, 1_u8))))
                                 });
                             }
-                            click = layout.interact_apple(ui);
+                            click = layout.interact_controls(ui);
                         });
                 },
             );

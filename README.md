@@ -37,7 +37,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-### v1.8.65 当前支持 / Current support
+### v1.8.66 当前支持 / Current support
+
+- **连接与设备 / Connections and devices** 主页区分远端连接和本机访问，打开后即可输入连接码。组织主页突出设备状态和可用操作。 The home screen separates outbound connections from access to this device. Enter a code immediately on launch, or check device status and available actions on the organization dashboard.
+- **操作反馈 / Interaction feedback** 设置页提供键盘焦点和开关反馈，常用按钮按下后移出再松开即可取消。通知浮在内容上方，并遵循系统的减弱动态偏好。 Settings show keyboard focus and switch feedback. Drag off a pressed button before releasing to cancel. Notifications float above the content and respect the system's reduced motion preference.
+
+### v1.8.65
 
 - **文件传输 / File transfer.** 从文件管理器将普通文件拖入远程窗口，即可发送到 Windows 被控端的接收目录。两端均使用支持该功能的 Windows 客户端、已开启剪贴板同步时，也可以在两端复制和粘贴文件。 Drop regular files from your file manager onto the session window to send them to the Windows host's Received folder. With file clipboard support and clipboard sync enabled on both Windows devices, you can also copy and paste files in either direction.
 - **远控数据面板 / Remote session data.** 画面右下角的数据面板可显示线路、帧率、码率和延迟，鼠标点击和滚动直接传到画面。 The lower-right session data panel shows the route, frame rate, bitrate, and latency while passing pointer and scroll input to the remote desktop.

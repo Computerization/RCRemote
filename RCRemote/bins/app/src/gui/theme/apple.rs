@@ -232,8 +232,8 @@ pub(super) fn configure(style: &mut egui::Style, dark: bool, reduce_motion: bool
 }
 
 /// egui 0.31 does not expose the OS animation preference. Read it once per
-/// launch, only when the Apple style is used.
-pub(super) fn reduced_motion() -> bool {
+/// launch, shared by all native pages.
+pub(in crate::gui) fn reduced_motion() -> bool {
     static REDUCED: OnceLock<bool> = OnceLock::new();
     *REDUCED.get_or_init(system_reduced_motion)
 }
