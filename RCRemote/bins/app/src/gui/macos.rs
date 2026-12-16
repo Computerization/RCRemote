@@ -103,7 +103,7 @@ impl Backend for MacBackend {
         out.update_status = UpdateStatus::Unsupported;
     }
 
-    fn action(&mut self, _: &Context, action: Action, _: u8, _: &mut [String; 4]) -> bool {
+    fn action(&mut self, ctx: &Context, action: Action, _: u8, _: &mut [String; 4]) -> bool {
         match action {
             Action::MacHost | Action::RelayHostPage => {
                 if self.sharing.is_none() {
@@ -113,7 +113,13 @@ impl Backend for MacBackend {
                         Route::Relay
                     };
                 }
-                self.open = true;
+                if !self.open {
+                    self.open = true;
+                    // The releasing click runs after handle_window. Measure the
+                    // centered window now so the next frame can paint it.
+                    ctx.request_discard("measure Mac sharing window");
+                    ctx.request_repaint();
+                }
                 true
             }
             _ => false,

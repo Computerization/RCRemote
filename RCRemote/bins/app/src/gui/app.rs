@@ -1570,7 +1570,15 @@ mod tests {
             w.frame(vec![]);
             let share = w.button(Action::MacHost).center();
             w.pointer(share, true);
+            w.pointer(egui::pos2(4.0, 4.0), false);
+            w.frame(vec![]);
+            let cancelled = w.frame(vec![]);
+            assert!(!cancelled.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text() == tr!("开始共享", "Start Sharing"))));
+            w.pointer(share, true);
             w.pointer(share, false);
+            // Allow the first sizing pass even with a single-pass egui backend.
+            w.frame(vec![]);
             let output = w.frame(vec![]);
             assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Text(text) if text.galley.text() == tr!("开始共享", "Start Sharing"))));
