@@ -20,6 +20,7 @@
 #include <limits>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "mf_decoder_gpu.h"
 
@@ -323,10 +324,10 @@ class Decoder {
                 nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &immediate);
             if (FAILED(hr)) return hr;
         }
-        if (gpuOutput) {
+        if (gpuOutput || advanced) {
             if (FAILED(hr = device.As(&videoDevice))) return hr;
-            if (FAILED(hr = immediate.As(&videoContext))) return hr;
         }
+        if (gpuOutput && FAILED(hr = immediate.As(&videoContext))) return hr;
         ComPtr<ID3D11Multithread> multithread;
         if (FAILED(hr = immediate.As(&multithread))) return hr;
         multithread->SetMultithreadProtected(TRUE);
@@ -405,7 +406,7 @@ class Decoder {
         inputId = outputId = 0;
         HRESULT hr;
         if (advanced) {
-            if (!candidate || !useHardware || !gpuOutput) return E_INVALIDARG;
+            if (!candidate || !useHardware) return E_INVALIDARG;
             activation = candidate;
             hr = activation->ActivateObject(IID_PPV_ARGS(&transform));
         } else {
@@ -655,6 +656,7 @@ class Decoder {
         }
 
         immediate->CopySubresourceRegion(slot.staging.Get(), 0, 0, 0, 0, texture.Get(), index, nullptr);
+        slot.submitted = Clock::now();
         copiesQueued = true;
         return S_OK;
     }
@@ -713,8 +715,8 @@ class Decoder {
         if (FAILED(hr = sample->GetBufferByIndex(0, &buffer))) return hr;
         ComPtr<IMFDXGIBuffer> dxgi;
         slot.dxgi = SUCCEEDED(buffer.As(&dxgi));
+        if ((gpuOutput || advanced) && !slot.dxgi) return MF_E_UNSUPPORTED_D3D_TYPE;
         if (gpuOutput) {
-            if (!slot.dxgi) return MF_E_UNSUPPORTED_D3D_TYPE;
             // Retain the MF surface even on a failed wait until the context is freed.
             slot.sample = sample;
             if (FAILED(hr = renderTexture(dxgi.Get(), slot))) return hr;
@@ -741,7 +743,11 @@ class Decoder {
         if (!pendingFrames) return S_FALSE;
         auto& slot = frames[firstFrame];
         const HRESULT hr = slot.dxgi ? readTexture(slot, dst, waitMs) : readMemory(slot, dst);
-        if (slot.dxgi && hr == DXGI_ERROR_WAS_STILL_DRAWING) return mapPending;
+        if (slot.dxgi && hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+            if (advanced && Clock::now() - slot.submitted >= compressedOutputWait)
+                return DXGI_ERROR_WAIT_TIMEOUT;
+            return mapPending;
+        }
         if (hr == S_OK) *pts = slot.pts;
         slot.buffer.Reset();
         slot.sample.Reset();
@@ -886,6 +892,34 @@ class Decoder {
         return S_OK;
     }
 
+    HRESULT makeCompressedInput(const BYTE* data, DWORD size, LONGLONG time, IMFSample** input) {
+        if (!data) return S_OK;
+        bool clean;
+        if (videoCodec == VideoCodec::Av1) {
+            Av1Obus obus{};
+            if (!inspectAv1(data, size, av1Reduced, obus) || !obus.frame)
+                return MF_E_INVALID_STREAM_DATA;
+            if (obus.sequence) av1Reduced = obus.reduced;
+            clean = obus.key && obus.sequence;
+        } else {
+            clean = advanced ? isHevcRandomAccess(data, size) : isIdr(data, size);
+        }
+        return makeInput(data, size, time, clean, discontinuity, input);
+    }
+
+    int pushAdvancedReadback(const BYTE* data, DWORD size, LONGLONG time,
+                             BYTE* dst, DWORD waitMs, LONGLONG* pts) {
+        // Keep the hardware MFT and stage NV12 directly, bypassing the
+        // video processor and its BGRA presentation query.
+        ComPtr<IMFSample> input;
+        const HRESULT sample = makeCompressedInput(data, size, time, &input);
+        if (FAILED(sample)) return sample;
+        const HRESULT decoded = decodeAdvanced(input.Get());
+        if (FAILED(decoded)) return decoded;
+        const HRESULT output = readback(dst, waitMs, pts);
+        return output == S_FALSE && inFlight ? ReadbackPending : readbackResult(output);
+    }
+
 public:
     Decoder(UINT w, UINT h, bool gpu = false, ID3D11Device* renderDevice = nullptr,
             VideoCodec codec = VideoCodec::H264)
@@ -916,6 +950,7 @@ public:
     int push(const BYTE* data, DWORD size, LONGLONG time, BYTE* dst, DWORD waitMs, LONGLONG* pts) {
         if (gpuOutput) return E_INVALIDARG;
         if (!transform) return E_FAIL;
+        if (advanced) return pushAdvancedReadback(data, size, time, dst, waitMs, pts);
         if (!data) {
             const HRESULT hr = readback(dst, waitMs, pts);
             if (FAILED(hr) && hardware) {
@@ -963,20 +998,8 @@ public:
     int pushGpu(const BYTE* data, DWORD size, LONGLONG time, void** texture, LONGLONG* pts) {
         if (!gpuOutput || !transform) return E_INVALIDARG;
         ComPtr<IMFSample> input;
-        if (data) {
-            bool clean;
-            if (videoCodec == VideoCodec::Av1) {
-                Av1Obus obus{};
-                if (!inspectAv1(data, size, av1Reduced, obus) || !obus.frame)
-                    return MF_E_INVALID_STREAM_DATA;
-                if (obus.sequence) av1Reduced = obus.reduced;
-                clean = obus.key && obus.sequence;
-            } else {
-                clean = advanced ? isHevcRandomAccess(data, size) : isIdr(data, size);
-            }
-            HRESULT hr = makeInput(data, size, time, clean, discontinuity, &input);
-            if (FAILED(hr)) return hr;
-        }
+        const HRESULT sample = makeCompressedInput(data, size, time, &input);
+        if (FAILED(sample)) return sample;
         const HRESULT hr = advanced ? decodeAdvanced(input.Get()) : (input ? decode(input.Get()) : S_FALSE);
         if (FAILED(hr)) return hr;
         if (!pendingFrames) return NoOutput;
@@ -1087,11 +1110,12 @@ extern "C" void* rcr_mf_decoder_new_gpu(uint32_t width, uint32_t height, void* d
     }
 }
 
-static void* newAdvancedDecoder(uint32_t width, uint32_t height, void* device, VideoCodec codec) {
+static void* newAdvancedDecoder(uint32_t width, uint32_t height, void* device, VideoCodec codec,
+                                bool gpuOutput = true) {
     if (!width || !height || width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
         || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) return nullptr;
     try {
-        auto decoder = std::make_unique<Decoder>(width, height, true, static_cast<ID3D11Device*>(device), codec);
+        auto decoder = std::make_unique<Decoder>(width, height, gpuOutput, static_cast<ID3D11Device*>(device), codec);
         return SUCCEEDED(decoder->start()) ? decoder.release() : nullptr;
     } catch (...) {
         return nullptr;
@@ -1106,7 +1130,15 @@ extern "C" void* rcr_mf_decoder_new_av1_gpu(uint32_t width, uint32_t height, voi
     return newAdvancedDecoder(width, height, device, VideoCodec::Av1);
 }
 
-extern "C" int rcr_mf_av1_decode_available(RcrMfDecoderProbe* diagnostic) {
+extern "C" void* rcr_mf_decoder_new_hevc_readback(uint32_t width, uint32_t height) {
+    return newAdvancedDecoder(width, height, nullptr, VideoCodec::Hevc, false);
+}
+
+extern "C" void* rcr_mf_decoder_new_av1_readback(uint32_t width, uint32_t height) {
+    return newAdvancedDecoder(width, height, nullptr, VideoCodec::Av1, false);
+}
+
+static int probeAv1Frame(RcrMfDecoderProbe& diagnostic, bool gpuOutput) {
     // libaom AV1 Main 8-bit, 320x256, one red keyframe with its sequence header.
     constexpr BYTE key[] = {
         0x12, 0x00, 0x0a, 0x0b, 0x00, 0x00, 0x00, 0x04, 0x3c, 0xff, 0xfc, 0xda, 0xf9,
@@ -1114,7 +1146,6 @@ extern "C" int rcr_mf_av1_decode_available(RcrMfDecoderProbe* diagnostic) {
         0x01, 0xc5, 0x78, 0xa6, 0xff, 0x6d, 0x77, 0xe4, 0xdd, 0xa0, 0xf2, 0x10, 0x2d,
         0x8e, 0x2d, 0xd4, 0xbb, 0x93, 0xf5, 0x51, 0x9f, 0x80, 0x70, 0x10,
     };
-    *diagnostic = {};
     try {
         // This matches the default adapter selected by the probe's D3D11CreateDevice.
         ComPtr<IDXGIFactory1> factory;
@@ -1123,33 +1154,56 @@ extern "C" int rcr_mf_av1_decode_available(RcrMfDecoderProbe* diagnostic) {
         if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))
             && SUCCEEDED(factory->EnumAdapters1(0, &adapter))
             && SUCCEEDED(adapter->GetDesc1(&adapterDesc))) {
-            diagnostic->gpuVendor = adapterDesc.VendorId;
-            diagnostic->gpuDevice = adapterDesc.DeviceId;
+            diagnostic.gpuVendor = adapterDesc.VendorId;
+            diagnostic.gpuDevice = adapterDesc.DeviceId;
         }
-        Decoder probe(320, 256, true, nullptr, VideoCodec::Av1);
+        Decoder probe(320, 256, gpuOutput, nullptr, VideoCodec::Av1);
         const HRESULT startup = probe.start();
         if (FAILED(startup)) {
-            diagnostic->nativeError = startup;
+            diagnostic.nativeError = startup;
             return 0;
         }
-        diagnostic->stage = 1;
+        diagnostic.stage = 1;
         int64_t pts = -1;
         void* texture = nullptr;
-        int status = probe.pushGpu(key, sizeof(key), 0, &texture, &pts);
-        const auto deadline = Clock::now() + std::chrono::milliseconds(250);
-        while (status == NoOutput && Clock::now() < deadline) {
+        std::vector<BYTE> pixels(gpuOutput ? 0 : probe.outputBytes());
+        const auto submit = [&](const BYTE* data, DWORD size) {
+            return gpuOutput ? probe.pushGpu(data, size, 0, &texture, &pts)
+                             : probe.push(data, size, 0, pixels.data(), 0, &pts);
+        };
+        int status = submit(key, sizeof(key));
+        const auto deadline = Clock::now() + (gpuOutput ? std::chrono::milliseconds(250)
+                                                        : compressedOutputWait);
+        while ((status == NoOutput || status == ReadbackPending) && Clock::now() < deadline) {
             Sleep(1);
-            status = probe.pushGpu(nullptr, 0, 0, &texture, &pts);
+            status = submit(nullptr, 0);
         }
         if (texture) static_cast<ID3D11Texture2D*>(texture)->Release();
-        if (status == FrameReady && texture && pts == 0) return 1;
-        if (status == NoOutput) return -1;
-        diagnostic->nativeError = status < 0 ? status : E_UNEXPECTED;
+        if (status == FrameReady && pts == 0) {
+            if (gpuOutput && texture) return 1;
+            if (!gpuOutput && pixels[2] > 200 && pixels[1] < 24 && pixels[0] < 24) return 2;
+        }
+        if (status == NoOutput || status == ReadbackPending) return -1;
+        diagnostic.nativeError = status < 0 ? status : E_UNEXPECTED;
         return 0;
     } catch (...) {
-        diagnostic->nativeError = E_FAIL;
+        diagnostic.nativeError = E_FAIL;
         return 0;
     }
+}
+
+extern "C" int rcr_mf_av1_decode_available(RcrMfDecoderProbe* diagnostic, bool forceReadback) {
+    *diagnostic = {};
+    if (forceReadback) return probeAv1Frame(*diagnostic, false);
+    const int status = probeAv1Frame(*diagnostic, true);
+    if (status > 0) return status;
+    RcrMfDecoderProbe readback{};
+    const int recovered = probeAv1Frame(readback, false);
+    if (recovered > 0) {
+        *diagnostic = readback;
+        return recovered;
+    }
+    return status;
 }
 
 extern "C" int rcr_mf_hevc_decode_available() {

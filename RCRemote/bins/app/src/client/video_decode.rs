@@ -43,6 +43,10 @@ pub(super) fn av1_decode_available() -> bool {
 }
 
 #[cfg(windows)]
+static AV1_READBACK_REQUIRED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
 pub(super) fn av1_decode_available() -> bool {
     use crate::telemetry::codec::{diagnostic, probe};
     use rcremote::hub::{CodecResult, CodecStage, DiagnosticCodec};
@@ -53,10 +57,14 @@ pub(super) fn av1_decode_available() -> bool {
         probe(diagnostic(DiagnosticCodec::Av1, CodecStage::DecoderInit, CodecResult::Unavailable, start.elapsed()));
         return false;
     }
-    let status = unsafe { gpu::rcr_mf_av1_decode_available(&mut native) };
+    let status = unsafe { gpu::rcr_mf_av1_decode_available(&mut native, false) };
+    if status == 2 {
+        AV1_READBACK_REQUIRED.store(true, std::sync::atomic::Ordering::Relaxed);
+        rcremote::warn2!("av1_gpu_presentation_probe_recovered output=staged_hardware_decode");
+    }
     let stage = if native.stage == 0 { CodecStage::DecoderInit } else { CodecStage::DecoderFrame };
     let result = match status {
-        1 => CodecResult::Passed,
+        1 | 2 => CodecResult::Passed,
         -1 => CodecResult::Timeout,
         _ => CodecResult::Failed,
     };
@@ -82,6 +90,8 @@ const FRAME_TICK: i64 = 166_667;
 const READBACK_BUDGET: Duration = Duration::from_millis(250);
 #[cfg(windows)]
 const READBACK_MAX_BACKOFF: Duration = Duration::from_millis(8);
+#[cfg(windows)]
+const ADVANCED_READBACK_BUDGET: Duration = Duration::from_millis(800);
 
 #[cfg(windows)]
 extern "C" {
@@ -136,6 +146,7 @@ struct H264Decoder {
     readback: Option<ReadbackWake>,
     recovery: Option<KeyframeRecovery>,
     produced_frame: bool,
+    texture_timed_out: bool,
 }
 
 #[cfg(windows)]
@@ -147,10 +158,10 @@ struct ReadbackWake {
 
 #[cfg(windows)]
 impl ReadbackWake {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, budget: Duration) -> Self {
         Self {
             at: now,
-            expires: now + READBACK_BUDGET,
+            expires: now + budget,
             backoff: Duration::from_millis(1),
         }
     }
@@ -169,6 +180,8 @@ impl H264Decoder {
             match (codec, gpu) {
                 (VIDEO_CODEC_AV1, true) => gpu::rcr_mf_decoder_new_av1_gpu(size[0], size[1], ptr::null_mut()),
                 (VIDEO_CODEC_HEVC, true) => gpu::rcr_mf_decoder_new_hevc_gpu(size[0], size[1], ptr::null_mut()),
+                (VIDEO_CODEC_AV1, false) => gpu::rcr_mf_decoder_new_av1_readback(size[0], size[1]),
+                (VIDEO_CODEC_HEVC, false) => gpu::rcr_mf_decoder_new_hevc_readback(size[0], size[1]),
                 (VIDEO_CODEC_H264, true) => gpu::rcr_mf_decoder_new_gpu(size[0], size[1], ptr::null_mut()),
                 (VIDEO_CODEC_H264, false) => rcr_mf_decoder_new(size[0], size[1]),
                 _ => return None,
@@ -185,6 +198,7 @@ impl H264Decoder {
             readback: None,
             recovery: None,
             produced_frame: false,
+            texture_timed_out: false,
         })
     }
 
@@ -223,6 +237,7 @@ impl H264Decoder {
                     Ok((Decoded::Frame(FramePixels::Gpu(texture)), Some(frame_id.wrapping_sub(lag))))
                 }
                 Err(status) => {
+                    self.texture_timed_out = status == gpu::TEXTURE_WAIT_TIMEOUT;
                     rcremote::warn2!("gpu_decode_failed codec={} status={status:#x}", self.codec);
                     Err(DecodeError::HardwareUnavailable)
                 }
@@ -280,15 +295,24 @@ impl H264Decoder {
         }
     }
 
+    fn readback_budget(&self) -> Duration {
+        if !self.gpu && uses_advanced_decoder(self.codec) {
+            ADVANCED_READBACK_BUDGET
+        } else {
+            READBACK_BUDGET
+        }
+    }
+
     fn schedule_remaining_readback(&mut self) {
         let more = unsafe { rcr_mf_decoder_has_readback(self.handle.as_ptr()) != 0 };
-        self.readback = more.then(|| ReadbackWake::new(Instant::now()));
+        self.readback = more.then(|| ReadbackWake::new(Instant::now(), self.readback_budget()));
     }
 
     fn defer_readback(&mut self, polling: bool) {
         if polling || self.readback.is_none() {
             let now = Instant::now();
-            let wake = self.readback.get_or_insert_with(|| ReadbackWake::new(now));
+            let budget = self.readback_budget();
+            let wake = self.readback.get_or_insert_with(|| ReadbackWake::new(now, budget));
             if now >= wake.expires {
                 // The next video input can still retrieve a delayed output.
                 self.readback = None;
@@ -308,8 +332,13 @@ impl Drop for H264Decoder {
 }
 
 #[cfg(windows)]
+fn uses_advanced_decoder(codec: u8) -> bool {
+    matches!(codec, VIDEO_CODEC_HEVC | VIDEO_CODEC_AV1)
+}
+
+#[cfg(windows)]
 fn allow_decoder_restart(codec: u8, produced: bool, last: Option<(u8, Instant)>, now: Instant) -> bool {
-    produced && matches!(codec, VIDEO_CODEC_HEVC | VIDEO_CODEC_AV1)
+    produced && uses_advanced_decoder(codec)
         && !last.is_some_and(|(id, at)| id == codec && now.duration_since(at) < Duration::from_secs(30))
 }
 
@@ -323,6 +352,50 @@ fn decoder_restart_requires_real_output_and_limits_repeated_failures() {
     assert!(allow_decoder_restart(VIDEO_CODEC_HEVC, true, last, now));
     assert!(!allow_decoder_restart(VIDEO_CODEC_AV1, true, last, now + Duration::from_secs(29)));
     assert!(allow_decoder_restart(VIDEO_CODEC_AV1, true, last, now + Duration::from_secs(30)));
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires an AV1 hardware decoder"]
+fn av1_staged_hardware_decoder_produces_a_red_frame() {
+    let mut probe = gpu::MfDecoderProbe::default();
+    let result = unsafe { gpu::rcr_mf_av1_decode_available(&mut probe, true) };
+    assert_eq!(result, 2, "AV1 staging probe failed at stage {} with {:#010x}", probe.stage, probe.native_error);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires HEVC hardware encode and decode"]
+fn hevc_texture_timeout_recovers_with_hardware_readback() {
+    use crate::hardware_video::Encoder;
+
+    let size = [320, 256];
+    let mut stalled = H264Decoder::new(1, size, true, VIDEO_CODEC_HEVC).unwrap();
+    stalled.texture_timed_out = true;
+    let mut session = VideoDecoder { h264: Some(stalled), ..Default::default() };
+    assert!(matches!(
+        session.finish_h264(Err(DecodeError::HardwareUnavailable)),
+        Ok(Decoded::HardwareNeedsKeyframe)
+    ));
+    assert_eq!(session.staged_output_codecs, 1 << VIDEO_CODEC_HEVC);
+    assert!(session.h264.is_none());
+
+    let mut decoder = H264Decoder::new(1, size, false, VIDEO_CODEC_HEVC).unwrap();
+    let mut encoder = Encoder::with_video_codec(size[0], size[1], 60, 2_000, VIDEO_CODEC_HEVC).unwrap();
+    let input = [0, 0, 255, 255].repeat((size[0] * size[1]) as usize);
+    let key = (0..60).find_map(|_| encoder.push(&input, size[0] * 4, true).unwrap().1)
+        .expect("HEVC encoder produced no access unit");
+    assert!(key.idr);
+    let mut output = decoder.push(0, &key.bytes);
+    let deadline = Instant::now() + ADVANCED_READBACK_BUDGET;
+    while matches!(output, Ok((Decoded::Buffered, _))) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+        output = decoder.read(None);
+    }
+    let Ok((Decoded::Frame(FramePixels::Cpu(pixels)), Some(0))) = output else {
+        panic!("HEVC hardware readback did not produce the first frame");
+    };
+    assert!(pixels[2] > 200 && pixels[1] < 24 && pixels[0] < 24);
 }
 
 #[derive(Default)]
@@ -341,6 +414,8 @@ pub(super) struct VideoDecoder {
     surface_formats: u8,
     #[cfg(windows)]
     gpu_failed: bool,
+    #[cfg(windows)]
+    staged_output_codecs: u8,
     #[cfg(windows)]
     last_decoder_restart: Option<(u8, Instant)>,
     pub(super) last_packet: Option<u32>,
@@ -369,7 +444,7 @@ impl VideoDecoder {
 
     pub(super) fn reset_stream(&mut self) {
         #[cfg(windows)]
-        let gpu_failed = self.gpu_failed;
+        let (gpu_failed, staged_output_codecs) = (self.gpu_failed, self.staged_output_codecs);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let formats = self.surface_formats;
         *self = Self::default();
@@ -378,6 +453,7 @@ impl VideoDecoder {
         #[cfg(windows)]
         {
             self.gpu_failed = gpu_failed;
+            self.staged_output_codecs = staged_output_codecs;
         }
     }
 
@@ -469,8 +545,8 @@ impl VideoDecoder {
         let width = u32::from(begin.width);
         let height = u32::from(begin.height);
         let size = [width, height];
-        let requires_gpu = wire_codec != VIDEO_CODEC_H264;
-        if requires_gpu && (!self.gpu_enabled || !crate::hardware_video::supports_size(width, height)) {
+        let advanced = uses_advanced_decoder(wire_codec);
+        if advanced && (!self.gpu_enabled || !crate::hardware_video::supports_size(width, height)) {
             self.discard_h264();
             return Err(DecodeError::HardwareUnavailable);
         }
@@ -484,7 +560,14 @@ impl VideoDecoder {
         let continuous = self
             .last_packet
             .is_some_and(|id| id.wrapping_add(1) == begin.frame_id);
-        let mut want_gpu = requires_gpu || (self.gpu_enabled && !self.gpu_failed);
+        let use_readback = if advanced {
+            self.staged_output_codecs & (1 << wire_codec) != 0
+                || (wire_codec == VIDEO_CODEC_AV1
+                    && AV1_READBACK_REQUIRED.load(std::sync::atomic::Ordering::Relaxed))
+        } else {
+            self.gpu_failed
+        };
+        let mut want_gpu = self.gpu_enabled && !use_readback;
         if self
             .h264
             .as_ref()
@@ -506,7 +589,7 @@ impl VideoDecoder {
                 return Ok(Decoded::Buffered);
             }
             if matches!(h264.recovery.take(), Some(KeyframeRecovery::Flush)) && !h264.flush() {
-                if h264.gpu && !requires_gpu {
+                if h264.gpu && !advanced {
                     self.gpu_failed = true;
                     want_gpu = false;
                     rcremote::warn2!("h264_gpu_decode_failed stage=flush");
@@ -523,16 +606,17 @@ impl VideoDecoder {
             if want_gpu {
                 self.h264 = H264Decoder::new(packet.epoch, size, true, wire_codec);
                 if self.h264.is_none() {
-                    if requires_gpu {
-                        return Err(DecodeError::HardwareUnavailable);
+                    if advanced {
+                        self.staged_output_codecs |= 1 << wire_codec;
+                    } else {
+                        self.gpu_failed = true;
                     }
-                    self.gpu_failed = true;
-                    rcremote::warn2!("h264_gpu_decoder_unavailable stage=init");
+                    rcremote::warn2!("gpu_decoder_unavailable codec={wire_codec} stage=init");
                 }
             }
             if self.h264.is_none() {
                 self.h264 = Some(
-                    H264Decoder::new(packet.epoch, size, false, VIDEO_CODEC_H264)
+                    H264Decoder::new(packet.epoch, size, false, wire_codec)
                         .ok_or(DecodeError::HardwareUnavailable)?,
                 );
             }
@@ -541,7 +625,7 @@ impl VideoDecoder {
         }
         let h264 = self.h264.as_mut().unwrap();
         let mut result = h264.push(begin.frame_id, packet.payload());
-        if !requires_gpu && h264.gpu && result.is_err() {
+        if !advanced && h264.gpu && result.is_err() {
             self.gpu_failed = true;
             self.h264 = None;
             if !begin.is_keyframe() {
@@ -575,6 +659,11 @@ impl VideoDecoder {
                 // A working transform can fail transiently during either push or
                 // readback. Drop all old references and restart at an IDR once.
                 if let Some(decoder) = self.h264.take() {
+                    if decoder.texture_timed_out && uses_advanced_decoder(decoder.codec) {
+                        self.staged_output_codecs |= 1 << decoder.codec;
+                        rcremote::warn2!("video_decoder_readback codec={} reason=texture_wait_timeout", decoder.codec);
+                        return Ok(Decoded::HardwareNeedsKeyframe);
+                    }
                     let now = Instant::now();
                     if matches!(error, DecodeError::HardwareUnavailable)
                         && allow_decoder_restart(decoder.codec, decoder.produced_frame, self.last_decoder_restart, now)

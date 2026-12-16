@@ -21,14 +21,18 @@ extern "C" int rcr_mf_hevc_decode_available();
 // AV1 Main 8-bit with the same D3D11 output ABI. Input uses sized low-overhead
 // OBUs, with the sequence header carried in-band at each random-access frame.
 extern "C" void* rcr_mf_decoder_new_av1_gpu(uint32_t width, uint32_t height, void* device);
-// Decode a known AV1 keyframe through the GPU texture path.
+// Hardware-only staging output for drivers whose video processor stalls.
+extern "C" void* rcr_mf_decoder_new_hevc_readback(uint32_t width, uint32_t height);
+extern "C" void* rcr_mf_decoder_new_av1_readback(uint32_t width, uint32_t height);
+
+// Decode a known AV1 keyframe. Return 1 for GPU texture, 2 for staging output.
 struct RcrMfDecoderProbe {
     uint32_t stage; // 0: initialization, 1: test frame
     uint32_t nativeError;
     uint32_t gpuVendor;
     uint32_t gpuDevice;
 };
-extern "C" int rcr_mf_av1_decode_available(RcrMfDecoderProbe* diagnostic);
+extern "C" int rcr_mf_av1_decode_available(RcrMfDecoderProbe* diagnostic, bool forceReadback);
 
 // Calls on a decoder must be serialized. Submit one access unit or poll with
 // null/zero input. PTS is in 100 ns units. Returns 0 for no output, 1 for a
