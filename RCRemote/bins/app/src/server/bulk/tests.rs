@@ -159,6 +159,134 @@ fn expect(receiver: &mpsc::Receiver<Frame>, kind: MsgType, seq: u32) -> Frame {
 }
 
 #[test]
+fn clipboard_file_frames_require_enabled_bulk_and_a_capability_exchange() {
+    let (conn, _incoming, replies) = fixture(None);
+    let writer = Arc::new(Mutex::new(conn.into_split().1));
+    let paste = PasteContext {
+        ticket: Arc::new(PasteTicket::new()),
+        alive: Arc::new(AtomicBool::new(true)),
+        control: writer.clone(),
+    };
+    let mut traffic = Traffic::with_recv_dir(1, std::env::temp_dir());
+    let cap = || {
+        Frame::new(
+            MsgType::ClipboardImageCapability,
+            0,
+            clip_files::CAPABILITY.to_vec(),
+        )
+    };
+    let id = clip_files::FLAG | 1;
+    let offer = || Frame::new(MsgType::FileOffer, id, vec![]);
+    for (enabled, bulk) in [(false, Some(&paste)), (true, None)] {
+        traffic
+            .handle(
+                Frame::new(MsgType::ClipboardMode, 0, vec![u8::from(enabled)]),
+                &writer,
+                bulk,
+            )
+            .unwrap();
+        traffic.handle(cap(), &writer, bulk).unwrap();
+        traffic.handle(offer(), &writer, bulk).unwrap();
+        assert!(replies.try_recv().is_err());
+    }
+
+    let image_cap = crate::clip_sync::BOUND_PASTE_CAPABILITY.to_vec();
+    traffic
+        .handle(
+            Frame::new(MsgType::ClipboardImageCapability, 0, image_cap.clone()),
+            &writer,
+            Some(&paste),
+        )
+        .unwrap();
+    assert_eq!(
+        expect(&replies, MsgType::ClipboardImageCapability, 0).payload,
+        image_cap
+    );
+    traffic.handle(offer(), &writer, Some(&paste)).unwrap();
+    assert!(replies.try_recv().is_err());
+
+    traffic.handle(cap(), &writer, Some(&paste)).unwrap();
+    assert_eq!(
+        expect(&replies, MsgType::ClipboardImageCapability, 0).payload,
+        clip_files::CAPABILITY
+    );
+    traffic.handle(offer(), &writer, Some(&paste)).unwrap();
+    // No incoming batch exists, so Incoming rejects this offer on the bulk stream.
+    assert_eq!(expect(&replies, MsgType::FileAccept, id).payload[0], 0);
+
+    traffic
+        .handle(
+            Frame::new(MsgType::ClipboardMode, 0, vec![0]),
+            &writer,
+            Some(&paste),
+        )
+        .unwrap();
+    traffic.handle(offer(), &writer, Some(&paste)).unwrap();
+    assert!(replies.try_recv().is_err());
+}
+
+#[test]
+fn clipboard_file_replies_do_not_complete_or_cancel_normal_downloads() {
+    let (conn, _incoming, _replies) = fixture(None);
+    let writer = Arc::new(Mutex::new(conn.into_split().1));
+    let paste = PasteContext {
+        ticket: Arc::new(PasteTicket::new()),
+        alive: Arc::new(AtomicBool::new(true)),
+        control: writer.clone(),
+    };
+    let mut traffic = Traffic::with_recv_dir(1, std::env::temp_dir());
+    traffic.clipboard_enabled = true;
+    traffic.file_clipboard_peer = true;
+    let download = DOWNLOAD_FLAG | 1;
+    let files = clip_files::FLAG | download;
+    let (download_replies, download_responses) = mpsc::channel();
+    let (file_replies, file_responses) = mpsc::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let download_cancelled = Arc::new(AtomicBool::new(false));
+    traffic.download.lock().unwrap().replace(Download {
+        id: download,
+        cancelled: download_cancelled.clone(),
+        replies: download_replies,
+    });
+    traffic.file_clipboard_send = Some(ClipboardFileSend {
+        id: files,
+        replies: file_replies,
+        cancelled: cancelled.clone(),
+        thread: thread::spawn(|| {}),
+    });
+
+    for id in [files + 1, files, files] {
+        traffic
+            .handle(
+                Frame::new(MsgType::FileResult, id, transfer::response(true, "", false)),
+                &writer,
+                Some(&paste),
+            )
+            .unwrap();
+    }
+    for _ in 0..2 {
+        assert!(matches!(
+            file_responses.try_recv(),
+            Ok(transfer::Reply::Saved)
+        ));
+    }
+    assert!(file_responses.try_recv().is_err());
+    assert!(download_responses.try_recv().is_err());
+
+    traffic
+        .handle(
+            Frame::new(MsgType::FileCancel, files, vec![]),
+            &writer,
+            Some(&paste),
+        )
+        .unwrap();
+    assert!(cancelled.load(Ordering::Acquire));
+    assert!(traffic.file_clipboard_send.is_none());
+    assert!(!download_cancelled.load(Ordering::Acquire));
+    assert!(traffic.download.lock().unwrap().is_some());
+}
+
+#[test]
 fn stalled_bulk_upload_preserves_control_and_replies_on_the_right_stream() {
     let (release, gate) = mpsc::channel();
     let (bulk, send, bulk_out) = fixture(Some(gate));

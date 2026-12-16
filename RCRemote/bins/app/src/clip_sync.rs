@@ -340,12 +340,24 @@ enum Delivery<R> {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ControllerClipboard {
     active: Option<u64>,
+    #[cfg(windows)]
+    last_active: Option<u64>,
     forwarded: Option<u32>,
     focus_epoch: u64,
 }
 
 #[allow(private_bounds)]
 impl ControllerClipboard {
+    #[cfg(windows)]
+    pub(crate) fn active_epoch(&self, session: u64) -> Option<u64> {
+        (self.active == Some(session)).then_some(self.focus_epoch)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn can_receive_files(&self, session: u64) -> bool {
+        self.last_active == Some(session)
+    }
+
     pub(crate) fn confirm(&mut self, session: u64, observed: Self) -> bool {
         if self.active != Some(session)
             || observed.active != Some(session)
@@ -361,6 +373,10 @@ impl ControllerClipboard {
         if active {
             if self.active != Some(session) {
                 self.active = Some(session);
+                #[cfg(windows)]
+                {
+                    self.last_active = Some(session);
+                }
                 self.focus_epoch = self.focus_epoch.wrapping_add(1);
             }
         } else if self.active == Some(session) {

@@ -1,6 +1,8 @@
 //! 主控的输入发送与接收解码独立运行，绘制只取最新的完整画布。
 
 use crate::tr;
+#[cfg(windows)]
+use crate::clip_files;
 use crate::clip_sync::{
     send_scheduled_parts, ClipboardSync, ControllerClipboard, SystemClipboard, BOUND_PASTE_CAPABILITY, MAX_BOUND_TRANSFER, MULTIPART_CAPABILITY,
 };
@@ -168,7 +170,7 @@ enum Command {
     Clipboard(ClipboardWork, u64, SyncSender<()>),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct ClipboardVersion {
     local: u32,
     peer_epoch: u64,
@@ -321,6 +323,12 @@ struct Outbox {
     file_credit: FileCredit,
     clipboard_ping: Mutex<Option<(u32, SyncSender<()>)>>,
     clipboard_prepare: Mutex<Option<(u32, SyncSender<()>)>>,
+    #[cfg(windows)]
+    clipboard_files: AtomicBool,
+    #[cfg(windows)]
+    clipboard_files_enabled: AtomicBool,
+    #[cfg(windows)]
+    incoming_clipboard_files: Mutex<clip_files::Incoming>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -480,9 +488,14 @@ fn clipboard_worker(
     requests: mpsc::Receiver<PasteRequest>,
     events: &Sender<NetEvent>,
     bulk_stream: bool,
+    #[cfg(windows)] transfers: &Transfers,
 ) {
     let mut sent_image: Option<ClipboardVersion> = None;
     let mut transfer = 0;
+    #[cfg(windows)]
+    let mut files_seen = SystemClipboard.paste_sequence();
+    #[cfg(windows)]
+    let mut sent_files = None::<(ClipboardVersion, u32)>;
     let cancelled = |message: &str| emit(events, NetEvent::Error(tr!(format!("粘贴已取消：{message}"), format!("Paste cancelled · {message}"))));
     while !out.closed.load(Ordering::Acquire) {
         let request = match requests.recv_timeout(crate::clip_sync::POLL) {
@@ -504,6 +517,60 @@ fn clipboard_worker(
             std::thread::sleep(Duration::from_millis(12));
             sync = clipboard.lock().unwrap();
         }
+        drop(sync);
+        #[cfg(windows)]
+        if bulk_stream && out.clipboard_files_enabled.load(Ordering::Acquire) {
+            let focus_epoch = CLIPBOARD_FOCUS.lock().unwrap().active_epoch(session);
+            let files = if let Some(request) = &request {
+                let sequence = request.version.local;
+                let Some(paths) = clip_files::paste_paths(sequence) else {
+                    cancelled(tr!("无法读取快捷键按下时的剪贴板内容。", "Could not read the clipboard when the shortcut was pressed."));
+                    continue;
+                };
+                paths.map(|paths| (sequence, paths))
+            } else if focus_epoch.is_some() && out.clipboard_files.load(Ordering::Acquire) && !transfers.uploading() {
+                clip_files::local_change(&mut files_seen)
+            } else {
+                None
+            };
+            if let Some((local, paths)) = files {
+                let version = ClipboardVersion { local, peer_epoch: epoch };
+                let id = if focus_epoch.is_none() {
+                    Err(tr!("活动会话已切换。", "The active session changed.").into())
+                } else if !out.clipboard_files.load(Ordering::Acquire) {
+                    Err(tr!("请更新被控端以支持文件剪贴板。", "Update the remote device to sync clipboard files.").into())
+                } else if let Some((_, id)) = sent_files.filter(|(sent, _)| *sent == version) {
+                    Ok(id)
+                } else {
+                    transfers.send_clipboard_files(out, epoch, paths)
+                };
+                match id {
+                    Ok(id) => {
+                        sent_files = Some((version, id));
+                        if let Some(request) = request {
+                            let result = out.write_clipboard(ClipboardWork::Prepare(id), epoch);
+                            if CLIPBOARD_FOCUS.lock().unwrap().active_epoch(session) != focus_epoch {
+                                cancelled(tr!("活动会话已切换。", "The active session changed."));
+                            } else if result.and_then(|_| out.write_clipboard(ClipboardWork::Paste(request.stroke, id), epoch)).is_err() {
+                                sent_files = None;
+                                cancelled(tr!("被控端无法确认文件剪贴板。", "The remote device could not confirm the file clipboard."));
+                            }
+                        }
+                    }
+                    Err(error) if request.is_some() => cancelled(&error),
+                    Err(message) => emit(events, NetEvent::FileStatus { session, message }),
+                }
+                continue;
+            }
+            // A file list can also advertise text. Do not replace the file list
+            // just published on the peer with a fallback text representation.
+            if request.is_none() && sent_files.is_some_and(|(version, _)| version.peer_epoch == epoch
+                && version.local == SystemClipboard.paste_sequence())
+            {
+                continue;
+            }
+        }
+        let mut sync = clipboard.lock().unwrap();
         let bound = sync.can_bind_paste();
         if request.is_some() && !bound {
             cancelled(tr!("请先更新被控端，以便确认剪贴板写入结果。", "Upgrade the remote device to confirm clipboard writes."));
@@ -847,6 +914,7 @@ impl Outbox {
         session: u64,
         clipboard: &Mutex<ClipboardSync>,
         events: &Sender<NetEvent>,
+        #[cfg(windows)] transfers: &Transfers,
     ) -> Result<(), String> {
         std::thread::scope(|scope| {
             let (requests, rx) = mpsc::channel();
@@ -867,7 +935,11 @@ impl Outbox {
                 });
                 tx
             });
-            scope.spawn(move || clipboard_worker(self, session, clipboard, rx, events, separate));
+            scope.spawn(move || clipboard_worker(
+                self, session, clipboard, rx, events, separate,
+                #[cfg(windows)]
+                transfers,
+            ));
             let result = self.write_commands(requests, |f| {
                 if let Some(tx) = bulk.as_ref().filter(|_| f.uses_bulk_stream()) {
                     tx.try_send(f).map_err(|_| std::io::Error::other("QUIC bulk writer is unavailable"))
@@ -1009,7 +1081,38 @@ struct Transfers {
 
 impl Transfers {
     fn next_id(&self) -> u32 {
-        self.next.fetch_add(1, Ordering::Relaxed) % (DOWNLOAD_FLAG - 1) + 1
+        self.next.fetch_add(1, Ordering::Relaxed) % ((DOWNLOAD_FLAG >> 1) - 1) + 1
+    }
+
+    #[cfg(windows)]
+    fn uploading(&self) -> bool {
+        self.replies.lock().unwrap().is_some()
+    }
+
+    #[cfg(windows)]
+    fn send_clipboard_files(&self, out: &Outbox, epoch: u64, paths: Vec<PathBuf>) -> Result<u32, String> {
+        let id = self.next_id() | clip_files::FLAG;
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut replies = self.replies.lock().unwrap();
+            if replies.is_some() {
+                return Err(tr!("请等待当前文件发送完成。", "Wait for the current upload to finish.").into());
+            }
+            self.cancel.store(false, Ordering::Release);
+            *replies = Some((id, tx));
+        }
+        let result = clip_files::send_batch(paths, |kind, payload| {
+            if kind == MsgType::FileCancel {
+                out.send_tagged(kind, id, payload);
+                return Ok(());
+            }
+            if out.clipboard_epoch.load(Ordering::Acquire) != epoch {
+                return Err(tr!("文件传输期间剪贴板已更改。", "The clipboard changed during transfer.").into());
+            }
+            out.write_file(kind, id, payload, &self.cancel)
+        }, rx, &self.cancel);
+        self.replies.lock().unwrap().take();
+        result.map(|()| id)
     }
 
     fn stop_download(
@@ -1270,11 +1373,24 @@ impl ClientHandle {
     pub fn set_clipboard_sync(&self, enabled: bool) {
         let mut clipboard = self.clipboard.lock().unwrap();
         clipboard.set_enabled(enabled);
+        #[cfg(windows)]
+        {
+            self.out.clipboard_files_enabled.store(enabled, Ordering::Release);
+            if !enabled {
+                self.out.clipboard_files.store(false, Ordering::Release);
+                *self.out.incoming_clipboard_files.lock().unwrap() = clip_files::Incoming::default();
+                if self.transfers.replies.lock().unwrap().as_ref().is_some_and(|(id, _)| clip_files::has_flag(*id)) {
+                    self.transfers.cancel.store(true, Ordering::Release);
+                }
+            }
+        }
         if self.clipboard_enabled.swap(enabled, Ordering::AcqRel) != enabled {
             self.out.clipboard_epoch.fetch_add(1, Ordering::AcqRel);
         }
         self.send(MsgType::ClipboardMode, vec![u8::from(enabled)]);
         if let Some(capability) = clipboard.image_capability() {
+            #[cfg(windows)]
+            self.send(MsgType::ClipboardImageCapability, clip_files::CAPABILITY.to_vec());
             self.send(MsgType::ClipboardImageCapability, BOUND_PASTE_CAPABILITY.to_vec());
             self.send(
                 MsgType::ClipboardImageCapability,
@@ -1910,6 +2026,8 @@ fn receive(
     let mut prefer_video = false;
     let tx = out.clone();
     let outbound_clipboard = clipboard.clone();
+    #[cfg(windows)]
+    let outbound_transfers = transfers.clone();
     let writer_events = events.clone();
     let bulk_thread = bulk_reader.map(|reader| {
         let (out, clipboard, transfers, events) =
@@ -1917,7 +2035,11 @@ fn receive(
         std::thread::spawn(move || bulk::receive(reader, &out, &transfers, &clipboard, &events, event_session))
     });
     let write_thread = std::thread::spawn(move || {
-        tx.write(writer, bulk_writer, event_session, &outbound_clipboard, &writer_events)
+        tx.write(
+            writer, bulk_writer, event_session, &outbound_clipboard, &writer_events,
+            #[cfg(windows)]
+            &outbound_transfers,
+        )
     });
     let start = Instant::now();
     let mut decoder = VideoDecoder::default();

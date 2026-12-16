@@ -6,6 +6,9 @@ use rcremote::proto::{Frame, MsgType};
 use std::sync::{atomic::Ordering, mpsc::Sender, Mutex};
 use std::time::Instant;
 
+#[cfg(windows)]
+use crate::clip_files;
+
 pub(super) fn receive(
     mut reader: ConnReader,
     out: &Outbox,
@@ -38,6 +41,46 @@ pub(super) fn dispatch(
     events: &Sender<NetEvent>,
     event_session: u64,
 ) {
+    #[cfg(windows)]
+    if f.seq & DOWNLOAD_FLAG != 0 && clip_files::has_flag(f.seq)
+        && matches!(MsgType::from_u16(f.msg_type), Some(MsgType::ClipboardFiles | MsgType::FileOffer | MsgType::FileChunk | MsgType::FileDone | MsgType::FileCancel))
+    {
+        let kind = MsgType::from_u16(f.msg_type).unwrap();
+        let id = f.seq;
+        let mut incoming = out.incoming_clipboard_files.lock().unwrap();
+        let enabled = out.clipboard_files.load(Ordering::Acquire)
+            && super::CLIPBOARD_FOCUS.lock().unwrap().can_receive_files(event_session);
+        if kind == MsgType::ClipboardFiles && enabled {
+            out.clipboard_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        if enabled {
+            if let Some(reply) = incoming.handle_with(f, |paths, sequence| {
+                use rcremote::clipboard::{self, WriteError};
+                let focus = super::CLIPBOARD_FOCUS.lock().unwrap();
+                if !focus.can_receive_files(event_session) || !out.clipboard_files_enabled.load(Ordering::Acquire) {
+                    return Err(WriteError::Stale);
+                }
+                clipboard::set_synchronized_files(paths, sequence, event_session)
+            }) {
+                if reply.payload.first() == Some(&0) {
+                    emit(events, NetEvent::FileStatus {
+                        session: event_session,
+                        message: match transfer::reply(MsgType::FileResult, &reply.payload) {
+                            transfer::Reply::Failed(message) => message,
+                            _ => unreachable!(),
+                        },
+                    });
+                }
+                out.send_tagged(MsgType::from_u16(reply.msg_type).unwrap(), id, reply.payload);
+            }
+        } else {
+            *incoming = clip_files::Incoming::default();
+            if !matches!(kind, MsgType::FileCancel) {
+                out.send_tagged(MsgType::FileCancel, id, Vec::new());
+            }
+        }
+        return;
+    }
     match MsgType::from_u16(f.msg_type) {
         Some(MsgType::Pong) => out.bulk_pong(f.seq),
         Some(MsgType::PreparePaste) => {
@@ -91,6 +134,13 @@ pub(super) fn dispatch(
             }
         }
         Some(MsgType::ClipboardImageCapability) => {
+            #[cfg(windows)]
+            if f.seq == 0 && f.payload == clip_files::CAPABILITY {
+                if out.clipboard_files_enabled.load(Ordering::Acquire) {
+                    out.clipboard_files.store(true, Ordering::Release);
+                }
+                return;
+            }
             clipboard.lock().unwrap().accept_image_capability(&f.payload);
         }
         Some(kind @ (MsgType::ClipboardSync | MsgType::ClipboardImage)) => {

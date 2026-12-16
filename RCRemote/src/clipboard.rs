@@ -9,6 +9,7 @@ use image::{
     DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, Limits, RgbaImage,
 };
 use std::io::Cursor;
+use std::path::PathBuf;
 use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
@@ -22,8 +23,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 
+mod drop_files;
+
 const CF_UNICODETEXT: u32 = 13;
 const CF_DIB: u32 = 8;
+const CF_HDROP: u32 = 15;
 const CF_DIBV5: u32 = 17;
 const MAX_CHARS: usize = 1_000_000;
 const MAX_NATIVE_IMAGE_BYTES: usize = 40 * 1024 * 1024;
@@ -58,6 +62,8 @@ enum Format {
     Bmp,
     MimeBmp,
     Text,
+    FileDrop,
+    PreferredDropEffect,
 }
 
 impl Format {
@@ -65,6 +71,7 @@ impl Format {
         static MIME_PNG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         static BMP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         static MIME_BMP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        static DROP_EFFECT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         match self {
             Self::Png => png_format(),
             Self::MimePng => {
@@ -77,6 +84,9 @@ impl Format {
                 *MIME_BMP.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("image/bmp")) })
             }
             Self::Text => CF_UNICODETEXT,
+            Self::FileDrop => CF_HDROP,
+            Self::PreferredDropEffect => *DROP_EFFECT
+                .get_or_init(|| unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) }),
         }
     }
 
@@ -105,6 +115,7 @@ impl Format {
                 }
                 return None;
             }
+            Self::FileDrop | Self::PreferredDropEffect => return None,
         };
         image.map(Snapshot::Image)
     }
@@ -175,6 +186,41 @@ pub fn local_snapshot(since: Option<u32>, images: bool) -> Option<(u32, Option<S
 /// Explicit pastes include synchronized content, including copies from another device.
 pub fn paste_snapshot(expected: u32, images: bool) -> Option<(u32, Option<Snapshot>)> {
     snapshot(None, Some(expected), false, images)
+}
+
+/// Observes the native file list for exactly `expected`. `None` means retry
+/// because the clipboard is busy, the sequence changed, or the format has yet
+/// to render. `Some(None)` means the generation has no usable file list,
+/// including synchronized content skipped when `only_local` is true.
+pub fn observe_file_paths(expected: u32, only_local: bool) -> Option<Option<Vec<PathBuf>>> {
+    let clipboard = OpenRead::open()?;
+    if sequence_number() != expected {
+        return None;
+    }
+    let skip = only_local && {
+        let marker = sync_format();
+        marker == 0 || unsafe { IsClipboardFormatAvailable(marker).is_ok() }
+    };
+    let data = if skip {
+        NativeData::Absent
+    } else {
+        unsafe { read_format(CF_HDROP, drop_files::MAX_BYTES) }
+    };
+    // A delayed render may have advanced the sequence inside GetClipboardData.
+    if sequence_number() != expected {
+        return None;
+    }
+    drop(clipboard);
+    let paths = decode_file_observation(data)?;
+    (sequence_number() == expected).then_some(paths)
+}
+
+fn decode_file_observation(data: NativeData) -> Option<Option<Vec<PathBuf>>> {
+    match data {
+        NativeData::Unrendered => None,
+        NativeData::Absent => Some(None),
+        NativeData::Bytes(bytes) => Some(drop_files::decode(&bytes)),
+    }
 }
 
 struct OpenRead;
@@ -401,6 +447,21 @@ pub fn set_synchronized_image(image: &RgbaImage, sequence: u32) -> bool {
         && PreparedClipboard::image(image).is_some_and(|data| data.write_synchronized(sequence))
 }
 
+/// Publishes a native file list if the clipboard still has revision `expected`.
+/// Accepts 1 to 16,384 absolute paths and up to 8 MiB of encoded data.
+pub fn set_synchronized_files(
+    paths: &[PathBuf],
+    expected: u32,
+    source: u64,
+) -> Result<WriteReceipt, WriteError> {
+    let bytes = drop_files::encode(paths).ok_or(WriteError::Failed)?;
+    const COPY: u32 = 1; // DROPEFFECT_COPY
+    PreparedClipboard(vec![
+        (Format::FileDrop, bytes),
+        (Format::PreferredDropEffect, COPY.to_le_bytes().to_vec()),
+    ]).write_revision(expected, source)
+}
+
 // Plain bottom-up 24-bit BGR for applications that only accept classic CF_DIB.
 // PNG and DIBV5 retain alpha. Composite onto white for the opaque fallback.
 fn encode_rgb_dib(image: &RgbaImage) -> Vec<u8> {
@@ -572,6 +633,22 @@ impl Drop for ClipboardMemory {
 mod tests {
     use super::*;
     use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+
+    #[test]
+    fn file_observation_retries_unrendered_data_and_resolves_absent_or_invalid_data() {
+        assert_eq!(decode_file_observation(NativeData::Unrendered), None);
+        assert_eq!(decode_file_observation(NativeData::Absent), Some(None));
+        assert_eq!(
+            decode_file_observation(NativeData::Bytes(vec![0])),
+            Some(None)
+        );
+        let paths = vec![PathBuf::from(r"C:\file.txt")];
+        let bytes = drop_files::encode(&paths).unwrap();
+        assert_eq!(
+            decode_file_observation(NativeData::Bytes(bytes)),
+            Some(Some(paths))
+        );
+    }
 
     #[test]
     fn dib_v5_preserves_color_alpha_and_row_order() {

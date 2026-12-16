@@ -37,7 +37,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-### v1.8.64 当前支持 / Current support
+### v1.8.65 当前支持 / Current support
+
+- **文件传输 / File transfer.** 从文件管理器将普通文件拖入远程窗口，即可发送到 Windows 被控端的接收目录。两端均使用支持该功能的 Windows 客户端、已开启剪贴板同步时，也可以在两端复制和粘贴文件。 Drop regular files from your file manager onto the session window to send them to the Windows host's Received folder. With file clipboard support and clipboard sync enabled on both Windows devices, you can also copy and paste files in either direction.
+- **远控数据面板 / Remote session data.** 画面右下角的数据面板可显示线路、帧率、码率和延迟，鼠标点击和滚动直接传到画面。 The lower-right session data panel shows the route, frame rate, bitrate, and latency while passing pointer and scroll input to the remote desktop.
+
+### v1.8.64
 
 - **Apple Silicon 被控 / Apple Silicon hosting.** 可在授予屏幕录制和辅助功能权限后开启 Mac 共享，支持局域网、独立中继和组织会话。组织被控须单独开启，供同一 GitHub 账号下的设备连接。HEVC 被控端减少了输入后的画面更新等待。 Mac hosting is available over LAN, standalone relay, and organization sessions after granting Screen Recording and Accessibility access. Enable organization hosting separately to accept connections from devices using the same GitHub account. HEVC hosts schedule capture to reduce input feedback latency.
 - **Windows HEVC 与 AV1 / Windows HEVC and AV1.** 硬件解码后若 D3D11 纹理呈现超时，客户端可从关键帧恢复并改用 NV12 像素读回，保留当前编码和分辨率。AV1 探测必须成功输出测试画面后才会通告支持。 If D3D11 texture presentation times out after hardware decoding, the client can recover from a keyframe using NV12 readback while keeping the selected codec and resolution. AV1 support is advertised only after the decoder successfully produces a test frame.

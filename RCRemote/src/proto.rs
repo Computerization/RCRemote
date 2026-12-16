@@ -104,6 +104,8 @@ pub enum MsgType {
     /// Advisory hint during a desktop pause. [1] means a UAC prompt may be present.
     /// [0] clears the hint. This does not grant input access.
     DesktopPauseHint = 56,
+    /// Start a batch of files for the clipboard, after both ends negotiate support.
+    ClipboardFiles = 57,
 }
 
 pub const VIDEO_CODEC_DESKTOP: u8 = 0;
@@ -181,6 +183,7 @@ impl MsgType {
             54 => DesktopAvailable,
             55 => PreparePaste,
             56 => DesktopPauseHint,
+            57 => ClipboardFiles,
             _ => return None,
         })
     }
@@ -233,7 +236,7 @@ impl Frame {
         match MsgType::from_u16(self.msg_type) {
             Some(Ping | Pong) => self.seq & BULK_PING_FLAG != 0,
             Some(ClipboardSync | ClipboardRequest | ClipboardMode | ClipboardImageCapability
-                | ClipboardImage | PreparePaste | FileOffer | FileAccept | FileChunk | FileDone
+                | ClipboardImage | ClipboardFiles | PreparePaste | FileOffer | FileAccept | FileChunk | FileDone
                 | FileCancel | FileResult | FileQuery | FileList | FileRequest | FilePreparing) => true,
             _ => false,
         }

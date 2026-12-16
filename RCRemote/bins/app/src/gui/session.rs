@@ -105,7 +105,7 @@ impl Section {
             (Self::Quality, tr!("画质", "Quality"), tr!("选择画质策略和桌面色深，或请求关键帧。", "Set the quality profile and desktop color depth, or request a keyframe.")),
             (Self::VideoCodec, tr!("视频编码", "Video codec"), tr!("选择远端画面使用的编码方式。", "Choose how the remote desktop is encoded.")),
             (Self::Bitrate, tr!("码率", "Bitrate"), tr!("查看直连状态，或设置中继传输的码率上限。", "View direct connection status or set the relay bitrate limit.")),
-            (Self::Controls, tr!("操作", "Input"), tr!("管理剪贴板、仅观看模式和传输统计。", "Manage clipboard sync, view-only mode, and transmission stats.")),
+            (Self::Controls, tr!("操作", "Input"), tr!("管理剪贴板、仅观看模式和远控数据面板。", "Manage clipboard sync, view-only mode, and the remote session data panel.")),
             (Self::Advanced, tr!("连接方式", "Routing"), tr!("查看当前线路，或通过组织服务切换直连与中继。", "View the current route or switch between direct and relay connections through the organization service.")),
             (Self::Files, tr!("文件", "Files"), tr!("向被控端发送文件，或从远端共享目录下载文件。", "Send files or download from the remote Shared folder.")),
         ]
@@ -460,6 +460,7 @@ impl SessionWindow {
         let builder = egui::ViewportBuilder::default()
             .with_title(format!("{title} · RCRemote"))
             .with_icon(super::window_icon())
+            .with_drag_and_drop(true)
             .with_inner_size([1080.0, 680.0])
             .with_min_inner_size([450.0, 320.0]);
         Self { state: Arc::new(Mutex::new(session)), builder, title }
@@ -650,12 +651,30 @@ impl Session {
         self.pick_files_requested.take()
     }
 
-    pub(super) fn send_picked_files(&self, connection: u64, paths: Vec<PathBuf>) {
-        if let Some(handle) = self.handle.as_ref().filter(|handle| {
-            handle.session == connection && !self.view_only && self.handover.is_none() && !paths.is_empty()
-        }) {
-            handle.send_files(paths);
+    pub(super) fn send_picked_files(&mut self, connection: u64, paths: Vec<PathBuf>) {
+        if !paths.is_empty() && self.handle.as_ref().is_some_and(|handle| handle.session == connection) {
+            self.send_local_files(paths);
         }
+    }
+
+    fn send_local_files(&mut self, paths: Vec<PathBuf>) {
+        self.status = if paths.is_empty() {
+            tr!("请拖入文件管理器中的本地文件。", "Drop local files from your file manager.")
+        } else if self.view_only {
+            tr!("退出「仅观看」后可以传输文件。", "Turn off view only to transfer files.")
+        } else if self.handover.is_some() {
+            tr!("线路切换完成后可以发送文件。", "Wait for the route change to finish.")
+        } else if !self.desktop_available {
+            tr!("被控设备恢复桌面后可以发送文件。", "File transfer is available after the remote desktop resumes.")
+        } else if let Some(handle) = self.handle.as_ref() {
+            if handle.send_files(paths) {
+                tr!("正在准备发送文件…", "Preparing files to send…")
+            } else {
+                tr!("请等待当前文件传输完成。", "Wait for the current file transfer to finish.")
+            }
+        } else {
+            tr!("连接建立后可以发送文件。", "Connect to the remote device to send files.")
+        }.into();
     }
 
     pub fn title(&self) -> &str {
@@ -1688,7 +1707,6 @@ impl Session {
         track_menu_navigation(ctx);
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let menu_was_open = self.menu.is_some();
-        let input_was_suspended = self.input.awaiting_rearm();
         let escape = ctx.input_mut(|i| {
             menu_was_open && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
         });
@@ -1786,15 +1804,9 @@ impl Session {
                     });
                 });
         }
-        if !self.view_only && self.handover.is_none()
-            && self.desktop_available
-            && !input_was_suspended && !self.input.awaiting_rearm()
-        {
-            let paths =
-                ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>());
-            if let Some(handle) = self.handle.as_ref().filter(|_| !paths.is_empty()) {
-                handle.send_files(paths);
-            }
+        let dropped = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
+        if !dropped.is_empty() {
+            self.send_local_files(dropped.into_iter().filter_map(|file| file.path).collect());
         }
         false
     }
@@ -2397,7 +2409,7 @@ impl Session {
                 RichText::new(tr!(format!("已选上限 {limit}"), format!("Selected limit {limit}")))
                     .font(theme::Face::Bold.id(14)),
             ),
-            tr!("调整后自动生效。中继额度由组织服务分配，实际码率见传输统计。", "Changes apply automatically. The organization service allocates relay bandwidth. View live bitrate in transmission stats."),
+            tr!("调整后自动生效。中继额度由组织服务分配，实际码率见远控数据面板。", "Changes apply automatically. The organization service allocates relay bandwidth. View live bitrate in the remote session data panel."),
         );
         if let Some(cap) = self.allocated_cap.filter(|&cap| cap > 0) {
             let limit = preset_label(cap);
@@ -2462,7 +2474,7 @@ impl Session {
     }
 
     fn operation_controls(&mut self, ui: &mut Ui) {
-        if row(ui, tr!("传输统计", "Transmission stats"), tr!("在画面右下角显示帧率、码率、往返延迟（RTT）和传输线路。", "Show frame rate, bitrate, round-trip latency (RTT), and route in the lower right."), self.overlay, true)
+        if row(ui, tr!("远控数据面板", "Remote session data"), tr!("在画面右下角显示帧率、码率、往返延迟（RTT）和传输线路。", "Show frame rate, bitrate, round-trip latency (RTT), and route in the lower right."), self.overlay, true)
         {
             self.overlay = !self.overlay;
         }
@@ -2470,7 +2482,7 @@ impl Session {
         let clipboard_hint = if self.view_only {
             tr!("退出「仅观看」后可以同步剪贴板。", "Turn off view only to sync the clipboard.")
         } else {
-            tr!("控制此画面时同步两端剪贴板。双方版本支持时也可同步图片。", "Sync the clipboard while controlling the remote display. Compatible versions can sync images.")
+            tr!("控制此画面时同步两端剪贴板。双方支持时可同步文本、图片和文件。", "Sync text, images, and files while controlling the remote display, when supported by both devices.")
         };
         if row(ui, tr!("自动同步剪贴板", "Sync clipboard"), clipboard_hint, self.clipboard, !self.view_only) {
             self.clipboard = !self.clipboard;
@@ -2520,7 +2532,7 @@ impl Session {
             None
         };
         let send_hint = unavailable.unwrap_or(if cfg!(windows) {
-            tr!("选择本机文件，发送到被控端的接收目录。", "Choose a local file to send to the remote Received folder.")
+            tr!("选择文件，或将文件拖入远程窗口。文件会保存到被控端的接收目录。", "Choose files or drop them onto the remote window to save them in the remote Received folder.")
         } else {
             tr!("请将本机文件拖入远程画面窗口发送。", "Drop a local file on the remote screen to send it.")
         });
@@ -2587,31 +2599,58 @@ impl Session {
             view_only: self.view_only,
             clipboard: self.clipboard,
         }.rows();
-        egui::Area::new(egui::Id::new("session-parameters"))
-            .interactable(false)
-            .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -12.0])
-            .show(ctx, |ui| {
-                egui::Frame::NONE.fill(Color32::from_black_alpha(205)).inner_margin(10).show(ui, |ui| {
-                    if compact {
-                        let mut font = egui::TextStyle::Body.resolve(ui.style());
-                        font.size = font.size.min(11.0);
-                        ui.style_mut().override_font_id = Some(font);
-                    }
-                    egui::Grid::new("parameter-grid")
-                        .min_row_height(if compact { 0.0 } else { 18.0 })
-                        .spacing(if compact { [8.0, 2.0] } else { [12.0, 3.0] })
-                        .show(ui, |ui| {
-                            for (label, value) in rows {
-                                ui.label(RichText::new(label).color(Color32::WHITE));
-                                ui.label(RichText::new(value).strong().color(Color32::WHITE));
-                                ui.end_row();
-                            }
-                        });
-                    if self.limited && self.route == Some(TransportKind::Relay) {
-                        ui.label(RichText::new(tr!("码率受限", "Bitrate limited")).color(theme::color(theme::palette().accent)).strong());
-                    }
-                });
-            });
+        // Paint between the video and the controls without registering any hit targets.
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, self.id.0.with("session-parameters")));
+        let style = ctx.style();
+        let mut font = egui::FontSelection::Default.resolve(&style);
+        if compact {
+            font = egui::TextStyle::Body.resolve(&style);
+            font.size = font.size.min(11.0);
+        }
+        let inset = egui::Vec2::splat(12.0);
+        let padding = egui::Vec2::splat(10.0);
+        let gap = if compact { egui::vec2(8.0, 2.0) } else { egui::vec2(12.0, 3.0) };
+        let max_width = (viewport.width() - 2.0 * (inset.x + padding.x)).max(gap.x + 2.0);
+        let label_limit = (max_width - gap.x) / 2.0;
+        let labels: Vec<_> = rows.iter().map(|(label, _)| {
+            painter.layout((*label).into(), font.clone(), Color32::WHITE, label_limit)
+        }).collect();
+        let label_width = labels.iter().map(|label| label.size().x).fold(0.0, f32::max);
+        let value_offset = label_width + gap.x;
+        let min_row_height: f32 = if compact { 0.0 } else { 18.0 };
+        let cells: Vec<_> = labels.into_iter().zip(rows).map(|(label, (_, value))| {
+            let value = painter.layout(value, font.clone(), Color32::WHITE, (max_width - value_offset).max(1.0));
+            let height = min_row_height.max(label.size().y).max(value.size().y);
+            (label, value, height)
+        }).collect();
+        let mut width = value_offset + cells.iter().map(|(_, value, _)| value.size().x).fold(0.0, f32::max);
+        let mut height = cells.iter().map(|(_, _, height)| height).sum::<f32>()
+            + gap.y * cells.len().saturating_sub(1) as f32;
+        let notice = (self.limited && self.route == Some(TransportKind::Relay)).then(|| {
+            let color = theme::color(theme::palette().accent);
+            painter.layout(tr!("码率受限", "Bitrate limited").into(), font, color, max_width)
+        });
+        let notice_y = height + style.spacing.item_spacing.y;
+        if let Some(notice) = &notice {
+            width = width.max(notice.size().x);
+            height = notice_y + notice.size().y;
+        }
+
+        let size = egui::vec2(width, height) + 2.0 * padding;
+        let rect = egui::Rect::from_min_size((viewport.max - inset - size).max(viewport.min), size);
+        painter.rect_filled(rect, 0.0, Color32::from_black_alpha(205));
+        let origin = rect.min + padding;
+        let mut y = origin.y;
+        for (label, value, height) in cells {
+            let label_y = y + (height - label.size().y) / 2.0;
+            let value_y = y + (height - value.size().y) / 2.0;
+            painter.galley(egui::pos2(origin.x, label_y), label, Color32::WHITE);
+            painter.galley(egui::pos2(origin.x + value_offset, value_y), value, Color32::WHITE);
+            y += height + gap.y;
+        }
+        if let Some(notice) = notice {
+            painter.galley(origin + egui::vec2(0.0, notice_y), notice, Color32::WHITE);
+        }
     }
 }
 
@@ -3198,18 +3237,56 @@ pub(super) mod tests {
             }
             session.presentation.latest_prepare = Some((Instant::now(), 8072));
             let output = with_language(language, || {
-                // The Area and Grid settle their size over successive passes.
-                for step in 0..3 {
-                    frame(&ctx, f64::from(step) * 0.1, vec![], |ctx| session.draw_overlay(ctx));
-                }
-                frame(&ctx, 0.3, vec![], |ctx| session.draw_overlay(ctx))
+                frame(&ctx, 0.0, vec![], |ctx| session.draw_overlay(ctx))
             });
-            let area = egui::AreaState::load(&ctx, egui::Id::new("session-parameters")).unwrap();
-            assert!(viewport.contains_rect(area.rect()), "overlay bounds {:?}", area.rect());
+            let rect = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == Color32::from_black_alpha(205) => Some(rect.rect),
+                _ => None,
+            }).expect("the panel background should be painted");
+            assert!(viewport.contains_rect(rect), "overlay bounds {rect:?}");
+            assert_eq!(viewport.max - rect.max, egui::Vec2::splat(12.0));
             for text in labels {
                 assert!(visible_text(&output, text).is_some(), "missing {text}");
             }
         }
+    }
+
+    #[test]
+    fn session_data_overlay_passes_hover_click_and_scroll_to_the_picture_layer() {
+        let ctx = Context::default();
+        let session = Session::new(1, "Remote".into());
+        let draw = |time, events| {
+            let mut picture = None;
+            let mut scroll_offset = 0.0;
+            let output = frame(&ctx, time, events, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let scroll = egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.allocate_response(egui::vec2(ui.available_width(), 640.0), egui::Sense::click_and_drag())
+                    });
+                    picture = Some(scroll.inner);
+                    scroll_offset = scroll.state.offset.y;
+                });
+                session.draw_overlay(ctx);
+            });
+            (output, picture.unwrap(), scroll_offset)
+        };
+
+        let (output, _, _) = draw(0.0, vec![]);
+        let pos = visible_text(&output, tr!("线路", "Route")).unwrap().center();
+        let (_, picture, _) = draw(0.1, vec![Event::PointerMoved(pos)]);
+        assert_eq!(ctx.layer_id_at(pos), Some(picture.layer_id));
+        assert!(picture.contains_pointer() && picture.hovered());
+
+        draw(0.2, vec![pointer(pos, true)]);
+        let (_, picture, _) = draw(0.3, vec![pointer(pos, false)]);
+        assert!(picture.clicked());
+
+        let (_, _, offset) = draw(0.4, vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -60.0),
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(offset > 0.0, "the picture layer should receive the scroll");
     }
 
     fn pointer(pos: Pos2, pressed: bool) -> Event {

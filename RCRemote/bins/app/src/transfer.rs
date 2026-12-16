@@ -39,7 +39,7 @@ fn valid_shared_name(name: &str) -> bool {
         && sanitize_filename(name) == name
 }
 
-fn shareable(metadata: &std::fs::Metadata) -> bool {
+pub(crate) fn shareable(metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

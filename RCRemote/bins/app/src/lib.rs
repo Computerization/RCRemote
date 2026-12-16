@@ -6,6 +6,8 @@ pub mod audio;
 #[cfg(windows)]
 pub mod capture;
 pub mod client;
+#[cfg(windows)]
+mod clip_files;
 pub mod clip_sync;
 pub mod connection;
 mod device;

@@ -1,6 +1,7 @@
 use super::{
     accepts_file_frame, reply_ping, send_error, send_file_result, start_download, Download,
 };
+use crate::clip_files;
 use crate::clip_sync::{send_parts, ClipboardSync};
 use crate::transfer::{self, DOWNLOAD_FLAG};
 use rcremote::clipboard::WriteReceipt;
@@ -147,11 +148,30 @@ impl Worker {
     }
 }
 
+struct ClipboardFileSend {
+    id: u32,
+    replies: mpsc::Sender<transfer::Reply>,
+    cancelled: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
+impl Drop for ClipboardFileSend {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
 /// Owned by the bulk worker after negotiation and by the control loop for legacy sessions.
 pub(super) struct Traffic {
     session: u64,
     clipboard: ClipboardSync,
     clipboard_mode_seen: bool,
+    clipboard_enabled: bool,
+    file_clipboard_peer: bool,
+    file_clipboard: clip_files::Incoming,
+    file_clipboard_seen: u32,
+    file_clipboard_cycle: u32,
+    file_clipboard_send: Option<ClipboardFileSend>,
     recv: RecvState,
     receiving_file: Option<u32>,
     download: Arc<Mutex<Option<Download>>>,
@@ -170,6 +190,12 @@ impl Traffic {
             session,
             clipboard: ClipboardSync::new(false).for_host(session),
             clipboard_mode_seen: false,
+            clipboard_enabled: false,
+            file_clipboard_peer: false,
+            file_clipboard: clip_files::Incoming::default(),
+            file_clipboard_seen: 0,
+            file_clipboard_cycle: 0,
+            file_clipboard_send: None,
             recv: RecvState::new(recv_dir),
             receiving_file: None,
             download: Arc::default(),
@@ -199,6 +225,56 @@ impl Traffic {
         self.handle(frame, writer, None)
     }
 
+    fn poll_clipboard_files(&mut self, writer: &Arc<Mutex<ConnWriter>>, paste: &PasteContext) {
+        if !self.file_clipboard_peer || !self.clipboard_enabled {
+            return;
+        }
+        // Sample the latest clipboard revision after the active batch finishes.
+        if let Some(job) = &self.file_clipboard_send {
+            if !job.thread.is_finished() {
+                return;
+            }
+            self.file_clipboard_send = None;
+        }
+        let Some((_, paths)) = clip_files::local_change(&mut self.file_clipboard_seen) else {
+            return;
+        };
+
+        self.file_clipboard_cycle = self.file_clipboard_cycle % (clip_files::FLAG - 1) + 1;
+        let id = clip_files::FLAG | DOWNLOAD_FLAG | self.file_clipboard_cycle;
+        let (replies, responses) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let alive = paste.alive.clone();
+        let writer = writer.clone();
+        let session = self.session;
+        let thread = thread::spawn(move || {
+            let send = |kind, payload| {
+                let mut writer = writer.lock().unwrap();
+                // A cancelled worker may still have been waiting for the shared writer.
+                if stop.load(Ordering::Acquire) || !alive.load(Ordering::Acquire) {
+                    return Err("剪贴板文件传输已取消".into());
+                }
+                writer
+                    .send(&Frame::new(kind, id, payload))
+                    .inspect_err(|_| writer.shutdown())
+                    .map_err(|error| error.to_string())
+            };
+            if clip_files::send_batch(paths, send, responses, &stop).is_err()
+                && !stop.load(Ordering::Acquire)
+                && alive.load(Ordering::Acquire)
+            {
+                warn2!("[host:{session:016x}] clipboard_file_send_failed");
+            }
+        });
+        self.file_clipboard_send = Some(ClipboardFileSend {
+            id,
+            replies,
+            cancelled,
+            thread,
+        });
+    }
+
     fn receive(
         &mut self,
         reader: &mut ConnReader,
@@ -211,6 +287,7 @@ impl Traffic {
                 send_error(&paste.control, seq, reason)?;
             }
             self.poll(writer)?;
+            self.poll_clipboard_files(writer, paste);
             if let Some(frame) = reader.recv().map_err(|error| error.to_string())? {
                 if frame.uses_bulk_stream() && paste.alive.load(Ordering::Acquire) {
                     self.handle(frame, writer, Some(paste))?;
@@ -235,16 +312,33 @@ impl Traffic {
             MsgType::ClipboardMode => {
                 if let [mode @ 0..=1] = frame.payload.as_slice() {
                     self.clipboard_mode_seen = true;
-                    if *mode == 0 {
+                    let enabled = *mode == 1;
+                    if enabled && !self.clipboard_enabled && paste.is_some() {
+                        self.file_clipboard_seen = rcremote::clipboard::sequence_number();
+                    }
+                    if !enabled {
                         if let Some(paste) = paste {
                             paste.ticket.clear();
                         }
+                        if self.clipboard_enabled {
+                            self.file_clipboard_send = None;
+                            self.file_clipboard = clip_files::Incoming::default();
+                            self.file_clipboard_peer = false;
+                        }
                     }
-                    self.clipboard.set_enabled(*mode == 1);
+                    self.clipboard_enabled = enabled;
+                    self.clipboard.set_enabled(enabled);
                 }
             }
             MsgType::ClipboardImageCapability => {
-                if self.clipboard.accept_image_capability(&frame.payload) {
+                let echo = if frame.payload == clip_files::CAPABILITY {
+                    let supported = frame.seq == 0 && self.clipboard_enabled && paste.is_some();
+                    self.file_clipboard_peer |= supported;
+                    supported
+                } else {
+                    self.clipboard.accept_image_capability(&frame.payload)
+                };
+                if echo {
                     writer
                         .lock()
                         .unwrap()
@@ -284,7 +378,14 @@ impl Traffic {
             MsgType::PreparePaste => {
                 if let Some(paste) = paste {
                     let (reply, error) = paste.ticket.prepare(&frame, &paste.alive, |transfer| {
-                        self.clipboard.prepare_remote_paste(transfer)
+                        if clip_files::has_flag(transfer) {
+                            if !self.clipboard_enabled || !self.file_clipboard_peer {
+                                return Err("粘贴已取消：剪贴板文件同步未启用。");
+                            }
+                            self.file_clipboard.receipt(transfer)
+                        } else {
+                            self.clipboard.prepare_remote_paste(transfer)
+                        }
                     });
                     writer
                         .lock()
@@ -293,6 +394,45 @@ impl Traffic {
                         .map_err(|error| error.to_string())?;
                     if let Some(reason) = error {
                         send_error(&paste.control, frame.seq, reason)?;
+                    }
+                }
+            }
+            MsgType::FileAccept | MsgType::FileResult | MsgType::FileCancel
+                if clip_files::has_flag(frame.seq) && frame.seq & DOWNLOAD_FLAG != 0 =>
+            {
+                if let Some(job) = self
+                    .file_clipboard_send
+                    .as_ref()
+                    .filter(|job| job.id == frame.seq)
+                {
+                    if kind == MsgType::FileCancel {
+                        self.file_clipboard_send = None;
+                    } else {
+                        let _ = job.replies.send(transfer::reply(kind, &frame.payload));
+                    }
+                }
+            }
+            MsgType::ClipboardFiles
+            | MsgType::FileOffer
+            | MsgType::FileChunk
+            | MsgType::FileDone
+            | MsgType::FileCancel
+                if clip_files::has_flag(frame.seq) =>
+            {
+                if let Some(paste) = paste.filter(|_| {
+                    self.clipboard_enabled
+                        && self.file_clipboard_peer
+                        && frame.seq & DOWNLOAD_FLAG == 0
+                }) {
+                    if kind == MsgType::ClipboardFiles {
+                        paste.ticket.clear();
+                    }
+                    if let Some(reply) = self.file_clipboard.handle(frame, session) {
+                        writer
+                            .lock()
+                            .unwrap()
+                            .send(&reply)
+                            .map_err(|error| error.to_string())?;
                     }
                 }
             }
@@ -407,6 +547,7 @@ impl Traffic {
 
 impl Drop for Traffic {
     fn drop(&mut self) {
+        self.file_clipboard_send = None;
         if let Some(job) = self.download.lock().unwrap().take() {
             job.cancelled.store(true, Ordering::Release);
         }
