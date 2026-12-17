@@ -3,10 +3,10 @@
 use super::layout::Action;
 use std::time::{Duration, Instant};
 
-const SCENE_MS: u64 = 240;
+const SCENE_MS: u64 = 640;
 const HOVER_MS: u64 = 105;
 const PRESS_MS: u64 = 120;
-const STATUS_MS: u64 = 180;
+const STATUS_MS: u64 = 320;
 
 pub struct Motion {
     enabled: bool,

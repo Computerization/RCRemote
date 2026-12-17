@@ -238,8 +238,7 @@ impl Layout {
         let bar_h = if apple || page == Page::Home { p(BAR_H).max(46) } else { p(BAR_H) };
         let button_h = if apple { TOUCH } else { p(BUTTON_H) };
         let back_rect = |x| {
-            let y = (bar_h - button_h) / 2;
-            let x = if apple { x } else { pad };
+            let y = if apple { (bar_h - button_h) / 2 } else { bar_h + p(10) };
             rc(x, y, x + button_h, y + button_h)
         };
         let header = rc(0, 0, w, bar_h);
@@ -277,13 +276,13 @@ impl Layout {
                 // Fit six targets, status and a bottom inset.
                 (h - bar_h - 6 * TOUCH - p(48) - 4).clamp(1, 6)
             } else {
-                p(16)
+                p(32)
             };
             let row_height = if apple {
                 // Reserve space for the status line.
                 ((h - y - p(48) - 4) / 6).clamp(TOUCH, ROW_H)
             } else {
-                ((h - y - p(16) - 4) / settings.len() as i32).clamp(button_h, p(ROW_H))
+                ((h - y - p(48) - 4) / settings.len() as i32).clamp(button_h, p(ROW_H))
             };
             add(
                 Back,
@@ -405,7 +404,6 @@ impl Layout {
                     }
                 };
                 let x = control_right - reserved - gap - help_d;
-                let x = if apple { x } else { x.min(left + p(320)) };
                 let top = (row.top + row.bottom - help_d) / 2;
                 buttons.push(Button {
                     action: ToggleNote,
@@ -426,7 +424,7 @@ impl Layout {
             } else {
                 (tr!("中继接入", "Relay Access"), p(tr!(76, 120)))
             };
-            let top = bar_h + if apple { p(20) } else { p(52) };
+            let top = bar_h + if apple { p(20) } else { p(32 + BUTTON_H + 24) };
             relay_panel = rc(left, top, right, h - p(20));
             add(
                 Back,
@@ -534,7 +532,7 @@ impl Layout {
         } else if !state.organization_home {
             // Home before joining an organization.
             let gap = p(24);
-            let split = left + (column - gap) * if apple { 46 } else { 52 } / 100;
+            let split = left + (column - gap) * if apple { 46 } else { 54 } / 100;
             let button_h = button_h.max(TOUCH);
             let row_step = home_row_step(dpi);
             let public_button_w = p(60).max(TOUCH);
@@ -546,7 +544,7 @@ impl Layout {
                 && state.public_address.is_some()
                 && host_text_width - (2 * public_button_w + p(8) + 4) < p(200);
             let extra = if address_below_actions { p(24) } else { 0 };
-            let card_h = p(116) + 4 * row_step + if apple { 6 } else { p(24) } + extra;
+            let card_h = p(116) + 4 * row_step + 6 + extra;
             let footer = if matches!(state.public_status, PublicStatus::Unavailable(_)) { p(78) } else { 0 };
             let top = bar_h + 6 + ((h - bar_h - 6 - card_h - footer) / 2).max(0);
             let bottom = top + card_h;
@@ -569,7 +567,7 @@ impl Layout {
             let action_top = field_top + field_h + p(16);
             add(
                 if connecting { CancelConnect } else { Connect },
-                rc(x, action_top, if apple { x + p(132) } else { end }, action_top + button_h),
+                rc(x, action_top, x + p(132), action_top + button_h),
                 if connecting { tr!("取消连接", "Cancel") } else { tr!("连接", "Connect") },
                 Kind::Primary,
                 true,
@@ -674,9 +672,9 @@ impl Layout {
                 LocalOptions,
                 rc(
                     hright - route_w,
-                    bottom - if apple { 6 } else { p(20) } - button_h,
+                    bottom - 6 - button_h,
                     hright,
-                    bottom - if apple { 6 } else { p(20) },
+                    bottom - 6,
                 ),
                 tr!("本机选项", "Options"),
                 Kind::Menu,

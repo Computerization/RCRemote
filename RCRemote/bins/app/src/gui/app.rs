@@ -161,6 +161,8 @@ pub struct Controller {
     relay_from: Page,
     native_styles: theme::NativeStyles,
     pending_update: Option<organization::UpdateConfirmation>,
+    #[cfg(windows)]
+    login_dialog: Option<(String, super::windows_login::Dialog)>,
     sessions: BTreeMap<Target, Session>,
     next_session: u64,
     preview: Preview,
@@ -194,6 +196,8 @@ impl Controller {
             relay_from: Page::Home,
             native_styles: theme::NativeStyles::default(),
             pending_update: None,
+            #[cfg(windows)]
+            login_dialog: None,
             sessions: BTreeMap::new(),
             next_session: 0,
             preview: Preview::default(),
@@ -376,6 +380,8 @@ impl Controller {
         let events = self.organization.poll();
         let state = &self.organization.state;
         if was_signed_in && (!state.signed_in || previous_owner != state.github_id) {
+            #[cfg(windows)]
+            { self.login_dialog = None; }
             self.backend.cancel_remote_update();
             self.pending_update = None;
         }
@@ -489,6 +495,13 @@ impl Controller {
                 self.pending_update = organization::UpdateConfirmation::new(&self.organization.state, id);
             }
             Org::OpenDevice(id) => self.connect_organization(id),
+            #[cfg(windows)]
+            Org::WindowsLogin(id) => {
+                if let Some(device) = self.organization.state.boot_devices.iter().find(|d| d.id == id) {
+                    self.login_dialog = Some((id, super::windows_login::Dialog::new(&device.name)));
+                    ctx.request_repaint();
+                }
+            }
             Org::CopyHost => {
                 self.status.clear();
                 self.backend.action(ctx, Action::Copy, 0, &mut self.fields);
@@ -925,6 +938,20 @@ impl Controller {
             }
         }
         let close_modal = close_modal || update_modal;
+        #[cfg(windows)]
+        let close_modal = if let Some((id, dialog)) = &mut self.login_dialog {
+            let state = &self.organization.state;
+            if close_modal || self.snapshot.update_prompt.is_some() || !state.online || !state.signed_in
+                || !state.boot_devices.iter().any(|d| d.id == *id)
+                || state.devices.iter().any(|d| d.id == *id)
+                || state.controlled_devices.contains(id)
+                || dialog.show(ctx)
+            {
+                self.login_dialog = None;
+                ctx.request_repaint();
+            }
+            true
+        } else { close_modal };
         if close_modal {
             // The dialog has handled its buttons and Escape. A losing-focus
             // editor must not see the same Enter, paste, or IME event below.
@@ -1252,7 +1279,7 @@ impl Controller {
                         (tr!("打开接收目录", "Open Received folder"), crate::paths::received_dir()),
                         (tr!("打开共享目录", "Open Shared folder"), crate::paths::shared_dir()),
                     ] {
-                        if copy_route::menu_row(ui, label, 204.0, true, palette).clicked() {
+                        if ui.add_sized([204.0, 44.0], egui::Button::new(label)).clicked() {
                             if let Err(error) = super::open_folder(&path) {
                                 self.status = tr!(format!("无法打开目录 / {error}"), format!("Could not open folder / {error}"));
                             }
@@ -1419,7 +1446,7 @@ mod tests {
             }
 
             fn open_account_menu(&mut self) -> egui::FullOutput {
-                let chip = label_rect(&self.frame(vec![]), "菜单").center();
+                let chip = label_rect(&self.frame(vec![]), "⋯").center();
                 self.pointer(chip, true);
                 self.pointer(chip, false);
                 let output = self.frame(vec![]);
@@ -1440,6 +1467,28 @@ mod tests {
             w.pointer(pos, true);
             w.pointer(pos, false);
             assert_eq!(&*w.backend.0.borrow(), &[Action::ToggleStartup]);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn boot_login_is_cancelled_when_the_device_disappears() {
+            let mut w = Window::new(Page::Home, ThemeStyle::Endfield);
+            let state = &mut w.app.organization.state;
+            state.signed_in = true;
+            state.online = true;
+            state.boot_devices.push(rcremote::hub::BootDevice {
+                id: "fixture".into(), name: "Desk-7".into(),
+            });
+            let pos = label_rect(&w.frame(vec![]), "Windows 远程登录").center();
+            w.pointer(pos, true);
+            w.pointer(pos, false);
+            assert!(w.app.login_dialog.is_some());
+            w.frame(vec![]);
+            label_rect(&w.frame(vec![]), "打开远程桌面");
+            w.app.organization.state.boot_devices.clear();
+            w.frame(vec![]);
+            assert!(w.app.login_dialog.is_none());
+            assert!(w.app.sessions.is_empty());
         }
 
         #[test]

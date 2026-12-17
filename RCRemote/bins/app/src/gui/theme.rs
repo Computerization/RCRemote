@@ -4,6 +4,7 @@
 //! chooses the visual language; appearance chooses light or dark for either.
 
 mod apple;
+pub(super) use apple::reduced_motion;
 mod selection;
 pub(super) use selection::NativeStyles;
 pub use selection::{theme_style, ThemeStyle};
@@ -17,20 +18,16 @@ const fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 8) | (b << 16)
 }
 
-pub const INK: u32 = rgb(0x10, 0x1B, 0x26);
-pub const BAR_INK: u32 = rgb(0xF4, 0xF7, 0xF8);
-
-// High-chroma fills always carry dark ink. The strip alone uses magenta.
-pub(super) const MAGENTA: u32 = rgb(0xFF, 0x00, 0xF0);
-pub(super) const MINT: u32 = rgb(0x00, 0xFF, 0xA2);
-pub(super) const ICE: u32 = rgb(0x7D, 0xE6, 0xFF);
-pub(super) const AMBER: u32 = rgb(0xFF, 0xB3, 0x1F);
+pub const INK: u32 = rgb(0x16, 0x16, 0x16);
+pub const BAR_INK: u32 = rgb(0xED, 0xED, 0xED);
 
 /// The remote picture's letterbox. Near black in both themes so the picture
 /// keeps its own black level.
 pub const CANVAS: u32 = rgb(0x08, 0x09, 0x08);
 
-pub(super) use apple::reduced_motion;
+/// Tri-colour strip: magenta / accent / mint. Only under the command bar.
+pub const STRIP_A: u32 = rgb(0xFF, 0x00, 0xF0);
+pub const STRIP_C: u32 = rgb(0x00, 0xFF, 0xA2);
 pub const STRIP_H: i32 = 3;
 
 #[derive(Clone, Copy)]
@@ -47,10 +44,10 @@ pub struct Palette {
     pub rule: u32,
     /// Quiet fills: idle buttons, switch tracks.
     pub chip: u32,
-    /// Primary action or location. Fill only.
+    /// The one accent: here, act on this, look at this. Fill only.
     pub accent: u32,
     pub on_accent: u32,
-    /// High-contrast focus outline for the current surface.
+    /// A line that means "here". Ink on light, accent on dark.
     pub trace: u32,
     /// The command bar stays dark in both themes.
     pub bar: u32,
@@ -58,21 +55,6 @@ pub struct Palette {
     pub bar_ink2: u32,
     pub bar_chip: u32,
     pub bar_rule: u32,
-}
-
-impl Palette {
-    /// Secondary controls and network labels use a deeper blue on light paper.
-    pub(super) fn link(self) -> u32 {
-        if self.ink == INK { rgb(0x00, 0x56, 0x74) } else { ICE }
-    }
-
-    pub(super) fn link_surface(self) -> u32 {
-        if self.ink == INK { rgb(0xCD, 0xF2, 0xFB) } else { rgb(0x14, 0x43, 0x55) }
-    }
-
-    pub(super) fn online(self) -> u32 {
-        if self.ink == INK { rgb(0x00, 0x68, 0x4B) } else { MINT }
-    }
 }
 
 const fn build(
@@ -92,33 +74,33 @@ const fn build(
         rule,
         chip,
         accent: rgb(0xFF, 0xFA, 0x00),
-        on_accent: INK,
+        on_accent: rgb(0x16, 0x16, 0x16),
         trace,
-        bar: rgb(0x10, 0x18, 0x23),
-        bar_ink: BAR_INK,
-        bar_ink2: rgb(0xC1, 0xD6, 0xE5),
-        bar_chip: rgb(0x20, 0x3C, 0x50),
-        bar_rule: rgb(0x3C, 0x59, 0x6D),
+        bar: rgb(0x16, 0x16, 0x16),
+        bar_ink: rgb(0xED, 0xED, 0xED),
+        bar_ink2: rgb(0xA3, 0xA3, 0xA3),
+        bar_chip: rgb(0x2E, 0x2E, 0x2E),
+        bar_rule: rgb(0x35, 0x35, 0x35),
     }
 }
 
 pub const LIGHT: Palette = build(
-    rgb(0xEB, 0xF1, 0xF4),
+    rgb(0xF4, 0xF4, 0xF2),
     rgb(0xFF, 0xFF, 0xFF),
-    INK,
-    rgb(0x42, 0x55, 0x65),
-    rgb(0xC1, 0xD0, 0xD8),
-    rgb(0xDA, 0xE4, 0xEA),
-    rgb(0x00, 0x59, 0x76),
+    rgb(0x16, 0x16, 0x16),
+    rgb(0x5C, 0x5C, 0x5C),
+    rgb(0xD9, 0xD9, 0xD6),
+    rgb(0xE4, 0xE4, 0xE0),
+    rgb(0x16, 0x16, 0x16),
 );
 
 pub const DARK: Palette = build(
-    rgb(0x13, 0x20, 0x2C),
-    rgb(0x1C, 0x2B, 0x3A),
-    BAR_INK,
-    rgb(0xBD, 0xCF, 0xDC),
-    rgb(0x40, 0x57, 0x6A),
-    rgb(0x2B, 0x40, 0x51),
+    rgb(0x19, 0x19, 0x19),
+    rgb(0x22, 0x22, 0x22),
+    rgb(0xED, 0xED, 0xED),
+    rgb(0xA3, 0xA3, 0xA3),
+    rgb(0x35, 0x35, 0x35),
+    rgb(0x2E, 0x2E, 0x2E),
     rgb(0xFF, 0xFA, 0x00),
 );
 
@@ -449,14 +431,14 @@ pub struct Canvas {
 pub(super) fn info_icon(painter: &Painter, c: Pos2, radius: f32, active: bool, pal: Palette) {
     let ink = color_of(if active { pal.on_accent } else { pal.ink2 });
     let tint = color_of(if active { pal.accent } else { pal.panel });
-    painter.circle(c, radius, tint, Stroke::new(1.35_f32, ink));
+    painter.circle(c, radius, tint, Stroke::new(1.35_f32, if active { tint } else { ink }));
     painter.circle_filled(c - Vec2::new(0.0, radius * 0.42), radius * 0.115, ink);
     painter.rect_filled(egui::Rect::from_center_size(c + Vec2::new(0.0, radius * 0.19), Vec2::new(radius * 0.20, radius * 0.59)), 2, ink);
 }
 
 impl Canvas {
     pub fn info(&self, rect: RECT, active: bool, pal: Palette) {
-        info_icon(&self.painter, rect.rect().center() + self.offset, rect.width().min(rect.height()) as f32 * 0.34, active, pal);
+        info_icon(&self.painter, rect.rect().center() + self.offset, rect.width().min(rect.height()) as f32 * 0.42, active, pal);
     }
 
     pub fn surface(&self, rect: RECT, fill: u32, border: u32, radius: u8) {
@@ -666,11 +648,22 @@ impl Canvas {
         }
     }
 
-    pub fn switch_position(&self, action: super::layout::Action, on: bool, animated: bool) -> f32 {
-        if !animated {
-            return if on { 1.0 } else { 0.0 };
+    /// Tri-colour strip drawn across `width` pixels starting at `left`.
+    pub fn strip(&self, left: i32, width: i32, y: i32, height: i32) {
+        if theme_style() == ThemeStyle::Apple {
+            self.hline(left, left + width, y, palette().bar_rule);
+            return;
         }
-        self.painter.ctx().animate_bool_with_time(egui::Id::new(("setting-knob", action)), on, 0.12)
+        if width <= 0 {
+            return;
+        }
+        let third = width / 3;
+        self.fill(rc(left, y, left + third, y + height), STRIP_A);
+        self.fill(
+            rc(left + third, y, left + third * 2, y + height),
+            palette().accent,
+        );
+        self.fill(rc(left + third * 2, y, left + width, y + height), STRIP_C);
     }
 
     /// Segmented progress bar for work whose end is not known. A short run of
@@ -996,15 +989,6 @@ mod tests {
             assert!(ratio(pal.ink2, pal.paper) >= 4.5);
             assert!(ratio(pal.ink, pal.paper) >= 7.0);
             assert!(ratio(pal.bar_ink2, pal.bar) >= 4.5);
-            for fill in [ICE, MINT, AMBER] {
-                assert!(ratio(INK, fill) >= 7.0);
-            }
-            for surface in [pal.panel, pal.paper, pal.link_surface()] {
-                assert!(ratio(pal.link(), surface) >= 4.5);
-                assert!(ratio(pal.online(), surface) >= 4.5);
-                assert!(ratio(pal.trace, surface) >= 3.0);
-            }
-            assert!(ratio(pal.ink2, pal.chip) >= 4.5);
         }
     }
 }

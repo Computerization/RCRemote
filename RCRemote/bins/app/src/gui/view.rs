@@ -28,6 +28,7 @@ pub fn chrome(
     account_left: i32,
 ) {
     let pal = palette();
+    let p = |n| scale(n, layout.dpi);
     let w = layout.window.right;
 
     let h = layout.window.bottom;
@@ -36,18 +37,16 @@ pub fn chrome(
     dc.fill(rc(0, 0, w, h), pal.paper);
     draw_bar(dc, layout, hover, focus, motion, pal, account_left);
 
+    // The tri-colour strip closes the command bar and sweeps in once per page.
+    // It is drawn before the page so a floating explanation is never covered
+    // by it.
     let y = layout.header.bottom;
-    if layout.style == ThemeStyle::Endfield {
-        for (left, right, fill) in [
-            (0, w / 3, MAGENTA),
-            (w / 3, 2 * w / 3, pal.accent),
-            (2 * w / 3, w, MINT),
-        ] {
-            dc.fill(rc(left, y, right, y + STRIP_H), fill);
-        }
-    } else {
-        dc.hline(0, w, y, pal.rule);
-    }
+    dc.reveal(
+        rc(0, y, w, y + p(STRIP_H)),
+        progress(motion.scene_ms, 0, 600),
+        0,
+        |dc| dc.strip(0, w, y, p(STRIP_H)),
+    );
 
     match layout.page {
         Page::Settings => draw_settings(dc, layout, state, hover, focus, motion, pal),
@@ -98,57 +97,55 @@ fn draw_bar(
         return;
     }
 
-    let back = layout.buttons.iter().find(|b| b.action == Action::Back);
-    let start = p(32);
-    let mark_start = if let Some(b) = back {
-        draw_button(dc, b, hover, focus, motion, layout, pal);
-        b.rect.right + p(14)
-    } else {
-        let side = p(32);
-        let top = (bottom - side) / 2;
-        dc.app_icon(rc(start, top, start + side, top + side));
-        start + side + p(12)
-    };
-    let word = "RCREMOTE";
-    let word_end = mark_start + dc.text_width(word, p(21), Face::Wordmark);
-    dc.type_line(rc(mark_start, 0, word_end + p(4), bottom), word, pal.bar_ink,
-        p(21), Face::Wordmark, Align::Left);
-    let divider = word_end + p(18);
-    dc.vline(divider, bottom / 2 - p(10), bottom / 2 + p(10), pal.bar_ink2);
-    let x = divider + p(18);
-    let end = account_left - p(14);
-    let label_w = dc.text_width(layout.crumb, p(16), Face::Bold);
-    dc.type_line(rc(x, 0, end, bottom), layout.crumb, pal.bar_ink, p(16), Face::Bold, Align::Left);
-    let span = (label_w as f32 * progress(motion.scene_ms, 0, 240)) as i32;
-    dc.fill(rc(x, bottom - p(4), x + span.max(1), bottom), pal.accent);
-    let version = format!("v{}", rcremote::VERSION_STR);
-    if end - x - label_w >= dc.text_width(&version, p(15), Face::Field) + p(24) {
-        dc.type_line(rc(x + label_w + p(12), 0, end, bottom), &version,
-            pal.bar_ink2, p(15), Face::Field, Align::Right);
+    let side = p(24);
+    let top = (bottom - side) / 2;
+    dc.app_icon(rc(p(32), top, p(32) + side, top + side));
+
+    let mark = rc(p(66), p(18), p(66 + 160), p(46));
+    dc.reveal(mark, progress(motion.scene_ms, 0, 320), p(18), |dc| {
+        dc.type_tracked(
+            mark,
+            "RCREMOTE",
+            pal.bar_ink,
+            p(18),
+            Face::Wordmark,
+            p(1),
+            Align::Left,
+        );
+    });
+
+    // Current page: the only accent on the bar, and it reads the same in both
+    // themes because the bar is dark in both.
+    let crumb = rc(p(232), p(20), p(232) + layout.crumb_width, p(20 + 24));
+    dc.fill(crumb, pal.accent);
+    dc.type_line(crumb, layout.crumb, pal.on_accent, p(14), Face::Bold, Align::Center);
+
+    // The version is a fact about the app, so it lives with the other facts in
+    // the bar rather than in a bottom bar.
+    let version = format!("V{}", rcremote::VERSION_STR);
+    let right = account_left - p(12);
+    let left = (right - p(100)).max(crumb.right + p(12));
+    if right - left >= p(56) {
+        dc.type_tracked(
+            rc(left, p(22), right, p(44)),
+            &version,
+            pal.bar_ink2,
+            p(13),
+            Face::Field,
+            p(1),
+            Align::Right,
+        );
+    }
+
+    for b in &layout.buttons {
+        if b.rect.bottom <= bottom {
+            draw_button(dc, b, hover, focus, motion, layout, pal);
+        }
     }
 }
 
-/// Two linked displays anchor the connection form. Only the connecting
-/// stroke moves on entry. No editor or label moves with it.
-fn draw_link(dc: &Canvas, right: i32, top: i32, dpi: u32, motion: MotionFrame, pal: Palette) {
-    let p = |n| scale(n, dpi);
-    let screen = |x: i32, y: i32, edge: u32| {
-        let r = rc(x, y, x + p(47), y + p(30));
-        dc.fill(r, pal.bar);
-        dc.outline(r, 0, edge, p(2));
-        dc.fill(rc(x + p(22), r.bottom, x + p(25), r.bottom + p(6)), edge);
-        dc.fill(rc(x + p(12), r.bottom + p(5), x + p(35), r.bottom + p(7)), edge);
-    };
-    screen(right - p(47), top, MINT);
-    screen(right - p(78), top + p(17), ICE);
-    let dx = ((1.0 - progress(motion.scene_ms, 0, 240)) * p(7) as f32) as i32;
-    let x = right - p(47) - dx;
-    let y = top + p(26);
-    dc.polyline(&[(x - p(15), y + p(13)), (x, y), (x - p(12), y)], pal.accent, p(3));
-    dc.polyline(&[(x, y), (x, y + p(12))], pal.accent, p(3));
-}
-
-/// Keep the controller's action visually distinct from local access.
+/// Home: two panels of equal height, then a message strip when there is
+/// something to say.
 fn draw_home(
     dc: &Canvas,
     layout: &Layout,
@@ -159,30 +156,44 @@ fn draw_home(
     pal: Palette,
 ) {
     let p = |n| scale(n, layout.dpi);
+    let t = motion.scene_ms;
     let [guest, host] = layout.panels;
     let connecting = state.connecting;
 
-    dc.fill(guest, pal.bar);
-    dc.frame(guest, pal.bar_rule);
-    dc.fill(host, pal.panel);
-    dc.frame(host, pal.rule);
-    if layout.style == ThemeStyle::Endfield {
-        for (panel, mark) in [(guest, ICE), (host, MINT)] {
-            dc.fill(rc(panel.left, panel.top + p(28), panel.left + p(6), panel.top + p(72)), mark);
-        }
+    for panel in [guest, host] {
+        dc.surface(grow(panel, -4), pal.panel, pal.rule, 16);
     }
-    let x = guest.left + p(28);
-    let end = guest.right - p(28);
-    let title = tr!("连接远端设备", "Connect to a Device");
-    let title_size = p(29);
-    let room = end - x - dc.text_width(title, title_size, Face::Bold);
-    if room >= p(94) {
-        draw_link(dc, end, guest.top + p(24), layout.dpi, motion, pal);
+    // Left panel: connect to a remote device.
+    {
+        let x = guest.left + p(28);
+        let end = guest.right - p(28);
+        dc.type_tracked(
+            rc(x, guest.top + p(26), end, guest.top + p(44)),
+            "// CONNECT",
+            pal.ink2,
+            p(11),
+            Face::Eyebrow,
+            p(2),
+            Align::Left,
+        );
+        dc.type_line(
+            rc(x, guest.top + p(46), end, guest.top + p(88)),
+            tr!("连接远端设备", "Connect to a Device"),
+            pal.ink,
+            p(30),
+            Face::Bold,
+            Align::Left,
+        );
+        // The field's own label, above the field.
+        dc.type_line(
+            rc(x, guest.top + p(98), end, guest.top + p(120)),
+            tr!("对方的连接码", "Connection Code"),
+            pal.ink,
+            p(15),
+            Face::Bold,
+            Align::Left,
+        );
     }
-    dc.type_line(rc(x, guest.top + p(22), end, guest.top + p(78)),
-        title, pal.bar_ink, title_size, Face::Bold, Align::Left);
-    dc.type_line(rc(x, guest.top + p(86), end, guest.top + p(116)),
-        tr!("对方的连接码", "Connection Code"), ICE, p(16), Face::Bold, Align::Left);
     draw_input(dc, layout.input, pal, layout.dpi);
     for b in &layout.buttons {
         if b.rect.left < guest.right && b.rect.top > guest.top {
@@ -214,23 +225,33 @@ fn draw_home(
         );
     }
     // Right panel: this machine's remote access, one row per route.
-    {
+    dc.reveal(host, progress(t, 100, 360), p(24), |dc| {
         let x = host.left + p(28);
         let end = host.right - p(28);
+        dc.type_tracked(
+            rc(x, host.top + p(26), end, host.top + p(44)),
+            "// THIS DEVICE",
+            pal.ink2,
+            p(11),
+            Face::Eyebrow,
+            p(2),
+            Align::Left,
+        );
+
         if let Some(status) = &state.controller {
             draw_status_line(
                 dc,
                 rc(x, host.top + p(90), end, host.top + p(114)),
                 &format!("{} · {status}", tr!("正在被控制", "Under remote control")),
-                Palette { bar: AMBER, bar_ink: INK, accent: INK, ..pal },
+                pal,
                 p(14),
             );
         }
         dc.type_line(
-            rc(x, host.top + p(22), end, host.top + p(78)),
+            rc(x, host.top + p(46), end, host.top + p(88)),
             tr!("本机远程访问", "Remote Access"),
             pal.ink,
-            p(29),
+            p(30),
             Face::Bold,
             Align::Left,
         );
@@ -244,8 +265,7 @@ fn draw_home(
             // carries the state, so it does not rely on colour alone.
             let mark = rc(x, y + p(9), x + p(11), y + p(21));
             if live {
-                dc.fill(mark, pal.online());
-                dc.fill(grow(mark, -p(2)), MINT);
+                dc.fill(mark, pal.ink);
             } else {
                 dc.frame(mark, pal.ink2);
             }
@@ -261,8 +281,8 @@ fn draw_home(
             dc.type_mixed(
                 status_line.unwrap_or_else(|| rc(text_left, y + p(24), text_right, y + p(46))),
                 status,
-                if live { pal.online() } else { pal.ink2 },
-                p(15),
+                pal.ink2,
+                p(14),
                 tr!(Face::Field, Face::Note),
                 Face::Note,
                 0,
@@ -307,7 +327,8 @@ fn draw_home(
             public_live,
             layout.public_address_line,
         );
-    }
+
+    });
     for b in &layout.buttons {
         if b.rect.left >= host.left && b.rect.top > host.top {
             draw_button(dc, b, hover, focus, motion, layout, pal);
@@ -383,6 +404,7 @@ fn draw_settings(
     pal: Palette,
 ) {
     let p = |n| scale(n, layout.dpi);
+    let t = motion.scene_ms;
     let version = tr!(
         format!("软件更新 · V{}", rcremote::VERSION_STR),
         format!("App Update · v{}", rcremote::VERSION_STR),
@@ -401,7 +423,7 @@ fn draw_settings(
     let windows = state.settings_platform == SettingsPlatform::Windows;
     let update_status = state.update_status.label();
 
-    for (setting, row) in layout.settings_entries() {
+    for (position, (setting, row)) in layout.settings_entries().enumerate() {
         let title = labels[setting as usize];
         let value = match setting {
             SettingRow::Diagnostics => super::diagnostic_settings::status(),
@@ -427,13 +449,8 @@ fn draw_settings(
                 { "" }
             }
         };
-        {
-            let active = hover.or(focus).is_some_and(|key| layout.buttons.iter().any(|b|
-                key == (b.action, b.group) && b.rect.top >= row.top && b.rect.bottom <= row.bottom));
-            if active && layout.style == ThemeStyle::Endfield {
-                dc.fill(row, pal.link_surface());
-                dc.fill(rc(row.left, row.top + p(6), row.left + p(4), row.bottom - p(6)), pal.trace);
-            }
+        let delay = 38 * position as u64;
+        dc.reveal(row, progress(t, delay, 320), p(14), |dc| {
             let help = layout.buttons.iter().find(|b| b.kind == Kind::Help && b.group == setting as u8);
             if layout.style == ThemeStyle::Apple {
                 let end = help.map_or(row.right, |b| b.rect.left - 4);
@@ -448,9 +465,19 @@ fn draw_settings(
                 if setting != SettingRow::Close {
                     dc.hline(x, row.right - 8, row.bottom - 1, pal.rule);
                 }
-                continue;
+                return;
             }
-            let text_left = row.left + p(18);
+            // The row number is a real index into the list.
+            dc.type_tracked(
+                rc(row.left, row.top + p(22), row.left + p(44), row.top + p(44)),
+                &format!("{:02}", position + 1),
+                pal.ink2,
+                p(14),
+                Face::Field,
+                p(1),
+                Align::Left,
+            );
+            let text_left = row.left + p(52);
             let text_right = help.map_or(row.right - p(20), |button| button.rect.left - p(12));
             let title_bottom = if value.is_empty() {
                 row.bottom
@@ -468,17 +495,13 @@ fn draw_settings(
             dc.type_line(
                 rc(text_left, title_bottom, text_right, row.bottom - p(3)),
                 value,
-                if setting == SettingRow::Relay && state.relay_registration.as_ref().is_some_and(|r| r.code.is_some()) {
-                    pal.online()
-                } else {
-                    pal.link()
-                },
+                pal.ink,
                 p(15),
                 Face::Bold,
                 Align::Left,
             );
             dc.hline(row.left, row.right, row.bottom - 1, pal.rule);
-        }
+        });
     }
 
     for b in &layout.buttons {
@@ -658,15 +681,23 @@ fn draw_relay(
     pal: Palette,
 ) {
     let p = |n| scale(n, layout.dpi);
+    let t = motion.scene_ms;
     let node_page = layout.page == Page::RelayNode;
     let left = layout.relay_panel.left;
     let right = layout.relay_panel.right;
     let top = layout.relay_panel.top;
 
     let title_right = if layout.style == ThemeStyle::Apple { right - super::layout::TOUCH - 8 } else { right };
-    {
-        let span = (p(64) as f32 * progress(motion.scene_ms, 0, 240)).round() as i32;
-        dc.fill(rc(left, top, left + span.max(1), top + p(5)), pal.link());
+    dc.reveal(rc(left, top, title_right, top + p(72)), progress(t, 0, 320), p(16), |dc| {
+        dc.type_tracked(
+            rc(left, top, title_right, top + p(18)),
+            if node_page { "// RELAY NODE" } else { "// RELAY ACCESS" },
+            pal.ink2,
+            p(11),
+            Face::Eyebrow,
+            p(2),
+            Align::Left,
+        );
         dc.type_line(
             rc(left, top + p(20), title_right, top + p(58)),
             if node_page {
@@ -679,7 +710,7 @@ fn draw_relay(
             Face::Bold,
             Align::Left,
         );
-    }
+    });
 
     let labels: [&str; 3] = if node_page {
         [tr!("监听端口", "Listen Port"), tr!("公网地址和端口", "Public Address and Port"), ""]
@@ -718,7 +749,7 @@ fn draw_relay(
             .unwrap_or(top + p(122))
             + p(FIELD_H + 18 + BUTTON_H + 20) };
         let strip = rc(left, y, right, y + p(40));
-        {
+        dc.reveal(strip, progress(motion.status_ms, 0, 280), p(16), |dc| {
             dc.fill(strip, pal.ink);
             dc.fill(
                 rc(strip.left, strip.top, strip.left + p(6), strip.bottom),
@@ -732,7 +763,7 @@ fn draw_relay(
                 Face::Bold,
                 Align::Left,
             );
-        }
+        });
     }
     if !node_page {
         if let Some(text) = &state.relay_node_line {
@@ -781,7 +812,7 @@ fn draw_relay(
 
 /// A text field: panel fill inside an ink frame.
 pub fn draw_input(dc: &Canvas, input: RECT, pal: Palette, dpi: u32) {
-    dc.surface(grow(input, 1), pal.paper, pal.ink2, scale(3, dpi) as u8);
+    dc.surface(grow(input, 1), pal.paper, pal.ink2, scale(10, dpi) as u8);
 }
 
 /// Pressable blocks. One function so every shape in the app agrees.
@@ -807,12 +838,6 @@ fn draw_button(
         draw_apple_button(dc, b, hovered, focused, pressed, pal);
         return;
     }
-    let key = (b.action, b.group);
-    let held = layout.interaction.as_ref().is_some_and(|f| f.pressed == Some(key));
-    let inset = if held { p(2) } else {
-        motion.press_band(b.action, b.group).map_or(0, |t| (2.0 * (1.0 - t)).round() as i32)
-    };
-    let face = grow(b.rect, -inset);
     let cx = (b.rect.left + b.rect.right) / 2;
     let cy = (b.rect.top + b.rect.bottom) / 2;
     let chevron = |color: u32, dx: i32, dy: i32| {
@@ -826,52 +851,58 @@ fn draw_button(
             p(2),
         );
     };
+    let label = |color: u32| {
+        dc.type_mixed(b.rect, b.label, color, p(15), Face::Ui, Face::Bold, 0, Align::Center);
+    };
+    let menu_label = |color: u32| {
+        let cell = rc(b.rect.left, b.rect.top, b.rect.right - p(26), b.rect.bottom);
+        dc.type_mixed(cell, b.label, color, p(15), Face::Ui, Face::Bold, 0, Align::Center);
+        dc.caret(b.rect.right - p(24), cy - p(2), p(4), color);
+    };
+
     match b.kind {
         Kind::Switch => {
             // Square track and knob. On: accent track, ink knob. Off: chip
             // track, panel knob. The knob position carries the state as well
             // as the colour.
-            let track = face;
+            let track = b.rect;
             dc.clipped_corner(track, cut, if b.on { pal.accent } else { pal.chip });
             dc.outline(track, cut, if b.enabled { pal.ink } else { pal.rule }, 1);
             let knob = p(20);
             let inset = p(7);
-            let progress = dc.switch_position(b.action, b.on, motion.animated);
-            let travel = track.width() - 2 * inset - knob;
-            let x = track.left + inset + (travel as f32 * progress).round() as i32;
+            let x = if b.on {
+                track.right - inset - knob
+            } else {
+                track.left + inset
+            };
             let y = (track.top + track.bottom - knob) / 2;
-            dc.fill(rc(x, y, x + knob, y + knob), if b.on { pal.on_accent } else { pal.ink2 });
+            dc.fill(rc(x, y, x + knob, y + knob), if b.on { pal.ink } else { pal.panel });
             if focused {
                 dc.outline(grow(track, p(4)), 0, pal.trace, p(2));
             }
             return;
         }
         Kind::Segment | Kind::SegmentOn => {
-            // Separate a persistent selection from the yellow primary action.
+            // Segmented choice: the selected segment is ink with reversed text.
+            // No accent here; the accent belongs to navigation and main actions.
             let on = b.kind == Kind::SegmentOn;
             let border = if b.enabled { pal.ink } else { pal.rule };
-            let background = if on { ICE } else if hovered || held { pal.link_surface() } else { pal.panel };
+            dc.fill(b.rect, if on { pal.ink } else if b.enabled { pal.panel } else { pal.chip });
             // The group's frame is drawn by its last segment, so the cut corner
             // belongs to the group rather than to each cell.
             let last_group = if b.action == Action::Language { 1 } else { 2 };
             if b.group == last_group {
-                dc.clipped_corner(face, cut, background);
                 dc.outline(b.rect, cut, border, 1);
             } else {
-                dc.fill(face, background);
                 dc.vline(b.rect.right - 1, b.rect.top, b.rect.bottom, border);
                 dc.hline(b.rect.left, b.rect.right, b.rect.top, border);
                 dc.hline(b.rect.left, b.rect.right, b.rect.bottom - 1, border);
                 dc.vline(b.rect.left, b.rect.top, b.rect.bottom, border);
             }
-            if on {
-                let x = (face.left + face.right) / 2;
-                dc.fill(rc(x - p(12), face.bottom - p(4), x + p(12), face.bottom - p(1)), INK);
-            }
             dc.type_mixed(
                 b.rect,
                 b.label,
-                if on { INK } else if b.enabled { pal.ink } else { pal.ink2 },
+                if on { on_ink(pal) } else if b.enabled { pal.ink } else { pal.ink2 },
                 p(14),
                 Face::Ui,
                 Face::Bold,
@@ -884,65 +915,69 @@ fn draw_button(
             return;
         }
         Kind::Back => {
-            dc.clipped_corner(face, cut, if hovered { pal.accent } else { pal.bar_chip });
-            chevron(if hovered { pal.on_accent } else { pal.bar_ink }, 0, 0);
+            dc.clipped_corner(b.rect, cut, if hovered { pal.accent } else { pal.chip });
+            chevron(if hovered { pal.on_accent } else { pal.ink }, 0, 0);
             if focused {
-                dc.outline(grow(b.rect, p(3)), cut, pal.bar_ink, p(2));
+                dc.outline(grow(b.rect, p(3)), cut, pal.trace, p(2));
             }
             return;
         }
         Kind::Help => {
-            dc.info(face, hovered || focused, pal);
+            dc.info(b.rect, hovered || focused, pal);
             return;
         }
         _ => {}
     }
 
-    let primary = b.kind == Kind::Primary;
-    let (base, ink, border) = if !b.enabled {
-        (pal.chip, pal.ink2, pal.rule)
-    } else if primary {
-        (pal.accent, pal.on_accent, pal.on_accent)
-    } else if b.action == Action::PasteCode {
-        (pal.bar_chip, ICE, ICE)
-    } else if matches!(b.action,
-        Action::Copy | Action::LocalOptions | Action::RelayHostPage |
-        Action::RelayNodePage | Action::CopyInvitation | Action::CopyRelayCode
-    ) {
-        (pal.link_surface(), pal.link(), pal.link())
-    } else {
-        (pal.chip, pal.ink, pal.rule)
+    let (base, ink) = match b.kind {
+        Kind::Primary => (pal.accent, pal.on_accent),
+        _ => (pal.chip, pal.ink),
     };
+    let wiped_ink = pal.on_accent;
+
+    let inset = motion.press_band(b.action, b.group).map_or(0, |t| (2.0 * (1.0 - t)).round() as i32);
+    let face = grow(b.rect, -inset);
     dc.clipped_corner(face, cut, base);
-    let hot = b.enabled && (hovered || held);
-    let draw_label = |canvas: &Canvas, color| {
-        if b.kind == Kind::Menu {
-            let cell = rc(b.rect.left, b.rect.top, b.rect.right - p(26), b.rect.bottom);
-            canvas.type_mixed(cell, b.label, color, p(15), Face::Ui, Face::Bold, 0, Align::Center);
-            canvas.caret(b.rect.right - p(24), cy - p(2), p(4), color);
-        } else {
-            canvas.type_mixed(b.rect, b.label, color, p(15), Face::Ui, Face::Bold, 0, Align::Center);
-        }
-    };
-    draw_label(dc, ink);
-    if hot && !primary {
-        let amount = if held || !motion.animated { 1.0 } else { motion.hover_fill(b.action, b.group) };
-        dc.reveal(face, amount, 0, |dc| {
+    if !b.enabled {
+        // Disabled: hatch over the shape, under the text so it stays readable.
+        dc.hatch(b.rect, base, p(7));
+    }
+    if b.kind == Kind::Menu {
+        menu_label(ink);
+    } else {
+        label(ink);
+    }
+    if hovered && b.enabled {
+        dc.reveal(b.rect, motion.hover_fill(b.action, b.group), 0, |dc| {
             dc.clipped_corner(face, cut, pal.accent);
-            draw_label(dc, pal.on_accent);
+            if b.kind == Kind::Menu {
+                menu_label(wiped_ink);
+            } else {
+                label(wiped_ink);
+            }
         });
     }
-    let edge = if hot { pal.on_accent } else { border };
-    dc.outline(face, cut, edge, 1);
-    if b.action == Action::Connect {
-        let advance = if hot { (motion.hover_fill(b.action, b.group) * p(5) as f32) as i32 } else { 0 };
-        let x = face.right - p(26) + advance;
-        dc.polyline(&[(x - p(18), cy), (x, cy)], ink, p(2));
-        dc.polyline(&[(x - p(7), cy - p(7)), (x, cy), (x - p(7), cy + p(7))], ink, p(2));
+    if let Some(amount) = motion.press_band(b.action, b.group) {
+        // The press answers with a short sweep along the bottom edge.
+        let inset = p(3);
+        let band = rc(
+            b.rect.left + inset,
+            b.rect.bottom - inset,
+            b.rect.right - inset,
+            b.rect.bottom,
+        );
+        let x = band.left + (((band.right - band.left + p(37)) as f32) * amount) as i32;
+        let right = x.min(band.right);
+        let left = (x - p(37)).max(band.left);
+        if left < right {
+            dc.fill(
+                rc(left, band.top, right, band.bottom),
+                if hovered { pal.ink } else { pal.accent },
+            );
+        }
     }
     if focused {
-        let ring = if layout.home() && b.rect.left < layout.panels[0].right { pal.bar_ink } else { pal.trace };
-        dc.outline(grow(b.rect, p(3)), cut, ring, p(2));
+        dc.outline(grow(b.rect, p(3)), cut, pal.trace, p(2));
     }
 }
 
@@ -1478,21 +1513,6 @@ mod tests {
             assert!(circular_thumb && capsule && segmented_track && selected_face);
         } else {
             assert!(cut_switch && !circular_thumb && !capsule && !segmented_track);
-            let y = layout.header.bottom as f32;
-            let strip: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
-                egui::Shape::Rect(r) if r.rect.top() == y && r.rect.height() == STRIP_H as f32 => {
-                    Some((r.rect, r.fill))
-                }
-                _ => None,
-            }).collect();
-            assert_eq!(strip.len(), 3);
-            let mut edge = 0.0;
-            for ((rect, fill), expected) in strip.iter().zip([MAGENTA, pal.accent, MINT]) {
-                assert_eq!(rect.left(), edge);
-                assert_eq!(*fill, color(expected));
-                edge = rect.right();
-            }
-            assert_eq!(edge, screen.right as f32);
         }
     }
 }

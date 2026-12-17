@@ -37,7 +37,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-### v1.8.69 当前支持 / Current support
+### v1.8.70 当前支持 / Current support
+
+- **经典界面 / Classic layout** 恢复 v1.8.65 的双卡主页、设备列表、设置和控制中心，保留松开鼠标时确认点击、拖出取消和安装前自动退出。 The two-card home screen, device list, settings and session controls return to the v1.8.65 layout. Clicks still commit on release, dragging out cancels them and Setup closes the installed client before upgrading.
+- **Windows 远程登录 / Windows sign-in** 在等待 Windows 登录的组织设备上，或在非只读会话的桌面暂停期间，可核对目标并打开 Windows 远程桌面。目标需要已启用 RDP、网络直达和有远程登录权限的账号。此入口打开独立窗口，可能锁定本地桌面，不使用 RCRemote 中继，也不操作原会话的登录屏幕或 UAC。 On a Windows controller, check the destination and open Windows Remote Desktop for a device awaiting sign-in or a paused interactive session. This requires an RDP-enabled, directly reachable host and an authorized account. The separate window may lock the local desktop. It does not use RCRemote relays or interact with the original sign-in screen or UAC prompt.
+
+### v1.8.69
 
 - **桌面配色 / Desktop colors** Windows、macOS 和 Linux 客户端恢复了顶栏三色条。亮黄标记主操作，冰蓝标记选中项，薄荷绿标记组织在线，琥珀色提醒本机正在被控制。浅色、深色和跟随系统均保留。 The three-color header strip returns on Windows, macOS and Linux. Yellow highlights primary actions, ice blue indicates selections, mint marks an online organization connection and amber flags active remote control of this device. Light, dark and system modes remain available.
 

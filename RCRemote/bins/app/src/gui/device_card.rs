@@ -31,24 +31,9 @@ impl UpdateConfirmation {
         if Self::new(s, self.id.clone()).as_ref() != Some(self) {
             return Some(false);
         }
-        let frame = if apple() {
-            egui::Frame::popup(&ctx.style())
-                .inner_margin(22)
-                .corner_radius(18)
-        } else {
-            let p = theme::palette();
-            egui::Frame::NONE
-                .inner_margin(22)
-                .fill(theme::color(p.panel))
-                .stroke(egui::Stroke::new(1.0_f32, theme::color(p.ink)))
-        };
         let modal = egui::Modal::new("confirm-device-update".into())
-            .frame(frame)
+            .frame(egui::Frame::popup(&ctx.style()).inner_margin(22).corner_radius(18))
             .show(ctx, |ui| {
-                if !apple() {
-                    configure(ui);
-                    ui.spacing_mut().interact_size.y = TOUCH;
-                }
                 ui.set_width(328.0);
                 ui.label(text(tr!("远程更新 RCRemote", "Update RCRemote remotely"), 20, true));
                 ui.add_space(8.0);
@@ -95,26 +80,6 @@ pub(in crate::gui) fn control_banner(ui: &mut Ui, snapshot: &Snapshot) {
         });
 }
 
-pub(super) fn dashboard_control_banner(ui: &mut Ui, snapshot: &Snapshot) {
-    let Some(peer) = &snapshot.controller else {
-        return;
-    };
-    let p = theme::palette();
-    let ink = theme::color(theme::INK);
-    cut_panel(ui, theme::color(theme::AMBER), theme::color(p.ink), |ui| {
-        ui.label(text(tr!("正在被控制", "Under remote control"), 17, true).color(ink));
-        ui.add(egui::Label::new(text(peer, 15, false).color(ink)).wrap());
-    });
-}
-
-fn device_button_width(session: DeviceSession, controlled: bool) -> f32 {
-    if controlled || session == DeviceSession::Connected || session.can_focus() {
-        132.0
-    } else {
-        86.0
-    }
-}
-
 pub(in crate::gui) fn device_button(
     ui: &mut Ui,
     row: &ListedDevice<'_>,
@@ -154,7 +119,7 @@ pub(in crate::gui) fn device_button(
             control(
                 ui,
                 caption,
-                device_button_width(row.session, controlled),
+                if locked || open { 132.0 } else { 86.0 },
                 true,
                 enabled,
                 false,
@@ -168,7 +133,7 @@ pub(in crate::gui) fn device_button(
     response
 }
 
-fn device_heading(ui: &mut Ui, name: &str, available: bool, title_size: i32) {
+fn device_heading(ui: &mut Ui, name: &str, available: bool) {
     let p = theme::palette();
     ui.horizontal(|ui| {
         let icon_width = 32.0;
@@ -182,7 +147,7 @@ fn device_heading(ui: &mut Ui, name: &str, available: bool, title_size: i32) {
         // The online dot and its stroke extend beyond the monitor outline.
         let (slot, _) = ui.allocate_exact_size(egui::vec2(icon_width, 24.0), egui::Sense::hover());
         let r = egui::Rect::from_min_size(slot.min, egui::vec2(26.0, 24.0));
-        let pen = egui::Stroke::new(1.6_f32, theme::color(if available { p.link() } else { p.ink2 }));
+        let pen = egui::Stroke::new(1.6_f32, theme::color(p.ink));
         let screen =
             egui::Rect::from_min_size(r.min + egui::vec2(1.0, 1.0), egui::vec2(23.0, 16.0));
         ui.painter()
@@ -200,17 +165,20 @@ fn device_heading(ui: &mut Ui, name: &str, available: bool, title_size: i32) {
             ui.painter().circle(
                 screen.right_bottom(),
                 4.0,
-                theme::color(p.online()),
+                Color32::from_rgb(34, 173, 112),
                 egui::Stroke::new(1.5_f32, theme::color(p.panel)),
             );
         }
-        ui.add(egui::Label::new(text(name, title_size, true)).truncate())
+        ui.add(egui::Label::new(text(name, 17, true)).truncate())
             .on_hover_text(name);
     });
 }
 
 pub(in crate::gui) fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, s: &State) -> Option<Action> {
+    let (availability, available) = row.availability(s.online);
+    let controlled = s.controlled_devices.iter().any(|id| id == row.id);
     let p = theme::palette();
+    let mut action = None;
     egui::Frame::NONE
         .corner_radius(if apple() { 16 } else { 10 })
         .inner_margin(12)
@@ -218,140 +186,60 @@ pub(in crate::gui) fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, s: &State)
         .fill(theme::color(p.panel))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            draw_device_row(ui, row, s, false)
-        })
-        .inner
-}
-
-pub(super) fn dashboard_device_row(
-    ui: &mut Ui,
-    row: &ListedDevice<'_>,
-    s: &State,
-) -> Option<Action> {
-    let p = theme::palette();
-    let (_, available) = row.availability(s.online);
-    let panel = theme::color(if available { p.link_surface() } else { p.panel });
-    let edge = panel.lerp_to_gamma(theme::color(if available { p.link() } else { p.ink }), 0.44);
-    cut_panel(ui, panel, edge, |ui| {
-        ui.spacing_mut().item_spacing.y = 5.0;
-        draw_device_row(ui, row, s, true)
-    })
-}
-
-fn draw_device_row(
-    ui: &mut Ui,
-    row: &ListedDevice<'_>,
-    s: &State,
-    dashboard: bool,
-) -> Option<Action> {
-    let (availability, available) = row.availability(s.online);
-    let controlled = s.controlled_devices.iter().any(|id| id == row.id);
-    let update = s.update_devices.iter().any(|id| id == row.id);
-    let width = ui.available_width();
-    let action_width = device_button_width(row.session, controlled);
-    let side_by_side = dashboard && !update && width >= action_width + 244.0;
-    let mut action = None;
-    if side_by_side {
-        ui.horizontal(|ui| {
-            let gap = ui.spacing().item_spacing.x;
-            ui.allocate_ui_with_layout(
-                egui::vec2(width - action_width - gap, TOUCH),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(width - action_width - gap);
-                    device_heading(ui, row.name, available, 19);
-                    let detail = row.details(availability);
-                    ui.add(egui::Label::new(text(&detail, 15, false)).truncate())
-                        .on_hover_text(detail);
-                },
-            );
-            if device_button(ui, row, available, controlled).clicked() {
-                action = Some(Action::OpenDevice(row.id.into()));
+            device_heading(ui, row.name, available);
+            let detail = row.details(availability);
+            let line = row
+                .device
+                .filter(|_| ui.available_width() < 300.0)
+                .map_or_else(
+                    || detail.clone(),
+                    |d| format!("{availability} · v{}", d.version),
+                );
+            ui.add(egui::Label::new(text(line, 15, false)).truncate())
+                .on_hover_text(detail);
+            if let Some(status) = row
+                .session
+                .status()
+                .filter(|_| row.session != DeviceSession::Connected)
+            {
+                ui.label(text(status, 14, true));
             }
+            ui.horizontal_wrapped(|ui| {
+                #[cfg(windows)]
+                if row.waiting_for_login && row.device.is_none() && s.online && s.signed_in
+                    && !controlled && row.session == DeviceSession::Idle
+                {
+                    if button(ui, tr!("Windows 远程登录", "Windows sign-in"), 168.0, true, true) {
+                        action = Some(Action::WindowsLogin(row.id.into()));
+                    }
+                    return;
+                }
+                if device_button(ui, row, available, controlled).clicked() {
+                    action = Some(Action::OpenDevice(row.id.into()));
+                }
+                if s.update_devices.iter().any(|id| id == row.id) {
+                    let label = match s.update_status.get(row.id).map(String::as_str) {
+                        Some("queued") => tr!("已排队", "Queued"),
+                        Some("checking") => tr!("检查中", "Checking"),
+                        Some("updating") => tr!("更新中", "Updating"),
+                        Some("failed") => tr!("重试更新", "Retry update"),
+                        Some("updated") => tr!("已更新", "Updated"),
+                        Some("current") => tr!("已是最新", "Up to date"),
+                        _ => tr!("远程更新", "Update"),
+                    };
+                    if button(
+                        ui,
+                        label,
+                        118.0,
+                        false,
+                        s.online && !update_locked(s, row.id),
+                    ) {
+                        action = Some(Action::UpdateDevice(row.id.into()));
+                    }
+                }
+            });
         });
-    } else {
-        device_heading(ui, row.name, available, if dashboard { 19 } else { 17 });
-    }
-    if !dashboard {
-        let detail = row.details(availability);
-        let line = row
-            .device
-            .filter(|_| ui.available_width() < 300.0)
-            .map_or_else(
-                || detail.clone(),
-                |d| format!("{availability} · v{}", d.version),
-            );
-        ui.add(egui::Label::new(text(line, 15, false)).truncate())
-            .on_hover_text(detail);
-    } else if !side_by_side {
-        let detail = row.device.map_or_else(
-            || availability.to_owned(),
-            |d| format!("{availability} · v{}", d.version),
-        );
-        ui.add(egui::Label::new(text(detail, 15, true)).wrap());
-        if let Some(device) = row.device.filter(|device| !device.account.is_empty()) {
-            ui.add(egui::Label::new(text(format!("@{}", device.account), 15, false)).wrap());
-        }
-    }
-    if let Some(status) = row
-        .session
-        .status()
-        .filter(|_| row.session != DeviceSession::Connected)
-    {
-        ui.label(text(status, if dashboard { 15 } else { 14 }, true));
-    }
-    if side_by_side {
-        return action;
-    }
-    ui.horizontal_wrapped(|ui| {
-        if device_button(ui, row, available, controlled).clicked() {
-            action = Some(Action::OpenDevice(row.id.into()));
-        }
-        if update {
-            let label = match s.update_status.get(row.id).map(String::as_str) {
-                Some("queued") => tr!("已排队", "Queued"),
-                Some("checking") => tr!("检查中", "Checking"),
-                Some("updating") => tr!("更新中", "Updating"),
-                Some("failed") => tr!("重试更新", "Retry update"),
-                Some("updated") => tr!("已更新", "Updated"),
-                Some("current") => tr!("已是最新", "Up to date"),
-                _ => tr!("远程更新", "Update"),
-            };
-            if button(
-                ui,
-                label,
-                118.0,
-                false,
-                s.online && !update_locked(s, row.id),
-            ) {
-                action = Some(Action::UpdateDevice(row.id.into()));
-            }
-        }
-    });
     action
-}
-
-fn cut_panel<R>(
-    ui: &mut Ui,
-    fill: Color32,
-    edge: Color32,
-    contents: impl FnOnce(&mut Ui) -> R,
-) -> R {
-    let background = ui.painter().add(egui::Shape::Noop);
-    let panel = egui::Frame::NONE.inner_margin(13).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        contents(ui)
-    });
-    ui.painter().set(
-        background,
-        cut_face(
-            panel.response.rect.shrink(0.5),
-            12.0,
-            fill,
-            egui::Stroke::new(1.0_f32, edge),
-        ),
-    );
-    panel.inner
 }
 
 #[cfg(test)]
@@ -402,19 +290,16 @@ mod tests {
                                     let pane = ui.available_rect_before_wrap().shrink(16.0);
                                     column(ui, pane, "organization-devices", |ui| {
                                         pane_right = ui.available_rect_before_wrap().right();
-                                        ui.push_id(row.id, |ui| {
-                                            dashboard_device_row(ui, &row, &agent.state)
-                                        });
+                                        ui.push_id(row.id, |ui| device_row(ui, &row, &agent.state));
                                     });
-                                },
-                            );
+                                });
                         },
                     );
                     let mut icon = egui::Rect::NOTHING;
                     let mut title = None;
                     for clipped in &output.shapes {
                         match &clipped.shape {
-                            egui::Shape::Circle(dot) if dot.fill == theme::color(theme::palette().online()) => {
+                            egui::Shape::Circle(dot) if dot.fill == Color32::from_rgb(34, 173, 112) => {
                                 icon = icon.union(clipped.shape.visual_bounding_rect());
                             }
                             egui::Shape::Text(text) if text.galley.text() == name => {
