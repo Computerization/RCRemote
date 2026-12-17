@@ -36,7 +36,18 @@ pub fn chrome(
     dc.fill(rc(0, 0, w, h), pal.paper);
     draw_bar(dc, layout, hover, focus, motion, pal, account_left);
 
-    dc.hline(0, w, layout.header.bottom, pal.rule);
+    let y = layout.header.bottom;
+    if layout.style == ThemeStyle::Endfield {
+        for (left, right, fill) in [
+            (0, w / 3, MAGENTA),
+            (w / 3, 2 * w / 3, pal.accent),
+            (2 * w / 3, w, MINT),
+        ] {
+            dc.fill(rc(left, y, right, y + STRIP_H), fill);
+        }
+    } else {
+        dc.hline(0, w, y, pal.rule);
+    }
 
     match layout.page {
         Page::Settings => draw_settings(dc, layout, state, hover, focus, motion, pal),
@@ -128,8 +139,8 @@ fn draw_link(dc: &Canvas, right: i32, top: i32, dpi: u32, motion: MotionFrame, p
         dc.fill(rc(x + p(22), r.bottom, x + p(25), r.bottom + p(6)), edge);
         dc.fill(rc(x + p(12), r.bottom + p(5), x + p(35), r.bottom + p(7)), edge);
     };
-    screen(right - p(47), top, pal.bar_ink2);
-    screen(right - p(78), top + p(17), pal.bar_ink);
+    screen(right - p(47), top, MINT);
+    screen(right - p(78), top + p(17), ICE);
     let dx = ((1.0 - progress(motion.scene_ms, 0, 240)) * p(7) as f32) as i32;
     let x = right - p(47) - dx;
     let y = top + p(26);
@@ -155,6 +166,11 @@ fn draw_home(
     dc.frame(guest, pal.bar_rule);
     dc.fill(host, pal.panel);
     dc.frame(host, pal.rule);
+    if layout.style == ThemeStyle::Endfield {
+        for (panel, mark) in [(guest, ICE), (host, MINT)] {
+            dc.fill(rc(panel.left, panel.top + p(28), panel.left + p(6), panel.top + p(72)), mark);
+        }
+    }
     let x = guest.left + p(28);
     let end = guest.right - p(28);
     let title = tr!("连接远端设备", "Connect to a Device");
@@ -166,7 +182,7 @@ fn draw_home(
     dc.type_line(rc(x, guest.top + p(22), end, guest.top + p(78)),
         title, pal.bar_ink, title_size, Face::Bold, Align::Left);
     dc.type_line(rc(x, guest.top + p(86), end, guest.top + p(116)),
-        tr!("对方的连接码", "Connection Code"), pal.bar_ink, p(16), Face::Bold, Align::Left);
+        tr!("对方的连接码", "Connection Code"), ICE, p(16), Face::Bold, Align::Left);
     draw_input(dc, layout.input, pal, layout.dpi);
     for b in &layout.buttons {
         if b.rect.left < guest.right && b.rect.top > guest.top {
@@ -206,7 +222,7 @@ fn draw_home(
                 dc,
                 rc(x, host.top + p(90), end, host.top + p(114)),
                 &format!("{} · {status}", tr!("正在被控制", "Under remote control")),
-                pal,
+                Palette { bar: AMBER, bar_ink: INK, accent: INK, ..pal },
                 p(14),
             );
         }
@@ -228,8 +244,8 @@ fn draw_home(
             // carries the state, so it does not rely on colour alone.
             let mark = rc(x, y + p(9), x + p(11), y + p(21));
             if live {
-                dc.fill(mark, pal.ink);
-                dc.fill(grow(mark, -p(2)), pal.accent);
+                dc.fill(mark, pal.online());
+                dc.fill(grow(mark, -p(2)), MINT);
             } else {
                 dc.frame(mark, pal.ink2);
             }
@@ -245,7 +261,7 @@ fn draw_home(
             dc.type_mixed(
                 status_line.unwrap_or_else(|| rc(text_left, y + p(24), text_right, y + p(46))),
                 status,
-                pal.ink,
+                if live { pal.online() } else { pal.ink2 },
                 p(15),
                 tr!(Face::Field, Face::Note),
                 Face::Note,
@@ -415,7 +431,7 @@ fn draw_settings(
             let active = hover.or(focus).is_some_and(|key| layout.buttons.iter().any(|b|
                 key == (b.action, b.group) && b.rect.top >= row.top && b.rect.bottom <= row.bottom));
             if active && layout.style == ThemeStyle::Endfield {
-                dc.fill(row, pal.panel);
+                dc.fill(row, pal.link_surface());
                 dc.fill(rc(row.left, row.top + p(6), row.left + p(4), row.bottom - p(6)), pal.trace);
             }
             let help = layout.buttons.iter().find(|b| b.kind == Kind::Help && b.group == setting as u8);
@@ -452,7 +468,11 @@ fn draw_settings(
             dc.type_line(
                 rc(text_left, title_bottom, text_right, row.bottom - p(3)),
                 value,
-                pal.ink,
+                if setting == SettingRow::Relay && state.relay_registration.as_ref().is_some_and(|r| r.code.is_some()) {
+                    pal.online()
+                } else {
+                    pal.link()
+                },
                 p(15),
                 Face::Bold,
                 Align::Left,
@@ -646,7 +666,7 @@ fn draw_relay(
     let title_right = if layout.style == ThemeStyle::Apple { right - super::layout::TOUCH - 8 } else { right };
     {
         let span = (p(64) as f32 * progress(motion.scene_ms, 0, 240)).round() as i32;
-        dc.fill(rc(left, top, left + span.max(1), top + p(5)), pal.trace);
+        dc.fill(rc(left, top, left + span.max(1), top + p(5)), pal.link());
         dc.type_line(
             rc(left, top + p(20), title_right, top + p(58)),
             if node_page {
@@ -827,11 +847,10 @@ fn draw_button(
             return;
         }
         Kind::Segment | Kind::SegmentOn => {
-            // Segmented choice: the selected segment is ink with reversed text.
-            // No accent here; the accent belongs to navigation and main actions.
+            // Separate a persistent selection from the yellow primary action.
             let on = b.kind == Kind::SegmentOn;
             let border = if b.enabled { pal.ink } else { pal.rule };
-            let background = if on { pal.ink } else if hovered || held { pal.chip } else { pal.panel };
+            let background = if on { ICE } else if hovered || held { pal.link_surface() } else { pal.panel };
             // The group's frame is drawn by its last segment, so the cut corner
             // belongs to the group rather than to each cell.
             let last_group = if b.action == Action::Language { 1 } else { 2 };
@@ -845,10 +864,14 @@ fn draw_button(
                 dc.hline(b.rect.left, b.rect.right, b.rect.bottom - 1, border);
                 dc.vline(b.rect.left, b.rect.top, b.rect.bottom, border);
             }
+            if on {
+                let x = (face.left + face.right) / 2;
+                dc.fill(rc(x - p(12), face.bottom - p(4), x + p(12), face.bottom - p(1)), INK);
+            }
             dc.type_mixed(
                 b.rect,
                 b.label,
-                if on { on_ink(pal) } else if b.enabled { pal.ink } else { pal.ink2 },
+                if on { INK } else if b.enabled { pal.ink } else { pal.ink2 },
                 p(14),
                 Face::Ui,
                 Face::Bold,
@@ -876,14 +899,19 @@ fn draw_button(
     }
 
     let primary = b.kind == Kind::Primary;
-    let (base, ink) = if !b.enabled {
-        (pal.chip, pal.ink2)
+    let (base, ink, border) = if !b.enabled {
+        (pal.chip, pal.ink2, pal.rule)
     } else if primary {
-        (pal.accent, pal.on_accent)
+        (pal.accent, pal.on_accent, pal.on_accent)
     } else if b.action == Action::PasteCode {
-        (pal.bar_chip, pal.bar_ink)
+        (pal.bar_chip, ICE, ICE)
+    } else if matches!(b.action,
+        Action::Copy | Action::LocalOptions | Action::RelayHostPage |
+        Action::RelayNodePage | Action::CopyInvitation | Action::CopyRelayCode
+    ) {
+        (pal.link_surface(), pal.link(), pal.link())
     } else {
-        (pal.chip, pal.ink)
+        (pal.chip, pal.ink, pal.rule)
     };
     dc.clipped_corner(face, cut, base);
     let hot = b.enabled && (hovered || held);
@@ -904,8 +932,7 @@ fn draw_button(
             draw_label(dc, pal.on_accent);
         });
     }
-    let edge = if !b.enabled { pal.rule } else if primary || hot { pal.on_accent }
-        else if b.action == Action::PasteCode { pal.bar_ink2 } else { pal.rule };
+    let edge = if hot { pal.on_accent } else { border };
     dc.outline(face, cut, edge, 1);
     if b.action == Action::Connect {
         let advance = if hot { (motion.hover_fill(b.action, b.group) * p(5) as f32) as i32 } else { 0 };
@@ -1451,6 +1478,21 @@ mod tests {
             assert!(circular_thumb && capsule && segmented_track && selected_face);
         } else {
             assert!(cut_switch && !circular_thumb && !capsule && !segmented_track);
+            let y = layout.header.bottom as f32;
+            let strip: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.top() == y && r.rect.height() == STRIP_H as f32 => {
+                    Some((r.rect, r.fill))
+                }
+                _ => None,
+            }).collect();
+            assert_eq!(strip.len(), 3);
+            let mut edge = 0.0;
+            for ((rect, fill), expected) in strip.iter().zip([MAGENTA, pal.accent, MINT]) {
+                assert_eq!(rect.left(), edge);
+                assert_eq!(*fill, color(expected));
+                edge = rect.right();
+            }
+            assert_eq!(edge, screen.right as f32);
         }
     }
 }

@@ -3050,9 +3050,9 @@ fn session_button(
         response.clicked() || (response.is_pointer_button_down_on() && response.contains_pointer());
     let (mut fill, mut ink, outline) = match kind {
         ButtonKind::Toolbar { primary: true, .. } => (pal.accent, pal.on_accent, pal.bar_ink),
-        ButtonKind::Toolbar { .. } if selected => (pal.bar_ink, pal.bar, pal.bar_ink),
+        ButtonKind::Toolbar { .. } if selected => (theme::ICE, theme::INK, theme::ICE),
         ButtonKind::Toolbar { .. } => (pal.bar_chip, pal.bar_ink, pal.bar_rule),
-        ButtonKind::Row if selected => (pal.ink, pal.paper, pal.ink),
+        ButtonKind::Row if selected => (pal.link_surface(), pal.link(), pal.link()),
         ButtonKind::Row => (pal.panel, pal.ink, pal.rule),
     };
     if pressed {

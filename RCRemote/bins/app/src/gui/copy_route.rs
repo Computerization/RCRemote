@@ -243,7 +243,7 @@ pub(in crate::gui) fn menu_row(
 ) -> egui::Response {
     let width = width.min(ui.available_width()).max(16.0);
     let inset = if width < 100.0 { 4.0 } else { 10.0 };
-    let ink = theme::color(palette.ink);
+    let ink = theme::color(if enabled { palette.link() } else { palette.ink2 });
     let galley = ui.painter().layout(
         label.to_owned(),
         theme::Face::Bold.id(15),
@@ -273,7 +273,7 @@ pub(in crate::gui) fn menu_row(
         let fill = if active {
             palette.accent
         } else {
-            palette.paper
+            palette.link_surface()
         };
         ui.painter().add(cut_face(
             rect.shrink(1.0),

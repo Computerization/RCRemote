@@ -37,7 +37,11 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-### v1.8.68 当前支持 / Current support
+### v1.8.69 当前支持 / Current support
+
+- **桌面配色 / Desktop colors** Windows、macOS 和 Linux 客户端恢复了顶栏三色条。亮黄标记主操作，冰蓝标记选中项，薄荷绿标记组织在线，琥珀色提醒本机正在被控制。浅色、深色和跟随系统均保留。 The three-color header strip returns on Windows, macOS and Linux. Yellow highlights primary actions, ice blue indicates selections, mint marks an online organization connection and amber flags active remote control of this device. Light, dark and system modes remain available.
+
+### v1.8.68
 
 - **Windows 安装与升级 / Windows Setup and updates** 安装包会在替换文件前请求当前安装目录中的桌面客户端退出，即使应用已缩到托盘也适用。旧版本若未及时退出，安装程序会强制关闭它，正在使用的远控会话会断开。 Windows Setup asks the installed desktop client to exit before replacing files, including when minimized to the tray. If an older client does not exit in time, Setup closes it forcibly. Active sessions will disconnect.
 

@@ -100,8 +100,8 @@ pub(super) fn dashboard_control_banner(ui: &mut Ui, snapshot: &Snapshot) {
         return;
     };
     let p = theme::palette();
-    let ink = theme::color(p.paper);
-    cut_panel(ui, theme::color(p.ink), theme::color(p.ink), |ui| {
+    let ink = theme::color(theme::INK);
+    cut_panel(ui, theme::color(theme::AMBER), theme::color(p.ink), |ui| {
         ui.label(text(tr!("正在被控制", "Under remote control"), 17, true).color(ink));
         ui.add(egui::Label::new(text(peer, 15, false).color(ink)).wrap());
     });
@@ -182,7 +182,7 @@ fn device_heading(ui: &mut Ui, name: &str, available: bool, title_size: i32) {
         // The online dot and its stroke extend beyond the monitor outline.
         let (slot, _) = ui.allocate_exact_size(egui::vec2(icon_width, 24.0), egui::Sense::hover());
         let r = egui::Rect::from_min_size(slot.min, egui::vec2(26.0, 24.0));
-        let pen = egui::Stroke::new(1.6_f32, theme::color(p.ink));
+        let pen = egui::Stroke::new(1.6_f32, theme::color(if available { p.link() } else { p.ink2 }));
         let screen =
             egui::Rect::from_min_size(r.min + egui::vec2(1.0, 1.0), egui::vec2(23.0, 16.0));
         ui.painter()
@@ -200,7 +200,7 @@ fn device_heading(ui: &mut Ui, name: &str, available: bool, title_size: i32) {
             ui.painter().circle(
                 screen.right_bottom(),
                 4.0,
-                Color32::from_rgb(34, 173, 112),
+                theme::color(p.online()),
                 egui::Stroke::new(1.5_f32, theme::color(p.panel)),
             );
         }
@@ -229,8 +229,9 @@ pub(super) fn dashboard_device_row(
     s: &State,
 ) -> Option<Action> {
     let p = theme::palette();
-    let panel = theme::color(p.panel);
-    let edge = panel.lerp_to_gamma(theme::color(p.ink), 0.44);
+    let (_, available) = row.availability(s.online);
+    let panel = theme::color(if available { p.link_surface() } else { p.panel });
+    let edge = panel.lerp_to_gamma(theme::color(if available { p.link() } else { p.ink }), 0.44);
     cut_panel(ui, panel, edge, |ui| {
         ui.spacing_mut().item_spacing.y = 5.0;
         draw_device_row(ui, row, s, true)
@@ -413,7 +414,7 @@ mod tests {
                     let mut title = None;
                     for clipped in &output.shapes {
                         match &clipped.shape {
-                            egui::Shape::Circle(dot) if dot.fill == Color32::from_rgb(34, 173, 112) => {
+                            egui::Shape::Circle(dot) if dot.fill == theme::color(theme::palette().online()) => {
                                 icon = icon.union(clipped.shape.visual_bounding_rect());
                             }
                             egui::Shape::Text(text) if text.galley.text() == name => {

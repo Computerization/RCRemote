@@ -747,10 +747,12 @@ pub fn dashboard(
 fn dashboard_devices(ui: &mut Ui, devices: &[ListedDevice<'_>], state: &State) -> Option<Action> {
     if apple() {
         dashboard_title(ui, tr!("我的设备", "My Devices"));
+        status(ui, connection_status(state.online), !state.online);
     } else {
         title(ui, tr!("我的设备", "My Devices"));
+        let fill = if state.online { theme::MINT } else { theme::AMBER };
+        status_badge(ui, connection_status(state.online), fill, theme::INK);
     }
-    status(ui, connection_status(state.online), !state.online);
     if devices.is_empty() && state.online {
         ui.label(text(
             tr!(
@@ -1351,18 +1353,21 @@ fn help(ui: &mut Ui, message: &str) {
     }
 }
 
+fn status_badge(ui: &mut Ui, message: &str, fill: u32, ink: u32) {
+    egui::Frame::NONE
+        .inner_margin(egui::Margin::symmetric(10, 5))
+        .fill(theme::color(fill))
+        .show(ui, |ui| {
+            ui.label(text(message, 15, true).color(theme::color(ink)));
+        });
+}
+
 fn status(ui: &mut Ui, message: &str, highlighted: bool) {
     let pal = theme::palette();
     let message = localize_status(message);
     if !apple() {
-        let fill = theme::color(if highlighted { pal.ink } else { pal.chip });
-        let ink = theme::color(if highlighted { pal.paper } else { pal.ink });
-        egui::Frame::NONE
-            .inner_margin(egui::Margin::symmetric(10, 5))
-            .fill(fill)
-            .show(ui, |ui| {
-                ui.label(text(message, 15, highlighted).color(ink));
-            });
+        let (fill, ink) = if highlighted { (theme::AMBER, theme::INK) } else { (pal.link_surface(), pal.link()) };
+        status_badge(ui, &message, fill, ink);
         return;
     }
     egui::Frame::NONE
@@ -1540,14 +1545,16 @@ fn control(
     } else if apple || !enabled {
         pal.chip
     } else {
-        pal.panel
+        pal.link_surface()
     });
     let ink = theme::color(if primary {
         pal.on_accent
     } else if bar {
         pal.bar_ink
-    } else if apple && !enabled {
+    } else if !enabled {
         pal.ink2
+    } else if !apple {
+        pal.link()
     } else {
         pal.ink
     });

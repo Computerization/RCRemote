@@ -17,8 +17,14 @@ const fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 8) | (b << 16)
 }
 
-pub const INK: u32 = rgb(0x16, 0x16, 0x16);
-pub const BAR_INK: u32 = rgb(0xED, 0xED, 0xED);
+pub const INK: u32 = rgb(0x10, 0x1B, 0x26);
+pub const BAR_INK: u32 = rgb(0xF4, 0xF7, 0xF8);
+
+// High-chroma fills always carry dark ink. The strip alone uses magenta.
+pub(super) const MAGENTA: u32 = rgb(0xFF, 0x00, 0xF0);
+pub(super) const MINT: u32 = rgb(0x00, 0xFF, 0xA2);
+pub(super) const ICE: u32 = rgb(0x7D, 0xE6, 0xFF);
+pub(super) const AMBER: u32 = rgb(0xFF, 0xB3, 0x1F);
 
 /// The remote picture's letterbox. Near black in both themes so the picture
 /// keeps its own black level.
@@ -41,10 +47,10 @@ pub struct Palette {
     pub rule: u32,
     /// Quiet fills: idle buttons, switch tracks.
     pub chip: u32,
-    /// The one accent: here, act on this, look at this. Fill only.
+    /// Primary action or location. Fill only.
     pub accent: u32,
     pub on_accent: u32,
-    /// A line that means "here". Ink on light, accent on dark.
+    /// High-contrast focus outline for the current surface.
     pub trace: u32,
     /// The command bar stays dark in both themes.
     pub bar: u32,
@@ -52,6 +58,21 @@ pub struct Palette {
     pub bar_ink2: u32,
     pub bar_chip: u32,
     pub bar_rule: u32,
+}
+
+impl Palette {
+    /// Secondary controls and network labels use a deeper blue on light paper.
+    pub(super) fn link(self) -> u32 {
+        if self.ink == INK { rgb(0x00, 0x56, 0x74) } else { ICE }
+    }
+
+    pub(super) fn link_surface(self) -> u32 {
+        if self.ink == INK { rgb(0xCD, 0xF2, 0xFB) } else { rgb(0x14, 0x43, 0x55) }
+    }
+
+    pub(super) fn online(self) -> u32 {
+        if self.ink == INK { rgb(0x00, 0x68, 0x4B) } else { MINT }
+    }
 }
 
 const fn build(
@@ -71,33 +92,33 @@ const fn build(
         rule,
         chip,
         accent: rgb(0xFF, 0xFA, 0x00),
-        on_accent: rgb(0x16, 0x16, 0x16),
+        on_accent: INK,
         trace,
-        bar: rgb(0x16, 0x16, 0x16),
-        bar_ink: rgb(0xED, 0xED, 0xED),
-        bar_ink2: rgb(0xCA, 0xCA, 0xC6),
-        bar_chip: rgb(0x2E, 0x2E, 0x2E),
-        bar_rule: rgb(0x35, 0x35, 0x35),
+        bar: rgb(0x10, 0x18, 0x23),
+        bar_ink: BAR_INK,
+        bar_ink2: rgb(0xC1, 0xD6, 0xE5),
+        bar_chip: rgb(0x20, 0x3C, 0x50),
+        bar_rule: rgb(0x3C, 0x59, 0x6D),
     }
 }
 
 pub const LIGHT: Palette = build(
-    rgb(0xF4, 0xF4, 0xF2),
+    rgb(0xEB, 0xF1, 0xF4),
     rgb(0xFF, 0xFF, 0xFF),
-    rgb(0x16, 0x16, 0x16),
-    rgb(0x5C, 0x5C, 0x5C),
-    rgb(0xD9, 0xD9, 0xD6),
-    rgb(0xE4, 0xE4, 0xE0),
-    rgb(0x16, 0x16, 0x16),
+    INK,
+    rgb(0x42, 0x55, 0x65),
+    rgb(0xC1, 0xD0, 0xD8),
+    rgb(0xDA, 0xE4, 0xEA),
+    rgb(0x00, 0x59, 0x76),
 );
 
 pub const DARK: Palette = build(
-    rgb(0x19, 0x19, 0x19),
-    rgb(0x22, 0x22, 0x22),
-    rgb(0xED, 0xED, 0xED),
-    rgb(0xA3, 0xA3, 0xA3),
-    rgb(0x35, 0x35, 0x35),
-    rgb(0x2E, 0x2E, 0x2E),
+    rgb(0x13, 0x20, 0x2C),
+    rgb(0x1C, 0x2B, 0x3A),
+    BAR_INK,
+    rgb(0xBD, 0xCF, 0xDC),
+    rgb(0x40, 0x57, 0x6A),
+    rgb(0x2B, 0x40, 0x51),
     rgb(0xFF, 0xFA, 0x00),
 );
 
@@ -975,6 +996,15 @@ mod tests {
             assert!(ratio(pal.ink2, pal.paper) >= 4.5);
             assert!(ratio(pal.ink, pal.paper) >= 7.0);
             assert!(ratio(pal.bar_ink2, pal.bar) >= 4.5);
+            for fill in [ICE, MINT, AMBER] {
+                assert!(ratio(INK, fill) >= 7.0);
+            }
+            for surface in [pal.panel, pal.paper, pal.link_surface()] {
+                assert!(ratio(pal.link(), surface) >= 4.5);
+                assert!(ratio(pal.online(), surface) >= 4.5);
+                assert!(ratio(pal.trace, surface) >= 3.0);
+            }
+            assert!(ratio(pal.ink2, pal.chip) >= 4.5);
         }
     }
 }
