@@ -37,7 +37,11 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-### v1.8.67 当前支持 / Current support
+### v1.8.68 当前支持 / Current support
+
+- **Windows 安装与升级 / Windows Setup and updates** 安装包会在替换文件前请求当前安装目录中的桌面客户端退出，即使应用已缩到托盘也适用。旧版本若未及时退出，安装程序会强制关闭它，正在使用的远控会话会断开。 Windows Setup asks the installed desktop client to exit before replacing files, including when minimized to the tray. If an older client does not exit in time, Setup closes it forcibly. Active sessions will disconnect.
+
+### v1.8.67
 
 - **连接与设备 / Connections and devices** 主页区分远端连接和本机访问，打开后即可输入连接码。组织主页突出设备状态和可用操作。 The home screen separates outbound connections from access to this device. Enter a code immediately on launch, or check device status and available actions on the organization dashboard.
 - **操作反馈 / Interaction feedback** 设置页提供键盘焦点和开关反馈，常用按钮按下后移出再松开即可取消。通知浮在内容上方，并遵循系统的减弱动态偏好。 Settings show keyboard focus and switch feedback. Drag off a pressed button before releasing to cancel. Notifications float above the content and respect the system's reduced motion preference.

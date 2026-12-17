@@ -34,6 +34,7 @@ struct TrayState {
     retry_ms: Cell<u32>,
     taskbar_created: u32,
     activate_gui: u32,
+    quit_for_setup: u32,
 }
 
 impl Tray {
@@ -45,6 +46,7 @@ impl Tray {
             retry_ms: Cell::new(0),
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
             activate_gui: unsafe { RegisterWindowMessageW(w!("RCRemote.ActivateGui.v1")) },
+            quit_for_setup: unsafe { RegisterWindowMessageW(w!("RCRemote.QuitForSetup.v1")) },
         });
         if state.activate_gui != 0 {
             // Activation carries no payload. Permit a non-elevated launcher
@@ -92,6 +94,14 @@ impl Tray {
 }
 
 impl TrayState {
+    fn request_quit(&self, hwnd: HWND) {
+        self.quit.set(true);
+        // Wake the hidden root without showing it or applying the user's
+        // ordinary close-to-tray preference.
+        let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        self.ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+    }
+
     // Explorer may not be ready when the application starts at sign-in. Never
     // poll in the normal case; a successful registration disarms the timer.
     fn register(&self, hwnd: HWND) -> bool {
@@ -175,18 +185,16 @@ unsafe extern "system" fn window_event(
     } else if msg != 0 && msg == state.activate_gui {
         restore(hwnd, state);
         return LRESULT(1);
+    } else if msg != 0 && msg == state.quit_for_setup {
+        state.request_quit(hwnd);
+        return LRESULT(1);
     } else if msg == EVENT {
         match lp.0 as u32 & 0xffff {
             NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK | WM_LBUTTONUP | WM_LBUTTONDBLCLK => restore(hwnd, state),
             WM_CONTEXTMENU | WM_RBUTTONUP => match menu(hwnd, state.hidden.get()) {
                 Some(MenuAction::Hide) => { state.hide(hwnd); }
                 Some(MenuAction::Open) => restore(hwnd, state),
-                Some(MenuAction::Quit) => {
-                    state.quit.set(true);
-                    // Use the regular GUI shutdown path without foregrounding it.
-                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-                    state.ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
-                }
+                Some(MenuAction::Quit) => state.request_quit(hwnd),
                 None => {}
             },
             _ => {}
@@ -443,6 +451,25 @@ mod tests {
             }
             assert!(assigned.is_none());
             assert!(icon.is_some(), "the tray needs an icon to register");
+        }
+    }
+
+    #[test]
+    fn setup_exit_requests_quit_without_restoring_the_tray_window() {
+        unsafe {
+            let hwnd = test_window();
+            let tray = Tray::attach(hwnd, Context::default()).unwrap();
+            tray.state.hidden.set(true);
+            let message = RegisterWindowMessageW(w!("RCRemote.QuitForSetup.v1"));
+            assert_ne!(message, 0);
+            assert_eq!(SendMessageW(hwnd, message, WPARAM(0), LPARAM(0)), LRESULT(1));
+            assert!(tray.take_quit());
+            assert!(!tray.take_quit());
+            assert!(tray.is_hidden());
+            let mut event = MSG::default();
+            assert!(PeekMessageW(&mut event, hwnd, WM_CLOSE, WM_CLOSE, PM_REMOVE).as_bool());
+            drop(tray);
+            DestroyWindow(hwnd).unwrap();
         }
     }
 

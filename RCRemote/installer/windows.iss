@@ -63,72 +63,7 @@ Type: files; Name: "{app}\rcr-machine-migrated"
 [Code]
 // Older updaters pass /NOCLOSEAPPLICATIONS and exit only the requesting GUI.
 // The legacy helper still verifies and starts the desktop from this path.
-var
-  UpdateImage: String;
-  ClosedCount: Integer;
-
-function EnumWindows(Callback: LongWord; Param: LongWord): Boolean;
-  external 'EnumWindows@user32.dll stdcall';
-function GetWindowThreadProcessId(Wnd: HWND; var Pid: Cardinal): Cardinal;
-  external 'GetWindowThreadProcessId@user32.dll stdcall';
-function WindowText(Wnd: HWND; Text: String; Count: Integer): Integer;
-  external 'GetWindowTextW@user32.dll stdcall';
-function OpenProcess(Access: Cardinal; Inherit: Boolean; Pid: Cardinal): THandle;
-  external 'OpenProcess@kernel32.dll stdcall';
-function ImageName(Process: THandle; Flags: Cardinal; Name: String; var Size: Cardinal): Boolean;
-  external 'QueryFullProcessImageNameW@kernel32.dll stdcall';
-function CloseHandle(Handle: THandle): Boolean;
-  external 'CloseHandle@kernel32.dll stdcall';
-function StopInstance(Process: THandle; ExitCode: Cardinal): Boolean;
-  external 'TerminateProcess@kernel32.dll stdcall';
-function WaitForProcess(Process: THandle; Milliseconds: Cardinal): Cardinal;
-  external 'WaitForSingleObject@kernel32.dll stdcall';
-
-function GetLongPath(Input, Output: String; Size: Cardinal): Cardinal;
-  external 'GetLongPathNameW@kernel32.dll stdcall';
-
-function FullName(Path: String): String;
-var
-  N: Cardinal;
-begin
-  SetLength(Result, 32768);
-  N := GetLongPath(Path, Result, Length(Result));
-  if (N > 0) and (N < 32768) then SetLength(Result, N)
-  else Result := Path;
-end;
-
-function CheckWindow(Wnd: HWND; Param: LongWord): Integer;
-var
-  Title, Image: String;
-  Pid, CheckPid, Size: Cardinal;
-  Process: THandle;
-  N: Integer;
-begin
-  Result := 1;
-  SetLength(Title, 64);
-  N := WindowText(Wnd, Title, Length(Title));
-  SetLength(Title, N);
-  if Title <> 'RCRemote' then Exit;
-  if GetWindowThreadProcessId(Wnd, Pid) = 0 then Exit;
-  // Query and act on one handle so a recycled PID cannot change the target.
-  Process := OpenProcess($00101001, False, Pid);
-  if Process = 0 then Exit;
-  try
-    Size := 32768;
-    SetLength(Image, Size);
-    if not ImageName(Process, 0, Image, Size) then Exit;
-    SetLength(Image, Size);
-    if CompareText(FullName(Image), UpdateImage) <> 0 then Exit;
-    if (GetWindowThreadProcessId(Wnd, CheckPid) = 0) or (CheckPid <> Pid) then Exit;
-    if StopInstance(Process, 0) then begin
-      if WaitForProcess(Process, 5000) = 0 then
-        ClosedCount := ClosedCount + 1
-      else Log('RCRemote: timed out waiting for the desktop instance.');
-    end;
-  finally
-    CloseHandle(Process);
-  end;
-end;
+#include "desktop-close.iss"
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
@@ -190,8 +125,9 @@ WizardStyle=modern
 Compression=lzma2
 SolidCompression=yes
 SetupMutex=Global\{#InstallName}-machine-setup
-CloseApplications=yes
-CloseApplicationsFilter=rcr.exe
+; Setup replaces the desktop in its own transaction. Do not ask Restart Manager
+; to close the same image again after the verified replacement.
+CloseApplications=no
 RestartApplications=no
 SetupLogging=yes
 
@@ -248,8 +184,7 @@ function WaitEvents(Count: Cardinal; var Events: THandle; All: Boolean; Timeout:
   external 'WaitForMultipleObjects@kernel32.dll stdcall';
 function WaitEvent(Event: THandle; Timeout: Cardinal): Cardinal;
   external 'WaitForSingleObject@kernel32.dll stdcall';
-function CloseHandle(Handle: THandle): Boolean;
-  external 'CloseHandle@kernel32.dll stdcall';
+#include "desktop-close.iss"
 function OpenPinnedFile(Name: String; Access, Share, SA, Mode, Flags, Template: Cardinal): THandle;
   external 'CreateFileW@kernel32.dll stdcall';
 function ReadFileInfo(Handle: THandle; var Info: TFileInfo): Boolean;
@@ -482,11 +417,6 @@ begin
   end;
 end;
 
-procedure RegisterExtraCloseApplicationsResources;
-begin
-  RegisterExtraCloseApplicationsResource(False, FixedDirectory + '\rcr.exe');
-end;
-
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := 'RCRemote must be installed in its fixed Program Files directory.';
@@ -532,6 +462,7 @@ begin
           RaiseException('The bundled RCRemote desktop did not match its build checksum.');
         if CompareText(GetSHA256OfFile(ExpandConstant('{tmp}\rcr-updater.exe')), '{#UpdaterHash}') <> 0 then
           RaiseException('The bundled RCRemote updater did not match its build checksum.');
+        CloseInstalledDesktop(FixedDirectory + '\rcr.exe');
         PendingRollback := True;
         if not RunBridge('Install', ScriptPath) then RaiseException('RCRemote machine installation failed.');
       finally

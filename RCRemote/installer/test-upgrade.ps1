@@ -31,23 +31,86 @@ function New-Setup([string] $Version, [bool] $FailService) {
 using System;
 using System.ServiceProcess;
 using System.Reflection;
+using System.Windows.Forms;
+using System.Runtime.InteropServices;
 [assembly: AssemblyVersion("$Version.0")]
+class Desktop : NativeWindow {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int RegisterWindowMessage(string name);
+    readonly int quit = RegisterWindowMessage("RCRemote.QuitForSetup.v1");
+    readonly bool legacy;
+    public Desktop(string caption, bool old) {
+        legacy = old;
+        CreateHandle(new CreateParams { Caption = caption });
+    }
+    protected override void WndProc(ref Message m) {
+        if (!legacy && m.Msg == quit && quit != 0) {
+            Application.ExitThread();
+            return;
+        }
+        base.WndProc(ref m);
+    }
+}
 class Fixture : ServiceBase {
     Fixture() { ServiceName = "$service"; }
     protected override void OnStart(string[] args) { }
     static int Main(string[] args) {
         if (args.Length == 1 && args[0] == "--secure-desktop-service") { $serviceBody }
+        if (args.Length == 2) {
+            var root = new Desktop("RCRemote", args[0] == "--legacy");
+            var session = new Desktop("Remote session", false);
+            System.IO.File.WriteAllText(args[1], "ready");
+            Application.Run();
+            GC.KeepAlive(root);
+            GC.KeepAlive(session);
+            return 42;
+        }
         return 0;
     }
 }
 "@ | Set-Content -LiteralPath $fixture
     $csc = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
-    & $csc /nologo /target:winexe /r:System.ServiceProcess.dll "/out:$client" $fixture
+    & $csc /nologo /target:winexe /r:System.ServiceProcess.dll /r:System.Windows.Forms.dll "/out:$client" $fixture
     if ($LASTEXITCODE) { throw "Fixture compilation failed ($LASTEXITCODE)." }
     Copy-Item -LiteralPath $client -Destination $updater
     & $Compiler /Q "/DAppVersion=$Version" "/DAppExe=$client" "/DUpdaterExe=$updater" "/DInstallName=$name" "/DInstallId=$id" "/O$build" "$PSScriptRoot/windows.iss"
     if ($LASTEXITCODE) { throw "Setup compilation failed ($LASTEXITCODE)." }
     [pscustomobject]@{ Setup = (Join-Path $build 'rcr-windows-x64-machine-setup.exe'); Hash = (Get-FileHash $client).Hash; Build = $build }
+}
+
+function Test-DesktopExit([string] $Installed, [scriptblock] $Upgrade) {
+    # Both instances have a hidden root and a second top-level window. A copy
+    # with the same image name and window title must be left entirely alone.
+    $other = Join-Path $root 'rcr.exe'
+    Copy-Item -LiteralPath $Installed -Destination $other
+    $clients = @{}
+    try {
+        foreach ($mode in 'current', 'legacy', 'unrelated') {
+            $path = if ($mode -eq 'unrelated') { $other } else { $Installed }
+            $ready = Join-Path $root "$mode.ready"
+            $child = Start-Process -FilePath $path -ArgumentList @("--$mode", ('"{0}"' -f $ready)) -WindowStyle Hidden -PassThru
+            $clients[$mode] = $child
+            $until = [DateTime]::UtcNow.AddSeconds(15)
+            while (-not (Test-Path -LiteralPath $ready)) {
+                if ($child.HasExited -or [DateTime]::UtcNow -ge $until) { throw "Desktop fixture failed to start: $mode" }
+                Start-Sleep -Milliseconds 50
+            }
+        }
+        & $Upgrade
+        if (-not $clients.current.WaitForExit(3000) -or $clients.current.ExitCode -ne 42) {
+            throw 'The tray client did not exit cooperatively.'
+        }
+        if (-not $clients.legacy.WaitForExit(3000) -or $clients.legacy.ExitCode -ne 0) {
+            throw 'The old client remained open.'
+        }
+        if ($clients.unrelated.HasExited) { throw 'Setup closed an unrelated installation.' }
+        Write-Host 'Desktop exit, hidden windows, legacy timeout and unrelated installation passed.'
+    } finally {
+        foreach ($child in $clients.Values) {
+            if (-not $child.HasExited) { $child.Kill(); $child.WaitForExit() }
+            $child.Dispose()
+        }
+    }
 }
 
 function Start-Setup($Fixture, [string] $Scenario, [string[]] $Extra = @()) {
@@ -167,7 +230,7 @@ try {
         Get-NetFirewallPortFilter | Set-NetFirewallPortFilter -LocalPort '9000-9010'
     Test-HealthVote $second $false
     Assert-Version $first $keyHash '9000-9010'
-    Test-HealthVote $second $true
+    Test-DesktopExit (Join-Path $app 'rcr.exe') { Test-HealthVote $second $true }
     Assert-Version $second $keyHash
     Wait-TestProcess (Start-Setup $bad 'service-start-failure') $false
     Assert-Version $second $keyHash
