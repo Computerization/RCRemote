@@ -161,8 +161,6 @@ pub struct Controller {
     relay_from: Page,
     native_styles: theme::NativeStyles,
     pending_update: Option<organization::UpdateConfirmation>,
-    #[cfg(windows)]
-    login_dialog: Option<(String, super::windows_login::Dialog)>,
     sessions: BTreeMap<Target, Session>,
     next_session: u64,
     preview: Preview,
@@ -196,8 +194,6 @@ impl Controller {
             relay_from: Page::Home,
             native_styles: theme::NativeStyles::default(),
             pending_update: None,
-            #[cfg(windows)]
-            login_dialog: None,
             sessions: BTreeMap::new(),
             next_session: 0,
             preview: Preview::default(),
@@ -348,6 +344,13 @@ impl Controller {
             return;
         }
         let Some(device) = self.organization.state.devices.iter().find(|device| device.id == id) else {
+            if let Some(boot) = self.organization.state.boot_devices.iter().find(|d| d.id == id) {
+                let window = self.new_session(boot.name.clone());
+                let waiting = window.lock().wait_for_desktop(&self.organization.state, &id);
+                if waiting {
+                    self.sessions.insert(target, window);
+                }
+            }
             return;
         };
         let window = self.new_session(device.name.clone());
@@ -380,8 +383,6 @@ impl Controller {
         let events = self.organization.poll();
         let state = &self.organization.state;
         if was_signed_in && (!state.signed_in || previous_owner != state.github_id) {
-            #[cfg(windows)]
-            { self.login_dialog = None; }
             self.backend.cancel_remote_update();
             self.pending_update = None;
         }
@@ -412,7 +413,10 @@ impl Controller {
                 }
                 hub::Event::Dial(id, route, token) => {
                     if let Some(window) = self.sessions.get(&Target::Organization(id)) {
-                        window.lock().dial(route, token);
+                        let mut session = window.lock();
+                        if !session.waiting_for_desktop() {
+                            session.dial(route, token);
+                        }
                     }
                 }
                 hub::Event::SwitchDial(id, switch, route, token) => {
@@ -495,13 +499,6 @@ impl Controller {
                 self.pending_update = organization::UpdateConfirmation::new(&self.organization.state, id);
             }
             Org::OpenDevice(id) => self.connect_organization(id),
-            #[cfg(windows)]
-            Org::WindowsLogin(id) => {
-                if let Some(device) = self.organization.state.boot_devices.iter().find(|d| d.id == id) {
-                    self.login_dialog = Some((id, super::windows_login::Dialog::new(&device.name)));
-                    ctx.request_repaint();
-                }
-            }
             Org::CopyHost => {
                 self.status.clear();
                 self.backend.action(ctx, Action::Copy, 0, &mut self.fields);
@@ -612,11 +609,35 @@ impl Controller {
             let managed = if let Target::Organization(id) = target { Some(id.as_str()) } else { None };
             let mut session = window.lock();
             if session.close_requested(ctx) {
+                if session.waiting_for_desktop() {
+                    return false;
+                }
                 if let Some(id) = managed {
                     organization.cancel(id);
                 }
                 disconnected |= session.opened();
                 return false;
+            }
+            if let Some(id) = managed.filter(|_| session.waiting_for_desktop()) {
+                match session.poll_desktop_wait(&organization.state, id, Instant::now()) {
+                    Ok(false) => {
+                        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                        drop(session);
+                        window.show(ctx, true);
+                        return true;
+                    }
+                    Ok(true) => {
+                        session.remember_organization(
+                            &organization.state.settings.url, id,
+                            organization.state.relay_presets.as_ref(),
+                        );
+                        organization.connect(id.to_owned(), session.requested_bitrate(), false);
+                    }
+                    Err(reason) => {
+                        self.toast.push(reason);
+                        return false;
+                    }
+                }
             }
             let mut lifecycle = session.take_viewport_lifecycle();
             // Automatic candidates must see queued pause/exit events on the
@@ -938,20 +959,6 @@ impl Controller {
             }
         }
         let close_modal = close_modal || update_modal;
-        #[cfg(windows)]
-        let close_modal = if let Some((id, dialog)) = &mut self.login_dialog {
-            let state = &self.organization.state;
-            if close_modal || self.snapshot.update_prompt.is_some() || !state.online || !state.signed_in
-                || !state.boot_devices.iter().any(|d| d.id == *id)
-                || state.devices.iter().any(|d| d.id == *id)
-                || state.controlled_devices.contains(id)
-                || dialog.show(ctx)
-            {
-                self.login_dialog = None;
-                ctx.request_repaint();
-            }
-            true
-        } else { close_modal };
         if close_modal {
             // The dialog has handled its buttons and Escape. A losing-focus
             // editor must not see the same Enter, paste, or IME event below.
@@ -1469,26 +1476,33 @@ mod tests {
             assert_eq!(&*w.backend.0.borrow(), &[Action::ToggleStartup]);
         }
 
-        #[cfg(windows)]
         #[test]
-        fn boot_login_is_cancelled_when_the_device_disappears() {
+        fn waiting_on_a_boot_device_keeps_one_window_and_cancels_offline() {
             let mut w = Window::new(Page::Home, ThemeStyle::Endfield);
             let state = &mut w.app.organization.state;
             state.signed_in = true;
             state.online = true;
+            state.github_id = 7;
+            state.account = "test".into();
+            state.settings.url = "https://hub.example.org".into();
             state.boot_devices.push(rcremote::hub::BootDevice {
                 id: "fixture".into(), name: "Desk-7".into(),
             });
-            let pos = label_rect(&w.frame(vec![]), "Windows 远程登录").center();
+            let pos = label_rect(&w.frame(vec![]), "就绪后连接").center();
             w.pointer(pos, true);
             w.pointer(pos, false);
-            assert!(w.app.login_dialog.is_some());
-            w.frame(vec![]);
-            label_rect(&w.frame(vec![]), "打开远程桌面");
+            let target = Target::Organization("fixture".into());
+            assert!(w.app.sessions[&target].lock().waiting_for_desktop());
+            assert!(!w.app.organization.state.connecting);
+            let pos = label_rect(&w.frame(vec![]), "打开会话").center();
+            w.pointer(pos, true);
+            w.pointer(pos, false);
+            assert_eq!(w.app.sessions.len(), 1);
+            assert_eq!(w.app.next_session, 1);
             w.app.organization.state.boot_devices.clear();
-            w.frame(vec![]);
-            assert!(w.app.login_dialog.is_none());
+            w.app.update_sessions(&w.ctx);
             assert!(w.app.sessions.is_empty());
+            assert!(!w.app.organization.state.connecting);
         }
 
         #[test]

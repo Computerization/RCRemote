@@ -205,12 +205,10 @@ pub(in crate::gui) fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, s: &State)
                 ui.label(text(status, 14, true));
             }
             ui.horizontal_wrapped(|ui| {
-                #[cfg(windows)]
-                if row.waiting_for_login && row.device.is_none() && s.online && s.signed_in
-                    && !controlled && row.session == DeviceSession::Idle
-                {
-                    if button(ui, tr!("Windows 远程登录", "Windows sign-in"), 168.0, true, true) {
-                        action = Some(Action::WindowsLogin(row.id.into()));
+                if row.waiting_for_login && row.session == DeviceSession::Idle && !controlled {
+                    let enabled = s.online && s.signed_in && s.github_id != 0;
+                    if button(ui, tr!("就绪后连接", "Connect when ready"), 168.0, true, enabled) {
+                        action = Some(Action::OpenDevice(row.id.into()));
                     }
                     return;
                 }

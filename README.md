@@ -37,7 +37,12 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-### v1.8.70 当前支持 / Current support
+### v1.8.71 当前支持 / Current support
+
+- **原窗口恢复 / Same-window recovery** 桌面暂不可用时，RCRemote 保留当前会话并暂停显示统计。正常桌面返回后，画面在原窗口恢复。已移除 v1.8.70 的外部 RDP 入口。 When the desktop is temporarily unavailable, RCRemote keeps the session open and hides stale statistics. Video resumes in the same window. The external RDP option from v1.8.70 has been removed.
+- **就绪后连接 / Connect when ready** 组织中同账号设备显示「等待 Windows 登录」时，可以提前打开会话窗口，最多等待五分钟。正常桌面上线后，客户端按常规流程请求连接。关闭窗口即可取消。此功能不会显示受保护的 Windows 登录画面或接受 PIN。 For a same-account device awaiting Windows sign-in, open a session window and wait up to five minutes. Once the regular desktop is online, the app requests a connection through the usual authorization flow. Close the window to cancel. This feature does not show the protected Windows sign-in screen or accept a PIN.
+
+### v1.8.70
 
 - **经典界面 / Classic layout** 恢复 v1.8.65 的双卡主页、设备列表、设置和控制中心，保留松开鼠标时确认点击、拖出取消和安装前自动退出。 The two-card home screen, device list, settings and session controls return to the v1.8.65 layout. Clicks still commit on release, dragging out cancels them and Setup closes the installed client before upgrading.
 - **Windows 远程登录 / Windows sign-in** 在等待 Windows 登录的组织设备上，或在非只读会话的桌面暂停期间，可核对目标并打开 Windows 远程桌面。目标需要已启用 RDP、网络直达和有远程登录权限的账号。此入口打开独立窗口，可能锁定本地桌面，不使用 RCRemote 中继，也不操作原会话的登录屏幕或 UAC。 On a Windows controller, check the destination and open Windows Remote Desktop for a device awaiting sign-in or a paused interactive session. This requires an RDP-enabled, directly reachable host and an authorized account. The separate window may lock the local desktop. It does not use RCRemote relays or interact with the original sign-in screen or UAC prompt.

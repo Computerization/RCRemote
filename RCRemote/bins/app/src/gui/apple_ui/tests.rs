@@ -42,8 +42,6 @@ impl Window {
             relay_from: Page::Home,
             native_styles: Default::default(),
             pending_update: None,
-            #[cfg(windows)]
-            login_dialog: None,
             sessions: Default::default(),
             next_session: 0,
             preview: Default::default(),

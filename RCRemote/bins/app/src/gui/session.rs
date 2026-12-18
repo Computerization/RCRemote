@@ -3,6 +3,8 @@
 
 #[path = "session/auto_relay.rs"]
 mod auto_relay;
+#[path = "session/desktop_wait.rs"]
+mod desktop_wait;
 #[path = "session/remember.rs"]
 mod remember;
 pub(super) use remember::code_key;
@@ -391,9 +393,8 @@ pub struct Session {
     pending_frame: Option<LatestFrame>,
     handover_frame: Option<Arc<FrameInfo>>,
     desktop_available: bool,
+    desktop_wait: Option<desktop_wait::Wait>,
     uac_pause_hint: bool,
-    #[cfg(windows)]
-    login_dialog: Option<super::windows_login::Dialog>,
     route: Option<TransportKind>,
     route_id: Option<String>,
     current_relay: Option<RelayNode>,
@@ -548,9 +549,8 @@ impl Session {
             pending_frame: None,
             handover_frame: None,
             desktop_available: true,
+            desktop_wait: None,
             uac_pause_hint: false,
-            #[cfg(windows)]
-            login_dialog: None,
             route: None,
             route_id: None,
             current_relay: None,
@@ -1340,8 +1340,6 @@ impl Session {
         self.route_stat_at = None;
         self.direct_degraded_since = None;
         self.uac_pause_hint = false;
-        #[cfg(windows)]
-        { self.login_dialog = None; }
         self.texture = VideoTexture::default();
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
@@ -1401,10 +1399,10 @@ impl Session {
                 NetEvent::Frame(latest) => self.pending_frame = Some(latest),
                 NetEvent::DesktopAvailable(available) => {
                     self.desktop_available = available;
-                    #[cfg(windows)]
-                    { self.login_dialog = None; }
                     self.uac_pause_hint = false;
                     if !available {
+                        self.menu = None;
+                        self.pick_files_requested = None;
                         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                         {
                             self.gpu_video.clear();
@@ -1428,8 +1426,6 @@ impl Session {
                 NetEvent::DesktopPauseHint(uac) => {
                     if !self.desktop_available {
                         self.uac_pause_hint = uac;
-                        #[cfg(windows)]
-                        if uac { self.login_dialog = None; }
                     }
                 }
                 NetEvent::HardwareVideoAvailable => {
@@ -1737,15 +1733,19 @@ impl Session {
                     } else {
                         (tr!("控制中心", "Controls"), tr!("打开本次连接的画面、操作和文件设置。", "Open display, input, and file controls for this session."))
                     };
-                    let menu = button(ui, label, hint, true, open, true);
+                    let menu = button(ui, label, hint, true, open, !self.waiting_for_desktop());
                     menu_anchor = menu.rect.left_bottom();
                     if menu.clicked() {
                         toggled = true;
                         self.menu = if self.menu.is_some() { None } else { Some(Section::Display) };
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        close = button(ui, tr!("断开连接", "Disconnect"), tr!("关闭此画面窗口并结束本次连接。", "Close this window and end the session."), true, false, true)
-                            .clicked();
+                        let (caption, help) = if self.waiting_for_desktop() {
+                            (tr!("取消等待", "Cancel wait"), tr!("关闭窗口并取消本次等待。", "Close the window and cancel this wait."))
+                        } else {
+                            (tr!("断开连接", "Disconnect"), tr!("关闭此画面窗口并结束本次连接。", "Close this window and end the session."))
+                        };
+                        close = button(ui, caption, help, true, false, true).clicked();
                         if ui.available_width() >= 95.0 {
                             let label = if fullscreen { tr!("退出全屏", "Exit full screen") } else { tr!("全屏", "Full screen") };
                             if button(ui, label, tr!("切换此窗口的全屏显示。", "Toggle full screen for this window."), true, false, true)
@@ -1797,7 +1797,7 @@ impl Session {
             }
         }
 
-        if self.overlay {
+        if self.overlay && self.desktop_available && self.connected() {
             self.draw_overlay(ctx);
         }
         let download_progress = self.handle.as_ref()
@@ -1815,42 +1815,22 @@ impl Session {
                 });
         }
         let dropped = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
-        if !dropped.is_empty() {
+        if !dropped.is_empty() && !self.waiting_for_desktop() {
             self.send_local_files(dropped.into_iter().filter_map(|file| file.path).collect());
         }
         false
     }
 
     fn picture(&mut self, ui: &mut Ui, input: CanvasInput) {
+        if self.waiting_for_desktop() {
+            desktop_wait::indicator(ui, tr!("正在等待 Windows 登录", "Waiting for Windows sign-in"));
+            return;
+        }
         if !self.desktop_available {
-            let inset = ((ui.available_height() - 96.0) / 2.0).max(0.0);
-            ui.add_space(inset);
-            ui.vertical_centered(|ui| {
-                let notice = if self.uac_pause_hint {
-                    tr!(
-                        "可能有 UAC 提示。等待系统桌面恢复，当前连接已保留。",
-                        "A UAC prompt may be active. Waiting for the desktop to return. Still connected."
-                    )
-                } else {
-                    tr!(
-                        "桌面暂不可用，恢复后将自动显示画面。",
-                        "Desktop unavailable. Video will resume when it returns."
-                    )
-                };
-                ui.add(egui::Label::new(RichText::new(notice).size(18.0).color(Color32::WHITE)).wrap());
-                #[cfg(windows)]
-                if !self.uac_pause_hint && !self.view_only && self.connected() {
-                    ui.add_space(14.0);
-                    if ui.add_sized([190.0, 40.0], egui::Button::new(
-                        tr!("Windows 远程登录", "Windows sign-in")
-                    )).clicked() {
-                        self.login_dialog = Some(super::windows_login::Dialog::new(&self.title));
-                        ui.ctx().request_repaint();
-                    }
-                    if self.login_dialog.as_mut().is_some_and(|d| d.show(ui.ctx())) {
-                        self.login_dialog = None;
-                    }
-                }
+            desktop_wait::indicator(ui, if self.uac_pause_hint {
+                tr!("等待系统确认", "Waiting for system confirmation")
+            } else {
+                tr!("等待桌面恢复", "Waiting for desktop")
             });
             return;
         }
@@ -4254,7 +4234,9 @@ pub(super) mod tests {
         let (mut session, mut peer, _relay) = live_relay_session();
         let ctx = Context::default();
         theme::load_fonts(&ctx);
-        let paused = "桌面暂不可用，恢复后将自动显示画面。";
+        let paused = "等待桌面恢复";
+        session.overlay = true;
+        let viewport = session.id;
         for available in [false, true, false, true] {
             peer.send(&Frame::new(MsgType::DesktopAvailable, 0, vec![u8::from(available)])).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -4267,8 +4249,8 @@ pub(super) mod tests {
                 assert!(!session.draw(ctx, None));
             });
             assert_eq!(visible_text(&out, paused).is_some(), !available);
-            #[cfg(windows)]
-            assert_eq!(visible_text(&out, "Windows 远程登录").is_some(), !available);
+            assert_eq!(session.id, viewport);
+            assert_eq!(visible_text(&out, tr!("线路", "Route")).is_some(), available);
             assert!(session.connected());
         }
     }
@@ -4280,7 +4262,7 @@ pub(super) mod tests {
         let (mut session, mut peer, _relay) = live_relay_session();
         let ctx = Context::default();
         theme::load_fonts(&ctx);
-        let uac_notice = "可能有 UAC 提示。等待系统桌面恢复，当前连接已保留。";
+        let uac_notice = "等待系统确认";
         for (messages, available, show_hint) in [
             (vec![(MsgType::DesktopPauseHint, vec![1]), (MsgType::DesktopAvailable, vec![0])], false, false),
             (vec![(MsgType::DesktopPauseHint, vec![1])], false, true),
@@ -4301,8 +4283,6 @@ pub(super) mod tests {
                 assert!(!session.draw(ctx, None));
             });
             assert_eq!(visible_text(&output, uac_notice).is_some(), show_hint);
-            #[cfg(windows)]
-            assert_eq!(visible_text(&output, "Windows 远程登录").is_some(), !show_hint && !available);
             assert!(session.connected());
         }
     }

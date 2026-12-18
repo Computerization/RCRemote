@@ -42,8 +42,6 @@ mod session_preferences;
 mod session_state;
 #[cfg(windows)]
 mod windows;
-#[cfg(windows)]
-mod windows_login;
 
 use eframe::egui::{self, Context};
 use std::sync::{Arc, OnceLock};

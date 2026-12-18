@@ -31,8 +31,6 @@ pub enum Action {
     Connect,
     Cancel,
     OpenDevice(String),
-    #[cfg(windows)]
-    WindowsLogin(String),
     UpdateDevice(String),
     CopyHost,
     CopyStandalone,
@@ -542,6 +540,7 @@ pub(super) fn localize_status(message: &str) -> Cow<'_, str> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeviceSession {
     Idle,
+    Waiting,
     Connecting,
     Connected,
     Recovering,
@@ -551,6 +550,7 @@ impl DeviceSession {
     pub fn from_session(session: Option<&super::session::Session>) -> Self {
         match session {
             None => Self::Idle,
+            Some(s) if s.lock().waiting_for_desktop() => Self::Waiting,
             Some(s) if !s.opened() => Self::Connecting,
             Some(s) if s.connected() => Self::Connected,
             Some(_) => Self::Recovering,
@@ -560,6 +560,7 @@ impl DeviceSession {
     pub fn status(self) -> Option<&'static str> {
         match self {
             Self::Idle => None,
+            Self::Waiting => Some(tr!("正在等待桌面就绪", "Waiting for desktop")),
             Self::Connecting => Some(tr!("正在建立远程连接", "Connecting to device")),
             Self::Connected => Some(tr!("已建立远程连接", "Connected")),
             Self::Recovering => Some(tr!("正在恢复远程连接", "Reconnecting to device")),
@@ -567,7 +568,7 @@ impl DeviceSession {
     }
 
     pub fn can_focus(self) -> bool {
-        matches!(self, Self::Recovering)
+        matches!(self, Self::Recovering | Self::Waiting)
     }
 }
 
