@@ -1,19 +1,29 @@
 # RCRemote 使用说明
 
+**简体中文** · [English](README.en.md) · [返回项目首页](../README.md)
+
+[安装](#windows-安装目录) · [局域网](#局域网直连) · [公网](#公网直连) · [中继](#图形界面中继) · [会话操作](#连接后怎么用) · [排查](#排查)
+
 RCRemote 用于控制 Windows 电脑或已开启共享的 Mac。Windows 桌面版打开后会监听入站连接，退出时会停止监听。点击 × 缩到托盘会继续接受连接。可从「设置 → 关闭窗口时」更改这一行为，或右键单击托盘图标退出。连接码含令牌，只交给你授权的人。
 
+Windows 版本可作主控、被控或中继。Linux x64 和 Apple Silicon Mac 都提供图形主控端，Linux 另有独立中继。
+
+## Windows 安装目录
+
+从 v1.8.72 起，首次安装 Windows 系统级版本时可选择目录，默认使用 `Program Files\RCRemote`。要装到其他本地固定盘，可直接输入新目录，例如 `D:\RCRemote`，也可使用安装参数 `/DIR="D:\RCRemote"`。安装程序会创建受管理员保护的目录。普通用户能替换的目录、链接目录和网络路径无法用于安全桌面桥接。升级会沿用原目录，换盘请先卸载再安装。用户配置仍保存在 `%LOCALAPPDATA%\RCRemote`。
+
+系统级安装包会配置安全桌面服务。可在设置中分别查看服务状态和客户端连接状态。桥接未连接时，需在被控电脑上确认 UAC 提示。真实 UAC 远程交互尚待验收。
+
 ## Linux 和 macOS 主控端
-
-Linux 视频加速（v1.8.50）：保留程序旁的 `librcr-video-v1-*.so`，安装系统 FFmpeg（libavcodec 58–62、libavutil、libswscale）及显卡驱动，确保当前用户可使用 GPU。多显卡可用 `RCR_VAAPI_DEVICE=/dev/dri/renderD128` 指定渲染设备。没有兼容设备或插件时仍可使用桌面差分。源码构建可在 `RCRemote/bins/app/native` 运行 `cc -O2 -shared -fPIC linux_encoder.c linux_decoder.c -lavcodec -lavutil -lswscale -ldl -o librcr-video-v1-local.so`，将产物放到可执行文件旁。
-
-X11 只读共享：`RCR_X11_FORMAT=1920x1080@60 ./rcr-client --share-x11 --relay HOST:PORT`，需 zenity、FFmpeg x11grab 和支持私人房间的中继。最高可请求 3840×2160@60，主控可在采集上限内调节帧率和切换编码。仅在本地确认后共享，不支持远程输入或原生 Wayland 采集。
 
 - **Linux x64** 下载并解压 `rcr-client-linux-x64.tar.gz`，在桌面环境下运行 `./rcr-client`。需要 OpenGL 和 glibc 2.35 或更新版本。在 X11 上需要 `libxkbcommon-x11`（Ubuntu 和 Debian 的包名为 `libxkbcommon-x11-0`）。中文字体可使用系统的 `fonts-noto-cjk`。剪贴板需要 X11，或支持 data-control 协议的 Wayland 合成器。
 - **Apple Silicon（macOS 12 或更新版本）** 下载 Apple Silicon 的 ZIP，解压后打开 `RCRemote.app`。安装包使用临时签名，尚未经过 Apple 公证。
 - **Intel Mac** 已停止更新，v1.5.0 是最后一版。[下载 Intel Mac v1.5.0](https://github.com/Computerization/RCRemote/releases/download/v1.5.0/rcr-client-macos-x64.zip)
 - 主控端首页支持粘贴 Windows 被控端生成的直连或中继连接码。连接后点击画面即可发送键鼠输入，也可同步文本剪贴板和拖入文件。音频播放适用于 Windows 主控端。
 
-Windows x64 supports controller, host and relay roles. Linux x64 and macOS on Apple Silicon provide graphical controllers. Linux also has standalone relay builds. The final Intel Mac release is v1.5.0.
+**Linux 视频加速**　自 v1.8.50 起，请保留程序旁的 `librcr-video-v1-*.so`，安装系统 FFmpeg（libavcodec 58–62、libavutil、libswscale）及显卡驱动，确保当前用户可使用 GPU。多显卡可用 `RCR_VAAPI_DEVICE=/dev/dri/renderD128` 指定渲染设备。没有兼容设备或插件时仍可使用桌面差分。源码构建可在 `RCRemote/bins/app/native` 运行 `cc -O2 -shared -fPIC linux_encoder.c linux_decoder.c -lavcodec -lavutil -lswscale -ldl -o librcr-video-v1-local.so`，将产物放到可执行文件旁。
+
+**X11 只读共享**　运行 `RCR_X11_FORMAT=1920x1080@60 ./rcr-client --share-x11 --relay HOST:PORT` 发起共享。需要 zenity、带 x11grab 的 FFmpeg 和支持私人房间的中继。最高可请求 3840×2160、60 fps，主控可在采集上限内调节帧率和切换编码。共享需要本机确认，暂不支持远程输入或原生 Wayland 采集。
 
 ## 共享 Mac 主屏
 
@@ -21,55 +31,25 @@ Windows x64 supports controller, host and relay roles. Linux x64 and macOS on Ap
 
 复制连接码到 Windows、Linux 或另一台 Mac 的 RCRemote 主控端。被控端共享主显示器和键鼠，一次接受一个会话，连接后，在主控的「控制中心 → 屏幕与分辨率」选择共享画面尺寸。支持的分辨率按 Mac 主屏实际像素和比例列出，默认长边不超过 2560 像素，最高 3840 像素，不放大原图，也不改变 Mac 本机显示设置。主控可以请求最高 120 fps，实际帧率取决于刷新率、画面变化、编解码能力和带宽。点「停止共享」可立即撤销连接码并结束会话。中继会话断开后，重新开始共享会生成新连接码。Mac 作为主控端时，可继续粘贴 Windows 被控端的直连或中继连接码。
 
-关闭设置浮窗不会停止共享。局域网共享开启期间，持有码的主控可以重新连接。不要将连接码发给未授权的人。本版本不支持 Mac 登录前被控或通过组织账号无人值守接入 Mac。
-
-On macOS 12.3+ (Apple Silicon), choose **Share This Mac** and grant Screen Recording and Accessibility permissions. Closing the panel does not stop sharing. Select **Stop Sharing** to disconnect and revoke access.
-
-## 管理面板与 Windows 安全桌面
-
-管理面板的数据列表超过 5 项时默认仅显示前 5 项，可展开或收起。自动刷新保留展开状态，搜索和分页照常使用。客户端仅在组织服务确认账号是 admin 或 owner 后显示管理入口。网页使用独立的 30 分钟 GitHub 管理会话，锁定面板即撤销凭据。
-
-从 v1.8.72 起，首次安装 Windows 系统级版本时可选择目录，默认使用 `Program Files\RCRemote`。要装到其他本地固定盘，可直接输入新目录，例如 `D:\RCRemote`，也可使用安装参数 `/DIR="D:\RCRemote"`。安装程序会创建受管理员保护的目录。普通用户能替换的目录、链接目录和网络路径无法用于安全桌面桥接。升级会沿用原目录，换盘请先卸载再安装。用户配置仍保存在 `%LOCALAPPDATA%\RCRemote`。真实 UAC 远程交互尚待验收。
-
-Admin-console lists initially show five entries and retain expansion across refreshes. The desktop management entry requires a server-confirmed admin or owner account. Browser management sessions expire after 30 minutes. Live remote UAC interaction remains unverified.
-
-Starting with v1.8.72, Windows machine Setup lets you choose a folder on first install. The default is `Program Files\RCRemote`. To use another local fixed drive, enter a new folder such as `D:\RCRemote` or pass `/DIR="D:\RCRemote"`. Setup creates a protected directory for the secure desktop bridge and rejects network paths, links and folders that ordinary users can replace. Upgrades reuse the installed folder. Uninstall and reinstall to switch drives. User settings remain in `%LOCALAPPDATA%\RCRemote`.
-
-## 控制中心 → 视频编码
-
-- **自动选择**：优先 HEVC，其次尝试双方可用的 AV1、H.264，再回退桌面差分。右侧显示最近实际呈现画面的编码。初始化或解码失败时在本次会话中排除失败编码，避免反复重试。
-- **自适应桌面差分**：按画面变化发送差分，可在下一级菜单开启 24 位真彩色。这个选择会随设备偏好保存。
-- **H.264 / HEVC / AV1 硬件编码**：适合视频和滚动。Windows 使用 Media Foundation，Linux 使用 VA-API 或 NVIDIA NVENC/NVDEC。Mac 使用 VideoToolbox，提供 H.264 / HEVC 编码，以及兼容芯片上的 AV1 解码。选择取决于被控端编码和主控端解码能力；Windows HEVC / AV1 主控还需要可用的 D3D11 纹理显示路径。
-- **无损差分压缩**：保留采集后的 BGRA 像素。适合文字、图纸和静态画面，快速变化时可能需要较高带宽。
-- **原始像素传输**：仅直连会话手动启用，不经过中继，不记忆。4K 全屏持续变化时每帧约 33 MB，不建议在普通网络使用。
-
-点击具体编码即可切换，无需断开。不可用的选项可悬停查看原因。可通过传输统计核对实际画面格式。硬件编码不可用时会退回桌面差分。
-
-「24 位真彩色」位于「视频编码 → 差分压缩」，只影响自适应桌面差分的颜色请求。硬件视频目前为 8 位 4:2:0，无损差分保留完整 RGB。原生压缩 4:4:4、RDP AVC444 和跨平台端到端 GPU 零拷贝尚未提供。
-
-## 组织管理员
-
-Hub 可通过 `admin_github_users` 配置 GitHub 数字账号 ID。管理员权限独立于普通成员、VIP 的中继码率等级，唯一 owner 身份保持不变。客户端在组织心跳确认管理员或 owner 权限后，在「组织服务」显示「打开管理面板」。网页使用组织接入码和 GitHub 设备授权登录；管理接口独立验证登录身份、授权有效期和停用状态。退出组织、授权失效或失去服务连接后，客户端隐藏入口。
-
-GitHub account administration is independent of relay bandwidth tiers. The console link appears only after an authenticated Hub heartbeat confirms administrator or owner access. The web console verifies permissions again; a visible link alone grants no authority.
+关闭设置浮窗不会停止共享。局域网共享开启期间，持有码的主控可以重新连接。不要将连接码发给未授权的人。Mac 不支持登录前被控。要让同一 GitHub 账号下的组织设备连接这台 Mac，请在「组织服务」中单独选择「开启组织被控」。
 
 ## 局域网直连
 
 1. 被控端打开 RCRemote，在首页选择「复制连接码 → 局域网」。
 2. 主控端在首页「连接远端设备」粘贴并连接。手工输入使用 `地址:端口 令牌`，只有地址无法鉴权。
-3. 本机 IP 和监听端口相同时，重启会沿用原来的局域网连接码。需要撤销旧码时，点「局域网直连」旁的「换码」。已连接的会话可以继续使用。
-4. 若 Windows 弹出防火墙提示，只允许你信任的专用网络。新版不自动提升权限、不替你新增或删除防火墙规则；旧版规则也不会被新版改动。
+3. 本机 IP 和监听端口相同时，重启会沿用原来的局域网连接码。请妥善保管连接码。如需立即停止接收连接，请从托盘退出 RCRemote。
+4. 若 Windows 弹出防火墙提示，只允许你信任的专用网络。新版不自动提升权限、不替你新增或删除防火墙规则。旧版规则也不会被新版改动。
 
 ## 公网直连
 
 主控、被控和中继需使用支持 QUIC 的版本。个人使用时，主控可在首页粘贴任意受支持的设备连接码。
 
-被控端有公网地址时，不需要中继也能直连，两条路都可用：
+被控端有公网地址时，可通过 UPnP 或手动端口转发直接连接。
 
-1. **路由器支持 UPnP**：首页「本机远程访问 → 公网直连」点「开启公网直连」。程序请路由器把监听端口映射到公网，成功后点「复制公网连接码」发给主控端。不再需要时点「关闭」撤回映射。
-2. **手动转发**：在路由器把公网 UDP 端口转发到本机监听端口，再把 `公网IP:端口 令牌` 发给主控端。格式与局域网相同，只是地址换成公网地址。
+1. **路由器支持 UPnP**　首页「本机远程访问 → 公网直连」点「开启公网直连」。程序请路由器把监听端口映射到公网，成功后点「复制公网连接码」发给主控端。不再需要时点「关闭」撤回映射。
+2. **手动转发**　在路由器把公网 UDP 端口转发到本机监听端口，再把 `公网IP:端口 令牌` 发给主控端。格式与局域网相同，只是地址换成公网地址。
 
-路由器不支持 UPnP 时，界面会说明原因和替代做法。公网直连把监听端口暴露在公网上，只发给信任的人；需要长期稳定或没有公网地址时用中继。
+路由器不支持 UPnP 时，界面会说明原因和替代做法。公网直连把监听端口暴露在公网上，只发给信任的人。需要长期稳定或没有公网地址时用中继。
 
 ## 图形界面中继
 
@@ -77,13 +57,13 @@ GitHub account administration is independent of relay bandwidth tiers. The conso
 
 1. **中继节点**在「设置 → 中继 → 运行中继」填写监听端口和公网地址，启动后复制节点接入信息。旧版 Windows 或 Linux 可运行独立中继。
 2. **被控端**进入「设置 → 中继 → 中继接入」，粘贴节点接入信息，再点「接入中继」。上线后复制中继连接码发给主控端。需要撤销旧码时可以点「更换中继连接码」。
-3. **主控端**在首页「连接远端设备」粘贴中继连接码。连接时可以取消。连接后打开「菜单 → 参数浮层」，在右下角查看线路和 RTT。
+3. **主控端**在首页「连接远端设备」粘贴中继连接码。连接时可以取消。连接后打开「控制中心 → 操作 → 远控数据面板」，在右下角查看线路和 RTT。
 
 Windows 图形版重新打开时自动恢复已启用的中继节点和接入状态，并继续使用原连接码。管理员可以点「停止节点」，被控端可在中继接入页点「解除中继接入」。
 
 本机接入自己运行的节点时会走本地监听端口，发给主控的连接码仍使用填写的公网地址。在 Windows 首页连接框填入完整的中继接入码并确认，程序会自动接入节点。从 v1.6.3 起新生成的中继码不含空格，客户端仍接受 v1.6.2 的写法。
 
-接入信息允许登记设备，只发给你信任的被控端。远程会话的连接令牌由被控端另行生成，画面和控制数据在两端之间加密。Windows 图形版重新打开时会恢复此前启用的中继节点和接入，并沿用连接码。
+接入信息允许登记设备，只发给你信任的被控端。远程会话的连接令牌由被控端另行生成，画面和控制数据在两端之间加密。
 
 ### 如何提供公网入口
 
@@ -107,8 +87,6 @@ Windows 图形版重新打开时自动恢复已启用的中继节点和接入状
 
 在云安全组和 Windows 防火墙放行入站 UDP 9100。把终端输出的整行 `RCR-NODE …` 粘贴到被控端的「设置 → 中继 → 中继接入」，再点「接入中继」，再把生成的连接码交给主控端。保留当前目录的 `rcrrelay.key`，重启后可以沿用节点接入信息。
 
-If the desktop app reports a missing DPI entry point on an older Windows Server, use the standalone Windows relay. Run the command above with the server's public host and port, allow inbound UDP on the listening port, and paste the printed `RCR-NODE` invitation into the relay access screen on the controlled host.
-
 ## Linux 与树莓派中继
 
 树莓派 3B+ 可以使用 32 位或 64 位 Raspberry Pi OS。运行 `getconf LONG_BIT` 看系统位数，然后从 [GitHub Releases](https://github.com/Computerization/RCRemote/releases/latest) 下载对应的中继。
@@ -119,7 +97,7 @@ If the desktop app reports a missing DPI entry point on an older Windows Server,
 | 树莓派 64 位系统或其他 ARM64 Linux | `rcrrelay-linux-arm64` |
 | x86-64 Linux | `rcrrelay-linux-x64` |
 
-以 32 位树莓派和 UDP 隧道为例：
+以下步骤适用于通过 UDP 隧道接入的 32 位树莓派。
 
 1. 在树莓派上把 UDP 隧道指向 `127.0.0.1:9100`。记下穿透服务分配的域名和公网端口。
 2. 在下载目录运行下面的命令，把 `relay.example.net:31000` 换成实际入口。若通过公网 IP 或路由器转发接入，填相应的公网地址和端口。
@@ -133,20 +111,18 @@ If the desktop app reports a missing DPI entry point on an older Windows Server,
 
 程序默认在当前目录生成 `rcrrelay.key`，也可用 `--key-file` 指定路径。保留该文件并使用同一公网入口，重启后可以继续使用原来的节点接入信息。请仅把接入信息发给你授权的被控端。
 
-On Raspberry Pi OS, run `getconf LONG_BIT` and select ARMv7 for 32-bit or ARM64 for 64-bit. For a UDP tunnel on the same Pi, point it at `127.0.0.1:9100` and pass the tunnel’s public host and port to `--public-address`. Use the printed `RCR-NODE` invitation in the relay access screen on the Windows host. Keep `rcrrelay.key` to reuse the invitation after restart.
-
 ## 命令行临时中继
 
-临时模式通过 UDP 转发 QUIC 会话，适用于可信网络。将中继放在主控端、被控端都能访问的主机上。在中继主机运行：
+临时模式通过 UDP 转发 QUIC 会话，适用于可信网络。将中继放在主控端、被控端都能访问的主机上。在中继主机的 RCRemote 安装目录中运行以下命令。
 
 ```powershell
-.\rcr-windows-x64.exe --relay-server --port 9100
+.\rcr.exe --relay-server --port 9100
 ```
 
-被控端在已登录的桌面会话中运行（地址和令牌为示例，实用时换成长随机令牌）：
+在被控端已登录的桌面中打开安装目录，运行以下命令。请替换示例地址，并使用长随机令牌。
 
 ```powershell
-.\rcr-windows-x64.exe --headless --relay relay.example.net:9100 --room MY-ROOM --token EXAMPLE-REPLACE-ME
+.\rcr.exe --headless --relay relay.example.net:9100 --room MY-ROOM --token EXAMPLE-REPLACE-ME
 ```
 
 主控连接框输入 **`relay://relay.example.net:9100/MY-ROOM EXAMPLE-REPLACE-ME`**。也支持 `auto://中继:端口/房间/直连地址:端口 令牌`，优先尝试 QUIC 直连，直连传输不可用时尝试 UDP 中继。需要在公网部署时使用带节点密钥的独立中继。
@@ -154,75 +130,90 @@ On Raspberry Pi OS, run `getconf LONG_BIT` and select ARMv7 for 32-bit or ARM64 
 ## 连接后怎么用
 
 - **操作**默认开启剪贴板同步。在任一端复制文字，到另一端直接粘贴。菜单内可关闭同步、切换仅观看、播放远端系统声音，或设置断开时锁定被控端。播放远端声音默认关闭。
-- **文件**支持将文件拖进会话窗口，Windows 还支持打开文件选择器。被控端可从首页「本机选项」打开共享目录，主控从「菜单 → 文件」选择要下载的文件。收到的文件进入接收目录，同名文件保留原件。
-- 进入会话后，从「控制中心」调整画面和码率。「屏幕与分辨率」可切换单块显示器或全部屏幕，并列出被控端为当前显示器提供的模式。在「操作」里打开「参数浮层」可查看接收分辨率、实际帧率和码率。
-- **全屏**可从「菜单」或按 F3 切换，按 Esc 返回。点击远端画面后可发送鼠标和键盘输入。
+- **文件**支持将文件拖进会话窗口，Windows 还支持打开文件选择器。被控端可从首页「本机选项」打开共享目录，主控从「控制中心 → 文件」选择要下载的文件。收到的文件进入接收目录，同名文件保留原件。
+- 进入会话后，从「控制中心」调整画面和码率。「屏幕与分辨率」可切换单块显示器或全部屏幕，并列出被控端为当前显示器提供的模式。在「操作」里打开「远控数据面板」可查看线路、实际帧率、码率和往返延迟。
+- **全屏**和「退出全屏」在会话窗口顶部切换。点击远端画面后可发送鼠标和键盘输入。
 - 剪贴板支持 Unicode 文本，两端均支持图像同步时也可传截图。发送文件请使用「文件」菜单。
-- 数据默认在 exe 同级 `RCRemote-Data/`，目录不可写时使用 `%LOCALAPPDATA%\RCRemote`。Windows 安全桌面上的锁屏和 UAC 需要在被控设备现场操作。
+- **本机数据**　Windows 系统级安装使用 `%LOCALAPPDATA%\RCRemote`。便携版优先使用程序旁的 `RCRemote-Data/`，不可写时使用上述用户目录。Linux 默认使用 `~/.local/share/RCRemote`，可用 `XDG_DATA_HOME` 指定父目录。macOS 使用 `~/Library/Application Support/RCRemote`。
 
-## v1.8.1 使用说明 / Usage
+从「我的设备」连接组织设备后，可在「控制中心 → 连接方式」查看当前线路。如果组织服务在线且支持手动切换，请先等待文件传输结束，再选择直连或中继。新线路通过认证后会接管原窗口，切换失败时仍可使用原线路。
 
-**从托盘返回 / Restore from the tray**
+## 控制中心 → 视频编码
 
-Windows 选择「缩到托盘」后，点击通知区域里的 RCRemote 图标即可恢复主窗口。主页左上角也会显示应用图标。
+- **自动选择**　优先 HEVC，其次尝试双方可用的 AV1、H.264，再回退桌面差分。右侧显示最近实际呈现画面的编码。初始化或解码失败时会回退。双方仍支持该编码时，可点击重试，无需断开。
+- **自适应桌面差分**　按画面变化发送差分，可在下一级菜单开启 24 位真彩色。这个选择会随设备偏好保存。
+- **H.264 / HEVC / AV1 硬件编码**　适合视频和滚动。Windows 使用 Media Foundation，Linux 使用 VA-API 或 NVIDIA NVENC/NVDEC。Mac 使用 VideoToolbox，提供 H.264 / HEVC 编码，以及兼容芯片上的 AV1 解码。选择取决于被控端编码和主控端解码能力。Windows HEVC / AV1 主控还需要可用的 D3D11 纹理显示路径。
+- **无损全 RGB**　无损压缩变化区域的完整 24 位 RGB。适合文字、图纸和静态画面，快速变化时可能需要较高带宽。
+- **原始像素传输**　仅当前直连会话可手动启用，不经过中继，不记忆选择。持续传输未经压缩的 4K 画面需要很高的带宽。
 
-On Windows, choose the tray option when closing the main window. Click the RCRemote icon in the notification area to reopen it. The home screen shows the same app icon at the top left.
+点击具体编码即可切换，无需断开。不可用的选项可悬停查看原因。可通过传输统计核对实际画面格式。硬件编码不可用时会退回桌面差分。
 
-**在会话中换线路 / Switch routes during a session**
+「24 位真彩色」位于「视频编码 → 差分压缩」，只影响自适应桌面差分。硬件视频使用 8 位 4:2:0。需要完整色度时，可使用「无损全 RGB」，或在两端安装带 `libx264` 和 H.264 软件解码器的 FFmpeg 并重启应用，尝试 H.264 4:4:4 或 AVC444v2 软件编解码。程序会检查 `RCREMOTE_FFMPEG` 或 `PATH` 中的 FFmpeg。AVC444v2 使用 RCRemote 自己的传输协议，不能直接连接 RDP。各平台的硬件加速路径仍可能涉及数据复制。
 
-从「我的设备」连接组织设备后，打开远程窗口的「控制中心 → 高级 → 连接方式」。这里可查看当前线路。组织服务端支持手动切换且在线时，可在文件传输结束后选择线路。
+## 组织管理员
 
-After connecting to an organization device from My Devices, open Control Center → Advanced → Connection Method in the session window. The panel shows the current route. You can switch when the organization server is online and supports switching. Wait for any file transfer to finish first.
+Hub 可通过 `admin_github_users` 配置 GitHub 数字账号 ID。管理员权限独立于普通成员、VIP 的中继码率等级，唯一 owner 身份保持不变。客户端在组织心跳确认管理员或 owner 权限后，在「组织服务」显示「打开管理面板」。网页使用组织接入码和 GitHub 设备授权登录。管理接口独立验证登录身份、授权有效期和停用状态。退出组织、授权失效或失去服务连接后，客户端隐藏入口。
 
-| 选择 / Choice | 行为 / Behavior |
-| --- | --- |
-| 自动 / Auto | 先尝试直连，必要时由组织服务端分配中继。 Tries a direct route first and requests a managed relay if needed. |
-| 直连 / Direct | 仅尝试可达的 QUIC 直连地址。没有可用地址时显示原因。 Tries only reachable direct QUIC addresses and reports when none is available. |
-| 中继 / Relay | 组织服务端根据两端的探测结果、节点负载和可用带宽选择中继，用户无需输入节点地址。 The organization server chooses a relay using measurements from both endpoints, node load and available bandwidth. No node address is needed. |
-
-切换期间可以继续使用原连接，也可以点「取消切换」。新线路通过鉴权后接管同一窗口，沿用所选屏幕、帧率、画质和剪贴板设置。取消或失败时仍使用原线路。普通连接码会话及仅支持自动选路的旧组织服务端继续自动选路。
-
-Keep using the original connection while the new route is being set up, or choose Cancel Switch. Once authenticated, the new route takes over the same window with the selected display, frame rate, quality and clipboard settings. Cancelling or a failed attempt leaves the original route active. Standalone code sessions and older organization servers use automatic routing.
-
-| 页面 / Page | 用途 / What you can do |
-| --- | --- |
-| 我的设备 / My Devices | 查看组织内同账号设备，连接设备或返回已打开的会话。 Find your devices in the organization, connect to one or return to its open session. |
-| 连接 / Connect | 输入或粘贴连接码，查看检测结果并发起连接。 Enter or paste a code, review the detected destination and connect. |
-| 本机 / This Device | 打开文件目录。在 Windows 上还可复制本机连接码、管理公网直连与中继接入。 Open local file folders. On Windows, also copy the host code and manage public direct access or relay registration. |
-
-本补丁仍待双机、公网 NAT、macOS 真机及完整跨版本升级验证。 Two-device sessions, public NAT traversal, use on Mac hardware and a full cross-version upgrade still await validation for this patch.
-
-## v1.8.1 新功能 / What is new in v1.8.1
-
-**外观 / Appearance.** 桌面客户端统一使用终末地界面，可在设置中切换浅色、深色或跟随系统。 Desktop clients use Endfield with light, dark or system appearance.
-
-**查看菜单说明 / Read menu help.** 打开远程窗口的「控制中心」，把鼠标停在任一分类或选项上即可查看用途。禁用项也会说明原因。「画质」里的前三项同时只能选一种。
-
-Open Control Center in the session window and hover over any category or option. Disabled controls explain why they are unavailable. In Quality, choose one of the first three profiles at a time.
-
-| 画质选项 / Option | 用途 / When to use it |
-| --- | --- |
-| 均衡 / Balanced | 兼顾流畅度与色彩。Balances frame rate and color. |
-| 省流 / Data Saver | 优先节省带宽，默认使用标准色彩。Uses standard color by default to save bandwidth. |
-| 清晰优先 / Prefer Clarity | 优先保留色彩细节，带宽紧张时可降低帧率。Preserves color detail and can lower frame rate when bandwidth is tight. |
-| 真彩 / True Color | 独立开关，请求更丰富的色彩。实际色彩可在参数浮层查看。A separate switch requests richer color. Check the stats overlay for the active color mode. |
-| 刷新画面 / Refresh Screen | 点击一次，请求被控端重发完整画面，用于清除残影或补全缺块。Requests one full frame to clear stale or missing areas. |
-
-**粘贴截图 / Paste a screenshot.** 在「操作」里开启「自动同步剪贴板」。在主控端截图，点回目标会话的远程画面，在接受图片的应用里按粘贴快捷键。连接前截的图也可粘贴。Windows 可从剪贴板读取 PNG、DIB、DIBV5 或 BMP。两端都支持分片时，大图会无损分片传输。被控端收齐并写入后才执行粘贴；剪贴板持续被占用时会跳过此次粘贴。多开时，后台会话的复制内容留在各自会话，不会覆盖主控当前的剪贴板。
-
-Enable clipboard sync under Operations, take a screenshot on the controller, focus the target session and paste into an app that accepts images. This also works with a screenshot copied before connecting. Windows reads PNG, DIB, DIBV5 and BMP clipboard data. Peers that both support chunking transfer large images losslessly. The host waits until the complete image is on its clipboard before pasting. If the clipboard stays busy, it skips that paste. Each background session keeps its pending copy separate from the controller’s current clipboard.
-
-**输入与更新 / Input and updates.** Windows 主窗口询问关闭方式时，点击遮罩或按 Esc 只会收起弹窗，底层按钮和输入框不会收到这次操作。远程输入法提交后可以紧接着打字，例如选定「中」后输入 `a`，远端会依次收到「中a」。使用新版 Windows 更新器时，程序替换失败或新版启动失败会自动恢复并重新打开旧版。
-
-The Windows close confirmation takes exclusive input. Clicking its backdrop or pressing Esc dismisses the dialog without activating the page behind it. Typing directly after an IME commit preserves both inputs in order, for example `中` followed by `a`. With the new Windows updater, a failed replacement or failed startup automatically restores and reopens the previous version.
-
-双机截图粘贴、微软拼音、macOS 真机及完整跨版本升级待实测。 Two-device screenshot paste, Microsoft Pinyin, macOS hardware and a full cross-version upgrade still await testing.
+管理面板的数据列表超过 5 项时默认仅显示前 5 项，可展开或收起。自动刷新保留展开状态，搜索和分页照常使用。客户端仅在组织服务确认账号是 admin 或 owner 后显示管理入口。网页使用独立的 30 分钟 GitHub 管理会话，锁定面板即撤销凭据。
 
 ## 排查
 
-- 画面卡顿或操作延迟：复现一小段后，收集两端 `RCRemote-Data/logs/rcr.log`。按会话编号对照采集、编码、发送、接收、解码和纹理准备耗时，也可以在会话中打开参数浮层查看 RTT、接收帧率和当前码率。
-- 本机提示监听失败：查看 `RCRemote-Data/logs/rcr.log` 及 9000–9010 端口占用。旧规则若绑定旧版 exe 的绝对路径，换目录后需在 Windows 防火墙中重新核对。
-- 本机有多个网卡：确认连接码代表对方能访问的接口；必要时用实际 IP、端口及明确配置的令牌。
-- 中继能连但鉴权失败：检查双方令牌、房间和配对顺序；不要用真实令牌做截图。
-- 有连接无画面：两端应使用已登录的交互式 Windows 桌面；不要把 Session 0、锁屏或 UAC 当作正常采集场景。
+- **画面卡顿或操作延迟**　复现一小段后，收集两端数据目录下的 `logs/rcr.log`。按会话编号对照采集、编码、发送、接收、解码和纹理准备耗时，也可以在会话中打开远控数据面板查看 RTT、接收帧率和当前码率。
+- **本机提示监听失败**　查看数据目录下的 `logs/rcr.log` 及 9000–9010 端口占用。旧规则若绑定旧版 exe 的绝对路径，换目录后需在 Windows 防火墙中重新核对。
+- **本机有多个网卡**　确认连接码代表对方能访问的接口。必要时用实际 IP、端口及明确配置的令牌。
+- **中继能连但鉴权失败**　检查双方令牌、房间和配对顺序。不要用真实令牌做截图。
+- **有连接无画面**　检查 Windows 被控端是否已登录交互式桌面。Session 0、锁屏或 UAC 提示可能暂停常规画面采集。
 - `--diag` 会列出本机网卡并查询外部 STUN。独立工具接受 `rcrnet --map <端口>`，会修改网关端口映射。
+
+<details>
+<summary>v1.8.1 旧版操作说明</summary>
+
+## v1.8.1 使用说明
+
+**从托盘返回**
+
+Windows 选择「缩到托盘」后，点击通知区域里的 RCRemote 图标即可恢复主窗口。主页左上角也会显示应用图标。
+
+**在会话中换线路**
+
+从「我的设备」连接组织设备后，打开远程窗口的「控制中心 → 高级 → 连接方式」。这里可查看当前线路。组织服务端支持手动切换且在线时，可在文件传输结束后选择线路。
+
+| 选择 | 行为 |
+| --- | --- |
+| 自动 | 先尝试直连，必要时由组织服务端分配中继。 |
+| 直连 | 仅尝试可达的 QUIC 直连地址。没有可用地址时显示原因。 |
+| 中继 | 组织服务端根据两端的探测结果、节点负载和可用带宽选择中继，用户无需输入节点地址。 |
+
+切换期间可以继续使用原连接，也可以点「取消切换」。新线路通过鉴权后接管同一窗口，沿用所选屏幕、帧率、画质和剪贴板设置。取消或失败时仍使用原线路。普通连接码会话及仅支持自动选路的旧组织服务端继续自动选路。
+
+| 页面 | 用途 |
+| --- | --- |
+| 我的设备 | 查看组织内同账号设备，连接设备或返回已打开的会话。 |
+| 连接 | 输入或粘贴连接码，查看检测结果并发起连接。 |
+| 本机 | 打开文件目录。在 Windows 上还可复制本机连接码、管理公网直连与中继接入。 |
+
+本补丁仍待双机、公网 NAT、macOS 真机及完整跨版本升级验证。
+
+## v1.8.1 新功能
+
+**外观**　桌面客户端统一使用终末地界面，可在设置中切换浅色、深色或跟随系统。
+
+**查看菜单说明**　打开远程窗口的「控制中心」，把鼠标停在任一分类或选项上即可查看用途。禁用项也会说明原因。「画质」里的前三项同时只能选一种。
+
+| 画质选项 | 用途 |
+| --- | --- |
+| 均衡 | 兼顾流畅度与色彩。 |
+| 省流 | 优先节省带宽，默认使用标准色彩。 |
+| 清晰优先 | 优先保留色彩细节，带宽紧张时可降低帧率。 |
+| 真彩 | 独立开关，请求更丰富的色彩。实际色彩可在参数浮层查看。 |
+| 刷新画面 | 点击一次，请求被控端重发完整画面，用于清除残影或补全缺块。 |
+
+**粘贴截图**　在「操作」里开启「自动同步剪贴板」。在主控端截图，点回目标会话的远程画面，在接受图片的应用里按粘贴快捷键。连接前截的图也可粘贴。Windows 可从剪贴板读取 PNG、DIB、DIBV5 或 BMP。两端都支持分片时，大图会无损分片传输。被控端收齐并写入后才执行粘贴。剪贴板持续被占用时会跳过此次粘贴。多开时，后台会话的复制内容留在各自会话，不会覆盖主控当前的剪贴板。
+
+**输入与更新**　Windows 主窗口询问关闭方式时，点击遮罩或按 Esc 只会收起弹窗，底层按钮和输入框不会收到这次操作。远程输入法提交后可以紧接着打字，例如选定「中」后输入 `a`，远端会依次收到「中a」。使用新版 Windows 更新器时，程序替换失败或新版启动失败会自动恢复并重新打开旧版。
+
+双机截图粘贴、微软拼音、macOS 真机及完整跨版本升级待实测。
+
+</details>
+
+[返回项目首页](../README.md) · [版本记录](../CHANGELOG.md)
