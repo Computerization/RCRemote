@@ -139,9 +139,13 @@ function Assert-InstallLocation {
 function Assert-Version($Fixture, [string] $KeyHash = '', [string] $LocalPort = 'Any') {
     Assert-InstallLocation
     $paths = @((Join-Path $app 'rcr.exe'), (Join-Path $app 'rcr-updater.exe'), (Join-Path $state 'rcr-secure.exe'))
-    $link = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) "$name.lnk"
-    if ((New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath -ne $paths[0]) {
-        throw 'Start menu shortcut points to a different installation.'
+    # Read the Unicode Shell property. WScript.Shell can return an ANSI or
+    # short-name alias when the install folder is outside the system code page.
+    $programs = [Environment]::GetFolderPath('CommonPrograms')
+    $link = (New-Object -ComObject Shell.Application).NameSpace($programs).ParseName("$name.lnk")
+    $target = $link.ExtendedProperty('System.Link.TargetParsingPath')
+    if (-not $target -or [IO.Path]::GetFullPath($target) -ne $paths[0]) {
+        throw "Start menu shortcut points to '$target', expected '$($paths[0])'."
     }
     foreach ($file in $paths) {
         if ((Get-FileHash -LiteralPath $file).Hash -ne $Fixture.Hash) { throw "Incorrect installed image: $file" }
