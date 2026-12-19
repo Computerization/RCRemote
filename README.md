@@ -37,7 +37,11 @@ Linux 中继 / Linux relay: [ARMv7 (32-bit)](https://github.com/Computerization/
 
 ## 版本与平台支持 / Versions and platform support
 
-### v1.8.71 当前支持 / Current support
+### v1.8.72 当前支持 / Current support
+
+- **Windows 安装目录 / Windows installation folder** 首次运行系统级安装包时，可以保留默认目录，也可以在其他本地固定盘上选择新目录，例如 `D:\RCRemote`。安装程序会检查目录权限。升级会保留原路径，换盘请先卸载再安装。 On a fresh machine-wide install, keep the default folder or choose a new one on another local fixed drive, such as `D:\RCRemote`. Setup checks folder permissions. Upgrades keep the existing location. To switch drives, uninstall and reinstall.
+
+### v1.8.71
 
 - **原窗口恢复 / Same-window recovery** 桌面暂不可用时，RCRemote 保留当前会话并暂停显示统计。正常桌面返回后，画面在原窗口恢复。已移除 v1.8.70 的外部 RDP 入口。 When the desktop is temporarily unavailable, RCRemote keeps the session open and hides stale statistics. Video resumes in the same window. The external RDP option from v1.8.70 has been removed.
 - **就绪后连接 / Connect when ready** 组织中同账号设备显示「等待 Windows 登录」时，可以提前打开会话窗口，最多等待五分钟。正常桌面上线后，客户端按常规流程请求连接。关闭窗口即可取消。此功能不会显示受保护的 Windows 登录画面或接受 PIN。 For a same-account device awaiting Windows sign-in, open a session window and wait up to five minutes. Once the regular desktop is online, the app requests a connection through the usual authorization flow. Close the window to cancel. This feature does not show the protected Windows sign-in screen or accept a PIN.
