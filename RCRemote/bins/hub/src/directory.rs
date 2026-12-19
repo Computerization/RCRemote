@@ -835,6 +835,7 @@ impl Directory {
             update_request: updates.request,
             telemetry_enabled,
             supports_codec_diagnostics: true,
+            supports_video_log_fields: true,
             codec_diagnostics_saved,
             diagnostic_logs_received,
             account: user.login,

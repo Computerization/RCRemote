@@ -1,6 +1,7 @@
 //! Source-level log records. Only static templates and allowlisted numbers leave the device.
 use rcremote::hub::{
     DiagnosticLogBatch, DiagnosticLogEvent, LOG_NUMERIC_FIELDS, MAX_LOG_EVENTS, MAX_LOG_TEMPLATE,
+    VIDEO_LOG_NUMERIC_FIELDS,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -72,7 +73,9 @@ fn observe(
     };
     // Dynamic strings are examined locally for a short allowlist of numeric fields.
     let fields = if template.contains('=') {
-        numeric_fields(&args.to_string())
+        let video = template.starts_with("video_") || template.starts_with("[quic-video] recovery")
+            || template.starts_with("peer_video_decoders ");
+        numeric_fields(&args.to_string(), video)
     } else {
         BTreeMap::new()
     };
@@ -107,19 +110,20 @@ fn observe(
     }
 }
 
-fn numeric_fields(message: &str) -> BTreeMap<String, String> {
+fn numeric_fields(message: &str, video: bool) -> BTreeMap<String, String> {
     message
         .split_ascii_whitespace()
         .filter_map(|part| {
             let (key, raw) = part.split_once('=')?;
             let value = raw.trim_end_matches([',', ';']);
-            (LOG_NUMERIC_FIELDS.contains(&key) && DiagnosticLogEvent::numeric_value(value))
+            ((LOG_NUMERIC_FIELDS.contains(&key) || (video && VIDEO_LOG_NUMERIC_FIELDS.contains(&key)))
+                && DiagnosticLogEvent::numeric_value(value))
                 .then(|| (key.to_owned(), value.to_owned()))
         })
         .collect()
 }
 
-pub(crate) fn batch() -> Option<DiagnosticLogBatch> {
+pub(crate) fn batch(video_fields_supported: bool) -> Option<DiagnosticLogBatch> {
     let mut queue = QUEUE.lock().ok()?;
     if !queue.active {
         return None;
@@ -134,7 +138,13 @@ pub(crate) fn batch() -> Option<DiagnosticLogBatch> {
             omitted,
         });
     }
-    queue.in_flight.clone()
+    let mut batch = queue.in_flight.clone()?;
+    if !video_fields_supported {
+        for event in &mut batch.events {
+            event.fields.retain(|key, _| LOG_NUMERIC_FIELDS.contains(&key.as_str()));
+        }
+    }
+    Some(batch)
 }
 
 pub(crate) fn acknowledge(id: &str) {
@@ -151,7 +161,8 @@ mod tests {
     #[test]
     fn only_numeric_diagnostic_fields_leave_the_log() {
         let fields = numeric_fields(
-            "token=RCR-EXAMPLE code=RCR-EXAMPLE path=C:\\Users\\Private fps=60 rtt_ms=0.3 hresult=0x887A0027 url=https://example.org",
+            "token=RCR-EXAMPLE code=RCR-EXAMPLE path=C:\\Users\\Private fps=60 rtt_ms=0.3 hresult=0x887A0027 url=https://example.org request=2",
+            false,
         );
         assert_eq!(
             fields,
@@ -161,5 +172,14 @@ mod tests {
                 ("rtt_ms".into(), "0.3".into()),
             ])
         );
+    }
+
+    #[test]
+    fn video_logs_capture_bounded_numeric_context() {
+        let fields = numeric_fields("video_keyframe video_session=0x0000abcd codec=5 request=4 epoch=2 frame_id=120 width=1920 height=1080 next=invalid path=file", true);
+        assert_eq!(fields.get("video_session").map(String::as_str), Some("0x0000abcd"));
+        assert_eq!(fields.get("epoch").map(String::as_str), Some("2"));
+        assert_eq!(fields.get("frame_id").map(String::as_str), Some("120"));
+        assert_eq!(fields.len(), 7);
     }
 }

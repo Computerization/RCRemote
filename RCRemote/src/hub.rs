@@ -294,6 +294,13 @@ pub const LOG_NUMERIC_FIELDS: &[&str] = &[
     "elapsed_ms", "rtt_ms", "fps", "target_fps", "kbps", "drops", "codec", "next",
     "frames", "queue_ms", "width", "height", "status", "code", "hresult",
 ];
+pub const VIDEO_LOG_NUMERIC_FIELDS: &[&str] = &[
+    "video_session", "epoch", "request", "frame_id", "expected", "ready", "reordered",
+    "keyframe", "packets", "buffered", "invalid", "replaced", "rejected", "recoveries",
+    "stream_busy", "send_failed", "bytes", "quic_rtt_ms", "target_kbps", "gpu",
+    "assembly_us", "decode_wait_us", "decode_us", "capture_us", "encode_us", "confirm_us",
+    "transport", "decoder_mask", "confirmed_epoch", "confirmed_request", "needs_keyframe",
+];
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -451,6 +458,8 @@ pub struct SyncReply {
     pub telemetry_enabled: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_codec_diagnostics: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_video_log_fields: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub codec_diagnostics_saved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

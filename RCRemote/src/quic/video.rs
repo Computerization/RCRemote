@@ -37,16 +37,27 @@ pub struct Packet {
     payload_offset: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum PacketError {
+    Header = 1,
+    Mode = 2,
+    VideoFormat = 3,
+    PayloadLength = 4,
+    TileDescriptor = 5,
+    StreamLength = 6,
+}
+
 impl Packet {
-    fn decode(bytes: Vec<u8>, read_started: Instant) -> Result<Self, String> {
+    fn decode(bytes: Vec<u8>, read_started: Instant) -> Result<Self, PacketError> {
         let assembled_at = Instant::now();
         let (header, _) = bytes
             .split_at_checked(4 + FRAME_HEADER)
-            .ok_or("画面头不完整")?;
+            .ok_or(PacketError::Header)?;
         let epoch = u32::from_le_bytes(header[..4].try_into().unwrap());
-        let begin = FrameBegin::decode(&header[4..])?;
+        let begin = FrameBegin::decode(&header[4..]).map_err(|_| PacketError::Header)?;
         if begin.mode > FrameMode::Avc444Delta as u8 {
-            return Err("Unknown frame mode".into());
+            return Err(PacketError::Mode);
         }
         if (begin.is_av1() || matches!(begin.mode, 8..=11))
             && (begin.width == 0
@@ -58,7 +69,7 @@ impl Packet {
                 || begin.tile != 0
                 || begin.tile_count != 0)
         {
-            return Err("Invalid encoded video frame header".into());
+            return Err(PacketError::VideoFormat);
         }
         let count = usize::from(begin.tile_count);
         let payload_offset = header.len() + count * TILE_HEADER;
@@ -66,11 +77,11 @@ impl Packet {
             || bytes.len() <= payload_offset
             || bytes.len() - payload_offset > MAX_FRAME_BYTES
         {
-            return Err("画面负载超限".into());
+            return Err(PacketError::PayloadLength);
         }
         let mut tiles = Vec::with_capacity(count);
         for descriptor in bytes[header.len()..payload_offset].chunks_exact(TILE_HEADER) {
-            tiles.push(TileDesc::decode(descriptor)?);
+            tiles.push(TileDesc::decode(descriptor).map_err(|_| PacketError::TileDescriptor)?);
         }
         Ok(Self {
             epoch,
@@ -461,40 +472,38 @@ const REJECTED_PACKET_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct RejectedPackets {
-    pending: bool,
+    pending: Option<PacketError>,
     wake: bool,
     last_taken: Option<Instant>,
 }
 
 impl RejectedPackets {
-    fn signal(&mut self, now: Instant) -> bool {
-        if self.pending
+    fn signal(&mut self, now: Instant, error: PacketError) -> bool {
+        if self.pending.is_some()
             || self.last_taken.is_some_and(|last| {
                 now.saturating_duration_since(last) < REJECTED_PACKET_INTERVAL
             })
         {
             return false;
         }
-        self.pending = true;
+        self.pending = Some(error);
         self.wake = true;
         true
     }
 
-    fn take(&mut self, now: Instant) -> bool {
-        if !std::mem::take(&mut self.pending) {
-            return false;
-        }
+    fn take(&mut self, now: Instant) -> Option<PacketError> {
+        let error = self.pending.take()?;
         self.wake = false;
         self.last_taken = Some(now);
-        true
+        Some(error)
     }
 }
 
 impl ReceiveState {
-    fn reject_packet(&self) {
+    fn reject_packet(&self, error: PacketError) {
         // An invalid packet cannot establish the epoch or frame ID.
         // Ask for a clean frame while preserving the queue's ordering.
-        if self.rejected.lock().unwrap().signal(Instant::now()) {
+        if self.rejected.lock().unwrap().signal(Instant::now(), error) {
             self.ready.notify_one();
         }
     }
@@ -502,8 +511,8 @@ impl ReceiveState {
     fn receive_bytes(&self, bytes: Vec<u8>, started: Instant) {
         let packet = match Packet::decode(bytes, started) {
             Ok(packet) => packet,
-            Err(_) => {
-                self.reject_packet();
+            Err(error) => {
+                self.reject_packet(error);
                 return;
             }
         };
@@ -520,7 +529,7 @@ impl ReceiveState {
         }
     }
 
-    fn take_recovery(&self) -> bool {
+    fn take_recovery(&self, video_session: u32) -> bool {
         let mut queue = self.queue.lock().unwrap();
         let recovery = queue.take_recovery();
         if recovery.is_none() && queue.can_wake_reader() {
@@ -528,20 +537,24 @@ impl ReceiveState {
         }
         let rejected = self.rejected.lock().unwrap().take(Instant::now());
         drop(queue);
+        if let Some(error) = rejected {
+            crate::warn2!("[quic-video] recovery reason=RejectedPacket status=5 code={} video_session=0x{video_session:08x}", error as u8);
+        }
         if let Some(recovery) = recovery {
             crate::warn2!(
-                "[quic-video] recovery reason={:?} epoch={} expected={:?} frame_id={}",
+                "[quic-video] recovery reason={:?} status={} video_session=0x{video_session:08x} codec={} epoch={} expected={} frame_id={} ready={} reordered={}",
                 recovery.reason,
+                recovery.reason as u8,
+                recovery.codec,
                 recovery.epoch,
-                recovery.expected,
-                recovery.frame_id
+                recovery.expected.map_or("-".into(), |id| id.to_string()),
+                recovery.frame_id,
+                recovery.ready,
+                recovery.reordered,
             );
             true
         } else {
-            if rejected {
-                crate::warn2!("[quic-video] recovery reason=RejectedPacket");
-            }
-            rejected
+            rejected.is_some()
         }
     }
 
@@ -620,7 +633,7 @@ impl Receiver {
                                 Duration::from_secs(15), stream.read_to_end(MAX_WIRE_SIZE),
                             ).await {
                                 Ok(Ok(bytes)) => incoming.receive_bytes(bytes, started),
-                                Ok(Err(quinn::ReadToEndError::TooLong)) => incoming.reject_packet(),
+                                Ok(Err(quinn::ReadToEndError::TooLong)) => incoming.reject_packet(PacketError::StreamLength),
                                 // Sender resets and timeouts can be normal expiry.
                                 _ => {}
                             }
@@ -676,7 +689,11 @@ impl Receiver {
 
     /// Take a recovery request for a gap or rejected packet after draining ready packets.
     pub fn take_recovery(&self) -> bool {
-        self.state.take_recovery()
+        self.take_session_recovery(0)
+    }
+
+    pub fn take_session_recovery(&self, video_session: u32) -> bool {
+        self.state.take_recovery(video_session)
     }
 }
 
@@ -737,7 +754,7 @@ mod tests {
 
     #[test]
     fn av1_packets_require_a_video_header_and_nonempty_payload() {
-        fn decode(begin: &FrameBegin, payload: &[u8]) -> Result<Packet, String> {
+        fn decode(begin: &FrameBegin, payload: &[u8]) -> Result<Packet, PacketError> {
             let mut bytes = 1u32.to_le_bytes().to_vec();
             bytes.extend_from_slice(&begin.encode());
             bytes.extend_from_slice(payload);
@@ -799,20 +816,20 @@ mod tests {
                 Poll::Ready(waiting_again.as_mut().poll(cx).is_pending())
             }).await);
         });
-        assert!(state.take_recovery());
-        assert!(!state.take_recovery());
+        assert!(state.take_recovery(0));
+        assert!(!state.take_recovery(0));
     }
 
     #[test]
     fn rejected_video_packets_coalesce_and_are_rate_limited() {
         let start = Instant::now();
         let mut rejected = RejectedPackets::default();
-        assert!(rejected.signal(start));
-        assert!(!rejected.signal(start + REJECTED_PACKET_INTERVAL));
+        assert!(rejected.signal(start, PacketError::Header));
+        assert!(!rejected.signal(start + REJECTED_PACKET_INTERVAL, PacketError::Mode));
         let taken = start + REJECTED_PACKET_INTERVAL;
-        assert!(rejected.take(taken));
-        assert!(!rejected.signal(taken + REJECTED_PACKET_INTERVAL / 2));
-        assert!(rejected.signal(taken + REJECTED_PACKET_INTERVAL));
+        assert_eq!(rejected.take(taken), Some(PacketError::Header));
+        assert!(!rejected.signal(taken + REJECTED_PACKET_INTERVAL / 2, PacketError::Mode));
+        assert!(rejected.signal(taken + REJECTED_PACKET_INTERVAL, PacketError::Mode));
     }
 
     #[test]

@@ -64,6 +64,15 @@ pub(super) enum EncodeError {
     Recovery(RecoveryError),
 }
 
+impl EncodeError {
+    pub(super) fn native_status(&self) -> Option<i32> {
+        match self {
+            Self::Encoder(EncoderError::NativeFailure(status)) => Some(*status),
+            _ => None,
+        }
+    }
+}
+
 impl std::fmt::Display for EncodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

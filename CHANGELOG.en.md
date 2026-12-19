@@ -4,6 +4,11 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.8.74
+
+- **HEVC and AV1** — Codec switches retain the decodable frame sequence and allow time for out-of-order video packets to arrive. When video keeps arriving without decoded output, Windows can retry the same codec with pixel readback. If output still stalls, the app follows the session's codec fallback policy.
+- **Organization video diagnostics** — An updated Hub can correlate codec switches, keyframe delivery, and decoding across both endpoints. Reports include incoming packets before the first picture, queue recovery causes, and native error codes. Older Hubs continue to receive the numeric fields they support.
+
 ## v1.8.73
 
 - **Windows secure desktop** — After machine installation and one launch by the enrolled account, try connecting to the Windows pre-login screen, lock screen and UAC. Before sign-in, only video and keyboard/mouse are available. Handover may briefly disconnect; verify on the target device.

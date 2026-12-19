@@ -18,7 +18,13 @@ async fn device_diagnostics_respect_policy_and_admin_scope_and_deduplicate_logs(
             events: vec![DiagnosticLogEvent {
                 level: 0, module: "rcr::client".into(), line: 24,
                 template: "decoder failed: {reason}".into(),
-                first_ms: 1, last_ms: 12, count: 3, fields: Default::default(),
+                first_ms: 1, last_ms: 12, count: 3,
+                fields: std::collections::BTreeMap::from([
+                    ("codec".into(), "5".into()),
+                    ("video_session".into(), "0x00001234".into()),
+                    ("epoch".into(), "4".into()),
+                    ("frame_id".into(), "120".into()),
+                ]),
             }],
         }),
         ..Default::default()
@@ -26,6 +32,7 @@ async fn device_diagnostics_respect_policy_and_admin_scope_and_deduplicate_logs(
     let read = |path| hub.request(Method::GET, path, Some(ADMIN_KEY));
     let before = sync();
     assert!(before.supports_codec_diagnostics);
+    assert!(before.supports_video_log_fields);
     assert!(!before.codec_diagnostics_saved);
     assert!(before.diagnostic_logs_received.is_none());
     for path in ["telemetry/codecs", "telemetry/logs"] {
@@ -48,6 +55,7 @@ async fn device_diagnostics_respect_policy_and_admin_scope_and_deduplicate_logs(
     let data: Value = read("telemetry/logs?device=Office").send().await.unwrap().json().await.unwrap();
     assert_eq!(data["rows"].as_array().unwrap().len(), 1);
     assert_eq!(data["rows"][0]["batch"]["events"][0]["count"], 3);
+    assert_eq!(data["rows"][0]["batch"]["events"][0]["fields"]["video_session"], "0x00001234");
     let empty: Value = read("telemetry/logs?device=wrong").send().await.unwrap().json().await.unwrap();
     assert_eq!(empty["rows"], json!([]));
     assert!(set(json!({"clear":true})).send().await.unwrap().status().is_success());

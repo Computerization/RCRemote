@@ -1066,16 +1066,17 @@ fn handle_control(
             );
         }
         MsgType::RequestKeyFrame => {
-            state.lock().unwrap().want_keyframe = true;
+            let mut state = state.lock().unwrap();
+            state.want_keyframe = true;
+            let video_session = session as u32;
+            info!("video_keyframe_requested video_session=0x{video_session:08x} request={}", state.video_codec_request);
         }
         MsgType::VideoCodec => {
             if let [VIDEO_DECODER_CAPABILITIES, decoders] = f.payload.as_slice() {
                 let mut state = state.lock().unwrap();
                 state.peer_video_decoders = decoders & VIDEO_DECODER_MASK;
-                info!("[host:{session:016x}] peer_video_decoders h264={} hevc={} av1={}",
-                    state.peer_video_decoders & (1 << VIDEO_CODEC_H264) != 0,
-                    state.peer_video_decoders & (1 << VIDEO_CODEC_HEVC) != 0,
-                    state.peer_video_decoders & (1 << VIDEO_CODEC_AV1) != 0);
+                let video_session = session as u32;
+                info!("peer_video_decoders video_session=0x{video_session:08x} decoder_mask={}", state.peer_video_decoders);
             } else if let [mode] = f.payload.as_slice() {
                 let mut state = state.lock().unwrap();
                 let accepted = state.video_codecs.supports(*mode)
@@ -1098,6 +1099,9 @@ fn handle_control(
                 state.hevc = hevc;
                 state.av1 = av1;
                 state.desktop_codec = desktop;
+                let video_session = session as u32;
+                info!("video_selection video_session=0x{video_session:08x} codec={mode} request={} status={} next={} decoder_mask={}",
+                    f.seq, u8::from(accepted), chosen, state.peer_video_decoders);
                 drop(state);
                 if !accepted {
                     writer.lock().unwrap().send(&Frame::new(MsgType::VideoCodec, f.seq,

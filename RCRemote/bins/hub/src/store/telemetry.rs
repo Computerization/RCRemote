@@ -1,6 +1,6 @@
 use rcremote::hub::{
     CodecDiagnostic, DiagnosticLogBatch, DiagnosticLogEvent, UsageSample, LOG_NUMERIC_FIELDS,
-    MAX_CODEC_DIAGNOSTICS, MAX_LOG_EVENTS, MAX_LOG_TEMPLATE,
+    MAX_CODEC_DIAGNOSTICS, MAX_LOG_EVENTS, MAX_LOG_TEMPLATE, VIDEO_LOG_NUMERIC_FIELDS,
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -338,7 +338,8 @@ fn valid_log_event(event: &DiagnosticLogEvent) -> bool {
         && event.last_ms <= 4_102_444_800_000
         && event.template.len() <= MAX_LOG_TEMPLATE
         && event.fields.iter().all(|(key, value)|
-            LOG_NUMERIC_FIELDS.contains(&key.as_str()) && DiagnosticLogEvent::numeric_value(value))
+            (LOG_NUMERIC_FIELDS.contains(&key.as_str()) || VIDEO_LOG_NUMERIC_FIELDS.contains(&key.as_str()))
+                && DiagnosticLogEvent::numeric_value(value))
 }
 
 #[cfg(test)]

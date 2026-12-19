@@ -121,6 +121,21 @@ impl StreamWindow {
             (state.fps, stream_codec_label(state.hardware_video, state.hevc, state.av1, state.desktop_codec))
         };
         let codec = self.last_sent_codec.unwrap_or(selected_codec);
+        let codec_id = match codec {
+            "h264" => VIDEO_CODEC_H264,
+            "hevc" => VIDEO_CODEC_HEVC,
+            "av1" => VIDEO_CODEC_AV1,
+            "h264_444" => VIDEO_CODEC_H264_444,
+            "avc444" => VIDEO_CODEC_AVC444,
+            "raw" => VIDEO_CODEC_RAW,
+            "lossless" => VIDEO_CODEC_LOSSLESS,
+            _ => VIDEO_CODEC_DESKTOP,
+        };
+        let video_session = ctx.session as u32;
+        rcremote::info!("video_send video_session=0x{video_session:08x} codec={codec_id} transport={} target_fps={target_fps} fps={fps} frames={frames} kbps={kbps} keyframe={} bytes={} replaced={} send_failed={} stream_busy={} quic_rtt_ms={} capture_us={} encode_us={} confirm_us={}",
+            u8::from(!ctx.relayed), self.full, self.bytes, self.replaced, self.failed_frames, self.stream_credit_waits,
+            video.rtt().as_millis(), self.capture.average_us().unwrap_or(0), self.encode.average_us().unwrap_or(0),
+            self.confirm.average_us().unwrap_or(0));
         if let Some(offer_id) = ctx.offer_id.as_deref() {
             crate::telemetry::record_usage(
                 offer_id,
@@ -387,6 +402,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut waiting_for_stream = false;
     let mut encoding = None;
     let mut codec_epoch_pending = false;
+    let video_session = ctx.session as u32;
     let mut bitrate_refresh = false;
     let mut hardware = h264::HardwareStream::default();
     let mut encoder_restart = EncoderRestart::default();
@@ -550,6 +566,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         if let Some((id, queued_at)) = recovery_ack {
             if confirmed_keyframe == Some(id) {
                 let confirmed_in = queued_at.elapsed();
+                rcremote::info!("video_keyframe_confirmed video_session=0x{video_session:08x} codec={active_codec} request={codec_request} epoch={epoch} frame_id={id} elapsed_ms={}", confirmed_in.as_millis());
                 window.confirm.record(confirmed_in);
                 tick_times.confirm = Some(confirmed_in);
                 recovery_ack = None;
@@ -574,6 +591,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                     change.confirm();
                 }
             } else if failed_frame == Some(id) || queued_at.elapsed() >= keyframe_deadline {
+                rcremote::warn2!("video_keyframe_confirmation_failed video_session=0x{video_session:08x} codec={active_codec} request={codec_request} epoch={epoch} frame_id={id} elapsed_ms={}", queued_at.elapsed().as_millis());
                 recovery_ack = None;
                 need_keyframe = true;
             }
@@ -810,6 +828,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 }
                 epoch = epoch.wrapping_add(1).max(1);
                 send_screen_info(&ctx.writer, &cap, epoch, active_codec, codec_request)?;
+                rcremote::info!("video_epoch_sent video_session=0x{video_session:08x} codec={active_codec} request={codec_request} epoch={epoch} width={} height={}", cap.width, cap.height);
                 codec_epoch_pending = false;
                 rcremote::info!(
                     "[host:{:016x}] screen backend={} monitor={} size={}x{}",
@@ -823,6 +842,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             if codec_epoch_pending && epoch != 0 && !cap.needs_keyframe {
                 epoch = epoch.wrapping_add(1).max(1);
                 send_screen_info(&ctx.writer, &cap, epoch, active_codec, codec_request)?;
+                rcremote::info!("video_epoch_sent video_session=0x{video_session:08x} codec={active_codec} request={codec_request} epoch={epoch} width={} height={}", cap.width, cap.height);
                 codec_epoch_pending = false;
             }
 
@@ -914,7 +934,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                         Ok(frame) => {
                             if texture.is_some() && !gpu_reported {
                                 gpu_reported = true;
-                                rcremote::info!("[host] video_path=dxgi_gpu_nv12");
+                                rcremote::info!("video_encoder_texture_input video_session=0x{video_session:08x} codec={active_codec} request={codec_request} epoch={epoch} gpu=1");
                             }
                             frame
                         }
@@ -963,8 +983,8 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                             }
                             let codec = stream_codec_label(true, hevc, av1, desktop_codec);
                             let target = h264::target_bitrate(width as u32, height as u32, settings.0, settings.1);
-                            rcremote::warn2!("[host:{:016x}] {codec}_encoder_unavailable frame={frame_id} size={width}x{height} fps={} target_kbps={target} input=bgra fallback={fallback} reason={error}",
-                                ctx.session, settings.0);
+                            rcremote::warn2!("video_encoder_unavailable video_session=0x{video_session:08x} codec={active_codec} request={codec_request} epoch={epoch} frame_id={frame_id} width={width} height={height} fps={} target_kbps={target} status={} hresult={} encoder={codec} reason={error}",
+                                settings.0, u8::from(fallback), error.native_status().unwrap_or(0));
                             hardware = h264::HardwareStream::default();
                             need_keyframe = true;
                             continue;
@@ -1123,6 +1143,9 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             limiter.consume(bytes);
         }
         if !delivery.delivered {
+            if begin.is_keyframe() {
+                rcremote::warn2!("video_keyframe_queue_failed video_session=0x{video_session:08x} codec={active_codec} request={codec_request} epoch={epoch} frame_id={} bytes={payload_len} elapsed_ms={}", begin.frame_id, send_started.elapsed().as_millis());
+            }
             window.failed_frames += 1;
             window.network_waits += 1;
             need_keyframe = true;
@@ -1133,6 +1156,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         }
         if confirms_recovery {
             recovery_ack = Some((begin.frame_id, send_started));
+            rcremote::info!("video_keyframe_queued video_session=0x{video_session:08x} codec={active_codec} request={codec_request} epoch={epoch} frame_id={} bytes={payload_len} elapsed_ms={}", begin.frame_id, send_started.elapsed().as_millis());
         }
         if let Some(previous) = last_sent.replace(Instant::now()) {
             window.send_gap.record(previous.elapsed());

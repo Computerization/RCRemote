@@ -248,6 +248,18 @@ impl ClientHandle {
 mod tests {
     use super::*;
     #[test]
+    fn stalled_explicit_advanced_mode_falls_back_to_supported_h264() {
+        let out = Outbox::default();
+        let (events, _) = std::sync::mpsc::channel();
+        out.modes.test_caps((1 << VIDEO_CODEC_AV1) | (1 << VIDEO_CODEC_H264));
+        out.choose(VideoMode::Av1);
+        let attempt = out.video_codec.lock().unwrap().attempt().unwrap();
+        assert!(out.fallback_video(Some(attempt), None, true, &events, true));
+        assert_eq!(out.modes.wire.load(Ordering::Acquire), VIDEO_CODEC_H264);
+        assert!(!out.fallback_video(Some(attempt), None, true, &events, true));
+    }
+
+    #[test]
     fn explicit_retry_is_scoped_and_rejects_stale_failures() {
         let out = Outbox::default();
         let (events, _) = std::sync::mpsc::channel();
@@ -266,7 +278,7 @@ mod tests {
         assert_eq!(out.modes.wire.load(Ordering::Acquire), VIDEO_CODEC_HEVC);
         assert_eq!(out.modes.failed.load(Ordering::Acquire), 1 << VIDEO_CODEC_AV1);
         assert!(!out.fallback_h264(Some(old), true, &events));
-        assert!(!out.fallback_video(None, Some(request), true, &events));
+        assert!(!out.fallback_video(None, Some(request), true, &events, false));
         let retry = out.video_codec.lock().unwrap().attempt().unwrap();
         assert!(out.fallback_h264(Some(retry), true, &events));
         out.modes.test_caps(1 << VIDEO_CODEC_H264);

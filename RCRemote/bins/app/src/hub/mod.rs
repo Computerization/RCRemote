@@ -640,6 +640,7 @@ struct Worker {
     next_sync: Instant,
     last_sync: Option<Instant>,
     codec_diagnostics_supported: bool,
+    video_log_fields_supported: bool,
     sent_codec_diagnostics: Vec<rcremote::hub::CodecDiagnostic>,
     direct_candidates: bool,
     next_probe: Instant,
@@ -679,6 +680,7 @@ impl Worker {
             next_sync: Instant::now(),
             last_sync: None,
             codec_diagnostics_supported: false,
+            video_log_fields_supported: false,
             sent_codec_diagnostics: Vec::new(),
             direct_candidates: false,
             next_probe: Instant::now(),
@@ -1432,7 +1434,7 @@ impl Worker {
                 request.codec_diagnostics = diagnostics;
             }
             if !crate::telemetry::opted_out() {
-                request.diagnostic_logs = crate::telemetry::logs::batch();
+                request.diagnostic_logs = crate::telemetry::logs::batch(self.video_log_fields_supported);
             }
         }
         // Optional diagnostics must never displace routing reports.
@@ -1475,6 +1477,7 @@ impl Worker {
         crate::telemetry::policy(reply.as_ref().is_some_and(|r| r.telemetry_enabled));
         self.codec_diagnostics_supported =
             reply.as_ref().is_some_and(|r| r.supports_codec_diagnostics && r.telemetry_enabled);
+        self.video_log_fields_supported = reply.as_ref().is_some_and(|r| r.supports_video_log_fields);
         if !self.codec_diagnostics_supported || crate::telemetry::opted_out() {
             self.sent_codec_diagnostics.clear();
         } else if reply.as_ref().is_some_and(|r| r.codec_diagnostics_saved) {

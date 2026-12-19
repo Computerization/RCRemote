@@ -136,6 +136,7 @@ pub(super) enum DecodeError {
 
 #[cfg(windows)]
 struct H264Decoder {
+    video_session: u32,
     epoch: u32,
     size: [u32; 2],
     handle: NonNull<c_void>,
@@ -188,6 +189,7 @@ impl H264Decoder {
             }
         })?;
         Some(Self {
+            video_session: 0,
             epoch,
             size,
             handle,
@@ -238,7 +240,8 @@ impl H264Decoder {
                 }
                 Err(status) => {
                     self.texture_timed_out = status == gpu::TEXTURE_WAIT_TIMEOUT;
-                    rcremote::warn2!("gpu_decode_failed codec={} status={status:#x}", self.codec);
+                    rcremote::warn2!("video_gpu_decode_failed video_session=0x{:08x} codec={} epoch={} frame_id={frame_id} hresult={:#010x}",
+                        self.video_session, self.codec, self.epoch, status as u32);
                     Err(DecodeError::HardwareUnavailable)
                 }
                 Ok(Some((_, pts))) => {
@@ -291,7 +294,11 @@ impl H264Decoder {
                 self.recovery = Some(KeyframeRecovery::FreshDecoder);
                 Ok((Decoded::HardwareNeedsKeyframe, None))
             }
-            _ => Err(DecodeError::HardwareUnavailable),
+            _ => {
+                rcremote::warn2!("video_readback_failed video_session=0x{:08x} codec={} epoch={} frame_id={frame_id} hresult={:#010x}",
+                    self.video_session, self.codec, self.epoch, status as u32);
+                Err(DecodeError::HardwareUnavailable)
+            }
         }
     }
 
@@ -400,6 +407,7 @@ fn hevc_texture_timeout_recovers_with_hardware_readback() {
 
 #[derive(Default)]
 pub(super) struct VideoDecoder {
+    video_session: u32,
     desktop: FrameAssembler,
     full_chroma: Option<full_chroma::State>,
     #[cfg(windows)]
@@ -425,6 +433,25 @@ pub(super) struct VideoDecoder {
 }
 
 impl VideoDecoder {
+    pub(super) fn for_session(video_session: u32) -> Self {
+        Self { video_session, ..Self::default() }
+    }
+
+    pub(super) fn try_staged_output(&mut self, codec: u8) -> bool {
+        #[cfg(windows)]
+        if uses_advanced_decoder(codec)
+            && self.staged_output_codecs & (1 << codec) == 0
+            && !(codec == VIDEO_CODEC_AV1
+                && AV1_READBACK_REQUIRED.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            self.staged_output_codecs |= 1 << codec;
+            self.discard_h264();
+            return true;
+        }
+        let _ = codec;
+        false
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) fn set_surface_formats(&mut self, formats: u8) {
         // Platform decoders can read back retained surfaces without losing references.
@@ -447,7 +474,7 @@ impl VideoDecoder {
         let (gpu_failed, staged_output_codecs) = (self.gpu_failed, self.staged_output_codecs);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let formats = self.surface_formats;
-        *self = Self::default();
+        *self = Self::for_session(self.video_session);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         { self.surface_formats = formats; }
         #[cfg(windows)]
@@ -622,6 +649,11 @@ impl VideoDecoder {
             }
             // Release a potentially large desktop canvas when changing codecs.
             self.desktop = FrameAssembler::new();
+            if let Some(decoder) = &mut self.h264 {
+                decoder.video_session = self.video_session;
+                rcremote::info!("video_decoder_started video_session=0x{:08x} codec={wire_codec} epoch={} frame_id={} width={width} height={height} status={} gpu={}",
+                    decoder.video_session, packet.epoch, begin.frame_id, u8::from(decoder.gpu), u8::from(decoder.gpu || advanced));
+            }
         }
         let h264 = self.h264.as_mut().unwrap();
         let mut result = h264.push(begin.frame_id, packet.payload());
@@ -635,6 +667,7 @@ impl VideoDecoder {
             // This access unit can start a fresh CPU-output decoder immediately.
             let mut cpu = H264Decoder::new(packet.epoch, size, false, VIDEO_CODEC_H264)
                 .ok_or(DecodeError::HardwareUnavailable)?;
+            cpu.video_session = self.video_session;
             result = cpu.push(begin.frame_id, packet.payload());
             self.h264 = Some(cpu);
         }

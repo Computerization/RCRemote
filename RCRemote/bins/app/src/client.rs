@@ -671,7 +671,7 @@ impl Outbox {
         request_keyframe: bool,
         events: &Sender<NetEvent>,
     ) -> bool {
-        self.fallback_video(failed_attempt, None, request_keyframe, events)
+        self.fallback_video(failed_attempt, None, request_keyframe, events, false)
     }
 
     fn fallback_video(
@@ -680,6 +680,7 @@ impl Outbox {
         host_request: Option<u32>,
         request_keyframe: bool,
         events: &Sender<NetEvent>,
+        stalled: bool,
     ) -> bool {
         let mut selection = self.video_codec.lock().unwrap();
         if host_request.is_some_and(|id| id != self.video_codec_request.load(Ordering::Acquire)) {
@@ -698,12 +699,15 @@ impl Outbox {
         self.modes.wire.store(VIDEO_CODEC_DESKTOP, Ordering::Release);
         if requested == VideoMode::Auto {
             self.choose_with_selection(VideoMode::Auto, &mut selection);
+        } else if stalled {
+            *self.modes.requested.lock().unwrap() = VideoMode::Desktop;
+            self.choose_with_selection(VideoMode::H264, &mut selection);
         } else if codec == VIDEO_CODEC_H264 {
             self.modes.fallback();
         } else {
             *self.modes.requested.lock().unwrap() = VideoMode::Desktop;
         }
-        let source = if failed_attempt.is_some() { "decoder" } else { "host" };
+        let source = if stalled { "stalled" } else if failed_attempt.is_some() { "decoder" } else { "host" };
         crate::telemetry::codec::fallback(
             codec, self.modes.wire.load(Ordering::Acquire), failed_attempt.is_some(), attempt.elapsed(),
         );
@@ -1836,6 +1840,56 @@ struct ReceiveWindow {
     replaced_frames: u64,
     gap_recoveries: u64,
     invalid: u64,
+    packets: u64,
+    keyframes: u64,
+    buffered: u64,
+    rejected: u64,
+    needs_keyframe: u64,
+}
+
+// An idle desktop is allowed to stop sending video. Only sustained incoming
+// video or recovery traffic without a decoded picture counts as a stall.
+#[derive(Default)]
+struct VideoStall(Option<(u32, Instant, Instant)>);
+
+impl VideoStall {
+    const MAX_IDLE: Duration = Duration::from_secs(1);
+    const LIMIT: Duration = Duration::from_secs(2);
+
+    fn input(&mut self, request: u32, now: Instant) {
+        self.0 = Some(match self.0 {
+            Some((current, since, last)) if request == current && now - last < Self::MAX_IDLE => {
+                (current, since, now)
+            }
+            _ => (request, now, now),
+        });
+    }
+
+    fn stalled(&self, request: u32, now: Instant) -> Option<Duration> {
+        let (current, since, last) = self.0?;
+        let elapsed = now - since;
+        (current == request && now - last < Self::MAX_IDLE && elapsed >= Self::LIMIT).then_some(elapsed)
+    }
+
+    fn reset(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[test]
+fn stall_requires_recent_input_for_the_same_selection() {
+    let mut stall = VideoStall::default();
+    let start = Instant::now();
+    for at in [0, 600, 1200, 1800] {
+        stall.input(3, start + Duration::from_millis(at));
+    }
+    assert_eq!(stall.stalled(3, start + VideoStall::LIMIT), Some(VideoStall::LIMIT));
+    assert_eq!(stall.stalled(4, start + VideoStall::LIMIT), None);
+    assert_eq!(stall.stalled(3, start + Duration::from_secs(3)), None);
+    stall.input(3, start + Duration::from_secs(4));
+    assert_eq!(stall.stalled(3, start + Duration::from_secs(4)), None);
+    stall.reset();
+    assert_eq!(stall.stalled(3, start + Duration::from_secs(4)), None);
 }
 
 fn parse_server_stat(payload: &[u8]) -> Option<NetEvent> {
@@ -2045,7 +2099,8 @@ fn receive(
         )
     });
     let start = Instant::now();
-    let mut decoder = VideoDecoder::default();
+    let video_session = session as u32;
+    let mut decoder = VideoDecoder::for_session(video_session);
     let mut presentation = Presentation::new();
     let mut last_h264 = None::<(codec::FrameBegin, Instant)>;
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -2058,6 +2113,9 @@ fn receive(
     let mut last_recovery = start - Duration::from_secs(1);
     let mut window = ReceiveWindow::default();
     let mut video_codec = "-";
+    let mut stall = VideoStall::default();
+    let mut first_picture = false;
+    rcremote::info!("video_receiver_started video_session=0x{video_session:08x} transport={}", u8::from(direct));
 
     let mut reason = loop {
         if util::is_shutdown() {
@@ -2086,6 +2144,13 @@ fn receive(
                 input.queue.count(), input.moves, input.queue, input.write);
             rcremote::info!("[client:{session:016x}] receive_p90_p99_ms assembly={} decode_wait={} decode={} input_queue={} input_write={}",
                 window.quic_read.tails(), window.decode_wait.tails(), window.decode.tails(), input.queue.tails(), input.write.tails());
+            let codec = out.modes.wire.load(Ordering::Acquire);
+            let request = out.video_codec_request.load(Ordering::Acquire);
+            rcremote::info!("video_receive video_session=0x{video_session:08x} codec={codec} request={request} epoch={video_epoch} packets={} keyframe={} frames={} buffered={} rejected={} invalid={} recoveries={} replaced={} bytes={} quic_rtt_ms={} assembly_us={} decode_wait_us={} decode_us={} needs_keyframe={}",
+                window.packets, window.keyframes, window.frames, window.buffered, window.rejected, window.invalid,
+                window.gap_recoveries, window.replaced_frames, window.bytes, video.rtt().as_millis(),
+                window.quic_read.average_us().unwrap_or(0), window.decode_wait.average_us().unwrap_or(0),
+                window.decode.average_us().unwrap_or(0), window.needs_keyframe);
             emit(
                 events,
                 NetEvent::Stat {
@@ -2105,6 +2170,23 @@ fn receive(
         }
 
         let now = Instant::now();
+        let (selection, wire, request) = {
+            let selection = out.video_codec.lock().unwrap();
+            (*selection, out.modes.wire.load(Ordering::Acquire), out.video_codec_request.load(Ordering::Acquire))
+        };
+        if let Some((elapsed, attempt)) = stall.stalled(request, now).zip(selection.attempt()) {
+            stall.reset();
+            if decoder.try_staged_output(wire) {
+                last_h264 = None;
+                last_recovery = now;
+                out.send(MsgType::RequestKeyFrame, Vec::new());
+                rcremote::warn2!("video_stall_retry_readback video_session=0x{video_session:08x} codec={wire} request={request} epoch={video_epoch} elapsed_ms={}", elapsed.as_millis());
+            } else if out.fallback_video(Some(attempt), None, true, events, true) {
+                last_h264 = None;
+                decoder.discard_h264();
+                rcremote::warn2!("video_stall_fallback video_session=0x{video_session:08x} codec={wire} request={request} epoch={video_epoch} elapsed_ms={} next={}", elapsed.as_millis(), out.modes.wire.load(Ordering::Acquire));
+            }
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         decoder.set_surface_formats(out.gpu_surface_formats.load(Ordering::Acquire));
         #[cfg(windows)]
@@ -2129,6 +2211,10 @@ fn receive(
                     if let Some(id) = decoder.output_frame_id {
                         let frame = ready_frame(begin, pixels, session, video_epoch, id, Vec::new());
                         if let Some(replaced) = out.submit_h264(attempt, &mut presentation, frame, events, frame_wake) {
+                            stall.reset();
+                            if !std::mem::replace(&mut first_picture, true) {
+                                rcremote::info!("video_first_picture_readback video_session=0x{video_session:08x} codec={} request={request} epoch={video_epoch} frame_id={id}", begin.video_codec().unwrap_or(0));
+                            }
                             window.frames += 1;
                             video_codec = codec_label(begin);
                             window.replaced_frames += u64::from(replaced);
@@ -2215,13 +2301,31 @@ fn receive(
             let h264_attempt = if b.is_video() {
                 // Reject streams whose receive began before the new selection.
                 let received_at = packet.assembled_at - packet.assembled_in;
-                let selection = *out.video_codec.lock().unwrap();
-                let codec = out.modes.wire.load(Ordering::Acquire);
-                let request = out.video_codec_request.load(Ordering::Acquire);
+                let (selection, codec, request) = {
+                    let selection = out.video_codec.lock().unwrap();
+                    (*selection, out.modes.wire.load(Ordering::Acquire), out.video_codec_request.load(Ordering::Acquire))
+                };
                 if !matches_video_selection(b, codec, request, packet.epoch, codec_epochs, confirmed_codec_epoch) {
+                    if window.rejected == 0 {
+                        let (confirmed_request, _, confirmed_epoch) = confirmed_codec_epoch.unwrap_or((0, 0, 0));
+                        rcremote::warn2!("video_selection_mismatch video_session=0x{video_session:08x} codec={codec} next={} request={request} epoch={} confirmed_request={confirmed_request} confirmed_epoch={confirmed_epoch} frame_id={} keyframe={}",
+                            b.video_codec().unwrap_or(0), packet.epoch, b.frame_id, u8::from(b.is_keyframe()));
+                    }
+                    window.rejected += 1;
                     continue;
                 }
-                let Some(attempt) = selection.attempt_at(received_at) else { continue };
+                let Some(attempt) = selection.attempt_at(received_at) else {
+                    window.rejected += 1;
+                    continue;
+                };
+                if matches!(codec, VIDEO_CODEC_HEVC | VIDEO_CODEC_AV1) {
+                    stall.input(request, Instant::now());
+                }
+                video_codec = codec_label(b);
+                if b.is_keyframe() {
+                    rcremote::info!("video_keyframe_received video_session=0x{video_session:08x} codec={codec} request={request} epoch={} frame_id={} width={} height={} bytes={} assembly_us={}",
+                        packet.epoch, b.frame_id, b.width, b.height, packet.payload().len(), packet.assembled_in.as_micros());
+                }
                 if last_h264.as_ref().is_some_and(|(_, previous)| *previous != attempt) {
                     decoder.discard_h264();
                     presentation.damage.clear();
@@ -2233,6 +2337,8 @@ fn receive(
                 None
             };
             let payload = packet.payload();
+            window.packets += 1;
+            window.keyframes += u64::from(b.is_keyframe());
             // The packet timer covers QUIC read_to_end, including receive wait.
             window.quic_read.record(packet.assembled_in);
             window.bytes += payload.len() as u64;
@@ -2246,6 +2352,10 @@ fn receive(
                     let frame = ready_frame(b, pixels, session, video_epoch, id, packet.tiles);
                     let replaced = if let Some(attempt) = h264_attempt {
                         let Some(replaced) = out.submit_h264(attempt, &mut presentation, frame, events, frame_wake) else { continue };
+                        stall.reset();
+                        if !std::mem::replace(&mut first_picture, true) {
+                            rcremote::info!("video_first_picture video_session=0x{video_session:08x} codec={} request={request} epoch={video_epoch} frame_id={id}", b.video_codec().unwrap_or(0));
+                        }
                         video_codec = codec_label(b);
                         replaced
                     } else {
@@ -2272,7 +2382,12 @@ fn receive(
                 presentation.clear_sink(&out);
                 last_recovery = Instant::now();
                 out.send(MsgType::RequestKeyFrame, Vec::new());
-            } else if !matches!(result, Ok(Decoded::Buffered)) {
+                rcremote::warn2!("video_decoder_requested_keyframe video_session=0x{video_session:08x} codec={} request={request} epoch={video_epoch} frame_id={}", b.video_codec().unwrap_or(0), b.frame_id);
+                window.needs_keyframe += 1;
+            } else if matches!(result, Ok(Decoded::Buffered)) {
+                window.buffered += 1;
+            } else {
+                window.needs_keyframe += u64::from(matches!(result, Ok(Decoded::NeedsKeyframe)));
                 window.invalid += 1;
                 decoder.reset();
                 presentation.damage.clear();
@@ -2287,7 +2402,8 @@ fn receive(
                     }
                 } else if last_recovery.elapsed() >= Duration::from_secs(1) {
                     if let Err(DecodeError::BadFrame(error)) = result {
-                        rcremote::warn2!("[client:{session:016x}] frame_rejected id={} error={error}", b.frame_id);
+                        rcremote::warn2!("video_frame_rejected video_session=0x{video_session:08x} codec={} request={request} epoch={video_epoch} frame_id={} keyframe={} error={error}",
+                            b.video_codec().unwrap_or(0), b.frame_id, u8::from(b.is_keyframe()));
                     }
                     last_recovery = Instant::now();
                     out.send(MsgType::RequestKeyFrame, Vec::new());
@@ -2295,13 +2411,19 @@ fn receive(
             }
             continue;
         }
-        if video_epoch != 0 && blocked_epoch != Some(video_epoch) && video.take_recovery() {
+        if video_epoch != 0 && blocked_epoch != Some(video_epoch) && video.take_session_recovery(video_session) {
             window.gap_recoveries += 1;
-            decoder.reset();
-            presentation.damage.clear();
-            #[cfg(windows)]
-            if presentation.sink_source.is_some() {
-                presentation.clear_sink(&out);
+            if matches!(wire, VIDEO_CODEC_HEVC | VIDEO_CODEC_AV1) {
+                stall.input(request, Instant::now());
+                // The queue drained every usable packet before asking for a
+                // new keyframe. Let the decoder finish any pending output.
+            } else {
+                decoder.reset();
+                presentation.damage.clear();
+                #[cfg(windows)]
+                if presentation.sink_source.is_some() {
+                    presentation.clear_sink(&out);
+                }
             }
             last_recovery = Instant::now();
             out.send(MsgType::RequestKeyFrame, Vec::new());
@@ -2324,7 +2446,9 @@ fn receive(
                     }
                 }
                 [VIDEO_CODEC_EPOCH, codec, a, b, c, d] if codec_epochs => {
-                    confirmed_codec_epoch = Some((f.seq, *codec, u32::from_le_bytes([*a, *b, *c, *d])));
+                    let epoch = u32::from_le_bytes([*a, *b, *c, *d]);
+                    confirmed_codec_epoch = Some((f.seq, *codec, epoch));
+                    rcremote::info!("video_epoch_confirmed video_session=0x{video_session:08x} codec={codec} request={} epoch={epoch}", f.seq);
                 }
                 [id] if out.modes.advertise(*id,direct) => {
                     if matches!(*id, VIDEO_CODEC_AV1 | VIDEO_CODEC_H264_444 | VIDEO_CODEC_AVC444)
@@ -2341,7 +2465,7 @@ fn receive(
                     {
                         out.modes.fallback();
                     }
-                    if out.fallback_video(None, host_request, blocked_epoch != Some(video_epoch), events) {
+                    if out.fallback_video(None, host_request, blocked_epoch != Some(video_epoch), events, false) {
                         #[cfg(windows)]
                         presentation.clear_sink(&out);
                     }
@@ -2362,11 +2486,12 @@ fn receive(
                     presentation.clear_sink(&out);
                     decoder.reset_stream();
                     last_h264 = None;
+                    first_picture = false;
                     video_codec = "-";
                     out.modes.active.store(VIDEO_CODEC_DESKTOP, Ordering::Release);
                     let monitors = r.u8().unwrap_or(1) as usize;
                     caret.lock().unwrap().set_viewport([w.into(), h.into()], monitors, r);
-                    rcremote::info!("[client:{session:016x}] screen monitor={monitor} count={monitors} size={w}x{h}");
+                    rcremote::info!("video_screen video_session=0x{video_session:08x} epoch={video_epoch} monitor={monitor} count={monitors} width={w} height={h}");
                     emit(
                         events,
                         NetEvent::ScreenInfo {
@@ -2630,8 +2755,8 @@ mod tests {
         assert_eq!(payloads[0][0], VIDEO_DECODER_CAPABILITIES);
         assert_ne!(payloads[0][1] & (1 << VIDEO_CODEC_AV1), 0);
         let av1_request = out.video_codec_request.load(Ordering::Acquire);
-        assert!(!out.fallback_video(None, Some(av1_request - 1), true, &events));
-        assert!(out.fallback_video(None, Some(av1_request), true, &events));
+        assert!(!out.fallback_video(None, Some(av1_request - 1), true, &events, false));
+        assert!(out.fallback_video(None, Some(av1_request), true, &events, false));
         assert_eq!(out.modes.wire.load(Ordering::Acquire), VIDEO_CODEC_H264);
         let h264 = out.video_codec.lock().unwrap().attempt().unwrap();
         assert!(out.fallback_h264(Some(h264), true, &events));

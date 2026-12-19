@@ -3,23 +3,30 @@ use crate::codec::FrameBegin;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-// Keep the same total frame budget regardless of the QUIC stream window.
+// Keep a bounded frame budget regardless of the QUIC stream window.
 // The ordered chain can use every slot while there is no gap.
 const BUFFER_LIMIT: usize = 4;
 const REORDER_LIMIT: usize = 2;
 const HOLD: Duration = Duration::from_millis(16);
+// A new Media Foundation transform can take several frame intervals to open.
+// Keep a bounded decodable prefix while the first picture is being submitted.
+const ADVANCED_BUFFER_LIMIT: usize = 10;
+const ADVANCED_REORDER_LIMIT: usize = 4;
+const ADVANCED_HOLD: Duration = Duration::from_millis(50);
+const ADVANCED_BUFFER_SLACK: usize = 4 * 1024 * 1024;
 
 struct ReorderedPacket {
     packet: Packet,
     expires_at: Instant,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub(super) enum RecoveryReason {
-    ReorderTimeout,
-    ReorderOverflow,
-    ConsumerBacklog,
-    IncompatibleDelta,
+    ReorderTimeout = 1,
+    ReorderOverflow = 2,
+    ConsumerBacklog = 3,
+    IncompatibleDelta = 4,
 }
 
 pub(super) struct Recovery {
@@ -27,12 +34,16 @@ pub(super) struct Recovery {
     pub(super) epoch: u32,
     pub(super) expected: Option<u32>,
     pub(super) frame_id: u32,
+    pub(super) codec: u8,
+    pub(super) ready: usize,
+    pub(super) reordered: usize,
 }
 
 #[derive(Default)]
 pub(super) struct ReceiveQueue {
     epoch: Option<u32>,
     last_ready: Option<FrameBegin>,
+    advanced: bool,
     // Ready packets form one ordered chain. An independent frame replaces it.
     ready: VecDeque<Packet>,
     reordered: Vec<ReorderedPacket>,
@@ -48,6 +59,7 @@ impl ReceiveQueue {
                 return;
             }
             self.epoch = Some(packet.epoch);
+            self.advanced = packet.begin.is_av1() || packet.begin.is_hevc();
             self.last_ready = None;
             self.ready.clear();
             self.reordered.clear();
@@ -65,6 +77,7 @@ impl ReceiveQueue {
         }
 
         if packet.begin.is_keyframe() {
+            self.advanced = packet.begin.is_av1() || packet.begin.is_hevc();
             // The newer independent picture is already decodable. Skip work
             // on earlier ready pictures even when there is no sequence gap.
             self.ready.clear();
@@ -89,10 +102,10 @@ impl ReceiveQueue {
             if self.enqueue_delta(packet) {
                 self.flush();
             }
-        } else if self.reordered.len() < REORDER_LIMIT && self.buffered() < BUFFER_LIMIT {
+        } else if self.reordered.len() < self.reorder_limit() && self.has_room(&packet) {
             self.reordered.push(ReorderedPacket {
                 packet,
-                expires_at: now + HOLD,
+                expires_at: now + if self.advanced { ADVANCED_HOLD } else { HOLD },
             });
         } else {
             self.recover(RecoveryReason::ReorderOverflow, id);
@@ -153,6 +166,19 @@ impl ReceiveQueue {
         self.ready.len() + self.reordered.len()
     }
 
+    fn reorder_limit(&self) -> usize {
+        if self.advanced { ADVANCED_REORDER_LIMIT } else { REORDER_LIMIT }
+    }
+
+    fn has_room(&self, packet: &Packet) -> bool {
+        let buffered = self.buffered();
+        buffered < BUFFER_LIMIT
+            || (self.advanced && buffered < ADVANCED_BUFFER_LIMIT
+                && self.ready.iter().chain(self.reordered.iter().map(|held| &held.packet))
+                    .map(|buffered| buffered.bytes.len()).sum::<usize>()
+                    .saturating_add(packet.bytes.len()) <= ADVANCED_BUFFER_SLACK)
+    }
+
     fn enqueue_delta(&mut self, packet: Packet) -> bool {
         let last = self
             .last_ready
@@ -166,7 +192,7 @@ impl ReceiveQueue {
             || next.video_codec() != last.video_codec()
         {
             self.recover(RecoveryReason::IncompatibleDelta, next.frame_id);
-        } else if self.ready.len() == BUFFER_LIMIT {
+        } else if self.ready.len() >= BUFFER_LIMIT && !self.has_room(&packet) {
             self.recover(RecoveryReason::ConsumerBacklog, next.frame_id);
         } else {
             self.enqueue(packet);
@@ -189,7 +215,7 @@ impl ReceiveQueue {
                 return;
             }
         }
-        if self.buffered() > BUFFER_LIMIT {
+        if !self.advanced && self.buffered() > BUFFER_LIMIT {
             // A newly arrived predecessor takes priority over packets still
             // beyond a different gap. Preserve the whole decodable prefix.
             let id = self.reordered[0].packet.begin.frame_id;
@@ -200,9 +226,10 @@ impl ReceiveQueue {
     fn recover(&mut self, reason: RecoveryReason, frame_id: u32) {
         // A gap after the ready chain leaves all its frames decodable. Under
         // decoder backpressure, keep only the independent frame, if queued.
-        if reason == RecoveryReason::ConsumerBacklog {
+        if reason == RecoveryReason::ConsumerBacklog && !self.advanced {
             self.ready.retain(|packet| packet.begin.is_keyframe());
         }
+        let reordered = self.reordered.len();
         self.reordered.clear();
         self.needs_keyframe = true;
         self.recovery_due = Some(Recovery {
@@ -210,6 +237,9 @@ impl ReceiveQueue {
             epoch: self.epoch.expect("recovery belongs to a screen epoch"),
             expected: self.expected(),
             frame_id,
+            codec: self.last_ready.as_ref().and_then(FrameBegin::video_codec).unwrap_or(0),
+            ready: self.ready.len(),
+            reordered,
         });
     }
 }
@@ -417,6 +447,31 @@ mod tests {
         }
         assert!(!queue.needs_keyframe());
         assert!(queue.take_recovery().is_none());
+    }
+
+    #[test]
+    fn advanced_codec_preserves_the_prediction_chain_during_decoder_startup() {
+        let start = Instant::now();
+        for (key, delta) in [(HevcKey, HevcDelta), (Av1Key, Av1Delta)] {
+            let mut queue = ReceiveQueue::default();
+            queue.push(packet(1, 1, key), start);
+            for id in [2, 4, 5] {
+                queue.push(packet(1, id, delta), start);
+            }
+            let later = start + Duration::from_millis(34);
+            queue.push(packet(1, 3, delta), later);
+            for id in 6..=ADVANCED_BUFFER_LIMIT as u32 + 1 {
+                queue.push(packet(1, id, delta), later);
+            }
+            assert!(queue.needs_keyframe());
+            assert!(queue.take_recovery().is_none());
+            for id in 1..=ADVANCED_BUFFER_LIMIT as u32 {
+                assert_eq!(pop_id(&mut queue, later), Some(id));
+            }
+            let recovery = queue.take_recovery().unwrap();
+            assert_eq!(recovery.reason, RecoveryReason::ConsumerBacklog);
+            assert_eq!(recovery.expected, Some(ADVANCED_BUFFER_LIMIT as u32 + 1));
+        }
     }
 
     #[test]
