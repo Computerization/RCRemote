@@ -320,6 +320,7 @@ impl Controller {
         {
             let mut session = window.lock();
             session.remember_code(key);
+            session.remember_code_destination(address.clone(), token.clone());
             let wake = session.frame_wake();
             session.attach(client::start_with_frame_wake(address, token, true, tx, wake), rx, None);
         }
@@ -639,6 +640,9 @@ impl Controller {
                     }
                 }
             }
+            if managed.is_none() && session.drive_code_retry() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
             let mut lifecycle = session.take_viewport_lifecycle();
             // Automatic candidates must see queued pause/exit events on the
             // active route before they are allowed to dial or take over.
@@ -670,6 +674,8 @@ impl Controller {
                 Some(Lifecycle::Failed(message)) => {
                     if let Some(id) = managed {
                         session.report(organization, id, rcremote::hub::Phase::Failed);
+                    } else if session.schedule_code_retry() {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(250));
                     } else {
                         *status = message;
                         motion.status();
@@ -683,6 +689,8 @@ impl Controller {
                     }
                     if let Some(id) = managed.filter(|_| organization.state.online && session.retry()) {
                         session.reconnect(organization, id);
+                    } else if managed.is_none() && session.schedule_code_retry() {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(250));
                     } else {
                         disconnected |= session.opened();
                         return false;

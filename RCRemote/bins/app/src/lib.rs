@@ -28,6 +28,8 @@ mod locale;
 mod macos_host;
 pub(crate) use locale::tr;
 pub mod paths;
+#[cfg(windows)]
+mod prelogin;
 pub mod telemetry;
 pub mod transfer;
 

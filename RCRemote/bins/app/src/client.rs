@@ -107,6 +107,9 @@ pub enum NetEvent {
     HardwareVideoFallback,
     DesktopAvailable(bool),
     DesktopPauseHint(bool),
+    /// The host is showing a Winlogon secure desktop through its bridge.
+    /// 0 clears it; 1 UAC consent, 2 lock / sign-in screen, 3 other.
+    SecureDesktop(u8),
     ConnectionFailed(String),
     ScreenInfo {
         w: u32,
@@ -2425,10 +2428,16 @@ fn receive(
                 }
             }
             Some(MsgType::DesktopPauseHint) => {
-                if blocked_epoch.is_some() {
-                    if let [uac @ 0..=1] = f.payload.as_slice() {
+                match f.payload.as_slice() {
+                    // [0, label]: the host is streaming a Winlogon secure desktop
+                    // through its SYSTEM bridge. The picture is live; label it.
+                    [0, label @ 1..=3] => emit(events, NetEvent::SecureDesktop(*label)),
+                    [0, 0] => emit(events, NetEvent::SecureDesktop(0)),
+                    // [uac]: the host cannot capture; a UAC prompt may be present.
+                    [uac @ 0..=1] if blocked_epoch.is_some() => {
                         emit(events, NetEvent::DesktopPauseHint(*uac == 1));
                     }
+                    _ => {}
                 }
             }
             Some(MsgType::Error) => {

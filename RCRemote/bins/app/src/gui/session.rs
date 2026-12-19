@@ -395,6 +395,14 @@ pub struct Session {
     desktop_available: bool,
     desktop_wait: Option<desktop_wait::Wait>,
     uac_pause_hint: bool,
+    /// Host-reported Winlogon desktop label: 1 UAC consent, 2 lock / sign-in,
+    /// 3 other. `None` while an ordinary desktop is on screen.
+    secure_desktop: Option<u8>,
+    code_destination: Option<(String, String)>,
+    code_retry_until: Option<Instant>,
+    code_retry_at: Option<Instant>,
+    code_retry_device: Option<DeviceId>,
+    code_retry_eligible: bool,
     route: Option<TransportKind>,
     route_id: Option<String>,
     current_relay: Option<RelayNode>,
@@ -551,6 +559,12 @@ impl Session {
             desktop_available: true,
             desktop_wait: None,
             uac_pause_hint: false,
+            secure_desktop: None,
+            code_destination: None,
+            code_retry_until: None,
+            code_retry_at: None,
+            code_retry_device: None,
+            code_retry_eligible: false,
             route: None,
             route_id: None,
             current_relay: None,
@@ -612,6 +626,35 @@ impl Session {
         self.allocated_cap = cap;
         self.allocated_request = None;
         self.effective_cap = None;
+    }
+
+    pub(super) fn remember_code_destination(&mut self, address: String, token: String) {
+        self.code_destination = Some((address, token));
+    }
+
+    /// Retry a code connection only when it disconnected on the login screen.
+    pub(super) fn schedule_code_retry(&mut self) -> bool {
+        let now = Instant::now();
+        if self.code_retry_until.is_none() && self.code_retry_eligible {
+            self.code_retry_until = Some(now + Duration::from_secs(45));
+        }
+        if !self.code_retry_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        self.code_retry_at = Some(now + Duration::from_secs(1));
+        self.status = tr!("正在等待登录后的桌面", "Waiting for the signed-in desktop…").into();
+        true
+    }
+
+    pub(super) fn drive_code_retry(&mut self) -> bool {
+        let Some(at) = self.code_retry_at else { return false };
+        if Instant::now() < at { return true; }
+        self.code_retry_at = None;
+        let Some((address, token)) = self.code_destination.clone() else { return false };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = self.frame_wake();
+        self.attach(crate::client::start_with_frame_wake(address, token, true, tx, wake), rx, None);
+        true
     }
 
     pub fn dial(&mut self, route: Dial, token: String) {
@@ -1340,6 +1383,7 @@ impl Session {
         self.route_stat_at = None;
         self.direct_degraded_since = None;
         self.uac_pause_hint = false;
+        self.secure_desktop = None;
         self.texture = VideoTexture::default();
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
@@ -1360,8 +1404,25 @@ impl Session {
         while let Some(event) = self.events.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.repaint = true;
             match event {
-                NetEvent::DeviceIdentified(device) => self.pending_device = Some(device),
+                NetEvent::DeviceIdentified(device) => {
+                    if self.code_retry_until.is_some() && self.code_retry_device.is_some_and(|expected| expected != device) {
+                        self.code_retry_until = None;
+                        self.code_retry_eligible = false;
+                        self.code_retry_device = None;
+                        self.detach();
+                        return Some(Lifecycle::Failed(tr!("重连设备身份不匹配", "Reconnected device identity did not match").into()));
+                    }
+                    self.pending_device = Some(device);
+                }
                 NetEvent::Connected(route, peer) => {
+                    if self.code_retry_until.is_some() && self.code_retry_device.is_some()
+                        && self.pending_device != self.code_retry_device {
+                        self.code_retry_until = None;
+                        self.code_retry_eligible = false;
+                        self.code_retry_device = None;
+                        self.detach();
+                        return Some(Lifecycle::Failed(tr!("重连设备身份无法确认", "Could not verify the reconnected device identity").into()));
+                    }
                     self.on_connected(route, peer);
                     lifecycle = Some(Lifecycle::Connected);
                 }
@@ -1371,6 +1432,9 @@ impl Session {
                     return Some(Lifecycle::Failed(message));
                 }
                 NetEvent::Disconnected(_) => {
+                    self.code_retry_eligible = self.code_destination.is_some()
+                        && self.secure_desktop == Some(2) && self.authenticated_device.is_some();
+                    if self.code_retry_eligible { self.code_retry_device = self.authenticated_device; }
                     self.detach();
                     return Some(Lifecycle::Disconnected);
                 }
@@ -1401,6 +1465,7 @@ impl Session {
                     self.desktop_available = available;
                     self.uac_pause_hint = false;
                     if !available {
+                        self.secure_desktop = None;
                         self.menu = None;
                         self.pick_files_requested = None;
                         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -1426,6 +1491,14 @@ impl Session {
                 NetEvent::DesktopPauseHint(uac) => {
                     if !self.desktop_available {
                         self.uac_pause_hint = uac;
+                    }
+                }
+                NetEvent::SecureDesktop(label) => {
+                    self.secure_desktop = (label != 0).then_some(label);
+                    // The secure desktop is a different input surface: drop any
+                    // local modifier or button state and require a fresh press.
+                    if let Some(handle) = &self.handle {
+                        self.input.release(handle);
                     }
                 }
                 NetEvent::HardwareVideoAvailable => {
@@ -1515,6 +1588,10 @@ impl Session {
     }
 
     fn on_connected(&mut self, route: TransportKind, peer: PeerInfo) {
+        self.code_retry_until = None;
+        self.code_retry_at = None;
+        self.code_retry_device = None;
+        self.code_retry_eligible = false;
         self.activate_route(route, peer, false);
     }
 
@@ -1869,6 +1946,28 @@ impl Session {
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.gpu_video.paint(ui, area, false);
+        // Winlogon desktops arrive through the host's SYSTEM bridge. Say what is on
+        // screen so a lock screen or consent prompt is not mistaken for a freeze.
+        if let Some(label) = self.secure_desktop {
+            let text = match label {
+                1 => tr!("Windows 需要确认 · 可直接点击“是”", "Windows needs confirmation · click Yes to continue"),
+                2 => tr!("Windows 已锁定或等待登录 · 可直接输入密码", "Windows is locked or waiting for sign-in · type the password"),
+                _ => tr!("正在显示 Windows 安全桌面", "Showing a Windows secure desktop"),
+            };
+            let width = ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::proportional(14.0), Color32::WHITE).size().x + 24.0;
+            let banner = egui::Rect::from_min_size(
+                area.center_top() - egui::vec2(width / 2.0, 32.0),
+                egui::vec2(width, 24.0),
+            );
+            ui.painter().rect_filled(banner, 4.0, Color32::from_black_alpha(200));
+            ui.painter().text(
+                banner.center(),
+                egui::Align2::CENTER_CENTER,
+                text,
+                egui::FontId::proportional(14.0),
+                Color32::WHITE,
+            );
+        }
         if let Some(handle) = &self.handle {
             let size = if self.screen_size.contains(&0) { self.size } else { self.screen_size };
             let input = if self.view_only { CanvasInput::Blocked } else { input };
@@ -2865,6 +2964,39 @@ pub(super) mod tests {
     use super::*;
     use egui::{accesskit, Event, FullOutput, Pos2, RawInput, Rect};
     use rcremote::hub::{RelayLoad, RelayNode};
+
+    #[test]
+    fn code_reconnect_requires_login_screen_and_same_device() {
+        let mut session = Session::new(1, "Remote".into());
+        session.remember_code_destination("127.0.0.1:9000".into(), "token".into());
+        session.opened = true;
+        session.authenticated_device = Some([7; 32]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.events = Some(rx);
+        tx.send(NetEvent::SecureDesktop(2)).unwrap();
+        tx.send(NetEvent::DesktopAvailable(true)).unwrap();
+        tx.send(NetEvent::Disconnected("handover".into())).unwrap();
+        assert!(matches!(session.poll(), Some(Lifecycle::Disconnected)));
+        assert!(session.schedule_code_retry());
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.events = Some(rx);
+        tx.send(NetEvent::DeviceIdentified([8; 32])).unwrap();
+        assert!(matches!(session.poll(), Some(Lifecycle::Failed(_))));
+        assert!(!session.schedule_code_retry());
+
+        let mut ordinary = Session::new(2, "Remote".into());
+        ordinary.remember_code_destination("127.0.0.1:9000".into(), "token".into());
+        assert!(!ordinary.schedule_code_retry());
+
+        let mut unidentified = Session::new(3, "Remote".into());
+        unidentified.remember_code_destination("127.0.0.1:9000".into(), "token".into());
+        let (tx, rx) = std::sync::mpsc::channel();
+        unidentified.events = Some(rx);
+        tx.send(NetEvent::SecureDesktop(2)).unwrap();
+        tx.send(NetEvent::Disconnected("handover".into())).unwrap();
+        assert!(matches!(unidentified.poll(), Some(Lifecycle::Disconnected)));
+        assert!(!unidentified.schedule_code_retry());
+    }
 
     fn frame(ctx: &Context, time: f64, events: Vec<Event>, draw: impl FnMut(&Context)) -> FullOutput {
         ctx.run(

@@ -268,7 +268,16 @@ try {
     Wait-TestProcess (Start-Setup $bad 'service-start-failure') $false
     Assert-Version $second $keyHash
 
+    $prelogin = Join-Path $state 'prelogin'
+    foreach ($credentialName in @('prelogin-profile.dpapi', 'prelogin-access.dpapi', 'prelogin-access.stale.tmp')) {
+        [IO.File]::WriteAllText((Join-Path $prelogin $credentialName), 'fixture')
+    }
+    [IO.File]::WriteAllText((Join-Path $prelogin 'unrelated.txt'), 'keep')
     Uninstall-Fixture
+    foreach ($credentialName in @('prelogin-profile.dpapi', 'prelogin-access.dpapi', 'prelogin-access.stale.tmp')) {
+        if (Test-Path -LiteralPath (Join-Path $prelogin $credentialName)) { throw 'Uninstall left pre-login credentials.' }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $prelogin 'unrelated.txt'))) { throw 'Uninstall removed an unrelated file.' }
     if ((Get-Service -Name $service -ErrorAction SilentlyContinue) -or
         (Get-NetFirewallRule -PolicyStore PersistentStore -Name "$name-host-udp-in" -ErrorAction SilentlyContinue) -or
         (Test-Path -LiteralPath (Join-Path $state 'secure-desktop.key')) -or

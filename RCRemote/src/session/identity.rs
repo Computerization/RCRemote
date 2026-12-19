@@ -7,7 +7,7 @@ use ring::{
 pub type DeviceId = [u8; 32];
 pub const CAPABILITY: &[u8] = b"RCRI\x01";
 
-pub struct DeviceKey(Ed25519KeyPair);
+pub struct DeviceKey(Ed25519KeyPair, [u8; 32]);
 
 impl DeviceKey {
     pub fn generate_seed() -> Result<[u8; 32], String> {
@@ -19,9 +19,14 @@ impl DeviceKey {
     }
 
     pub fn from_seed(seed: &[u8]) -> Result<Self, String> {
-        Ed25519KeyPair::from_seed_unchecked(seed)
-            .map(Self)
-            .map_err(|_| "设备密钥格式无效".into())
+        let pair = Ed25519KeyPair::from_seed_unchecked(seed).map_err(|_| "设备密钥格式无效")?;
+        let stored: [u8; 32] = seed.try_into().map_err(|_| "设备密钥格式无效")?;
+        Ok(Self(pair, stored))
+    }
+
+    /// The seed this key was derived from.
+    pub fn seed(&self) -> [u8; 32] {
+        self.1
     }
 
     pub fn public_key(&self) -> DeviceId {

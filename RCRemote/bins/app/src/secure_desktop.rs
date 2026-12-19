@@ -1,24 +1,29 @@
-//! UAC 安全桌面（同意提示）的远程显示与点击 —— GUI 进程侧的客户端与线协议。
+//! UAC 同意提示、锁屏 / 登录界面、Ctrl+Alt+Del 画面等 Winlogon 安全桌面的远程
+//! 显示与输入 —— GUI 进程侧的客户端与线协议。
 //!
-//! 背景：UAC 弹窗运行在独立的 "Winlogon" 安全桌面上。普通用户进程既抓不到
+//! 背景：这些系统界面运行在独立的 "Winlogon" 安全桌面上。普通用户进程既抓不到
 //! 它的画面，也向它发送不了输入 —— 这是 Windows 的设计。所以本功能拆成两半：
 //!   * `secure_service`（SYSTEM 服务）按会话拉起 `secure_bridge`（SYSTEM，运行在
 //!     用户会话里），由桥接进程附着到安全桌面抓屏、注入输入；
 //!   * 本模块：运行在普通用户 GUI 进程里的客户端，通过本机命名管道取画面、发输入。
 //!
+//! 只要输入桌面是 Winlogon，桥接就持续回传画面（锁屏、解锁 / 登录、UAC、系统提示
+//! 均在同一窗口内连续显示，主控端可以直接输入密码解锁或确认 UAC）。
+//!
 //! 桥接端校验登记的客户端 SID、会话、映像路径和握手密钥。密钥可由 SYSTEM、
 //! Administrators 和登记的 SID 读取，登记 SID 的权限仅限读取。客户端校验管道
-//! 由 SYSTEM 所有且服务端处于同一会话。桥接在 Winlogon 桌面验证前台 consent.exe。
+//! 由 SYSTEM 所有且服务端处于同一会话。
 //!
-//! 线协议 v2 使用小端编码，每条消息为 `[u32 长度][u8 类型][负载]`，长度含类型字节。
-//! Desktop 消息公布提示框代次（0 表示关闭），输入消息携带相同代次。会话撤销使用
-//! 普通 Key/Button 抬起消息，桥接在提示框结束或管道退出时清理仍持有的输入。
+//! 线协议 v3 使用小端编码，每条消息为 `[u32 长度][u8 类型][负载]`，长度含类型字节。
+//! Desktop 消息公布提示框代次（0 表示关闭）与当前安全桌面的种类；输入消息携带
+//! 相同代次。会话撤销使用普通 Key/Button 抬起消息，桥接在桌面结束或管道退出时
+//! 清理仍持有的输入。
 
 #![cfg(windows)]
 
 use rcremote::input::{HeldInput, MouseMsg};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -57,13 +62,42 @@ use windows::Win32::UI::Shell::{
 };
 
 pub const SERVICE_NAME: &str = "RCRemoteSecureDesktop";
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const KEY_LEN: usize = 32;
 const SYSTEM_SID: &str = "S-1-5-18";
 const RETRY_MIN: Duration = Duration::from_millis(500);
 const RETRY_MAX: Duration = Duration::from_secs(10);
 const LOG_INTERVAL_SECS: u64 = 30;
 static LAST_LOG_SECS: AtomicU64 = AtomicU64::new(0);
+
+/// 桥接正在回传的 Winlogon 桌面种类。决定主控端的提示文案与输入策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecureKind {
+    /// 未知的安全桌面（默认按锁屏 / 登录界面处理）。
+    Unknown,
+    /// UAC 同意提示（consent.exe）。
+    Consent,
+    /// 锁屏、登录界面、欢迎屏幕（LogonUI.exe）。
+    Logon,
+}
+
+impl SecureKind {
+    pub fn from_wire(kind: u8) -> Self {
+        match kind {
+            1 => Self::Consent,
+            2 => Self::Logon,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(crate) fn to_wire(self) -> u8 {
+        match self {
+            Self::Consent => 1,
+            Self::Logon => 2,
+            Self::Unknown => 0,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 线协议
@@ -105,7 +139,7 @@ impl SecureFrame {
 #[derive(Debug, PartialEq)]
 pub enum ToClient {
     HelloAck { ok: bool, reason: String },
-    Desktop { epoch: u32 },
+    Desktop { epoch: u32, kind: SecureKind },
     Frame(SecureFrame),
     Pong,
 }
@@ -274,10 +308,16 @@ pub fn decode(body: &[u8]) -> Result<ToClient, String> {
         }
         wire::DESKTOP => {
             let epoch = c.u32()?;
+            // v2 bridge: no kind byte. Treat it as an unclassified secure desktop.
+            let kind = match c.u8() {
+                Ok(kind) => SecureKind::from_wire(kind),
+                Err(_) if c.remaining() == 0 => SecureKind::Unknown,
+                Err(error) => return Err(error),
+            };
             if c.remaining() != 0 {
                 return Err("桌面状态包含多余数据".into());
             }
-            Ok(ToClient::Desktop { epoch })
+            Ok(ToClient::Desktop { epoch, kind })
         }
         wire::FRAME => {
             let origin_x = c.i32()?;
@@ -311,7 +351,7 @@ pub fn decode(body: &[u8]) -> Result<ToClient, String> {
 // 文件位置与配置
 // ---------------------------------------------------------------------------
 
-fn program_data_dir() -> Result<PathBuf, String> {
+pub(crate) fn program_data_dir() -> Result<PathBuf, String> {
     let folder =
         unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_DEFAULT, HANDLE::default()) }
             .map_err(|e| format!("无法定位 ProgramData: {e}"))?;
@@ -648,6 +688,8 @@ struct Shared {
     epoch: AtomicU64,
     generation: AtomicU64,
     seen: AtomicU64,
+    /// 当前安全桌面的种类（AtomicU8 编码，见 `SecureKind::to_wire`）。
+    kind: AtomicU8,
     frame: Mutex<Option<Arc<SecureFrame>>>,
     writer: Mutex<Option<SyncSender<(u64, Vec<u8>)>>>,
 }
@@ -657,6 +699,7 @@ impl Shared {
         self.connected.store(false, Ordering::Release);
         self.active.store(false, Ordering::Release);
         self.epoch.store(0, Ordering::Release);
+        self.kind.store(0, Ordering::Release);
         *self.frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.writer.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -681,6 +724,7 @@ pub fn ensure_started() {
                     epoch: AtomicU64::new(0),
                     generation: AtomicU64::new(0),
                     seen: AtomicU64::new(0),
+                    kind: AtomicU8::new(0),
                     frame: Mutex::new(None),
                     writer: Mutex::new(None),
                 })
@@ -841,8 +885,9 @@ fn receive_frames(shared: &Shared, handle: HANDLE, connection: u64) -> Result<()
                 shared.generation.fetch_add(1, Ordering::Release);
                 shared.active.store(true, Ordering::Release);
             }
-            Ok(ToClient::Desktop { epoch }) => {
+            Ok(ToClient::Desktop { epoch, kind }) => {
                 shared.active.store(false, Ordering::Release);
+                shared.kind.store(kind.to_wire(), Ordering::Release);
                 let epoch = if epoch == 0 {
                     0
                 } else {
@@ -862,9 +907,17 @@ pub fn connected() -> bool {
     shared().is_some_and(|s| s.connected.load(Ordering::Acquire))
 }
 
-/// 桥接正在提供 UAC 安全桌面的画面。
+/// 桥接正在提供 Winlogon 安全桌面的画面。
 pub fn secure_active() -> bool {
     shared().is_some_and(|s| s.active.load(Ordering::Acquire))
+}
+
+/// 当前安全桌面的种类；桥接未回传画面时为 None。
+pub fn secure_kind() -> Option<SecureKind> {
+    let s = shared()?;
+    s.active
+        .load(Ordering::Acquire)
+        .then(|| SecureKind::from_wire(s.kind.load(Ordering::Acquire)))
 }
 
 /// 取尚未被采集线程消费的最新安全桌面帧。
@@ -1061,14 +1114,29 @@ mod tests {
         assert!(decode(&body[..body.len() - 1]).is_err());
 
         assert_eq!(
+            decode(&[wire::DESKTOP, 1, 0, 0, 0, 2]),
+            Ok(ToClient::Desktop {
+                epoch: 1,
+                kind: SecureKind::Logon
+            })
+        );
+        // A v2 bridge sends no kind byte.
+        assert_eq!(
             decode(&[wire::DESKTOP, 1, 0, 0, 0]),
-            Ok(ToClient::Desktop { epoch: 1 })
+            Ok(ToClient::Desktop {
+                epoch: 1,
+                kind: SecureKind::Unknown
+            })
         );
         assert_eq!(
-            decode(&[wire::DESKTOP, 0, 0, 0, 0]),
-            Ok(ToClient::Desktop { epoch: 0 })
+            decode(&[wire::DESKTOP, 0, 0, 0, 0, 0]),
+            Ok(ToClient::Desktop {
+                epoch: 0,
+                kind: SecureKind::Unknown
+            })
         );
         assert!(decode(&[wire::DESKTOP, 1]).is_err());
+        assert!(decode(&[wire::DESKTOP, 1, 0, 0, 0, 2, 9]).is_err());
         assert_eq!(decode(&[wire::PONG]), Ok(ToClient::Pong));
         assert!(decode(&[0x7f]).is_err());
 

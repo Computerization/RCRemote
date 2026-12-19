@@ -10,7 +10,22 @@ use std::sync::OnceLock;
 
 const REVERSE_CONTROL: &str = "当前设备与该设备之间已有反方向的远程会话";
 
+/// Pre-login hosting runs inside the console session's SYSTEM bridge, which has
+/// no access to the signed-in user's profile. The GUI publishes the device key
+/// with machine scope; the bridge installs it here before serving. A different
+/// user may sign in later, so the override is replaceable rather than one-shot.
+static OVERRIDE: std::sync::RwLock<Option<&'static DeviceKey>> = std::sync::RwLock::new(None);
+
+pub(crate) fn install_override(key: DeviceKey) {
+    // One leak per hosted sign-in session; the key is a tiny fixed-size value.
+    let key: &'static DeviceKey = Box::leak(Box::new(key));
+    *OVERRIDE.write().unwrap_or_else(|e| e.into_inner()) = Some(key);
+}
+
 pub(crate) fn key() -> Result<&'static DeviceKey, String> {
+    if let Some(key) = *OVERRIDE.read().unwrap_or_else(|e| e.into_inner()) {
+        return Ok(key);
+    }
     static KEY: OnceLock<Result<DeviceKey, String>> = OnceLock::new();
     KEY.get_or_init(|| load_key(crate::paths::data_root()))
         .as_ref()
@@ -34,6 +49,32 @@ fn load_key(root: &Path) -> Result<DeviceKey, String> {
         }
         Err(error) => Err(storage_error(error)),
     }
+}
+
+/// The raw device identity seed, for the pre-login host's machine-scoped copy.
+pub(crate) fn seed() -> Result<Vec<u8>, String> {
+    if let Some(seed) = OVERRIDE.read().unwrap_or_else(|e| e.into_inner()).map(|key| key.seed()) {
+        return Ok(seed.to_vec());
+    }
+    let root = crate::paths::data_root();
+    let path = root.join("device-key");
+    let guard = open_lock(&root.join("device-key.lock")).map_err(storage_error)?;
+    guard.lock().map_err(storage_error)?;
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => {
+            #[cfg(windows)]
+            let bytes = crate::dpapi::protected(&bytes, false)?;
+            bytes
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let seed = DeviceKey::generate_seed()?;
+            save_key(&path, &seed)?;
+            seed.to_vec()
+        }
+        Err(error) => return Err(storage_error(error)),
+    };
+    DeviceKey::from_seed(&bytes)?;
+    Ok(bytes)
 }
 
 #[cfg(windows)]
@@ -92,11 +133,21 @@ pub(crate) enum Direction {
 }
 
 pub(crate) struct SessionLease {
-    _lease: File,
+    _lease: Option<File>,
 }
 
 pub(crate) fn register(id: DeviceId, direction: Direction) -> Result<SessionLease, String> {
+    if OVERRIDE.read().unwrap_or_else(|e| e.into_inner()).is_some() {
+        // Pre-login hosting has no user profile to share lease files with.
+        return Ok(SessionLease::detached());
+    }
     register_at(crate::paths::data_root(), id, direction)
+}
+
+impl SessionLease {
+    fn detached() -> Self {
+        Self { _lease: None }
+    }
 }
 
 fn register_at(root: &Path, id: DeviceId, direction: Direction) -> Result<SessionLease, String> {
@@ -124,12 +175,17 @@ fn register_at(root: &Path, id: DeviceId, direction: Direction) -> Result<Sessio
     }
     let lease = open_lock(&peer.with_extension(dir)).map_err(storage_error)?;
     lease.lock_shared().map_err(storage_error)?;
-    Ok(SessionLease { _lease: lease })
+    Ok(SessionLease { _lease: Some(lease) })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_prelogin_lease_needs_no_directory_handle() {
+        assert!(SessionLease::detached()._lease.is_none());
+    }
 
     struct Profile(std::path::PathBuf);
 

@@ -94,10 +94,19 @@ pub fn start(state: SharedState, initial_token: String) {
         }
     };
     let preferred = saved.as_ref().map(|(port, _)| *port);
-    let listener = preferred
-        .into_iter()
-        .chain(PORTS.filter(|port| Some(*port) != preferred))
-        .find_map(|port| Listener::bind((Ipv4Addr::UNSPECIFIED, port)).ok());
+    // The SYSTEM pre-login host may still be releasing this exact socket while
+    // the user process starts. Preserve the published code across that handoff.
+    let listener = preferred.and_then(|port| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        loop {
+            if let Ok(listener) = Listener::bind((Ipv4Addr::UNSPECIFIED, port)) {
+                break Some(listener);
+            }
+            if std::time::Instant::now() >= deadline { break None; }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    }).or_else(|| PORTS.filter(|port| Some(*port) != preferred)
+        .find_map(|port| Listener::bind((Ipv4Addr::UNSPECIFIED, port)).ok()));
     let Some(listener) = listener else {
         mark_failed(&state, "无法绑定 UDP 9000–9010 端口");
         return;
@@ -139,6 +148,7 @@ pub fn start(state: SharedState, initial_token: String) {
         st.host_notice = notice;
         st.session = Some((ip, port, cfg.token.clone()));
     }
+    publish_prelogin_access(port, &token);
     crate::gui::wake();
     std::thread::spawn(move || {
         if let Err(e) = server::run_listener(cfg, listener) {
@@ -150,7 +160,12 @@ pub fn start(state: SharedState, initial_token: String) {
 
 pub fn regenerate(state: &SharedState) {
     let mut st = state.lock().unwrap();
-    if let Some((ip, port, current)) = &st.session {
+    let Some((ip, port, current)) = st.session.clone() else {
+        drop(st);
+        crate::gui::wake();
+        return;
+    };
+    let token = {
         let mut current = current.lock().unwrap();
         let token = loop {
             let token = rcremote::crypto::gen_token();
@@ -158,23 +173,45 @@ pub fn regenerate(state: &SharedState) {
                 break token;
             }
         };
-        if let Err(error) = save_access(*port, &token) {
+        if crate::secure_desktop::enrolled_here() {
+            if let Err(error) = crate::prelogin::withdraw_access() {
+                rcremote::warn2!("[host] prelogin_withdraw_failed error={error}");
+                drop(current);
+                st.host_notice = Some("无法撤销登录前旧码，已保留原连接码");
+                return;
+            }
+        }
+        if let Err(error) = save_access(port, &token) {
             rcremote::warn2!("[host] renew_access_failed error={error}");
             drop(current);
             st.host_notice = Some("无法保存新码，已保留原连接码");
             return;
         }
-        let replacement = code(*ip, *port, &token);
         *current = token.clone();
-        drop(current);
-        st.host_code = replacement;
-        if let Some(route) = &mut st.public_route {
-            route.code = code(route.address, route.external_port, &token);
-        }
-        st.host_notice = Some("已换新码，旧码已失效");
+        token
+    };
+    let replacement = code(ip, port, &token);
+    st.host_code = replacement;
+    if let Some(route) = &mut st.public_route {
+        route.code = code(route.address, route.external_port, &token);
     }
+    st.host_notice = Some("已换新码，旧码已失效");
     drop(st);
+    publish_prelogin_access(port, &token);
     crate::gui::wake();
+}
+
+/// Hand the LAN connection code to the pre-login host so the same code works
+/// before sign-in. Only meaningful for a machine installation with the
+/// secure-desktop service; silently ignored otherwise.
+fn publish_prelogin_access(port: u16, token: &str) {
+    if !crate::secure_desktop::enrolled_here() {
+        return;
+    }
+    match crate::device::seed().and_then(|seed| crate::prelogin::publish_access(port, token, seed.as_slice())) {
+        Ok(()) => rcremote::info!("[host] prelogin_access_published port={port}"),
+        Err(error) => rcremote::warn2!("[host] prelogin_access_failed error={error}"),
+    }
 }
 
 pub use crate::gui::state::PublicStatus;

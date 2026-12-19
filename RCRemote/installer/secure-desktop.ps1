@@ -366,6 +366,23 @@ try {
                 } else {
                     Set-Acl -LiteralPath $key -AclObject $reader
                 }
+                # Keep the publication directory itself protected from replacement.
+                # The enrolled account may manage its child files but cannot change
+                # this directory's ACL, owner, or delete/rename the directory.
+                $prelogin = Join-Path $state 'prelogin'
+                if (-not [IO.Directory]::Exists($prelogin)) {
+                    [IO.Directory]::CreateDirectory($prelogin, $privateDir) | Out-Null
+                }
+                $existing = Get-Item -LiteralPath $prelogin -Force
+                if (-not $existing.PSIsContainer -or ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    throw 'Unexpected pre-login directory type.'
+                }
+                $existingAcl = Get-Acl -LiteralPath $prelogin
+                $raw = [Security.AccessControl.RawSecurityDescriptor]::new($existingAcl.GetSecurityDescriptorBinaryForm(), 0)
+                if ($raw.Owner.Value -notin $trusted) { throw 'Untrusted pre-login directory owner.' }
+                $publish = [Security.AccessControl.DirectorySecurity]::new()
+                $publish.SetSecurityDescriptorSddlForm("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x001201bf;;;${UserSid})(A;OICIIO;0x001301bf;;;${UserSid})", $sections)
+                Set-Acl -LiteralPath $prelogin -AclObject $publish
                 if (-not $registered) { Add-BridgeService }
                 Start-BridgeService
                 $rule = Get-HostFirewallRule
@@ -397,6 +414,24 @@ try {
                 Remove-BridgeService
                 if ([IO.File]::Exists($log)) { [IO.File]::Delete($log) }
                 Remove-HostFirewallRule
+                # Remove only the known machine-scope credentials. Never recurse
+                # through content writable by the enrolled account.
+                $prelogin = Join-Path $state 'prelogin'
+                $existing = Get-Item -LiteralPath $prelogin -Force -ErrorAction SilentlyContinue
+                if ($existing) {
+                    if (-not $existing.PSIsContainer -or ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                        throw 'Unexpected pre-login directory type.'
+                    }
+                    $existingAcl = Get-Acl -LiteralPath $prelogin
+                    $raw = [Security.AccessControl.RawSecurityDescriptor]::new($existingAcl.GetSecurityDescriptorBinaryForm(), 0)
+                    if ($raw.Owner.Value -notin $trusted) { throw 'Untrusted pre-login directory owner.' }
+                    foreach ($name in @('prelogin-profile.dpapi', 'prelogin-access.dpapi')) {
+                        [IO.File]::Delete((Join-Path $prelogin $name))
+                    }
+                    Get-ChildItem -LiteralPath $prelogin -File -Force | Where-Object {
+                        $_.Name -match '^prelogin-(profile|access)\.[A-Za-z0-9_-]+\.tmp$'
+                    } | ForEach-Object { [IO.File]::Delete($_.FullName) }
+                }
                 Remove-Backup
             } catch {
                 $failure = $_

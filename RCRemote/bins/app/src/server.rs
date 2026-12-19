@@ -48,17 +48,18 @@ pub struct ServerConfig {
     pub relay_room: Option<String>,
     pub controllers: Option<Arc<ActiveControllers>>,
     pub organization_grants: Option<Arc<crate::hub::DirectGrants>>,
+    /// This process is the pre-login host: capture the Winlogon desktop with
+    /// GDI and never attach the secure-desktop pipe client.
+    pub prelogin: bool,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
-        ServerConfig {
+        Self {
             port: 9000,
-            token: Default::default(),
-            // 默认 30fps：绝大多数场景够用且省 CPU/带宽，用户可随时拉到 60
+            token: Arc::new(Mutex::new(String::new())),
             fps: 30,
             quality: 78,
-            // 默认限 20 Mbps：4K30 的合理上限，同时不会打爆家用上行
             bitrate_kbps: 20_000,
             max_bitrate_kbps: None,
             media_policy: None,
@@ -70,8 +71,37 @@ impl Default for ServerConfig {
             relay_room: None,
             controllers: None,
             organization_grants: None,
+            prelogin: false,
         }
     }
+}
+
+/// Set once by the pre-login host. Every session in this process captures the
+/// Winlogon desktop with GDI and never attaches the secure-desktop pipe client.
+static PRELOGIN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_prelogin(enabled: bool) {
+    if enabled {
+        PRELOGIN_ENDED.store(false, Ordering::Release);
+    }
+    PRELOGIN.store(enabled, Ordering::Release);
+}
+
+pub(crate) fn is_prelogin() -> bool {
+    PRELOGIN.load(Ordering::Acquire)
+}
+
+/// Set when the pre-login host hands over to the signed-in user's GUI. The
+/// listener stops accepting and every controller session ends so the controller
+/// reconnects to the GUI, which now owns the Hub device and the LAN port.
+static PRELOGIN_ENDED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn end_prelogin() {
+    PRELOGIN_ENDED.store(true, Ordering::Release);
+}
+
+fn prelogin_ended() -> bool {
+    PRELOGIN.load(Ordering::Acquire) && PRELOGIN_ENDED.load(Ordering::Acquire)
 }
 
 #[derive(Default)]
@@ -448,7 +478,10 @@ struct Download {
 
 pub fn run(cfg: Arc<ServerConfig>) -> Result<(), String> {
     // 启动 UAC 安全桌面桥接客户端（服务未安装时低频重试，几乎不占资源）。
-    crate::secure_desktop::ensure_started();
+    // 预登录托管本身就是桥接进程，不连接自己的管道。
+    if !is_prelogin() {
+        crate::secure_desktop::ensure_started();
+    }
     // ---- 中继模式：主动连中继并登记房间 ----
     if let (Some(relay_addr), Some(room)) = (&cfg.relay_addr, &cfg.relay_room) {
         info!("中继模式：连接 {relay_addr}");
@@ -493,7 +526,7 @@ pub fn run_listener(cfg: Arc<ServerConfig>, listener: quic::Listener) -> Result<
     let addr = listener.local_addr().map_err(|error| error.to_string())?;
     info!("正在监听 UDP / QUIC {addr}");
     let active = Arc::new(AtomicU64::new(0));
-    while !util::is_shutdown() {
+    while !util::is_shutdown() && !prelogin_ended() {
         let Some(incoming) = listener.accept(Duration::from_millis(150)) else { continue };
         if active.load(Ordering::Acquire) as usize >= cfg.max_clients {
             incoming.refuse();
@@ -521,6 +554,15 @@ pub fn run_listener(cfg: Arc<ServerConfig>, listener: quic::Listener) -> Result<
             active.fetch_sub(1, Ordering::AcqRel);
         });
     }
+    if cfg.prelogin {
+        listener.close();
+        // Connections retain endpoint references. Let them release the socket
+        // before the user process attempts to bind the same connection code.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while active.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
     Ok(())
 }
 
@@ -540,6 +582,12 @@ pub(crate) fn handle_client_with_offer(
     offer_id: Option<&str>,
     on_authenticated: impl FnOnce(&PeerInfo),
 ) -> Result<(), String> {
+    // Input must be injected on the active Winlogon desktop.
+    let _winlogon = if is_prelogin() {
+        Some(crate::prelogin::Attached::attach().ok_or("无法附着登录桌面")?)
+    } else {
+        None
+    };
     let mut conn = Conn::new(transport).map_err(|e| e.to_string())?;
     let _ = peer_desc;
 
@@ -627,10 +675,17 @@ pub(crate) fn handle_client_with_offer(
     let bulk_stream = conn.take_bulk();
     let (mut reader, writer) = conn.into_split();
     let writer = Arc::new(Mutex::new(writer));
-    let bulk = bulk_stream.map(|(reader, bulk_writer)| {
-        bulk::Worker::start(reader, bulk_writer, writer.clone(), alive.clone(), session)
-    });
-    let mut legacy = bulk.is_none().then(|| bulk::Traffic::new(session));
+    // The pre-login host is SYSTEM. File transfer and clipboard operations must
+    // not inherit that authority, even when the controller has a valid code.
+    let bulk = if is_prelogin() {
+        drop(bulk_stream);
+        None
+    } else {
+        bulk_stream.map(|(reader, bulk_writer)| {
+            bulk::Worker::start(reader, bulk_writer, writer.clone(), alive.clone(), session)
+        })
+    };
+    let mut legacy = (!is_prelogin() && bulk.is_none()).then(|| bulk::Traffic::new(session));
     let stats = Arc::new(Stats::default());
 
     let push_ctx = crate::push::PushCtx {
@@ -663,6 +718,9 @@ pub(crate) fn handle_client_with_offer(
     let reason = loop {
         if util::is_shutdown() {
             break "程序退出".to_string();
+        }
+        if prelogin_ended() {
+            break "用户已登录，桌面进程接管".to_string();
         }
         if !alive.load(Ordering::Acquire) {
             break "采集结束".to_string();
@@ -699,6 +757,9 @@ pub(crate) fn handle_client_with_offer(
                     continue;
                 }
                 let kind = MsgType::from_u16(frame.msg_type);
+                if is_prelogin() && !prelogin_control_allowed(kind) {
+                    continue;
+                }
                 let input = matches!(
                     kind,
                     Some(
@@ -724,7 +785,7 @@ pub(crate) fn handle_client_with_offer(
                         continue;
                     }
                     Some(MsgType::KeyEvent)
-                        if (bulk.is_none() || frame.seq != 0)
+                        if !is_prelogin() && (bulk.is_none() || frame.seq != 0)
                             && matches!(frame.payload.as_slice(), [0, 0x56 | 0x2D, 0, 1]) =>
                     {
                         let (left, right) = if frame.payload[1] == 0x56 {
@@ -826,6 +887,25 @@ pub(crate) fn handle_client_with_offer(
     info!("[host:{session:016x}] disconnected seconds={:.1} frames={} controls={controls} input_dispatch_ms={dispatch} input_dispatch_p90_p99_ms={} reason={reason}",
         started.elapsed().as_secs_f64(), stats.frames.load(Ordering::Relaxed), dispatch.tails());
     Ok(())
+}
+
+fn prelogin_control_allowed(kind: Option<MsgType>) -> bool {
+    matches!(kind, Some(MsgType::Ping | MsgType::Pong | MsgType::Disconnect
+        | MsgType::MouseMove | MsgType::MouseButton | MsgType::MouseWheel | MsgType::KeyEvent
+        | MsgType::SetQuality | MsgType::RequestKeyFrame | MsgType::VideoCodec
+        | MsgType::SelectMonitor | MsgType::Stat))
+}
+
+#[cfg(test)]
+#[test]
+fn prelogin_disallows_system_file_clipboard_and_shell_operations() {
+    assert!(prelogin_control_allowed(Some(MsgType::KeyEvent)));
+    assert!(prelogin_control_allowed(Some(MsgType::SetQuality)));
+    for denied in [MsgType::FileRequest, MsgType::FileOffer, MsgType::ClipboardSync,
+                   MsgType::OpenDisplaySettings, MsgType::SetDisplayMode, MsgType::AudioMode] {
+        assert!(!prelogin_control_allowed(Some(denied)));
+    }
+    assert!(!prelogin_control_allowed(None));
 }
 
 fn handle_control(

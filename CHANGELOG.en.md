@@ -4,6 +4,10 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.8.73
+
+- **Windows secure desktop** — After machine installation and one launch by the enrolled account, try connecting to the Windows pre-login screen, lock screen and UAC. Before sign-in, only video and keyboard/mouse are available. Handover may briefly disconnect; verify on the target device.
+
 ## v1.8.72
 
 - **Windows installation folder** — On a fresh machine-wide install, keep the default folder or choose a new one on another local fixed drive, such as `D:\RCRemote`. Setup checks folder permissions. Upgrades keep the existing location. To switch drives, uninstall and reinstall.

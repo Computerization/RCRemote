@@ -27,7 +27,7 @@ use windows::Win32::Security::{
     TOKEN_DUPLICATE, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSQueryUserToken,
+    ProcessIdToSessionId, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSQueryUserToken, WTSGetActiveConsoleSessionId,
     WTS_SESSION_INFOW,
 };
 use windows::Win32::System::Services::*;
@@ -228,7 +228,8 @@ impl Drop for Bridge {
     }
 }
 
-/// 当前有用户登录、值得拉起桥接的会话集合。
+/// 当前值得拉起桥接的会话集合：登记用户的活动会话，以及还没有用户登录的
+/// 控制台会话（开机登录界面 / 注销 / 切换用户），后者由桥接自己托管登录画面。
 fn active_sessions(sid: &str) -> Vec<u32> {
     let mut sessions = Vec::new();
     unsafe {
@@ -239,14 +240,22 @@ fn active_sessions(sid: &str) -> Vec<u32> {
         }
         for i in 0..count as usize {
             let entry = &*info.add(i);
-            // Session 0 是服务会话；只关心有交互用户的会话。
-            if entry.SessionId != 0 && entry.State == WTSActive {
+            // Session 0 是服务会话；只关心有交互桌面的会话。
+            if entry.SessionId != 0 && (entry.State == WTSActive || entry.SessionId == WTSGetActiveConsoleSessionId()) {
                 let mut token = HANDLE::default();
-                if WTSQueryUserToken(entry.SessionId, &mut token).is_ok() {
-                    let token = secure_desktop::Pipe(token);
-                    if secure_desktop::token_user_sid(token.0).as_deref() == Some(sid) {
+                if let Err(error) = WTSQueryUserToken(entry.SessionId, &mut token) {
+                    // Only the active console with a confirmed absent token is
+                    // eligible; other errors must never be treated as no user.
+                    if secure_desktop::win32_code(&error) == 1008
+                        && entry.SessionId == windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId()
+                    {
                         sessions.push(entry.SessionId);
                     }
+                    continue;
+                }
+                let token = secure_desktop::Pipe(token);
+                if secure_desktop::token_user_sid(token.0).as_deref() == Some(sid) {
+                    sessions.push(entry.SessionId);
                 }
             }
         }

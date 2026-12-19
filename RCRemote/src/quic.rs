@@ -196,6 +196,11 @@ impl Listener {
         self.0.local_addr()
     }
 
+    /// Close active sessions as well as the listener during a host handover.
+    pub fn close(&self) {
+        self.0.close(0u32.into(), b"host handover");
+    }
+
     pub fn accept(&self, timeout: Duration) -> Option<Incoming> {
         block(async {
             tokio::time::timeout(timeout, async {

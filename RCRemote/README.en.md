@@ -12,7 +12,7 @@ Windows x64 supports controller, host and relay roles. Linux x64 and macOS on Ap
 
 Starting with v1.8.72, the Windows machine-wide installer lets you choose a folder on first install. The default is `Program Files\RCRemote`. To use another local fixed drive, enter a new folder such as `D:\RCRemote` or pass `/DIR="D:\RCRemote"`. Setup creates a protected directory for the secure desktop bridge and rejects network paths, links and folders that ordinary users can replace. Upgrades reuse the installed folder. Uninstall and reinstall to switch drives. User settings remain in `%LOCALAPPDATA%\RCRemote`.
 
-Setup configures the secure desktop service. Settings shows service status and the client connection separately. While the bridge is disconnected, respond to UAC prompts on the host. Live remote UAC interaction remains unverified.
+Machine Setup configures the secure desktop service. Sign in with the enrolled account and open RCRemote once to publish its connection code and device identity for the Windows sign-in screen. Organization access also requires signing in to the organization service. Before sign-in, sessions provide video and keyboard/mouse only; file transfer, clipboard and audio are unavailable. After sign-in the bridge attempts to hand the port back to the desktop app and the connection may briefly disconnect. Verify lock-screen, sign-in and UAC interaction on the target device.
 
 ## Linux and macOS controllers
 
@@ -162,7 +162,7 @@ The console shows the first five items in each list. Expand or collapse longer l
 - **Listener failed** — Check `logs/rcr.log` and whether ports 9000–9010 are busy. After moving installations, review Windows Firewall rules tied to an old executable path.
 - **Multiple network adapters** — Make sure the connection code points to a reachable interface. If needed, enter the actual IP, port, and explicitly configured token.
 - **Relay authentication failed** — Check the token, room, and pairing order at both ends. Keep real tokens out of screenshots.
-- **Connected but no picture** — Check for a signed-in interactive Windows desktop. Session 0, the lock screen, and UAC prompts can interrupt normal capture.
+- **Connected but no picture** — Check that the secure desktop service is installed and running and that the enrolled account has opened RCRemote. Session 0 and secure desktop transitions may still interrupt capture.
 - `--diag` lists local adapters and queries external STUN. The standalone `rcrnet --map <port>` command changes the gateway’s port mapping.
 
 <details>

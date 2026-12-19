@@ -84,7 +84,10 @@ impl WindowsBackend {
         };
         let tray = owner.and_then(|owner| Tray::attach(owner, cc.egui_ctx.clone()));
         let host = Arc::new(Mutex::new(HostState::default()));
-        hostsvc::start(host.clone(), token);
+        // Binding may briefly wait for the pre-login host to release its port;
+        // keep that wait off the window-creation thread.
+        let host_start = host.clone();
+        std::thread::spawn(move || hostsvc::start(host_start, token));
         let mut notice = String::new();
         let profile = Profile::load().unwrap_or_else(|error| {
             notice = tr!(format!("无法读取中继配置 / {error}"), format!("Could not read relay settings / {error}"));

@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
-pub(super) struct Profile {
+pub(crate) struct Profile {
     pub url: String,
     pub name: String,
     pub region: String,
@@ -39,9 +39,12 @@ impl Default for Profile {
 }
 
 #[derive(Debug)]
-pub(super) struct LocalProfile {
+pub(crate) struct LocalProfile {
     path: PathBuf,
     leaving: Mutex<bool>,
+    /// Machine-scoped DPAPI so the Session-0 / SYSTEM pre-login host can read
+    /// what the signed-in GUI published, and vice versa.
+    machine: bool,
 }
 
 impl Default for LocalProfile {
@@ -60,11 +63,35 @@ impl LocalProfile {
         Self {
             path,
             leaving: Mutex::new(false),
+            machine: false,
         }
     }
 
-    pub(super) fn load(&self) -> Result<Profile, String> {
-        let Some(bytes) = read_private(&self.path, 32 * 1024)? else {
+    /// A profile stored under the machine scope (see `dpapi::protected_machine`).
+    pub(crate) fn machine(path: PathBuf) -> Self {
+        Self {
+            path,
+            leaving: Mutex::new(false),
+            machine: true,
+        }
+    }
+
+    /// The decrypted bytes the GUI would publish for the pre-login host.
+    pub(super) fn export(&self) -> Result<Vec<u8>, String> {
+        let mut profile: Profile = match read_private(&self.path, 32 * 1024)? {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string())?,
+            None => Profile::default(),
+        };
+        if profile.token.is_none() {
+            return Ok(Vec::new());
+        }
+        profile.can_host = cfg!(windows);
+        serde_json::to_vec(&profile).map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn load(&self) -> Result<Profile, String> {
+        let bytes = self.read()?;
+        let Some(bytes) = bytes else {
             return Ok(Profile::default());
         };
         let mut profile: Profile =
@@ -73,6 +100,37 @@ impl LocalProfile {
             profile.url = normalize_url(&profile.url)?;
         }
         Ok(profile)
+    }
+
+    /// Whether the stored profile carries a Hub token (signed in).
+    pub(crate) fn is_machine(&self) -> bool {
+        self.machine
+    }
+
+    pub(crate) fn has_token(&self) -> bool {
+        self.load().is_ok_and(|profile| profile.token.is_some())
+    }
+
+    fn read(&self) -> Result<Option<Vec<u8>>, String> {
+        let path = &self.path;
+        #[cfg(windows)]
+        if self.machine {
+            return crate::prelogin::read_published(path, 32 * 1024)?
+                .map(|bytes| crate::dpapi::protected_machine(&bytes, false)).transpose();
+        }
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) if bytes.len() <= 32 * 1024 => bytes,
+            Ok(_) => return Err("文件超出大小限制".into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        };
+        #[cfg(windows)]
+        let bytes = if self.machine {
+            crate::dpapi::protected_machine(&bytes, false)?
+        } else {
+            crate::dpapi::protected(&bytes, false)?
+        };
+        Ok(Some(bytes))
     }
 
     pub(super) fn save(&self, profile: &Profile) -> Result<(), String> {
@@ -101,13 +159,56 @@ impl LocalProfile {
         *self.leaving.lock().unwrap()
     }
 
+    #[cfg(windows)]
+    fn is_enrolled_profile(&self) -> bool {
+        !self.machine
+            && self.path == crate::paths::data_root().join("organization.dpapi")
+            && crate::secure_desktop::enrolled_here()
+    }
+
+    /// Publish the machine-scoped copy of what is already stored. Called once
+    /// at GUI startup so a profile saved before the machine Setup installed the
+    /// service still reaches the pre-login host.
+    pub(crate) fn publish_existing(&self) {
+        #[cfg(windows)]
+        if self.is_enrolled_profile() {
+            if let Ok(bytes) = self.export() {
+                if let Err(error) = crate::prelogin::publish_profile(&bytes) {
+                    rcremote::dbg2!("[hub] prelogin_profile_publish_failed error={error}");
+                }
+            }
+        }
+    }
+
     pub(super) fn finish_leave(&self) {
         *self.leaving.lock().unwrap() = false;
     }
 
     fn write(&self, profile: &Profile) -> Result<(), String> {
         let bytes = serde_json::to_vec(profile).map_err(|error| error.to_string())?;
-        write_private(self.path.clone(), &bytes)
+        if self.machine {
+            // The publication directory is writable by the enrolled user.
+            // Never have SYSTEM replace files through this untrusted path.
+            return Ok(());
+        }
+        // Remove the machine copy before locally forgetting an authorization.
+        // Failure must not leave a supposedly signed-out pre-login host active.
+        #[cfg(windows)]
+        if profile.token.is_none() && self.is_enrolled_profile() {
+            crate::prelogin::publish_profile(&[])?;
+        }
+        let result = write_private(self.path.clone(), &bytes);
+        // Keep the pre-login host's machine-scoped copy in step. A profile
+        // without a token (signed out) withdraws the copy. Publishing is a
+        // convenience: the machine Setup creates the directory, and an
+        // unprivileged test or per-user install simply logs once at debug.
+        #[cfg(windows)]
+        if result.is_ok() && profile.token.is_some() && self.is_enrolled_profile() {
+            if let Err(error) = crate::prelogin::publish_profile(&bytes) {
+                rcremote::dbg2!("[hub] prelogin_profile_publish_failed error={error}");
+            }
+        }
+        result
     }
 }
 

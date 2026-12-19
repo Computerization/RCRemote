@@ -71,7 +71,11 @@ pub struct Capturer {
 
 impl Capturer {
     fn prefers_dxgi(monitor: usize, force_gdi: bool) -> bool {
-        !force_gdi && monitor != usize::from(rcremote::proto::ALL_MONITORS)
+        // Pre-login hosting captures the Winlogon desktop, which DXGI Desktop
+        // Duplication cannot duplicate; only GDI BitBlt reaches it.
+        !force_gdi
+            && !crate::server::is_prelogin()
+            && monitor != usize::from(rcremote::proto::ALL_MONITORS)
     }
 
     fn uninitialized(monitor: usize, force_gdi: bool) -> Self {

@@ -643,7 +643,7 @@ fn setting_note(setting: SettingRow, state: &Snapshot) -> &'static str {
             "When you close the window, ask what to do, keep accepting connections in the system tray, or quit.",
         ),
         Diagnostics => super::diagnostic_settings::help(),
-        SecureDesktop => tr!("安装时自动配置，无需手动连接。未连接时，请在被控设备上处理 UAC 提示。", "Configured by Setup. No manual connection is needed. While disconnected, respond to UAC prompts on the host."),
+        SecureDesktop => tr!("系统级安装后，先用登记账号打开一次 RCRemote，才可尝试在开机登录前连接。登录前仅提供画面与键鼠，交接时可能短暂断开；请在目标电脑验证锁屏、登录和 UAC。", "After machine Setup, open RCRemote once as the enrolled user to enable pre-login access. Only video and keyboard/mouse are available before sign-in; handover can briefly disconnect. Verify lock, sign-in and UAC on the target PC."),
         Language => tr!(
             "选择后立即切换界面语言。",
             "Choose a language to apply it immediately.",

@@ -339,6 +339,13 @@ struct TickTimes {
 
 pub fn run(ctx: PushCtx) -> Result<(), String> {
     let monitor = ctx.state.lock().unwrap().monitor;
+    // The pre-login host captures the sign-in screen: this thread must live on
+    // the Winlogon desktop for the lifetime of the session.
+    let _winlogon = if crate::server::is_prelogin() {
+        Some(crate::prelogin::Attached::attach().ok_or("无法附着登录桌面")?)
+    } else {
+        None
+    };
     let mut cap = Capturer::new_with(monitor, ctx.cfg.force_gdi)?;
     let workers = std::thread::available_parallelism()
         .map(|n| (n.get() / 2).clamp(1, 8))
@@ -387,6 +394,8 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut desktop_waiting = false;
     let mut uac_hint = false;
     let mut next_prompt_probe = Instant::now();
+    // Winlogon desktop label most recently announced to the controller.
+    let mut secure_label = None::<u8>;
 
     loop {
         let desktop_active = cap.poll_desktop();
@@ -448,6 +457,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             need_keyframe = true;
             send_desktop_available(&ctx.writer, false)?;
             uac_hint = false;
+            secure_label = None;
             next_prompt_probe = Instant::now();
             if !desktop_waiting {
                 rcremote::info!("[host:{:016x}] desktop_paused", ctx.session);
@@ -471,6 +481,31 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             path = PathObservation::InsufficientData;
             std::thread::sleep(Duration::from_millis(100));
             continue;
+        }
+        // Winlogon secure desktop streaming through the SYSTEM bridge: announce the
+        // kind once per transition so the controller can label the picture. The
+        // first byte stays 0 because the desktop is not paused; a paused desktop
+        // keeps using the UAC probe hint below.
+        if let Some(kind) = if crate::server::is_prelogin() {
+            Some(crate::secure_desktop::SecureKind::Logon)
+        } else {
+            crate::secure_desktop::secure_kind()
+        } {
+            let label = match kind {
+                crate::secure_desktop::SecureKind::Consent => 1u8,
+                crate::secure_desktop::SecureKind::Logon => 2u8,
+                crate::secure_desktop::SecureKind::Unknown => 3u8,
+            };
+            if secure_label != Some(label) {
+                secure_label = Some(label);
+                ctx.writer.lock().unwrap().send(&Frame::new(
+                    MsgType::DesktopPauseHint, 0, vec![0, label],
+                )).map_err(|error| error.to_string())?;
+            }
+        } else if secure_label.take().is_some() {
+            ctx.writer.lock().unwrap().send(&Frame::new(
+                MsgType::DesktopPauseHint, 0, vec![0, 0],
+            )).map_err(|error| error.to_string())?;
         }
         adaptive.configure(&policy, profile, bitrate);
         let elapsed = last_report.elapsed();

@@ -24,7 +24,8 @@ type Hosting = Arc<std::sync::Mutex<host::Hosting>>;
 #[cfg(not(any(windows, target_os = "macos")))]
 type Hosting = ();
 
-use profile::{normalize_url, LocalProfile, Profile};
+pub(crate) use profile::LocalProfile;
+use profile::{normalize_url, Profile};
 use rcremote::hub::{
     switch_slot, BootDevice, ConnectRequest, ConnectionMethod, Device, DeviceUpdateReport, Dial,
     EgressLocation, LoginChallenge, LoginPoll, LoginReply, Outgoing, Path, Phase, RelayLoad,
@@ -243,9 +244,21 @@ pub(crate) struct Agent {
 
 impl Agent {
     pub fn new(platform_host: PlatformHost) -> Self {
+        Self::with_profile(platform_host, LocalProfile::default())
+    }
+
+    /// Pre-login hosting runs inside the console session's SYSTEM bridge with
+    /// no user profile; the machine-scoped profile carries the signed-in user's
+    /// Hub credentials so the device stays reachable before anyone signs in.
+    #[cfg(windows)]
+    pub(crate) fn with_machine_profile(platform_host: PlatformHost) -> Self {
+        Self::with_profile(platform_host, LocalProfile::machine(crate::prelogin::profile_path()))
+    }
+
+    fn with_profile(platform_host: PlatformHost, local_profile: LocalProfile) -> Self {
+        let local_profile = Arc::new(local_profile);
         let (tx, rx) = mpsc::channel();
         let (out, updates) = mpsc::channel();
-        let local_profile = Arc::new(LocalProfile::default());
         let (profile, status) = match local_profile.load() {
             Ok(profile) => {
                 let status = if profile.token.is_some() {
@@ -270,6 +283,9 @@ impl Agent {
         #[cfg(not(any(windows, target_os = "macos")))]
         let hosting = platform_host;
         let mut state = State::new(&profile, status.clone());
+        // Make the stored profile available to the pre-login host right away,
+        // even if this session never saves again.
+        local_profile.publish_existing();
         let sender = tx.clone();
         // All requests to the configured Hub, including pre-authentication, use this client.
         match Client::builder()
@@ -1078,7 +1094,7 @@ impl Worker {
             return Ok(());
         }
         if self.profile.token.is_some() {
-            return Err(tr!("切换组织服务前请先退出当前账号", "Sign out before switching organization services").into());
+            return Err(tr!("更换组织服务前请先退出当前账号", "Sign out before switching organization services").into());
         }
         let (url, join_secret) =
             code.unwrap_or_else(|| (self.profile.url.clone(), self.profile.join_secret.clone()));
@@ -1345,7 +1361,7 @@ impl Worker {
             controlled: can_host && self.hosting.lock().unwrap().is_controlled(),
             #[cfg(not(any(windows, target_os = "macos")))]
             controlled: false,
-            accepts_updates: cfg!(all(windows, target_arch = "x86_64")),
+            accepts_updates: cfg!(all(windows, target_arch = "x86_64")) && !self.local_profile.is_machine(),
             update_target: self.update_targets.front().cloned(),
             update_report: self.update_reports.front().cloned(),
             route_switches,

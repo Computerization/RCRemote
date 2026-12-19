@@ -1,10 +1,11 @@
-//! UAC 安全桌面桥接进程（`--secure-desktop-bridge <session>`，由 SYSTEM 服务拉起）。
+//! Winlogon 安全桌面桥接进程（`--secure-desktop-bridge <session>`，由 SYSTEM 服务拉起）。
 //!
-//! 本进程以 SYSTEM 身份运行在用户会话里，但默认仍在 "Default" 桌面上。只有当
-//! 同意提示（consent.exe）把输入切到 "Winlogon" 安全桌面时，工作线程才附着到该
-//! 桌面：用 GDI 抓取整个虚拟屏幕、用 SendInput 注入远端输入，再经命名管道把画面
-//! 回传给普通用户 GUI 进程里的客户端（`secure_desktop`）。锁屏 / Ctrl+Alt+Del 虽然
-//! 也在 "Winlogon" 桌面，但没有 consent.exe，因此不会被采集或注入。
+//! 本进程以 SYSTEM 身份运行在用户会话里，但默认仍在 "Default" 桌面上。只要系统把
+//! 输入桌面切到 "Winlogon" 安全桌面（锁屏 / 登录界面 / 欢迎屏幕、UAC 同意提示、
+//! 系统提示），工作线程就附着到该桌面：用 GDI 抓取整个虚拟屏幕、用 SendInput
+//! 注入远端输入，再经命名管道把画面回传给普通用户 GUI 进程里的客户端
+//! （`secure_desktop`）。桌面切回 "Default" 时桥接脱离，GUI 进程恢复普通采集，
+//! 连接与编码链路始终不中断 —— 主控端在同一个窗口里连续操作。
 //!
 //! 线程模型：
 //!   * 读线程（本线程）：阻塞读管道，把握手后的输入消息塞进队列，应答 Ping；
@@ -13,8 +14,9 @@
 
 #![cfg(windows)]
 
-use crate::capture;
-use crate::secure_desktop::{self, wide, wire, Config, Cursor, Pipe, KEY_LEN, PROTOCOL_VERSION};
+use crate::secure_desktop::{
+    self, wide, wire, Config, Cursor, Pipe, SecureKind, KEY_LEN, PROTOCOL_VERSION,
+};
 use rcremote::input::{HeldInput, InputInjector, KeyMsg, MouseMsg};
 use std::collections::{BTreeMap, VecDeque};
 use std::ptr::NonNull;
@@ -166,6 +168,20 @@ pub fn run(session: u32) -> i32 {
     };
     let pipe_mode: NAMED_PIPE_MODE =
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+    // 桥接在本会话里常驻监督：没有用户时托管登录界面，用户登录后交还给 GUI，
+    // 再次注销时重新接管。监督线程只做低频判断，不干扰管道服务。
+    {
+        let (stop_addr, parent_addr) = (stop_event.0 .0 as usize, parent.0 .0 as usize);
+        let _ = std::thread::Builder::new()
+            .name("prelogin-host".into())
+            .spawn(move || {
+                let _ = crate::prelogin::host(
+                    session,
+                    HANDLE(stop_addr as *mut core::ffi::c_void),
+                    HANDLE(parent_addr as *mut core::ffi::c_void),
+                );
+            });
+    }
     while !stopping() && !rcremote::util::is_shutdown() {
         let handle = unsafe {
             CreateNamedPipeW(
@@ -401,6 +417,16 @@ fn read_loop(handle: HANDLE, shared: &Shared, stopping: &impl Fn() -> bool) -> R
     }
 }
 
+/// 当前安全桌面的种类：前台 consent.exe 是 UAC 同意提示；其余（LogonUI 的锁屏 /
+/// 登录 / 欢迎屏幕、系统提示）按登录界面处理。种类只影响主控端提示，不影响采集与注入。
+fn classify_secure_desktop(consent_path: &std::path::Path) -> SecureKind {
+    if foreground_consent(consent_path).is_some() {
+        SecureKind::Consent
+    } else {
+        SecureKind::Logon
+    }
+}
+
 /// 工作线程：附着安全桌面抓屏 + 注入输入。
 fn worker(handle: HANDLE, shared: Arc<Shared>) {
     let Ok(original) = (unsafe { GetThreadDesktop(GetCurrentThreadId()) }) else {
@@ -413,7 +439,7 @@ fn worker(handle: HANDLE, shared: Arc<Shared>) {
     let mut holds = BridgeHolds::default();
     let mut last_send = Instant::now() - KEEPALIVE_INTERVAL;
     let mut epoch = 0u32;
-    let mut prompt = None;
+    let mut kind = SecureKind::Unknown;
     let mut system_directory = [0u16; 260];
     let length = unsafe { GetSystemDirectoryW(Some(&mut system_directory)) } as usize;
     if length == 0 || length >= system_directory.len() {
@@ -425,13 +451,10 @@ fn worker(handle: HANDLE, shared: Arc<Shared>) {
             .join("consent.exe");
 
     while !shared.stop.load(Ordering::Acquire) {
-        let active = input_desktop_name().as_deref() == Some("Winlogon")
-            && if attached.is_some() {
-                prompt.is_some() && foreground_consent(&consent_path) == prompt
-            } else {
-                capture::uac_prompt_may_be_active()
-            };
-        if active {
+        // Winlogon 桌面是所有系统安全界面（锁屏 / 登录、UAC、系统提示）的共同宿主。
+        // 只要它是输入桌面就持续采集，不区分具体是哪一种提示。
+        let secure = input_desktop_name().as_deref() == Some("Winlogon");
+        if secure {
             if attached.is_none() {
                 if let Ok(desktop) = unsafe {
                     OpenInputDesktop(
@@ -445,16 +468,15 @@ fn worker(handle: HANDLE, shared: Arc<Shared>) {
                     {
                         attached = Some(desktop);
                         gdi = None;
-                        prompt = foreground_consent(&consent_path);
-                        if prompt.is_none() {
-                            continue;
-                        }
+                        kind = classify_secure_desktop(&consent_path);
                         epoch = epoch.wrapping_add(1).max(1);
                         shared.epoch.store(epoch, Ordering::Release);
-                        if send_desktop(handle, &shared, epoch).is_err() {
+                        if send_desktop(handle, &shared, epoch, kind).is_err() {
                             break;
                         }
-                        secure_desktop::log_line("桥接已附着安全桌面");
+                        secure_desktop::log_line(&format!(
+                            "桥接已附着安全桌面 kind={kind:?} epoch={epoch}"
+                        ));
                     } else {
                         let _ = unsafe { CloseDesktop(desktop) };
                     }
@@ -469,6 +491,27 @@ fn worker(handle: HANDLE, shared: Arc<Shared>) {
                             break;
                         }
                     }
+                }
+                // A prompt can be replaced by another secure desktop (UAC → lock
+                // screen) without leaving Winlogon. Re-announce so the controller
+                // updates its caption and discards queued input for the old one.
+                let current = classify_secure_desktop(&consent_path);
+                if current != kind && input_desktop_name().as_deref() == Some("Winlogon") {
+                    kind = current;
+                    epoch = epoch.wrapping_add(1).max(1);
+                    shared.epoch.store(epoch, Ordering::Release);
+                    shared
+                        .queue
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
+                    holds.release_all();
+                    if send_desktop(handle, &shared, epoch, kind).is_err() {
+                        break;
+                    }
+                    secure_desktop::log_line(&format!(
+                        "安全桌面切换 kind={kind:?} epoch={epoch}"
+                    ));
                 }
                 if let Some(cap) = gdi.as_mut() {
                     let frame = match cap.capture() {
@@ -485,10 +528,9 @@ fn worker(handle: HANDLE, shared: Arc<Shared>) {
                             break;
                         }
                     };
-                    if let Some(frame) = frame.filter(|_| {
-                        input_desktop_name().as_deref() == Some("Winlogon")
-                            && foreground_consent(&consent_path) == prompt
-                    }) {
+                    if let Some(frame) =
+                        frame.filter(|_| input_desktop_name().as_deref() == Some("Winlogon"))
+                    {
                         let body = encode_frame(&frame);
                         let guard = shared.write_lock.lock().unwrap_or_else(|e| e.into_inner());
                         let ok = secure_desktop::write_message(handle, &body).is_ok();
@@ -501,7 +543,6 @@ fn worker(handle: HANDLE, shared: Arc<Shared>) {
                 }
                 drain_inputs(&shared, &mut injector, &mut holds, || {
                     input_desktop_name().as_deref() == Some("Winlogon")
-                        && foreground_consent(&consent_path) == prompt
                 });
                 std::thread::sleep(FRAME_INTERVAL);
             } else {
@@ -522,9 +563,9 @@ fn worker(handle: HANDLE, shared: Arc<Shared>) {
                     break;
                 }
                 attached = None;
-                prompt = None;
+                kind = SecureKind::Unknown;
                 let _ = unsafe { CloseDesktop(desktop) };
-                if send_desktop(handle, &shared, 0).is_err() {
+                if send_desktop(handle, &shared, 0, SecureKind::Unknown).is_err() {
                     break;
                 }
                 secure_desktop::log_line("桥接已离开安全桌面");
@@ -692,10 +733,11 @@ mod tests {
     }
 }
 
-fn send_desktop(handle: HANDLE, shared: &Shared, epoch: u32) -> Result<(), String> {
+fn send_desktop(handle: HANDLE, shared: &Shared, epoch: u32, kind: SecureKind) -> Result<(), String> {
     let _guard = shared.write_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut body = vec![wire::DESKTOP];
     body.extend_from_slice(&epoch.to_le_bytes());
+    body.push(kind.to_wire());
     secure_desktop::write_message(handle, &body)
 }
 
