@@ -47,9 +47,12 @@ fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
+#[path = "../../windows_install.rs"]
+mod windows_install;
+
+#[cfg(windows)]
 pub(crate) fn machine_exe() -> Option<PathBuf> {
-    use windows::Win32::UI::Shell::FOLDERID_ProgramFilesX64;
-    known_folder(&FOLDERID_ProgramFilesX64).map(|base| base.join("RCRemote").join("rcr.exe"))
+    windows_install::machine_exe().ok()
 }
 
 #[cfg(windows)]

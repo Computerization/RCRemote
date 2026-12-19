@@ -110,8 +110,10 @@ VersionInfoVersion={#AppVersion}
 AppPublisher=Computerization
 AppPublisherURL=https://github.com/Computerization/RCRemote
 DefaultDirName={commonpf64}\{#InstallName}
-UsePreviousAppDir=no
-DisableDirPage=yes
+UsePreviousAppDir=yes
+DisableDirPage=auto
+AllowUNCPath=no
+AllowRootDirectory=no
 DefaultGroupName={#InstallName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
@@ -307,9 +309,13 @@ begin
   end;
 end;
 
-function FixedDirectory: String;
+function HexArgument(Value: String): String;
+var
+  I: Integer;
 begin
-  Result := ExpandConstant('{commonpf64}\{#InstallName}');
+  Result := '';
+  for I := 1 to Length(Value) do
+    Result := Result + Format('%.4x', [Ord(Value[I])]);
 end;
 
 function PinPath(Path: String; Directory: Boolean): THandle;
@@ -389,7 +395,6 @@ var
   ScriptPin: THandle;
 begin
   Result := False;
-  if CompareText(ExpandConstant('{app}'), FixedDirectory) <> 0 then Exit;
   if not FileExists(Script) then Exit;
   ScriptPin := PinPath(Script, False);
   try
@@ -397,13 +402,11 @@ begin
       if CompareText(GetSHA256OfFile(Script), UninstallScriptHash) <> 0 then Exit;
     end else if CompareText(GetSHA256OfFile(Script), BridgeHash) <> 0 then Exit;
     Args := '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script +
-      '" -Action ' + Action + ' -InstallName "{#InstallName}"';
+      '" -Action ' + Action + ' -InstallName "{#InstallName}"' +
+      ' -InstallDirHex ' + HexArgument(ExpandConstant('{app}'));
     if Action = 'Install' then begin
       Args := Args + ' -PayloadDir "' + ExpandConstant('{tmp}') + '"';
-      // Quote-free hexadecimal keeps account names out of Windows argument syntax.
-      Line := '';
-      for I := 1 to Length(SessionAccount) do
-        Line := Line + Format('%.4x', [Ord(SessionAccount[I])]);
+      Line := HexArgument(SessionAccount);
       if Line <> '' then Args := Args + ' -AccountHex ' + Line;
       if EnrollSid <> '' then Args := Args + ' -UserSid ' + EnrollSid;
     end;
@@ -418,12 +421,25 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  PreviousDir, Root: String;
 begin
-  Result := 'RCRemote must be installed in its fixed Program Files directory.';
-  if CompareText(WizardDirValue, FixedDirectory) <> 0 then Exit;
+  Result := 'Choose a folder on a local fixed drive, for example D:\RCRemote.';
+  Root := ExtractFileDrive(WizardDirValue) + '\';
+  if (Length(Root) <> 3) or (GetDriveType(Root) <> 3) or
+     (Length(WizardDirValue) <= Length(Root)) then Exit;
   LockTransaction;
+  // /DIR overrides Inno's previous directory even when the page is hidden.
+  if RegQueryStringValue(HKLM64, ExpandConstant(
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#InstallId}_is1'),
+    'InstallLocation', PreviousDir) and
+    (CompareText(RemoveBackslashUnlessRoot(PreviousDir), WizardDirValue) <> 0) then begin
+    Result := 'Upgrade RCRemote in ' + PreviousDir + ' or uninstall it before choosing a different folder.';
+    Exit;
+  end;
   PinStagePath;
-  Result := 'RCRemote could not validate the existing machine installation. See the Setup log.';
+  Result := 'RCRemote could not validate the installation. For a new install, choose a new folder ' +
+    'directly on a local fixed drive (for example D:\RCRemote) or under Program Files. See the Setup log.';
   ExtractTemporaryFile('secure-desktop.ps1');
   ScriptPath := ExpandConstant('{tmp}\secure-desktop.ps1');
   if not RunBridge('Prepare', ScriptPath) then Exit;
@@ -462,7 +478,7 @@ begin
           RaiseException('The bundled RCRemote desktop did not match its build checksum.');
         if CompareText(GetSHA256OfFile(ExpandConstant('{tmp}\rcr-updater.exe')), '{#UpdaterHash}') <> 0 then
           RaiseException('The bundled RCRemote updater did not match its build checksum.');
-        CloseInstalledDesktop(FixedDirectory + '\rcr.exe');
+        CloseInstalledDesktop(ExpandConstant('{app}\rcr.exe'));
         PendingRollback := True;
         if not RunBridge('Install', ScriptPath) then RaiseException('RCRemote machine installation failed.');
       finally

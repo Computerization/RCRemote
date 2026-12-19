@@ -29,9 +29,11 @@ On macOS 12.3+ (Apple Silicon), choose **Share This Mac** and grant Screen Recor
 
 管理面板的数据列表超过 5 项时默认仅显示前 5 项，可展开或收起。自动刷新保留展开状态，搜索和分页照常使用。客户端仅在组织服务确认账号是 admin 或 owner 后显示管理入口。网页使用独立的 30 分钟 GitHub 管理会话，锁定面板即撤销凭据。
 
-Windows 安全桌面桥接要求受管理员保护的安装路径。当前按用户安装的 Setup 尚未集成该部署，普通安装不能直接启用；真实 UAC 远程交互尚待验收。
+从本分支构建的 Windows 系统级安装包首次安装时可选择目录，默认使用 `Program Files\RCRemote`。要装到其他本地固定盘，可直接输入新目录，例如 `D:\RCRemote`，也可使用安装参数 `/DIR="D:\RCRemote"`。安装程序会创建受管理员保护的目录。普通用户能替换的目录、链接目录和网络路径无法用于安全桌面桥接。升级会沿用原目录，换盘请先卸载再安装。用户配置仍保存在 `%LOCALAPPDATA%\RCRemote`。真实 UAC 远程交互尚待验收。
 
-Admin-console lists initially show five entries and retain expansion across refreshes. The desktop management entry requires a server-confirmed admin or owner account. Browser management sessions expire after 30 minutes. The optional Windows secure-desktop service requires a protected installation path and is not provisioned by the current per-user Setup; live UAC interaction remains unverified.
+Admin-console lists initially show five entries and retain expansion across refreshes. The desktop management entry requires a server-confirmed admin or owner account. Browser management sessions expire after 30 minutes. Live remote UAC interaction remains unverified.
+
+Windows machine Setup built from this branch lets you choose a folder on first install. The default is `Program Files\RCRemote`. To use another local fixed drive, enter a new folder such as `D:\RCRemote` or pass `/DIR="D:\RCRemote"`. Setup creates a protected directory for the secure desktop bridge and rejects network paths, links and folders that ordinary users can replace. Upgrades reuse the installed folder. Uninstall and reinstall to switch drives. User settings remain in `%LOCALAPPDATA%\RCRemote`.
 
 ## 控制中心 → 视频编码
 

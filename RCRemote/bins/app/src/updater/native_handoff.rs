@@ -59,7 +59,7 @@ pub(super) fn install(
         fs::write(&staged, &update.setup).map_err(|error| format!("write Setup: {error}"))?;
         let mut command = stage_helper(install_dir, &dir)?;
         if running != current {
-            return Err("Restart RCRemote from Program Files before updating.".into());
+            return Err("Restart RCRemote from its installation folder before updating.".into());
         }
         if migration {
             crate::paths::remember_legacy_profile(current).map_err(|err| err.to_string())?;

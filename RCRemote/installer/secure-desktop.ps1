@@ -7,6 +7,9 @@ param(
     [string] $Action,
     [ValidatePattern('\A(?:RCRemote|RCRemote-Test-[0-9a-f]{32})\z')]
     [string] $InstallName = 'RCRemote',
+    [Parameter(Mandatory)]
+    [ValidatePattern('\A(?:[0-9a-f]{4})+\z')]
+    [string] $InstallDirHex,
     [string] $PayloadDir,
     [ValidatePattern('\A(?:[0-9a-f]{4})+\z')]
     [string] $AccountHex,
@@ -17,8 +20,18 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $env:PSModulePath = Join-Path $PSHOME 'Modules'
 
+function ConvertFrom-HexArgument([string] $Value) {
+    -join $(for ($i = 0; $i -lt $Value.Length; $i += 4) {
+        [char][Convert]::ToUInt16($Value.Substring($i, 4), 16)
+    })
+}
+
 $serviceName = "${InstallName}SecureDesktop"
-$app = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) $InstallName
+$app = ConvertFrom-HexArgument $InstallDirHex
+if ($app -notmatch '\A[A-Za-z]:\\[^\\/:*?"<>|\x00-\x1f]+(?:\\[^\\/:*?"<>|\x00-\x1f]+)*\z' -or
+    $app -match '[. ](?:\\|\z)' -or [IO.Path]::GetFullPath($app) -ne $app) {
+    throw 'Expected an absolute local installation directory.'
+}
 $state = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) $serviceName
 $desktop = Join-Path $app 'rcr.exe'
 $serviceExe = Join-Path $state 'rcr-secure.exe'
@@ -67,24 +80,25 @@ function Assert-ProtectedItem([string] $Path, [int] $UnsafeRights = 0x500D0156, 
     }
 }
 
-function Assert-Ancestors([string] $Path) {
-    if ($Path -notmatch '\A[A-Za-z]:\\' -or
-        [IO.DriveInfo]::new([IO.Path]::GetPathRoot($Path)).DriveType -ne 'Fixed') {
+function Initialize-Directory([string] $Path, $Acl) {
+    $root = [IO.Path]::GetPathRoot($Path)
+    if ($root -notmatch '\A[A-Za-z]:\\\z' -or [IO.DriveInfo]::new($root).DriveType -ne 'Fixed') {
         throw "Expected a local fixed disk: $Path"
     }
-    for ($p = Split-Path -Parent $Path; $p; $p = Split-Path -Parent $p) {
-        Assert-ProtectedItem $p 0x100D0040
-        if ($p -eq [IO.Path]::GetPathRoot($p)) { break }
+    # A volume root cannot itself be renamed or deleted. Still reject DELETE_CHILD,
+    # WRITE_DAC and WRITE_OWNER there, and DELETE on every directory below it.
+    Assert-ProtectedItem $root 0x100C0040
+    $current = $root
+    foreach ($part in $Path.Substring($root.Length).Split('\')) {
+        $current = Join-Path $current $part
+        if (-not (Test-Path -LiteralPath $current)) {
+            # Create one level at a time and check it before traversing it.
+            [IO.Directory]::CreateDirectory($current, $Acl) | Out-Null
+        }
+        if ($current -eq $Path) { Assert-ProtectedItem $current }
+        else { Assert-ProtectedItem $current 0x100D0040 }
+        if (-not [IO.Directory]::Exists($current)) { throw "Expected a directory: $current" }
     }
-}
-
-function Initialize-Directory([string] $Path, $Acl) {
-    Assert-Ancestors $Path
-    if (-not (Test-Path -LiteralPath $Path)) {
-        [IO.Directory]::CreateDirectory($Path, $Acl) | Out-Null
-    }
-    Assert-ProtectedItem $Path
-    if (-not [IO.Directory]::Exists($Path)) { throw "Expected a directory: $Path" }
 }
 
 function Get-BridgeService {
@@ -211,6 +225,7 @@ function Save-Backup($Service) {
     }
     $rule = Get-HostFirewallRule
     $data = @{
+        client_path = $desktop
         files = $files
         registered = [bool]$Service
         running = ($Service -and $Service.State -eq 'Running')
@@ -232,7 +247,13 @@ function Restore-Backup {
         return
     }
     Assert-ProtectedItem $manifest -File
-    $backup = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+    $backup = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
+    # Journals created before directory selection always targeted Program Files.
+    $saved = $backup.PSObject.Properties['client_path']
+    $original = if ($saved) { $saved.Value } else {
+        Join-Path ([Environment]::GetFolderPath('ProgramFiles')) "$InstallName\rcr.exe"
+    }
+    if ($original -ne $desktop) { throw "Pending rollback belongs to $original." }
     if ($backup.registered) { Stop-BridgeService } else { Remove-BridgeService }
     for ($i = 0; $i -lt $paths.Count; $i++) {
         $sddl = $backup.files.PSObject.Properties["$i"]
@@ -272,13 +293,20 @@ function Restore-Backup {
     Remove-Backup
 }
 
-Initialize-Directory $app $appDir
 Initialize-Directory $state $privateDir
 $lockPath = Join-Path $state 'setup.lock'
 if (Test-Path -LiteralPath $lockPath) { Assert-ProtectedItem $lockPath -File }
 $lock = [IO.FileStream]::new($lockPath, 'OpenOrCreate',
     [Security.AccessControl.FileSystemRights]'ReadData,WriteData', 'None', 4096, 'None', (New-FileAcl))
 try {
+    if ([IO.File]::Exists($config)) {
+        Assert-ProtectedItem $config -File
+        $enrollment = [IO.File]::ReadAllText($config) | ConvertFrom-Json
+        if ($enrollment.client_path -ne $desktop) {
+            throw "Existing deployment belongs to $($enrollment.client_path)."
+        }
+    }
+    Initialize-Directory $app $appDir
     # Validate every existing managed path before any privileged replacement or deletion.
     $managed = $paths + @($log)
     $managed += @(Get-ChildItem -LiteralPath $app -Filter 'unins*' -Force | ForEach-Object FullName)
@@ -291,6 +319,9 @@ try {
     switch ($Action) {
         'Prepare' {
             Restore-Backup
+            if (-not [IO.File]::Exists($config) -and (Get-ChildItem -LiteralPath $app -Force | Select-Object -First 1)) {
+                throw 'Choose an empty directory for a new RCRemote installation.'
+            }
         }
         'Install' {
             if ([IO.Directory]::Exists($journal)) { throw 'A protected rollback is pending.' }
@@ -299,14 +330,12 @@ try {
                 Join-Path $PayloadDir $_
             }
             $deployment = if ([IO.File]::Exists($config)) {
-                Get-Content -LiteralPath $config -Raw | ConvertFrom-Json
+                [IO.File]::ReadAllText($config) | ConvertFrom-Json
             }
             if ($deployment) {
                 $UserSid = $deployment.user_sid
             } elseif (-not $UserSid -and $AccountHex) {
-                $account = -join $(for ($i = 0; $i -lt $AccountHex.Length; $i += 4) {
-                    [char][Convert]::ToUInt16($AccountHex.Substring($i, 4), 16)
-                })
+                $account = ConvertFrom-HexArgument $AccountHex
                 $UserSid = [Security.Principal.NTAccount]::new($account).
                     Translate([Security.Principal.SecurityIdentifier]).Value
             }

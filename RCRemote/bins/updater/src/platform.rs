@@ -366,9 +366,6 @@ impl Config {
             .and_then(|s| s.to_str())
             .and_then(|s| s.strip_prefix(".rcr-update-"))
             .ok_or_else(|| LaunchSetup.failed(0))?;
-        let target = win::machine_exe()
-            .and_then(local_path)
-            .map_err(|e| LaunchSetup.io(e))?;
         let installer = win::ElevatedSetup::start(setup, token).map_err(|e| LaunchSetup.io(e))?;
         let mut updated = None;
         let ready = loop {
@@ -383,6 +380,11 @@ impl Config {
             sleep(Duration::from_millis(150));
         };
         let startup = (|| {
+            // During a per-user migration Setup creates the machine record for
+            // the first time. Wait for its readiness signal before reading it.
+            let target = win::machine_exe()
+                .and_then(local_path)
+                .map_err(|e| StartCandidate.io(e))?;
             let mut child = self
                 .start_rcr_with_env(&target, &self.installed_hash, false, Some((CANDIDATE, "1")))
                 .map_err(|e| StartCandidate.io(e))?;

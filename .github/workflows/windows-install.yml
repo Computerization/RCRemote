@@ -5,12 +5,29 @@ on:
   pull_request:
     paths:
       - 'RCRemote/installer/**'
+      - 'RCRemote/bins/windows_install.rs'
+      - 'RCRemote/bins/app/src/paths.rs'
+      - 'RCRemote/bins/updater/src/**'
       - '.github/workflows/windows-install.yml'
 
 permissions:
   contents: read
 
 jobs:
+  windows-paths:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test Windows path discovery and updater handoff
+        shell: pwsh
+        run: |
+          cargo test --locked -p rcr-updater
+          if ($LASTEXITCODE) { throw 'Native updater tests failed.' }
+          cargo test --locked -p rcr --lib -- paths:: updater:: --test-threads=1
+
   installation-lifecycle:
     runs-on: windows-latest
     timeout-minutes: 15

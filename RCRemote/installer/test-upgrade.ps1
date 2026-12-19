@@ -12,6 +12,8 @@ $name = "RCRemote-Test-$id"
 $service = "${name}SecureDesktop"
 $root = Join-Path ([IO.Path]::GetTempPath()) $name
 $app = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) $name
+$appId = ([Guid]$id).ToString('B')
+$installKey = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\${appId}_is1"
 $state = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) $service
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User.Value
@@ -73,7 +75,7 @@ class Fixture : ServiceBase {
     & $csc /nologo /target:winexe /r:System.ServiceProcess.dll /r:System.Windows.Forms.dll "/out:$client" $fixture
     if ($LASTEXITCODE) { throw "Fixture compilation failed ($LASTEXITCODE)." }
     Copy-Item -LiteralPath $client -Destination $updater
-    & $Compiler /Q "/DAppVersion=$Version" "/DAppExe=$client" "/DUpdaterExe=$updater" "/DInstallName=$name" "/DInstallId=$id" "/O$build" "$PSScriptRoot/windows.iss"
+    & $Compiler /Q "/DAppVersion=$Version" "/DAppExe=$client" "/DUpdaterExe=$updater" "/DInstallName=$name" "/DInstallId={$appId" "/O$build" "$PSScriptRoot/windows.iss"
     if ($LASTEXITCODE) { throw "Setup compilation failed ($LASTEXITCODE)." }
     [pscustomobject]@{ Setup = (Join-Path $build 'rcr-windows-x64-machine-setup.exe'); Hash = (Get-FileHash $client).Hash; Build = $build }
 }
@@ -129,8 +131,18 @@ function Wait-TestProcess($Run, [bool] $Success) {
     }
 }
 
+function Assert-InstallLocation {
+    $location = Get-ItemPropertyValue -LiteralPath $installKey -Name 'InstallLocation'
+    if ($location.TrimEnd('\') -ne $app) { throw "Setup registered an unexpected install location: $location" }
+}
+
 function Assert-Version($Fixture, [string] $KeyHash = '', [string] $LocalPort = 'Any') {
+    Assert-InstallLocation
     $paths = @((Join-Path $app 'rcr.exe'), (Join-Path $app 'rcr-updater.exe'), (Join-Path $state 'rcr-secure.exe'))
+    $link = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) "$name.lnk"
+    if ((New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath -ne $paths[0]) {
+        throw 'Start menu shortcut points to a different installation.'
+    }
     foreach ($file in $paths) {
         if ((Get-FileHash -LiteralPath $file).Hash -ne $Fixture.Hash) { throw "Incorrect installed image: $file" }
         $raw = [Security.AccessControl.RawSecurityDescriptor]::new((Get-Acl -LiteralPath $file).Sddl)
@@ -144,7 +156,7 @@ function Assert-Version($Fixture, [string] $KeyHash = '', [string] $LocalPort = 
         ($rule | Get-NetFirewallApplicationFilter).Program -ne $paths[0]) {
         throw 'Unexpected firewall rule scope.'
     }
-    $deployment = Get-Content -LiteralPath (Join-Path $state 'secure-desktop.json') -Raw | ConvertFrom-Json
+    $deployment = Get-Content -LiteralPath (Join-Path $state 'secure-desktop.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($deployment.client_path -ne $paths[0] -or $deployment.user_sid -ne $sid) { throw 'Bridge enrollment changed.' }
     if ($KeyHash -and (Get-FileHash -LiteralPath (Join-Path $state 'secure-desktop.key')).Hash -ne $KeyHash) {
         throw 'Bridge key changed during upgrade.'
@@ -171,6 +183,7 @@ function Test-HealthVote($Fixture, [bool] $Accept) {
             if ($readyEvent) { $ready = $readyEvent.WaitOne(100) }
         }
         if (-not $ready) { throw "Setup never authorized the '$vote' vote." }
+        Assert-InstallLocation
         $voteEvent = [Threading.EventWaitHandle]::OpenExisting("Local\RCRemote-update-$token-$vote")
         $voteEvent.Set() | Out-Null
         Wait-TestProcess $run $Accept
@@ -219,11 +232,27 @@ try {
         Write-Host "Compiled all machine-Setup fixtures."
         return
     }
-    $outside = Join-Path $root 'wrong-destination'
+    $unsafeParent = (New-Item -ItemType Directory -Path (Join-Path $root 'unsafe')).FullName
+    $outside = Join-Path $unsafeParent 'wrong-destination'
+    $unsafeAcl = Get-Acl -LiteralPath $unsafeParent
+    $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+    $unsafeAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($users, 'DeleteSubdirectoriesAndFiles', 'Allow'))
+    Set-Acl -LiteralPath $unsafeParent -AclObject $unsafeAcl
     Wait-TestProcess (Start-Setup $first 'wrong-directory' @("/DIR=`"$outside`"")) $false
-    if (Test-Path -LiteralPath $outside) { throw 'Setup wrote to an arbitrary install directory.' }
+    if (Test-Path -LiteralPath $outside) { throw 'Setup wrote under an unsafe parent.' }
 
-    Wait-TestProcess (Start-Setup $first 'initial-install') $true
+    Wait-TestProcess (Start-Setup $first 'default-install') $true
+    Assert-Version $first
+    Uninstall-Fixture
+    if (Test-Path -LiteralPath $installKey) { throw 'Uninstall left a stale installation path.' }
+
+    $default = $app
+    $customParent = Join-Path ([IO.Path]::GetPathRoot($default)) "$name Apps"
+    $app = Join-Path $customParent ("RCRemote " + [char]0x8FDC + [char]0x7A0B)
+    Wait-TestProcess (Start-Setup $first 'custom-install' @("/DIR=`"$app`"")) $true
+    Assert-Version $first
+    Wait-TestProcess (Start-Setup $second 'redirect-upgrade' @("/DIR=`"$default`"")) $false
+    if (Test-Path -LiteralPath (Join-Path $default 'rcr.exe')) { throw 'Upgrade created a second installation.' }
     Assert-Version $first
     $keyHash = (Get-FileHash -LiteralPath (Join-Path $state 'secure-desktop.key')).Hash
     Get-NetFirewallRule -PolicyStore PersistentStore -Name "$name-host-udp-in" |
@@ -239,9 +268,12 @@ try {
     if ((Get-Service -Name $service -ErrorAction SilentlyContinue) -or
         (Get-NetFirewallRule -PolicyStore PersistentStore -Name "$name-host-udp-in" -ErrorAction SilentlyContinue) -or
         (Test-Path -LiteralPath (Join-Path $state 'secure-desktop.key')) -or
-        (Test-Path -LiteralPath (Join-Path $app 'rcr.exe'))) {
-        throw 'The uninstaller left behind a service, key or executable.'
+        (Test-Path -LiteralPath $installKey) -or
+        (Test-Path -LiteralPath (Join-Path $app 'rcr.exe')) -or
+        (Test-Path -LiteralPath (Join-Path $app 'rcr-updater.exe'))) {
+        throw 'The uninstaller left behind a service, key, registration or executable.'
     }
+    if (Test-Path -LiteralPath $customParent) { [IO.Directory]::Delete($customParent, $false) }
     $uninstallCompleted = $true
     Write-Host 'Machine install, protected upgrade, both rollback paths, and uninstall passed.'
 } catch {

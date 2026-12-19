@@ -27,7 +27,7 @@ use windows_sys::Win32::{
     System::SystemInformation::GetSystemDirectoryW,
     System::{Diagnostics::ToolHelp::*, Threading::*},
     UI::Shell::{
-        FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_ProgramFilesX64, FOLDERID_Programs,
+        FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs,
         SHGetKnownFolderPath, ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
         SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
     },
@@ -55,11 +55,9 @@ pub(super) fn local_app_data() -> Result<PathBuf> {
     known_folder(&FOLDERID_LocalAppData)
 }
 
-pub(super) fn machine_exe() -> Result<PathBuf> {
-    Ok(known_folder(&FOLDERID_ProgramFilesX64)?
-        .join("RCRemote")
-        .join("rcr.exe"))
-}
+#[path = "../../../windows_install.rs"]
+mod windows_install;
+pub(super) use windows_install::machine_exe;
 
 pub(super) fn retarget_legacy_shortcuts(images: &[PathBuf], machine: &Path) -> Result<()> {
     if images.is_empty() {
@@ -193,9 +191,7 @@ pub(super) fn legacy_startup_exe() -> Result<Option<PathBuf>> {
 }
 
 pub(super) fn registered_legacy_install() -> Result<Option<PathBuf>> {
-    const KEY: windows_sys::core::PCWSTR = windows_sys::w!(
-        "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{01A24BC1-9389-71B4-AD44-5708DBE4B0CE}_is1"
-    );
+    use windows_install::UNINSTALL_KEY as KEY;
     let Some(path) = user_string(KEY, windows_sys::w!("InstallLocation"))? else {
         return Ok(None);
     };
