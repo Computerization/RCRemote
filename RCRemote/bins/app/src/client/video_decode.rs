@@ -88,10 +88,29 @@ const FRAME_TICK: i64 = 166_667;
 
 #[cfg(windows)]
 const READBACK_BUDGET: Duration = Duration::from_millis(250);
+
+// A texture fence timeout can recur on every reconnect to this adapter.
+// Only change output for new H.264 decoders, never disturb a live decoder.
+#[cfg(windows)]
+static LAST_H264_TEXTURE_TIMEOUT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+fn prefer_readback(last: Option<Instant>, now: Instant) -> bool {
+    last.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(600))
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn texture_timeout_cooldown_expires() {
+    let at = Instant::now();
+    assert!(!prefer_readback(None, at));
+    assert!(prefer_readback(Some(at), at + Duration::from_secs(599)));
+    assert!(!prefer_readback(Some(at), at + Duration::from_secs(600)));
+}
 #[cfg(windows)]
 const READBACK_MAX_BACKOFF: Duration = Duration::from_millis(8);
 #[cfg(windows)]
-const ADVANCED_READBACK_BUDGET: Duration = Duration::from_millis(800);
+const STAGED_READBACK_BUDGET: Duration = Duration::from_millis(800);
 
 #[cfg(windows)]
 extern "C" {
@@ -240,6 +259,9 @@ impl H264Decoder {
                 }
                 Err(status) => {
                     self.texture_timed_out = status == gpu::TEXTURE_WAIT_TIMEOUT;
+                    if self.texture_timed_out && self.codec == VIDEO_CODEC_H264 {
+                        *LAST_H264_TEXTURE_TIMEOUT.lock().unwrap() = Some(Instant::now());
+                    }
                     rcremote::warn2!("video_gpu_decode_failed video_session=0x{:08x} codec={} epoch={} frame_id={frame_id} hresult={:#010x}",
                         self.video_session, self.codec, self.epoch, status as u32);
                     Err(DecodeError::HardwareUnavailable)
@@ -303,8 +325,8 @@ impl H264Decoder {
     }
 
     fn readback_budget(&self) -> Duration {
-        if !self.gpu && uses_advanced_decoder(self.codec) {
-            ADVANCED_READBACK_BUDGET
+        if !self.gpu {
+            STAGED_READBACK_BUDGET
         } else {
             READBACK_BUDGET
         }
@@ -394,7 +416,7 @@ fn hevc_texture_timeout_recovers_with_hardware_readback() {
         .expect("HEVC encoder produced no access unit");
     assert!(key.idr);
     let mut output = decoder.push(0, &key.bytes);
-    let deadline = Instant::now() + ADVANCED_READBACK_BUDGET;
+    let deadline = Instant::now() + STAGED_READBACK_BUDGET;
     while matches!(output, Ok((Decoded::Buffered, _))) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(2));
         output = decoder.read(None);
@@ -403,6 +425,48 @@ fn hevc_texture_timeout_recovers_with_hardware_readback() {
         panic!("HEVC hardware readback did not produce the first frame");
     };
     assert!(pixels[2] > 200 && pixels[1] < 24 && pixels[0] < 24);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires H.264 hardware encode and Windows Media Foundation"]
+fn h264_same_size_epoch_color_roundtrip() {
+    use crate::hardware_video::Encoder;
+    let size = [2560, 1440];
+    for (epoch, channel) in [(1, 2), (2, 1), (3, 0)] {
+        let mut decoder = H264Decoder::new(epoch, size, false, VIDEO_CODEC_H264).unwrap();
+        let mut encoder = Encoder::with_video_codec(size[0], size[1], 60, 11_000, VIDEO_CODEC_H264).unwrap();
+        let mut color = [0, 0, 0, 255];
+        color[channel] = 255;
+        let input = color.repeat((size[0] * size[1]) as usize);
+        let mut seen = false;
+        for id in 0..60 {
+            let Some(key) = encoder.push(&input, size[0] * 4, true).unwrap().1 else { continue };
+            assert!(key.idr);
+            let mut output = decoder.push(id, &key.bytes);
+            let deadline = Instant::now() + STAGED_READBACK_BUDGET;
+            while matches!(output, Ok((Decoded::Buffered, _))) && decoder.readback.is_some()
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(2));
+                output = decoder.read(None);
+            }
+            match output {
+                Ok((Decoded::Frame(FramePixels::Cpu(pixels)), Some(_))) => {
+                    for pixel in pixels.chunks_exact(4).step_by(8191) {
+                        for i in 0..3 {
+                            assert!(pixel[i].abs_diff(color[i]) < 32, "epoch={epoch} pixel={pixel:?}");
+                        }
+                    }
+                    seen = true;
+                    break;
+                }
+                Ok((Decoded::Buffered, _)) => continue,
+                _ => panic!("H.264 readback failed in epoch {epoch}"),
+            }
+        }
+        assert!(seen, "no output in epoch {epoch}");
+    }
 }
 
 #[derive(Default)]
@@ -587,13 +651,21 @@ impl VideoDecoder {
         let continuous = self
             .last_packet
             .is_some_and(|id| id.wrapping_add(1) == begin.frame_id);
-        let use_readback = if advanced {
+        let mut use_readback = if advanced {
             self.staged_output_codecs & (1 << wire_codec) != 0
                 || (wire_codec == VIDEO_CODEC_AV1
                     && AV1_READBACK_REQUIRED.load(std::sync::atomic::Ordering::Relaxed))
         } else {
             self.gpu_failed
         };
+        if !advanced && self.gpu_enabled && !use_readback && self.h264.is_none()
+            && begin.is_keyframe()
+            && prefer_readback(*LAST_H264_TEXTURE_TIMEOUT.lock().unwrap(), Instant::now())
+        {
+            self.gpu_failed = true;
+            use_readback = true;
+            rcremote::info!("video_texture_cooldown video_session=0x{:08x} codec={wire_codec} epoch={} gpu=0", self.video_session, packet.epoch);
+        }
         let mut want_gpu = self.gpu_enabled && !use_readback;
         if self
             .h264

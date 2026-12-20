@@ -4,6 +4,12 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.8.79
+
+- **Windows controller** — Clear the previous image when switching desktops, even at the same resolution. Monitor completed presentations and recover from H.264 texture timeouts, stalled readback and missed refresh notifications.
+- **Manual recovery** — If the toolbar responds but the picture stops updating, select Quality → Recover picture. This requests a fresh image and switches the current connection to adaptive desktop delta without reconnecting.
+- **Installer windows** — On the normal desktop, the host can warn the controller when a click targets an elevated window while RCRemote runs without elevation. RCRemote does not elevate automatically.
+
 ## v1.8.78
 
 - **Stay awake while idle** — The Windows desktop app and headless host request that the PC and display stay awake, including while minimized to the tray. The request ends on exit. Manual locking and enforced Windows lock policies still apply.

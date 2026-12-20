@@ -8,6 +8,12 @@ RCRemote controls Windows PCs and Macs that have enabled sharing. The Windows ap
 
 Windows x64 supports controller, host and relay roles. Linux x64 and macOS on Apple Silicon provide graphical controllers. Linux also has standalone relay builds. The final Intel Mac release is v1.5.0.
 
+## Frozen picture on a Windows controller
+
+Update the controller to v1.8.79 or later. If the toolbar still works, select Quality → Recover picture. This clears the old picture and uses adaptive desktop delta for this connection. Your saved codec preference applies on reconnect.
+
+If clicks fail only in elevated windows, check the permissions of RCRemote on the host. Updating both ends enables elevation warnings. A warning alone cannot confirm that Windows rejected a click.
+
 ## Windows idle sleep and locking
 
 Starting in v1.8.78, the desktop app and headless host request that Windows keep the system and display awake to avoid idle sleep and the lock that can follow it. This works without a connection and while minimized to the tray. Quitting releases the request without editing the power plan. Staying awake increases power use. Press Win + L to lock the PC when stepping away. Manual sleep, closing the lid, enforced lock policies, separate screen savers and lock on disconnect can still put the PC to sleep or lock it.

@@ -3,6 +3,7 @@
 use crate::tr;
 
 // Keep readable fallback messages for controllers predating transient notices.
+pub(crate) const INPUT_ELEVATION_MISMATCH: &str = "鼠标指针下的窗口进程已提升权限，当前被控端 RCRemote 进程未提升。若安装窗口无响应，请在被控机本地确认窗口是否可操作，并检查 RCRemote 的运行权限。";
 pub(crate) const INPUT_REJECTED: &str = "Windows 未接受输入。请检查窗口权限，必要时从被控端托盘以管理员身份重启 RCRemote。";
 pub(crate) const CAPTURE_RECOVERY: &str = "桌面采集停滞，已临时切换到 GDI。";
 pub(crate) const DECODE_RECOVERY: &str = "视频仍在到达，解码画面停滞，正在尝试恢复。";
@@ -324,6 +325,10 @@ struct Outbox {
     peer_accepts_video_decoder_caps: AtomicBool,
     #[cfg(windows)]
     gpu_decode_enabled: AtomicBool,
+    #[cfg(windows)]
+    reset_picture: AtomicBool,
+    #[cfg(windows)]
+    picture_interaction: AtomicBool,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     gpu_surface_formats: std::sync::atomic::AtomicU8,
     #[cfg(windows)]
@@ -705,7 +710,7 @@ impl Outbox {
         self.modes.wire.store(VIDEO_CODEC_DESKTOP, Ordering::Release);
         if requested == VideoMode::Auto {
             self.choose_with_selection(VideoMode::Auto, &mut selection);
-        } else if stalled {
+        } else if stalled && codec != VIDEO_CODEC_H264 {
             *self.modes.requested.lock().unwrap() = VideoMode::Desktop;
             self.choose_with_selection(VideoMode::H264, &mut selection);
         } else if codec == VIDEO_CODEC_H264 {
@@ -1268,13 +1273,24 @@ impl ClientHandle {
         self.send(MsgType::MouseMove, w.finish());
     }
 
+    #[cfg(windows)]
+    pub(crate) fn take_picture_interaction(&self) -> bool {
+        self.out.picture_interaction.swap(false, Ordering::AcqRel)
+    }
+
     pub fn send_mouse_button(&self, b: u8, down: bool) {
+        #[cfg(windows)]
+        if down {
+            self.out.picture_interaction.store(true, Ordering::Release);
+        }
         let mut w = Writer::new();
         w.u8(b).u8(u8::from(down));
         self.send(MsgType::MouseButton, w.finish());
     }
 
     pub fn send_wheel(&self, delta: i16, horizontal: bool) {
+        #[cfg(windows)]
+        self.out.picture_interaction.store(true, Ordering::Release);
         let mut w = Writer::new();
         w.i16(delta).u8(u8::from(horizontal));
         self.send(MsgType::MouseWheel, w.finish());
@@ -1328,6 +1344,12 @@ impl ClientHandle {
         writer.u8(monitor);
         resolution.write(&mut writer);
         self.send(MsgType::SetDisplayMode, writer.finish());
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn reset_picture(&self) {
+        self.out.reset_picture.store(true, Ordering::Release);
+        self.set_video_mode(VideoMode::Desktop);
     }
 
     pub fn request_keyframe(&self) {
@@ -1943,6 +1965,7 @@ fn take_video(
 
 struct Presentation {
     latest: LatestFrame,
+    notified: Option<Instant>,
     damage: DamageHistory,
     frames: u64,
     #[cfg(windows)]
@@ -1953,6 +1976,7 @@ impl Presentation {
     fn new() -> Self {
         Self {
             latest: LatestFrame::default(),
+            notified: None,
             damage: DamageHistory::default(),
             frames: 0,
             #[cfg(windows)]
@@ -1963,6 +1987,7 @@ impl Presentation {
     fn invalidate(&mut self) {
         self.latest.lock().unwrap().take();
         self.latest = LatestFrame::default();
+        self.notified = None;
         self.damage.clear();
     }
 
@@ -1989,7 +2014,13 @@ impl Presentation {
         self.damage = frame.damage;
         let frame = Arc::new(frame);
         let replaced = self.latest.lock().unwrap().replace(Arc::clone(&frame)).is_some();
-        if !replaced {
+        // A viewport change can discard the pending notification while the
+        // slot stays populated. Re-arm it without queueing individual images.
+        if !replaced || self.notified.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            self.notified = Some(Instant::now());
+            if replaced {
+                rcremote::info!("video_viewport_rewake session={:016x} epoch={} frame={}", frame.session, frame.epoch, frame.frame_id);
+            }
             if let Some(wake) = wake {
                 if events.send(NetEvent::Frame(self.latest.clone())).is_ok() {
                     wake();
@@ -2197,6 +2228,17 @@ fn receive(
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         decoder.set_surface_formats(out.gpu_surface_formats.load(Ordering::Acquire));
         #[cfg(windows)]
+        if out.reset_picture.swap(false, Ordering::AcqRel) {
+            presentation.invalidate();
+            presentation.clear_sink(&out);
+            decoder.reset_stream();
+            last_h264 = None;
+            first_picture = false;
+            stall.reset();
+            out.send(MsgType::RequestKeyFrame, Vec::new());
+            rcremote::info!("video_manual_recovery video_session=0x{video_session:08x} epoch={video_epoch}");
+        }
+        #[cfg(windows)]
         if decoder.set_gpu_enabled(out.gpu_decode_enabled.load(Ordering::Acquire)) {
             presentation.invalidate();
             presentation.clear_sink(&out);
@@ -2325,7 +2367,7 @@ fn receive(
                     window.rejected += 1;
                     continue;
                 };
-                if matches!(codec, VIDEO_CODEC_HEVC | VIDEO_CODEC_AV1) {
+                if matches!(codec, VIDEO_CODEC_HEVC | VIDEO_CODEC_AV1 | VIDEO_CODEC_H264) {
                     stall.input(request, Instant::now());
                 }
                 video_codec = codec_label(b);
@@ -2488,6 +2530,7 @@ fn receive(
                 let mut r = Reader::new(&f.payload);
                 if let (Ok(w), Ok(h), Ok(_), Ok(monitor)) = (r.u16(), r.u16(), r.u8(), r.u16()) {
                     video_epoch = f.seq;
+                    stall.reset();
                     presentation.invalidate();
                     #[cfg(windows)]
                     presentation.clear_sink(&out);
@@ -2546,6 +2589,7 @@ fn receive(
             Some(MsgType::DesktopAvailable) => {
                 if let [available @ 0..=1] = f.payload.as_slice() {
                     if *available == 0 {
+                        stall.reset();
                         blocked_epoch = Some(video_epoch);
                         decoder.reset_stream();
                         last_h264 = None;
@@ -2772,6 +2816,19 @@ mod tests {
     }
 
     #[test]
+    fn stalled_h264_switches_to_desktop_instead_of_retrying_the_same_codec() {
+        use super::{Outbox, VideoMode, VIDEO_CODEC_H264, VIDEO_CODEC_DESKTOP};
+        let out = Outbox::default();
+        let (events, _) = mpsc::channel();
+        out.modes.test_caps(1 << VIDEO_CODEC_H264);
+        out.choose(VideoMode::H264);
+        let attempt = out.video_codec.lock().unwrap().attempt().unwrap();
+        assert!(out.fallback_video(Some(attempt), None, true, &events, true));
+        assert_eq!(out.modes.wire.load(Ordering::Acquire), VIDEO_CODEC_DESKTOP);
+        assert!(out.video_codec.lock().unwrap().attempt().is_none());
+    }
+
+    #[test]
     fn h264_fallback_and_manual_reselect_only_accept_the_current_attempt() {
         use super::{codec, Command, Outbox, Presentation, VideoCodecSelection, VIDEO_CODEC_DESKTOP, VIDEO_CODEC_H264};
 
@@ -2849,6 +2906,16 @@ mod tests {
             presentation.clear_sink(&out);
             assert_eq!(sink_frames.try_recv(), Ok(None));
         }
+
+        // Losing the first UI notification must not strand the shared slot.
+        presentation.submit(make_frame(), &events, None);
+        assert!(incoming.try_recv().is_err());
+        presentation.notified = Some(std::time::Instant::now() - Duration::from_secs(2));
+        presentation.submit(make_frame(), &events, None);
+        let Ok(NetEvent::Frame(slot)) = incoming.try_recv() else { panic!("missing viewport retry") };
+        assert!(std::sync::Arc::ptr_eq(&slot, &presentation.latest));
+        presentation.invalidate();
+        assert!(slot.lock().unwrap().is_none());
 
         // The host has already switched codecs. While paused, wait for the
         // existing desktop-resume path to request an independent frame.
@@ -3180,6 +3247,26 @@ mod tests {
             assert_eq!(frame.data.as_slice(), pixels);
             true
         });
+
+        #[cfg(windows)]
+        {
+            // Recover in-place with an unconsumed picture in the old slot.
+            _handle.reset_picture();
+            let deadline = Instant::now() + timeout;
+            loop {
+                let message = control.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap().unwrap();
+                if message.msg_type == MsgType::RequestKeyFrame as u16
+                    && !_handle.out.reset_picture.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            send_video(2, 3);
+            wait_event(&events_rx, timeout, |event| {
+                let NetEvent::Frame(slot) = event else { return false };
+                slot.lock().unwrap().as_ref().is_some_and(|frame| frame.epoch == 2 && frame.frame_id == 3)
+            });
+        }
 
         send_video(3, 1);
         writer.send(&Frame::new(MsgType::Disconnect, 0, Vec::new())).unwrap();

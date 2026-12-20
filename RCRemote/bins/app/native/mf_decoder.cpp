@@ -744,7 +744,9 @@ class Decoder {
         auto& slot = frames[firstFrame];
         const HRESULT hr = slot.dxgi ? readTexture(slot, dst, waitMs) : readMemory(slot, dst);
         if (slot.dxgi && hr == DXGI_ERROR_WAS_STILL_DRAWING) {
-            if (advanced && Clock::now() - slot.submitted >= compressedOutputWait)
+            // A wedged staging copy can also starve H.264 indefinitely.
+            // Let push() switch to software at the next independent frame.
+            if (Clock::now() - slot.submitted >= compressedOutputWait)
                 return DXGI_ERROR_WAIT_TIMEOUT;
             return mapPending;
         }
@@ -1006,8 +1008,11 @@ public:
         auto& slot = frames[firstFrame];
         if (!slot.renderReady) return E_UNEXPECTED;
         BOOL complete = FALSE;
+        // Permit the driver to flush on delayed polls. Keep the normal fast
+        // path non-flushing and never spin or wait on the receive thread.
+        const auto age = Clock::now() - slot.submitted;
         const HRESULT ready = immediate->GetData(slot.renderReady.Get(), &complete,
-            sizeof(complete), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            sizeof(complete), age < std::chrono::milliseconds(16) ? D3D11_ASYNC_GETDATA_DONOTFLUSH : 0);
         if (FAILED(ready)) return ready;
         if (ready != S_OK || !complete) {
             // A busy GPU is not a decoder failure. Never block packet processing

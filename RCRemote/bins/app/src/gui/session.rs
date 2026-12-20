@@ -1433,8 +1433,9 @@ impl Session {
                 }
                 NetEvent::Connecting(message) => self.status = message,
                 NetEvent::Error(message) => {
-                    use crate::client::{CAPTURE_RECOVERY, DECODE_RECOVERY, INPUT_REJECTED};
+                    use crate::client::{CAPTURE_RECOVERY, DECODE_RECOVERY, INPUT_ELEVATION_MISMATCH, INPUT_REJECTED};
                     let notice = match message.as_str() {
+                        INPUT_ELEVATION_MISMATCH => tr!("目标窗口以管理员身份运行。若点击无响应，请检查被控端 RCRemote 的运行权限。", "The target window is elevated. If clicks have no effect, check RCRemote permissions on the host."),
                         INPUT_REJECTED => tr!(INPUT_REJECTED, "Windows rejected input. Check window permissions. If needed, restart RCRemote as administrator from the host tray."),
                         CAPTURE_RECOVERY => tr!(CAPTURE_RECOVERY, "Desktop capture stalled. Temporarily switched to GDI."),
                         DECODE_RECOVERY => tr!(DECODE_RECOVERY, "Video is arriving but decoding has stalled. Trying to recover."),
@@ -1458,7 +1459,13 @@ impl Session {
                 }
                 NetEvent::DisplayModes(modes) => self.modes = Some(modes),
                 NetEvent::ScreenInfo { w, h, monitor, monitors } => {
-                    self.texture.invalidate();
+                    // UAC and the user desktop often have identical geometry.
+                    // Never leave the previous desktop bound to the new stream.
+                    self.texture = VideoTexture::default();
+                    #[cfg(windows)]
+                    if let Some(handle) = &self.handle {
+                        handle.take_picture_interaction();
+                    }
                     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                     {
                         self.gpu_video.clear();
@@ -1692,7 +1699,25 @@ impl Session {
         self.monitor = frame.monitor;
         self.actual_true_color = frame.true_color;
         self.actual_codec = frame.codec_label;
+        #[cfg(windows)]
+        if self.handle.as_ref().is_some_and(ClientHandle::take_picture_interaction) {
+            self.texture.note_interaction(start);
+        }
         let bytes = self.texture.submit(ctx, frame);
+        #[cfg(windows)]
+        let mut bytes = bytes;
+        #[cfg(windows)]
+        if self.texture.refresh_due(start, frame.hardware_video && bytes == 0) {
+            // The decoder is producing complete but identical pictures. Rebind
+            // the next full canvas once; do not classify still content as a fault.
+            self.texture.handle = None;
+            self.texture.invalidate();
+            bytes = self.texture.submit(ctx, frame);
+            if let Some(handle) = &self.handle {
+                handle.request_keyframe();
+            }
+            rcremote::info!("video_static_refresh video_session=0x{:08x} epoch={} frame_id={}", frame.session as u32, frame.epoch, frame.frame_id);
+        }
         self.presentation.record(frame, start, bytes);
     }
 
@@ -1967,6 +1992,7 @@ impl Session {
             // composition to the GL layer while any floating controls are up.
             let direct = self.native_viewport.load(Ordering::Acquire)
                 && self.menu.is_none() && !self.overlay && self.status.is_empty()
+                && !self.control_notice.as_ref().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(8))
                 && (self.view_only || !self.input.awaiting_rearm())
                 && self.handle.as_ref().and_then(ClientHandle::download_progress).is_none()
                 && !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false));
@@ -2335,6 +2361,20 @@ impl Session {
         {
             if let Some(handle) = &self.handle {
                 handle.request_keyframe();
+            }
+        }
+        #[cfg(windows)]
+        if row(ui, tr!("恢复画面", "Recover picture"),
+            tr!("重置解码器，本次连接切换到自适应桌面差分，绕过硬件视频路径。", "Reset decoding and switch this connection to adaptive desktop delta, bypassing hardware video."),
+            false, self.handle.is_some() && self.desktop_available)
+        {
+            if let Some(handle) = &self.handle {
+                self.gpu_video.recover(handle);
+                self.pending_frame = None;
+                self.handover_frame = None;
+                self.texture = VideoTexture::default();
+                self.menu = None;
+                self.control_notice = Some((Instant::now(), tr!("已请求新画面，本次连接使用兼容显示。", "Requested a fresh picture using compatibility rendering.").into()));
             }
         }
     }
@@ -2981,6 +3021,10 @@ impl PresentationStats {
         let elapsed = prepared - since;
         if elapsed >= PRESENTATION_WINDOW {
             let fps = self.prepare.count() as f64 / elapsed.as_secs_f64();
+            // Keep upload activity distinct from frames merely prepared by the UI.
+            rcremote::info!("video_render video_session=0x{:08x} epoch={} frame_id={} frames={} gpu={} bytes={} ready={} fps={fps:.1}",
+                frame.session as u32, frame.epoch, frame.frame_id, self.prepare.count(),
+                u8::from(is_gpu), self.upload_bytes, self.prepare.count().saturating_sub(self.unchanged));
             rcremote::info!(
                 "[client:{:016x}] render window_ms={} frame={} submitted={} fps={fps:.1} upload_bytes={} unchanged={} ready_to_prepare_ms={} texture_prepare_ms={} submit_gap_ms={} submit_gap_p90_p99_ms={} ready_p90_p99_ms={} prepare_p90_p99_ms={}",
                 frame.session, elapsed.as_millis(), frame.frame_id, self.prepare.count(), self.upload_bytes, self.unchanged, self.wait, self.prepare,
@@ -3009,6 +3053,9 @@ pub(super) mod tests {
         session.events = Some(rx);
         session.file_notice = Some((Instant::now(), "receipt".into()));
         tx.send(NetEvent::Error(crate::client::INPUT_REJECTED.into())).unwrap();
+        session.poll();
+        assert!(session.control_notice.take().is_some());
+        tx.send(NetEvent::Error(crate::client::INPUT_ELEVATION_MISMATCH.into())).unwrap();
         session.poll();
         assert!(session.control_notice.is_some());
         assert_eq!(session.file_notice.as_ref().unwrap().1, "receipt");
@@ -3315,6 +3362,25 @@ pub(super) mod tests {
             assert!(old_slot.lock().unwrap().is_none());
             assert_eq!(session.size, [2, 2]);
         }
+    }
+
+    #[test]
+    fn same_size_desktop_transition_drops_the_previous_texture() {
+        let mut session = Session::new(1, "Viewer".into());
+        let (events, rx) = std::sync::mpsc::channel();
+        session.events = Some(rx);
+        let ctx = Context::default();
+        session.screen_size = [2, 2];
+        session.present(&ctx, &synthetic_frame(2, 2, 0, 2, 57));
+        let previous = session.texture.handle.as_ref().unwrap().id();
+        events.send(NetEvent::SecureDesktop(0)).unwrap();
+        events.send(NetEvent::ScreenInfo { w: 2, h: 2, monitor: 0, monitors: 1 }).unwrap();
+        session.poll();
+        assert!(session.texture.handle.is_none());
+        queue_frame(&events, synthetic_frame(2, 2, 0, 3, 88));
+        session.poll();
+        session.present_pending_frame(&ctx);
+        assert_ne!(session.texture.handle.as_ref().unwrap().id(), previous);
     }
 
     #[test]

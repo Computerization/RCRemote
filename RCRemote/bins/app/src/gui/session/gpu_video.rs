@@ -1,6 +1,6 @@
 //! Windows video presentation on the egui Glow context.
 
-use super::video_plane::Plane;
+use super::video_plane::{Plane, Presentation};
 use eframe::{egui, egui_glow, glow};
 use glow::HasContext as _;
 use std::ffi::{c_char, c_void, CStr};
@@ -59,12 +59,27 @@ impl GpuVideo {
             }
             FAILED if self.decoder_enabled => {
                 self.decoder_enabled = false;
-                self.clear();
                 handle.set_video_sink(None);
+                self.latest = None;
+                self.plane.lock().unwrap().disconnect();
                 handle.gpu_decode_failed();
             }
             _ => {}
         }
+    }
+
+    pub(super) fn recover(&mut self, handle: &crate::client::ClientHandle) {
+        // Disable both presentation paths for this connection only. A late
+        // probe callback must not enable direct rendering again.
+        if let Some(state) = self.state.take() {
+            state.store(FAILED, Ordering::Release);
+        }
+        handle.set_video_sink(None);
+        self.latest = None;
+        self.plane.lock().unwrap().disconnect();
+        self.decoder_enabled = false;
+        handle.set_gpu_decode_enabled(false);
+        handle.reset_picture();
     }
 
     pub(super) fn accepts_frames(&self) -> bool {
@@ -96,31 +111,51 @@ impl GpuVideo {
                 }
                 let hwnd = unsafe { WindowFromDC(wglGetCurrentDC()) } as usize;
                 if current == PROBE && can_probe_plane && hwnd != 0 {
-                    state.store(READY, Ordering::Release);
+                    let _ = state.compare_exchange(PROBE, READY, Ordering::AcqRel, Ordering::Acquire);
                     ctx.request_repaint_of(viewport);
                     return;
                 }
-                if let Some(texture) = &texture {
-                    let mut slot = plane.lock().unwrap();
-                    if direct {
-                        let dst = info.viewport_in_pixels();
-                        if let Some(started) = slot.show(
-                            hwnd,
-                            [dst.left_px, dst.top_px, dst.width_px, dst.height_px],
-                            texture,
-                        ) {
-                            if !started {
-                                ctx.request_repaint_after_for(
-                                    std::time::Duration::from_millis(16),
-                                    viewport,
-                                );
-                            }
+                let texture = if let Some(texture) = &texture {
+                    let presentation = {
+                        let mut slot = plane.lock().unwrap();
+                        if state.load(Ordering::Acquire) == FAILED {
                             return;
                         }
-                    } else {
-                        slot.suspend();
+                        let dst = info.viewport_in_pixels();
+                        slot.paint(
+                            hwnd,
+                            [dst.left_px, dst.top_px, dst.width_px, dst.height_px],
+                            direct,
+                            texture,
+                        )
+                    };
+                    match presentation {
+                        Presentation::Direct => return,
+                        Presentation::Empty => {
+                            // The GUI notification can arrive just before the sink.
+                            ctx.request_repaint_after_for(
+                                std::time::Duration::from_millis(100),
+                                viewport,
+                            );
+                            return;
+                        }
+                        Presentation::Pending => {
+                            ctx.request_repaint_after_for(
+                                std::time::Duration::from_millis(16),
+                                viewport,
+                            );
+                            return;
+                        }
+                        Presentation::Cpu => {
+                            state.store(FAILED, Ordering::Release);
+                            ctx.request_repaint_of(viewport);
+                            return;
+                        }
+                        Presentation::Composited(texture) => Some(texture),
                     }
-                }
+                } else {
+                    None
+                };
                 let result = unsafe {
                     Interop::load()
                         .ok_or("WGL_NV_DX_interop2 unavailable")
@@ -138,7 +173,7 @@ impl GpuVideo {
                 };
                 match result {
                     Ok(()) if current == PROBE => {
-                        state.store(READY, Ordering::Release);
+                        let _ = state.compare_exchange(PROBE, READY, Ordering::AcqRel, Ordering::Acquire);
                         ctx.request_repaint_of(viewport);
                     }
                     Err(reason) => {

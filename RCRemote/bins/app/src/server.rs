@@ -26,6 +26,9 @@ use std::time::{Duration, Instant};
 
 mod bulk;
 mod caret;
+mod input_elevation;
+
+use crate::client::INPUT_ELEVATION_MISMATCH;
 
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -720,6 +723,7 @@ pub(crate) fn handle_client_with_offer(
     let mut last_input_report = last_stat;
     let mut controls = 0;
     let mut caret = caret::Tracker::default();
+    let mut input_elevation = input_elevation::Tracker::default();
     let mut audio = None;
     let mut dispatch = Timing::default();
     let mut input_window = Timing::default();
@@ -840,7 +844,7 @@ pub(crate) fn handle_client_with_offer(
                     _ => {}
                 }
                 InputInjector::take_rejected();
-                if let Err(reason) = handle_control(frame, &state, &writer, session, input_desktop) {
+                if let Err(reason) = handle_control(frame, &state, &writer, session, input_desktop, &mut input_elevation) {
                     break reason;
                 }
                 if input {
@@ -938,6 +942,7 @@ fn handle_control(
     writer: &Mutex<ConnWriter>,
     session: u64,
     input_desktop: Option<InputDesktop>,
+    input_elevation: &mut input_elevation::Tracker,
 ) -> Result<(), String> {
     let mt = match MsgType::from_u16(f.msg_type) {
         Some(m) => m,
@@ -1009,9 +1014,20 @@ fn handle_control(
             let mut r = Reader::new(&f.payload);
             let button = r.u8()?;
             let down = r.u8()? == 1;
+            // Take the cursor hit before submitting the press, which can change the window.
+            // The normal input gate below still runs before any injection or reporting.
+            let elevation = if down && button <= 3 {
+                input_elevation.sample(input_desktop, is_prelogin())
+            } else {
+                None
+            };
             let mut s = state.lock().unwrap();
             if let Some(desktop) = s.input_desktop().filter(|desktop| Some(*desktop) == input_desktop) {
                 s.update_held_input(desktop, HeldInput::Button(button), down);
+                drop(s);
+                if let Some(elevation) = elevation {
+                    input_elevation.report(elevation, session, writer);
+                }
             }
         }
         MsgType::MouseWheel => {

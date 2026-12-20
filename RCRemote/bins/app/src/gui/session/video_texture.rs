@@ -14,9 +14,35 @@ pub(super) struct VideoTexture {
     baseline: Option<FrameStamp>,
     full_image: Option<Arc<ColorImage>>,
     video_pixels: Option<Arc<Vec<u8>>>,
+    #[cfg(windows)]
+    interaction: Option<std::time::Instant>,
+    #[cfg(windows)]
+    refreshed: Option<std::time::Instant>,
 }
 
 impl VideoTexture {
+    #[cfg(windows)]
+    pub(super) fn note_interaction(&mut self, now: std::time::Instant) {
+        if self.refreshed.is_none_or(|t| now.duration_since(t).as_secs() >= 15) {
+            self.interaction.get_or_insert(now);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn refresh_due(&mut self, now: std::time::Instant, identical: bool) -> bool {
+        if !identical {
+            self.interaction = None;
+            return false;
+        }
+        let Some(at) = self.interaction else { return false };
+        let elapsed = now.duration_since(at);
+        if elapsed.as_millis() < 1500 { return false; }
+        self.interaction = None;
+        if elapsed.as_secs() >= 4 { return false; }
+        self.refreshed = Some(now);
+        true
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.baseline = None;
         self.full_image = None;
@@ -317,6 +343,27 @@ mod tests {
             .map(|pixel| Color32::from_rgb(pixel[2], pixel[1], pixel[0]))
             .collect();
         assert_eq!(*canvas, rgba);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn static_recovery_requires_input_cancels_on_change_and_has_a_cooldown() {
+        use std::time::{Instant, Duration};
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut video = VideoTexture::default();
+        assert!(!video.refresh_due(t, true));
+        video.note_interaction(t);
+        assert!(!video.refresh_due(at(500), false));
+        assert!(!video.refresh_due(at(1600), true));
+        video.note_interaction(at(1700));
+        video.note_interaction(at(2100));
+        assert!(!video.refresh_due(at(3199), true));
+        assert!(video.refresh_due(at(3200), true));
+        video.note_interaction(at(3500));
+        assert!(!video.refresh_due(at(6000), true));
+        video.note_interaction(at(22000));
+        assert!(!video.refresh_due(at(29000), true));
     }
 
     #[test]
