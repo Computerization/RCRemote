@@ -364,6 +364,7 @@ pub struct SessionState {
     pub want_keyframe: bool,
     pub paused: bool,
     pub injector: InputInjector,
+    pub(crate) last_motion: Option<Instant>,
     input_session: u64,
     desktop_input_blocked: bool,
     pub(crate) desktop_interrupted_by_input: bool,
@@ -672,6 +673,7 @@ pub(crate) fn handle_client_with_offer(
         want_keyframe: true,
         paused: false,
         injector: InputInjector::new(),
+        last_motion: None,
         input_session: session,
         desktop_input_blocked: false,
         desktop_interrupted_by_input: false,
@@ -723,6 +725,8 @@ pub(crate) fn handle_client_with_offer(
     let mut input_window = Timing::default();
     let mut moves = 0;
     let mut desktop_blocked = 0;
+    let mut rejection_notice = None::<Instant>;
+    let mut rejected = 0u64;
     let reason = loop {
         if util::is_shutdown() {
             break "程序退出".to_string();
@@ -835,10 +839,22 @@ pub(crate) fn handle_client_with_offer(
                     }
                     _ => {}
                 }
+                InputInjector::take_rejected();
                 if let Err(reason) = handle_control(frame, &state, &writer, session, input_desktop) {
                     break reason;
                 }
                 if input {
+                    let missed = InputInjector::take_rejected();
+                    if missed != 0 {
+                        rejected += u64::from(missed);
+                        if rejection_notice.is_none_or(|last| last.elapsed() >= Duration::from_secs(8)) {
+                            rejection_notice = Some(Instant::now());
+                            warn2!("[host:{session:016x}] input_rejected total={rejected}");
+                            let mut message = Writer::new();
+                            message.str(crate::client::INPUT_REJECTED);
+                            let _ = writer.lock().unwrap().send(&Frame::new(MsgType::Error, 0, message.finish()));
+                        }
+                    }
                     controls += 1;
                     moves += u64::from(kind == Some(MsgType::MouseMove));
                     let elapsed = started.elapsed();
@@ -982,7 +998,10 @@ fn handle_control(
                 Some(InputDesktop::Secure(epoch)) => forward_secure_input(epoch, || {
                     crate::secure_desktop::inject_mouse(epoch, msg);
                 }),
-                Some(InputDesktop::Normal) => s.injector.inject_mouse(msg),
+                Some(InputDesktop::Normal) => {
+                    s.injector.inject_mouse(msg);
+                    s.last_motion = Some(Instant::now());
+                }
                 None => {}
             }
         }

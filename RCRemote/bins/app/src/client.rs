@@ -1,6 +1,12 @@
 //! 主控的输入发送与接收解码独立运行，绘制只取最新的完整画布。
 
 use crate::tr;
+
+// Keep readable fallback messages for controllers predating transient notices.
+pub(crate) const INPUT_REJECTED: &str = "Windows 未接受输入。请检查窗口权限，必要时从被控端托盘以管理员身份重启 RCRemote。";
+pub(crate) const CAPTURE_RECOVERY: &str = "桌面采集停滞，已临时切换到 GDI。";
+pub(crate) const DECODE_RECOVERY: &str = "视频仍在到达，解码画面停滞，正在尝试恢复。";
+
 #[cfg(windows)]
 use crate::clip_files;
 use crate::clip_sync::{
@@ -2176,6 +2182,7 @@ fn receive(
         };
         if let Some((elapsed, attempt)) = stall.stalled(request, now).zip(selection.attempt()) {
             stall.reset();
+            emit(events, NetEvent::Error(DECODE_RECOVERY.into()));
             if decoder.try_staged_output(wire) {
                 last_h264 = None;
                 last_recovery = now;

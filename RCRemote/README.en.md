@@ -14,6 +14,8 @@ Starting with v1.8.72, the Windows machine-wide installer lets you choose a fold
 
 ## Windows lock screen, sign-in, and UAC
 
+If an installer is unresponsive after UAC approval, right-click the RCRemote tray icon on the host and choose **Restart as administrator**. This option requires a machine installation and an administrator running with a limited UAC split token. Cancel to keep the current session. Approval requires reconnecting and grants elevated control to all authorized users. Proceed only if you trust them. Quit and launch normally when finished and before updating.
+
 Machine Setup configures the secure desktop service to stream the lock screen, Windows sign-in screen, and UAC administrator prompts in the existing remote session window. **Install the machine-wide Setup for v1.8.75 or later on the host.** Version 1.8.75 fixes bridge startup for desktop-app direct and organization connections, bridge connection failures under standard user permissions, and competing secure desktop frame readers across multiple windows. Updating only the controller does not fix an older host's bridge.
 
 After installation, open RCRemote as the Windows account enrolled during Setup and check the secure desktop status in Settings:

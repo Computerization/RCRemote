@@ -110,6 +110,8 @@ fn main() {
                 i += 1;
                 token = value(i).clone();
             }
+            #[cfg(windows)]
+            "--admin-restart" if args.len() == 2 => {}
             "--hide" => hide = true,
             "--help" | "-h" => {
                 print_help();
@@ -149,7 +151,7 @@ fn main() {
     // or forward sensitive connection parameters to another process.
     #[cfg(windows)]
     let _gui_instance = if mode.is_empty() {
-        match gui_instance::acquire() {
+        match gui_instance::acquire(args.get(1).is_some_and(|arg| arg == "--admin-restart")) {
             Ok(Some(instance)) => Some(instance),
             Ok(None) if code.is_empty() && token.is_empty() => return,
             Ok(None) => {

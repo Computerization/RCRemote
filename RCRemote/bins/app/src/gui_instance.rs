@@ -37,7 +37,7 @@ impl Drop for OwnedMutex {
 }
 
 /// Returns a guard for the lifetime of the GUI, or None after restoring its peer.
-pub(crate) fn acquire() -> Result<Option<Instance>, Box<dyn std::error::Error>> {
+pub(crate) fn acquire(wait_for_exit: bool) -> Result<Option<Instance>, Box<dyn std::error::Error>> {
     let exe = std::env::current_exe()?.canonicalize()?;
     let install = exe.parent().ok_or("missing installation directory")?;
     let name = scope_name(install.as_os_str(), &user_sid()?);
@@ -48,7 +48,7 @@ pub(crate) fn acquire() -> Result<Option<Instance>, Box<dyn std::error::Error>> 
     }
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut wait_ms = 0;
+    let mut wait_ms = if wait_for_exit { 10_000 } else { 0 };
     loop {
         match unsafe { WaitForSingleObject(mutex.0, wait_ms) } {
             WAIT_OBJECT_0 | WAIT_ABANDONED => {

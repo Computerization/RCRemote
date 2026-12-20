@@ -552,6 +552,26 @@ impl Capturer {
         }
     }
 
+    pub(crate) fn recover_silent_dxgi(&mut self) -> bool {
+        if !matches!(self.inner, Backend::Dxgi(Some(_))) || self.recovering
+            || self.secure_streaming || crate::secure_desktop::secure_active()
+            || !is_input_desktop().unwrap_or(false)
+        {
+            return false;
+        }
+        // Release duplication before BitBlt. Never transmit this probe frame.
+        self.inner = Backend::Dxgi(None);
+        self.needs_keyframe = true;
+        let Ok(mut gdi) = GdiCapturer::new(self.monitor_index) else { return false };
+        if gdi.grab().is_err() || !is_input_desktop().unwrap_or(false)
+            || crate::secure_desktop::secure_active()
+        {
+            return false;
+        }
+        self.set_gdi(gdi);
+        true
+    }
+
     fn dxgi_failed(&mut self, stage: &str, error: String) -> Result<Grab, String> {
         // 先释放 DXGI 资源，GDI 才能取得屏幕 DC。
         self.inner = Backend::Dxgi(None);
@@ -731,6 +751,18 @@ mod tests {
         cap.schedule_gdi_reprobe(now);
         assert!(cap.take_due_gdi_reprobe(now));
         assert!(!cap.take_due_gdi_reprobe(now));
+    }
+
+    #[test]
+    #[ignore = "requires an unlocked Windows desktop and an available DXGI output"]
+    fn live_silent_dxgi_recovery_starts_a_fresh_frame() {
+        let mut cap = Capturer::new_with(0, false).unwrap();
+        assert_eq!(cap.backend_name(), "DXGI");
+        cap.needs_keyframe = false;
+        assert!(cap.recover_silent_dxgi());
+        assert!(cap.needs_keyframe && cap.fallback_retry.is_some());
+        assert_eq!(cap.backend_name(), "GDI");
+        assert!(matches!(cap.grab_stream(false, false), Ok(Some(Captured::Pixels(_)))));
     }
 
     #[test]

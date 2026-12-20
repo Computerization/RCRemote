@@ -53,14 +53,51 @@ impl Default for InputInjector {
     }
 }
 
+#[cfg(windows)]
+thread_local! {
+    static REJECTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(windows)]
+fn submit(inputs: &[INPUT]) -> bool {
+    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    record_result(inputs.len() as u32, sent)
+}
+
+#[cfg(windows)]
+fn record_result(expected: u32, sent: u32) -> bool {
+    let missing = expected.saturating_sub(sent);
+    if missing != 0 {
+        REJECTED.with(|count| count.set(count.get().saturating_add(missing)));
+    }
+    missing == 0
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn rejected_input_counts_are_partial_and_thread_local() {
+    assert!(record_result(1, 1));
+    assert!(!record_result(2, 1));
+    assert!(!record_result(1, 0));
+    assert_eq!(std::thread::spawn(InputInjector::take_rejected).join().unwrap(), 0);
+    assert_eq!(InputInjector::take_rejected(), 2);
+    assert_eq!(InputInjector::take_rejected(), 0);
+}
+
 impl InputInjector {
+    /// Counts only this dispatch thread. Windows does not report the cause of UIPI blocks.
+    #[cfg(windows)]
+    pub fn take_rejected() -> u32 {
+        REJECTED.with(|count| count.replace(0))
+    }
+
     pub fn new() -> Self {
         InputInjector { last_abs: (0, 0) }
     }
 
     #[cfg(windows)]
     pub fn inject_mouse(&mut self, m: MouseMsg) {
-        unsafe {
+        {
             match m {
                 MouseMsg::Move { x, y, abs, w, h } => {
                     if abs && w > 1 && h > 1 {
@@ -80,7 +117,7 @@ impl InputInjector {
                                 },
                             },
                         };
-                        SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                        submit(&[input]);
                         self.last_abs = (nx, ny);
                     } else {
                         let input = INPUT {
@@ -96,7 +133,7 @@ impl InputInjector {
                                 },
                             },
                         };
-                        SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                        submit(&[input]);
                     }
                 }
                 MouseMsg::Button { button, down } => {
@@ -120,7 +157,7 @@ impl InputInjector {
                             },
                         },
                     };
-                    SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                    submit(&[input]);
                 }
             }
         }
@@ -142,17 +179,17 @@ impl InputInjector {
                 input
             }
         };
-        unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) == 1 }
+        submit(&[input])
     }
 
     #[cfg(windows)]
     pub fn inject_key(&mut self, k: KeyMsg) {
-        unsafe {
+        {
             match k {
                 KeyMsg::Down { vk, scancode, extended } | KeyMsg::Up { vk, scancode, extended } => {
                     let down = matches!(k, KeyMsg::Down { .. });
                     let input = keyboard_input(vk, scancode, extended, down);
-                    SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+                    submit(&[input]);
                 }
                 KeyMsg::Unicode(units) => {
                     for u in units {
@@ -180,7 +217,7 @@ impl InputInjector {
                                 },
                             },
                         };
-                        SendInput(&[down, up], std::mem::size_of::<INPUT>() as i32);
+                        if !submit(&[down, up]) { break; }
                     }
                 }
             }

@@ -4,6 +4,12 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.8.77
+
+- **Elevated windows** — On Windows machine installs, administrators with a split UAC token can choose “Restart as administrator” in the tray. Approval disconnects current sessions. All authorized users can control elevated windows after reconnecting. Quit and launch normally when done.
+- **Input feedback** — The controller warns when Windows rejects input. Separate messages identify decoder stalls and capture recovery.
+- **Capture recovery** — When the Windows cursor moves continuously during remote control but DXGI returns neither desktop nor pointer updates, the host tries GDI temporarily and retries DXGI.
+
 ## v1.8.76
 
 - **Direct transfers** — Drop files into the session to save them on the updated host's desktop. Duplicate names receive a number. The receipt shows the final name after verification. If no desktop is available, files go to Received.

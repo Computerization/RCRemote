@@ -425,6 +425,7 @@ pub struct Session {
     monitors: usize,
     modes: Option<DisplayModes>,
     files: Option<Vec<(String, u64)>>,
+    control_notice: Option<(Instant, String)>,
     file_notice: Option<(Instant, String)>,
     fps: u32,
     kbps: u32,
@@ -588,6 +589,7 @@ impl Session {
             monitors: 0,
             modes: None,
             files: None,
+            control_notice: None,
             file_notice: None,
             fps: 0,
             kbps: 0,
@@ -1352,6 +1354,7 @@ impl Session {
     }
 
     fn detach(&mut self) {
+        self.control_notice = None;
         if let Some((rate, _)) = self.bitrate_edit.take() {
             let previous = self.current_preferences();
             self.bitrate = rate;
@@ -1428,7 +1431,20 @@ impl Session {
                     self.on_connected(route, peer);
                     lifecycle = Some(Lifecycle::Connected);
                 }
-                NetEvent::Connecting(message) | NetEvent::Error(message) => self.status = message,
+                NetEvent::Connecting(message) => self.status = message,
+                NetEvent::Error(message) => {
+                    use crate::client::{CAPTURE_RECOVERY, DECODE_RECOVERY, INPUT_REJECTED};
+                    let notice = match message.as_str() {
+                        INPUT_REJECTED => tr!(INPUT_REJECTED, "Windows rejected input. Check window permissions. If needed, restart RCRemote as administrator from the host tray."),
+                        CAPTURE_RECOVERY => tr!(CAPTURE_RECOVERY, "Desktop capture stalled. Temporarily switched to GDI."),
+                        DECODE_RECOVERY => tr!(DECODE_RECOVERY, "Video is arriving but decoding has stalled. Trying to recover."),
+                        _ => {
+                            self.status = message;
+                            continue;
+                        }
+                    };
+                    self.control_notice = Some((Instant::now(), notice.to_owned()));
+                }
                 NetEvent::ConnectionFailed(message) => {
                     self.detach();
                     return Some(Lifecycle::Failed(message));
@@ -1889,7 +1905,10 @@ impl Session {
         let download_progress = self.handle.as_ref()
             .filter(|_| self.menu != Some(Section::Files))
             .and_then(ClientHandle::download_progress);
-        let status = download_progress.as_deref().unwrap_or(&self.status);
+        let status = self.control_notice.as_ref()
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(8))
+            .map(|(_, text)| text.as_str())
+            .or(download_progress.as_deref()).unwrap_or(&self.status);
         if !status.is_empty() {
             egui::Area::new(egui::Id::new("session-status"))
                 .interactable(false)
@@ -2982,6 +3001,20 @@ pub(super) mod tests {
     use super::*;
     use egui::{accesskit, Event, FullOutput, Pos2, RawInput, Rect};
     use rcremote::hub::{RelayLoad, RelayNode};
+
+    #[test]
+    fn input_warning_preserves_transfer_receipt_and_disconnect_clears_it() {
+        let mut session = Session::new(1, "Remote".into());
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.events = Some(rx);
+        session.file_notice = Some((Instant::now(), "receipt".into()));
+        tx.send(NetEvent::Error(crate::client::INPUT_REJECTED.into())).unwrap();
+        session.poll();
+        assert!(session.control_notice.is_some());
+        assert_eq!(session.file_notice.as_ref().unwrap().1, "receipt");
+        session.detach();
+        assert!(session.control_notice.is_none());
+    }
 
     #[test]
     fn code_reconnect_requires_login_screen_and_same_device() {

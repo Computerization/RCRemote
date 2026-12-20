@@ -16,6 +16,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod silence;
 mod delta;
 mod h264;
 mod picture;
@@ -389,6 +390,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut display_change = None::<(DisplayChange, Instant)>;
     let mut limiter = RateLimiter::new(ctx.cfg.bitrate_kbps);
     let mut next_frame = Instant::now();
+    let mut silence = silence::Watch::default();
     let mut capture_at = Instant::now();
     let mut last_report = Instant::now();
     let mut last_sent: Option<Instant> = None;
@@ -433,6 +435,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             keyframe,
             display_request,
             desktop_interrupted_by_input,
+            last_motion,
         ) = {
             let mut s = ctx.state.lock().unwrap();
             (
@@ -453,6 +456,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 std::mem::take(&mut s.want_keyframe),
                 if desktop_active { s.display_request.take() } else { None },
                 std::mem::take(&mut s.desktop_interrupted_by_input),
+                s.last_motion,
             )
         };
         if !alive || util::is_shutdown() {
@@ -798,6 +802,17 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             let grabbed = cap.grab_stream(damage_matches_baseline, hardware_video && gpu_allowed);
             let capture_time = capture_started.elapsed();
             let acquisition = cap.take_dxgi_acquisitions();
+            let silent = matches!(grabbed, Ok(None)) && acquisition.timeouts > 0
+                && acquisition.pointer_only == 0 && !cap.needs_keyframe
+                && last_motion.is_some_and(|t| t.elapsed() < Duration::from_millis(300));
+            if silence.observe(Instant::now(), silent.then(|| silence::cursor(&cap)).flatten()) {
+                let fallback = cap.recover_silent_dxgi();
+                rcremote::warn2!("video_dxgi_silent_during_motion gdi={fallback}");
+                if fallback {
+                    let _ = send_error(&ctx.writer, crate::client::CAPTURE_RECOVERY);
+                }
+                continue;
+            }
             window.dxgi_pointer_only += acquisition.pointer_only;
             window.dxgi_timeouts += acquisition.timeouts;
             tick_times.capture = Some(capture_time);

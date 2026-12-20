@@ -194,6 +194,11 @@ unsafe extern "system" fn window_event(
             WM_CONTEXTMENU | WM_RBUTTONUP => match menu(hwnd, state.hidden.get()) {
                 Some(MenuAction::Hide) => { state.hide(hwnd); }
                 Some(MenuAction::Open) => restore(hwnd, state),
+                Some(MenuAction::Admin) => {
+                    if restart_as_admin(hwnd) {
+                        state.request_quit(hwnd);
+                    }
+                }
                 Some(MenuAction::Quit) => state.request_quit(hwnd),
                 None => {}
             },
@@ -344,7 +349,45 @@ pub unsafe fn remove(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_DELETE, &icon_data(hwnd));
 }
 
+// Only offer a split-token administrator a same-account UAC restart.
+fn can_restart_as_admin() -> bool {
+    use windows::Win32::{Foundation::{CloseHandle, HANDLE}, Security::*,
+        System::Threading::{GetCurrentProcess, OpenProcessToken}};
+    if !crate::paths::is_machine_install() {
+        return false;
+    }
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut kind = TokenElevationTypeDefault;
+        let mut len = 0;
+        let result = GetTokenInformation(token, TokenElevationType,
+            Some(std::ptr::addr_of_mut!(kind).cast()), std::mem::size_of_val(&kind) as u32, &mut len);
+        let _ = CloseHandle(token);
+        result.is_ok() && kind == TokenElevationTypeLimited
+    }
+}
+
+unsafe fn restart_as_admin(hwnd: HWND) -> bool {
+    if !can_restart_as_admin() { return false; }
+    let Some(exe) = crate::paths::machine_exe() else { return false };
+    let prompt = tr!(
+        w!("这会断开当前连接。重新连接后，所有获准连接的用户都能操作管理员窗口。仅在信任这些用户时继续。完成后请退出并正常启动 RCRemote。"),
+        w!("This disconnects current sessions. All authorized users will be able to control elevated windows after reconnecting. Continue only if you trust them. Quit and launch normally when finished.")
+    );
+    if MessageBoxW(hwnd, prompt, w!("RCRemote"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
+        return false;
+    }
+    let path = windows::core::HSTRING::from(exe.as_os_str());
+    let Some(parent) = exe.parent() else { return false };
+    let directory = windows::core::HSTRING::from(parent.as_os_str());
+    ShellExecuteW(hwnd, w!("runas"), &path, w!("--admin-restart"), &directory, SW_SHOWNORMAL).0 as isize > 32
+}
+
 enum MenuAction {
+    Admin,
     Hide,
     Open,
     Quit,
@@ -355,6 +398,9 @@ unsafe fn menu(hwnd: HWND, hidden: bool) -> Option<MenuAction> {
     let _ = AppendMenuW(menu, MF_STRING, 1, tr!(w!("打开 RCRemote"), w!("Open RCRemote")));
     if !hidden {
         let _ = AppendMenuW(menu, MF_STRING, 3, tr!(w!("隐藏到托盘"), w!("Hide to tray")));
+    }
+    if can_restart_as_admin() {
+        let _ = AppendMenuW(menu, MF_STRING, 4, tr!(w!("以管理员身份重启…"), w!("Restart as administrator…")));
     }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, 2, tr!(w!("退出 RCRemote"), w!("Quit RCRemote")));
@@ -377,6 +423,7 @@ unsafe fn menu(hwnd: HWND, hidden: bool) -> Option<MenuAction> {
         1 => Some(MenuAction::Open),
         2 => Some(MenuAction::Quit),
         3 => Some(MenuAction::Hide),
+        4 => Some(MenuAction::Admin),
         _ => None,
     }
 }
