@@ -362,6 +362,9 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     } else {
         None
     };
+    if !crate::server::is_prelogin() {
+        crate::awake::refresh();
+    }
     let mut cap = Capturer::new_with(monitor, ctx.cfg.force_gdi)?;
     let workers = std::thread::available_parallelism()
         .map(|n| (n.get() / 2).clamp(1, 8))
@@ -390,6 +393,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut display_change = None::<(DisplayChange, Instant)>;
     let mut limiter = RateLimiter::new(ctx.cfg.bitrate_kbps);
     let mut next_frame = Instant::now();
+    let mut first_frame = silence::FirstFrame::default();
     let mut silence = silence::Watch::default();
     let mut capture_at = Instant::now();
     let mut last_report = Instant::now();
@@ -400,7 +404,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut window = StreamWindow::default();
     let mut last_fps = 0;
     let mut need_keyframe = true;
-    let mut recovery_ack = None::<(u32, Instant)>;
+    let mut recovery_ack = None::<(u32, Instant, bool)>;
     let mut waiting_for_stream = false;
     let mut encoding = None;
     let mut codec_epoch_pending = false;
@@ -466,6 +470,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             cap.interrupt_capture();
         }
         if cap.take_desktop_interruption() {
+            first_frame = silence::FirstFrame::default();
             ctx.state.lock().unwrap().block_desktop_input();
             previous = None;
             latest = None;
@@ -567,7 +572,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         let expired_video = failed_frame.is_some();
         window.network_waits += u64::from(expired_video);
         window.failed_frames += u64::from(expired_video);
-        if let Some((id, queued_at)) = recovery_ack {
+        if let Some((id, queued_at, secure_frame)) = recovery_ack {
             if confirmed_keyframe == Some(id) {
                 let confirmed_in = queued_at.elapsed();
                 rcremote::info!("video_keyframe_confirmed video_session=0x{video_session:08x} codec={active_codec} request={codec_request} epoch={epoch} frame_id={id} elapsed_ms={}", confirmed_in.as_millis());
@@ -576,7 +581,11 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 recovery_ack = None;
                 if desktop_waiting {
                     let mut state = ctx.state.lock().unwrap();
-                    if !state.resume_desktop_input() {
+                    // A brief Winlogon screen can disappear before its ACK arrives.
+                    // Do not re-enable input on a different desktop.
+                    let switched = !crate::server::is_prelogin()
+                        && secure_frame != crate::secure_desktop::secure_active();
+                    if switched || !state.resume_desktop_input() {
                         if let Some(request) = display_request {
                             state.display_request.get_or_insert(request);
                         }
@@ -805,9 +814,16 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             let silent = matches!(grabbed, Ok(None)) && acquisition.timeouts > 0
                 && acquisition.pointer_only == 0 && !cap.needs_keyframe
                 && last_motion.is_some_and(|t| t.elapsed() < Duration::from_millis(300));
-            if silence.observe(Instant::now(), silent.then(|| silence::cursor(&cap)).flatten()) {
+            let starved = first_frame.observe(Instant::now(), cap.needs_keyframe
+                && cap.backend_name() == "DXGI" && !cap.desktop_unavailable()
+                && !crate::secure_desktop::secure_active() && matches!(grabbed, Ok(None)));
+            let moving = silence.observe(Instant::now(), silent.then(|| silence::cursor(&cap)).flatten());
+            if starved || moving {
+                if starved {
+                    crate::awake::refresh();
+                }
                 let fallback = cap.recover_silent_dxgi();
-                rcremote::warn2!("video_dxgi_silent_during_motion gdi={fallback}");
+                rcremote::warn2!("video_dxgi_recovery video_session=0x{video_session:08x} first_frame={starved} motion={moving} gdi={fallback}");
                 if fallback {
                     let _ = send_error(&ctx.writer, crate::client::CAPTURE_RECOVERY);
                 }
@@ -821,7 +837,13 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             if cap.desktop_unavailable() {
                 continue;
             }
-            if cap.needs_keyframe && (!desktop_waiting || matches!(&grabbed, Ok(Some(_)))) {
+            // Announcing a new epoch invalidates the viewer's texture. Hold it
+            // until capture has real pixels, even when DXGI reports idle forever.
+            if cap.needs_keyframe && matches!(grabbed, Ok(None)) {
+                window.idle += 1;
+                continue;
+            }
+            if cap.needs_keyframe && matches!(grabbed, Ok(Some(_))) {
                 previous = None;
                 latest = None;
                 latest_needs_encoding = false;
@@ -1171,7 +1193,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             continue;
         }
         if confirms_recovery {
-            recovery_ack = Some((begin.frame_id, send_started));
+            recovery_ack = Some((begin.frame_id, send_started, cap.backend_name() == "Winlogon"));
             rcremote::info!("video_keyframe_queued video_session=0x{video_session:08x} codec={active_codec} request={codec_request} epoch={epoch} frame_id={} bytes={payload_len} elapsed_ms={}", begin.frame_id, send_started.elapsed().as_millis());
         }
         if let Some(previous) = last_sent.replace(Instant::now()) {

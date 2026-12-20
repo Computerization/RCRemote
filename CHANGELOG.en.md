@@ -4,6 +4,11 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.8.78
+
+- **Stay awake while idle** — The Windows desktop app and headless host request that the PC and display stay awake, including while minimized to the tray. The request ends on exit. Manual locking and enforced Windows lock policies still apply.
+- **Video recovery** — After standby or a desktop switch, the host tries GDI if DXGI fails to deliver a first frame within 1.2 seconds, even without mouse activity. The controller switches only once a new frame is available.
+
 ## v1.8.77
 
 - **Elevated windows** — On Windows machine installs, administrators with a split UAC token can choose “Restart as administrator” in the tray. Approval disconnects current sessions. All authorized users can control elevated windows after reconnecting. Quit and launch normally when done.

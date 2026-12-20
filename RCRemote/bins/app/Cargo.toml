@@ -1,6 +1,6 @@
 [package]
 name = "rcr"
-version = "1.8.77"
+version = "1.8.78"
 edition = "2021"
 build = "build.rs"
 description = "RCRemote 单一可执行文件（主控端 + 被控端 + 中继 + 诊断）"
@@ -36,7 +36,7 @@ cc = "1"
 [target.'cfg(windows)'.dependencies]
 half = "2.7"
 raw-window-handle = "0.6"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Registry"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Power"] }
 windows = { version = "0.58", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",

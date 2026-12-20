@@ -10,6 +10,40 @@ pub(super) fn cursor(cap: &Capturer) -> Option<(i32, i32)> {
     ((0..cap.width).contains(&x) && (0..cap.height).contains(&y)).then_some((x, y))
 }
 
+/// Idle is expected after the first frame. Before that, even a static screen
+/// must deliver a complete image, without depending on remote input.
+#[derive(Default)]
+pub(super) struct FirstFrame(Option<Instant>);
+
+impl FirstFrame {
+    pub(super) fn observe(&mut self, now: Instant, waiting: bool) -> bool {
+        if !waiting {
+            self.0 = None;
+            return false;
+        }
+        let since = self.0.get_or_insert(now);
+        if now.duration_since(*since) < Duration::from_millis(1200) {
+            return false;
+        }
+        *since = now;
+        true
+    }
+}
+
+#[test]
+fn first_frame_timeout_needs_no_motion_and_resets_on_delivery() {
+    let t = Instant::now();
+    let mut watch = FirstFrame::default();
+    for (ms, waiting, due) in [
+        (0, true, false), (1199, true, false), (1200, true, true),
+        (1210, true, false), (2400, true, true), (2500, false, false),
+        (90000, false, false), (90001, true, false), (91000, false, false),
+        (92000, true, false), (93200, true, true),
+    ] {
+        assert_eq!(watch.observe(t + Duration::from_millis(ms), waiting), due);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Watch {
     run: Option<(Instant, Instant, (i32, i32), u32)>,

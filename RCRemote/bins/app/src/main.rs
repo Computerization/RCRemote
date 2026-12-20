@@ -190,6 +190,9 @@ fn main() {
         }
     );
 
+    // Keep the interactive host awake even when minimized or waiting for a connection.
+    #[cfg(windows)]
+    let _awake = matches!(mode.as_str(), "" | "headless").then(rcr::awake::Guard::acquire);
     match mode.as_str() {
         "relay" => {
             cprintln!("RCRemote 中继服务器 v{}", rcremote::VERSION_STR);

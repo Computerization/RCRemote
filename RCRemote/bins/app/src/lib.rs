@@ -2,6 +2,8 @@
 
 mod account;
 #[cfg(windows)]
+pub mod awake;
+#[cfg(windows)]
 pub mod audio;
 #[cfg(windows)]
 pub mod capture;

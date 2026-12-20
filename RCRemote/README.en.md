@@ -8,6 +8,10 @@ RCRemote controls Windows PCs and Macs that have enabled sharing. The Windows ap
 
 Windows x64 supports controller, host and relay roles. Linux x64 and macOS on Apple Silicon provide graphical controllers. Linux also has standalone relay builds. The final Intel Mac release is v1.5.0.
 
+## Windows idle sleep and locking
+
+Starting in v1.8.78, the desktop app and headless host request that Windows keep the system and display awake to avoid idle sleep and the lock that can follow it. This works without a connection and while minimized to the tray. Quitting releases the request without editing the power plan. Staying awake increases power use. Press Win + L to lock the PC when stepping away. Manual sleep, closing the lid, enforced lock policies, separate screen savers and lock on disconnect can still put the PC to sleep or lock it.
+
 ## Windows installation folder
 
 Starting with v1.8.72, the Windows machine-wide installer lets you choose a folder on first install. The default is `Program Files\RCRemote`. To use another local fixed drive, enter a new folder such as `D:\RCRemote` or pass `/DIR="D:\RCRemote"`. Setup creates a protected directory for the secure desktop bridge and rejects network paths, links and folders that ordinary users can replace. Upgrades reuse the installed folder. Uninstall and reinstall to switch drives. User settings remain in `%LOCALAPPDATA%\RCRemote`.

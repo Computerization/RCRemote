@@ -3,7 +3,7 @@ use std::cell::Cell;
 use crate::tr;
 use windows::core::{s, w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::Graphics::Gdi::{InvalidateRect, SC_SCREENSAVE};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -174,6 +174,10 @@ unsafe extern "system" fn window_event(
         state.stop_retry(hwnd);
         remove(hwnd);
         let _ = RemoveWindowSubclass(hwnd, Some(window_event), SUBCLASS);
+    } else if msg == WM_SYSCOMMAND && (wp.0 & 0xfff0) == SC_SCREENSAVE as usize {
+        // Only an idle screen-saver request directed to this window. Explicit
+        // locking, power commands and enforced Windows policies stay in effect.
+        return LRESULT(0);
     } else if msg == WM_CLOSE {
         // Let winit deliver CloseRequested and give the root window a paint pass.
         let _ = InvalidateRect(hwnd, None, false);

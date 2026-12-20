@@ -311,6 +311,9 @@ impl Capturer {
         if self.secure_streaming {
             // 刚离开安全桌面：强制一帧关键帧，让主控端从安全画面切回普通桌面。
             self.secure_streaming = false;
+            // The previous duplication may have survived a brief desktop switch
+            // without an access-lost error. Never reuse its pre-lock texture.
+            self.display_changed();
             self.needs_keyframe = true;
         }
         if !self.poll_desktop() || (self.recovering && Instant::now() < self.recover_retry_at) {
@@ -553,7 +556,7 @@ impl Capturer {
     }
 
     pub(crate) fn recover_silent_dxgi(&mut self) -> bool {
-        if !matches!(self.inner, Backend::Dxgi(Some(_))) || self.recovering
+        if !matches!(self.inner, Backend::Dxgi(Some(_)))
             || self.secure_streaming || crate::secure_desktop::secure_active()
             || !is_input_desktop().unwrap_or(false)
         {
@@ -751,6 +754,19 @@ mod tests {
         cap.schedule_gdi_reprobe(now);
         assert!(cap.take_due_gdi_reprobe(now));
         assert!(!cap.take_due_gdi_reprobe(now));
+    }
+
+    #[test]
+    #[ignore = "requires an unlocked Windows desktop and an available DXGI output"]
+    fn live_first_frame_fallback_works_while_recovering_after_lock() {
+        let mut cap = Capturer::uninitialized(0, false);
+        cap.observe_desktop(false);
+        cap.observe_desktop(true);
+        cap.set_dxgi(DxgiCapturer::new(0).unwrap());
+        assert!(cap.recovering && cap.needs_keyframe);
+        assert!(cap.recover_silent_dxgi());
+        assert!(matches!(cap.grab_stream(false, false), Ok(Some(Captured::Pixels(_)))));
+        assert!(!cap.recovering && cap.needs_keyframe);
     }
 
     #[test]
