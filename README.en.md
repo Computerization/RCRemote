@@ -36,6 +36,7 @@ On Linux x64, extract the archive and run `./rcr-client` on a desktop with OpenG
 
 ## Session features
 
+- **Windows secure desktop** — View the lock screen, sign-in screen, and UAC in the existing session window. The host needs machine-wide Setup v1.8.75 or later and must run under the enrolled account. Handover after Windows sign-in may briefly disconnect the session. [Setup, status, and limitations](RCRemote/README.en.md#windows-lock-screen-sign-in-and-uac)
 - **Displays and video** — Switch to full screen or view one or all displays. Adjust frame rate, codec, and true color in **Controls**. Open **Input → Remote session data** to see frame rate, bitrate, and latency.
 - **Clipboard, files, and audio** — Copy text and screenshots in either direction when both devices support it. Drop files into the session to send them or download from the host’s shared folder. Windows controllers can play remote audio.
 - **Devices and accounts** — Sign in with GitHub from the top right if you want to use an account. RCRemote copies the device code and opens the authorization page. After joining an organization, choose an online device in **My Devices** to connect directly or through a managed relay.

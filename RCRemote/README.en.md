@@ -12,7 +12,18 @@ Windows x64 supports controller, host and relay roles. Linux x64 and macOS on Ap
 
 Starting with v1.8.72, the Windows machine-wide installer lets you choose a folder on first install. The default is `Program Files\RCRemote`. To use another local fixed drive, enter a new folder such as `D:\RCRemote` or pass `/DIR="D:\RCRemote"`. Setup creates a protected directory for the secure desktop bridge and rejects network paths, links and folders that ordinary users can replace. Upgrades reuse the installed folder. Uninstall and reinstall to switch drives. User settings remain in `%LOCALAPPDATA%\RCRemote`.
 
-Machine Setup configures the secure desktop service. Sign in with the enrolled account and open RCRemote once to publish its connection code and device identity for the Windows sign-in screen. Organization access also requires signing in to the organization service. Before sign-in, sessions provide video and keyboard/mouse only; file transfer, clipboard and audio are unavailable. After sign-in the bridge attempts to hand the port back to the desktop app and the connection may briefly disconnect. Verify lock-screen, sign-in and UAC interaction on the target device.
+## Windows lock screen, sign-in, and UAC
+
+Machine Setup configures the secure desktop service to stream the lock screen, Windows sign-in screen, and UAC administrator prompts in the existing remote session window. **Install the machine-wide Setup for v1.8.75 or later on the host.** Version 1.8.75 fixes bridge startup for desktop-app direct and organization connections, bridge connection failures under standard user permissions, and competing secure desktop frame readers across multiple windows. Updating only the controller does not fix an older host's bridge.
+
+After installation, open RCRemote as the Windows account enrolled during Setup and check the secure desktop status in Settings:
+
+- **Connected**: the desktop app is connected to the bridge service.
+- **Streaming secure desktop (lock / sign-in / UAC)**: the bridge is supplying secure desktop frames.
+- **Service running · Disconnected**: the service has started, but the desktop app is not connected to the bridge. This does not confirm that video is available.
+- **Service not installed / Service stopped / Enrollment unverified**: check that machine-wide installation completed, the service is running, and the current Windows account is the enrolled account.
+
+Sign in with the enrolled account and open RCRemote once to publish its connection code and device identity for the Windows sign-in screen. Organization access also requires signing in to the organization service under that account. Before sign-in, sessions provide video and keyboard/mouse only; file transfer, clipboard, and audio are unavailable. After sign-in, the bridge attempts to hand the port back to the desktop app. The connection may briefly disconnect; reconnect if needed. Before relying on unattended access, verify startup sign-in, lock and unlock, and UAC interaction on the target device. An uninterrupted connection during sign-in handover is not guaranteed.
 
 ## Linux and macOS controllers
 
@@ -162,7 +173,8 @@ The console shows the first five items in each list. Expand or collapse longer l
 - **Listener failed** — Check `logs/rcr.log` and whether ports 9000–9010 are busy. After moving installations, review Windows Firewall rules tied to an old executable path.
 - **Multiple network adapters** — Make sure the connection code points to a reachable interface. If needed, enter the actual IP, port, and explicitly configured token.
 - **Relay authentication failed** — Check the token, room, and pairing order at both ends. Keep real tokens out of screenshots.
-- **Connected but no picture** — Check that the secure desktop service is installed and running and that the enrolled account has opened RCRemote. Session 0 and secure desktop transitions may still interrupt capture.
+- **Waiting for desktop during lock or UAC** — Confirm that the host has the machine-wide Setup for v1.8.75 or later, reopen RCRemote as the enrolled account, and check the [secure desktop status](#windows-lock-screen-sign-in-and-uac) for a bridge connection. **Service running · Disconnected** does not mean video is available. If the picture remains unavailable, note the time and status and collect `logs/rcr.log` from both devices for troubleshooting.
+- **Disconnected after Windows sign-in** — Handover from the pre-sign-in bridge to the desktop app may briefly disconnect the session. Reconnect after RCRemote starts under the enrolled account. Organization connections also need the organization service connection to come back online.
 - `--diag` lists local adapters and queries external STUN. The standalone `rcrnet --map <port>` command changes the gateway’s port mapping.
 
 <details>
