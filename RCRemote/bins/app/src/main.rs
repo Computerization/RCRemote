@@ -180,6 +180,12 @@ fn main() {
         None
     };
 
+    // Acquire the singleton first: reopening a running GUI must not prompt.
+    #[cfg(windows)]
+    if args.len() == 1 && rcr::request_startup_admin() {
+        return;
+    }
+
     rcremote::info!(
         "[app] started version={} mode={}",
         rcremote::VERSION_STR,

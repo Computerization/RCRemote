@@ -22,6 +22,13 @@ Starting in v1.8.78, the desktop app and headless host request that Windows keep
 
 Starting with v1.8.72, the Windows machine-wide installer lets you choose a folder on first install. The default is `Program Files\RCRemote`. To use another local fixed drive, enter a new folder such as `D:\RCRemote` or pass `/DIR="D:\RCRemote"`. Setup creates a protected directory for the secure desktop bridge and rejects network paths, links and folders that ordinary users can replace. Upgrades reuse the installed folder. Uninstall and reinstall to switch drives. User settings remain in `%LOCALAPPDATA%\RCRemote`.
 
+## Windows Setup options
+
+- **Windows administrator access** — Machine Setup selects the startup UAC prompt by default. When an administrator with a split token opens the desktop app normally, approving UAC lets all authorized controllers interact with elevated windows. Cancel to run with normal permissions.
+- **FFmpeg** — Interactive installs and upgrades select FFmpeg Essentials by default when the options page first opens. You can clear it. Silent updates skip WinGet. External FFmpeg and the built-in updater still require a non-elevated session.
+
+Starting with v1.8.80, Setup remembers your administrator prompt preference. Run Setup again to change it. The sign-in startup setting stays unchanged. Standard accounts, portable copies and update verification processes skip this prompt. To use external FFmpeg or the in-app updater, quit the desktop app, reopen it and cancel the startup UAC prompt.
+
 ## Windows lock screen, sign-in, and UAC
 
 If an installer is unresponsive after UAC approval, right-click the RCRemote tray icon on the host and choose **Restart as administrator**. This option requires a machine installation and an administrator running with a limited UAC split token. Cancel to keep the current session. Approval requires reconnecting and grants elevated control to all authorized users. Proceed only if you trust them. Quit and launch normally when finished and before updating.

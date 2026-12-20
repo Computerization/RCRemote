@@ -384,10 +384,67 @@ unsafe fn restart_as_admin(hwnd: HWND) -> bool {
     if MessageBoxW(hwnd, prompt, w!("RCRemote"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
         return false;
     }
+    launch_admin(hwnd, &exe)
+}
+
+unsafe fn launch_admin(hwnd: HWND, exe: &std::path::Path) -> bool {
     let path = windows::core::HSTRING::from(exe.as_os_str());
     let Some(parent) = exe.parent() else { return false };
     let directory = windows::core::HSTRING::from(parent.as_os_str());
     ShellExecuteW(hwnd, w!("runas"), &path, w!("--admin-restart"), &directory, SW_SHOWNORMAL).0 as isize > 32
+}
+
+// Setup persists its task choices in the machine uninstall record. Its
+// uninstall and rollback logic owns the lifetime of this preference.
+fn admin_task_selected(tasks: &str) -> bool {
+    tasks.split(',').any(|task| task.trim().eq_ignore_ascii_case("adminprompt"))
+}
+
+fn setup_requests_admin() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
+    };
+    let mut text = [0u16; 512];
+    let mut bytes = std::mem::size_of_val(&text) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            crate::paths::windows_install::UNINSTALL_KEY,
+            windows_sys::w!("Inno Setup: Selected Tasks"),
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+            std::ptr::null_mut(),
+            text.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    status == 0 && admin_task_selected(&String::from_utf16_lossy(
+        &text[..(bytes as usize / 2).saturating_sub(1)],
+    ))
+}
+
+/// Called only for a plain GUI launch. Keep updater candidates in their
+/// original process so the startup vote and any rollback remain valid.
+pub fn request_startup_admin() -> bool {
+    if ["RCR_MACHINE_CANDIDATE", "RCR_MACHINE_UPDATE_FAILURE", "RCR_REMOTE_UPDATE_ID",
+        "RCR_RECOVERY_INSTALL_PATH", "RCR_UPDATE_DIR"]
+        .iter().any(|key| std::env::var_os(key).is_some())
+        || !can_restart_as_admin() || !setup_requests_admin()
+    {
+        return false;
+    }
+    let Some(exe) = crate::paths::machine_exe() else { return false };
+    // UAC cancellation leaves this instance running with its original token.
+    unsafe { launch_admin(HWND::default(), &exe) }
+}
+
+#[test]
+fn only_the_explicit_setup_task_requests_admin() {
+    for tasks in ["", "desktopicon,ffmpeg", "noadminprompt", "adminprompt2"] {
+        assert!(!admin_task_selected(tasks));
+    }
+    for tasks in ["adminprompt", "desktopicon,ffmpeg,adminprompt", "ADMINPROMPT, ffmpeg"] {
+        assert!(admin_task_selected(tasks));
+    }
 }
 
 enum MenuAction {

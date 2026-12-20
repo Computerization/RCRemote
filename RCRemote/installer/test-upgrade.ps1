@@ -247,13 +247,17 @@ try {
 
     Wait-TestProcess (Start-Setup $first 'default-install') $true
     Assert-Version $first
+    $choices = (Get-ItemPropertyValue -LiteralPath $installKey -Name 'Inno Setup: Selected Tasks') -split ','
+    if ('adminprompt' -notin $choices -or 'ffmpeg' -notin $choices) {
+        throw "Missing default desktop tasks: $choices"
+    }
     Uninstall-Fixture
     if (Test-Path -LiteralPath $installKey) { throw 'Uninstall left a stale installation path.' }
 
     $default = $app
     $customParent = Join-Path ([IO.Path]::GetPathRoot($default)) "$name Apps"
     $app = Join-Path $customParent ("RCRemote " + [char]0x8FDC + [char]0x7A0B)
-    Wait-TestProcess (Start-Setup $first 'custom-install' @("/DIR=`"$app`"")) $true
+    Wait-TestProcess (Start-Setup $first 'custom-install' @('/MERGETASKS=!adminprompt', "/DIR=`"$app`"")) $true
     Assert-Version $first
     Wait-TestProcess (Start-Setup $second 'redirect-upgrade' @("/DIR=`"$default`"")) $false
     if (Test-Path -LiteralPath (Join-Path $default 'rcr.exe')) { throw 'Upgrade created a second installation.' }
@@ -265,6 +269,9 @@ try {
     Assert-Version $first $keyHash '9000-9010'
     Test-DesktopExit (Join-Path $app 'rcr.exe') { Test-HealthVote $second $true }
     Assert-Version $second $keyHash
+    if ('adminprompt' -in ((Get-ItemPropertyValue -LiteralPath $installKey -Name 'Inno Setup: Selected Tasks') -split ',')) {
+        throw 'Silent upgrade did not preserve the administrator prompt opt-out.'
+    }
     Wait-TestProcess (Start-Setup $bad 'service-start-failure') $false
     Assert-Version $second $keyHash
 

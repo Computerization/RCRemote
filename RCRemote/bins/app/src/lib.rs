@@ -64,6 +64,8 @@ pub mod secure_service;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]
+pub use tray::request_startup_admin;
+#[cfg(windows)]
 mod updater;
 
 #[cfg(all(test, windows))]

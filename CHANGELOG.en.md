@@ -4,6 +4,11 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.8.80
+
+- **Windows administrator access** — Machine Setup selects the startup UAC prompt by default. When an administrator with a split token opens the desktop app normally, approving UAC lets all authorized controllers interact with elevated windows. Cancel to run with normal permissions.
+- **FFmpeg** — Interactive installs and upgrades select FFmpeg Essentials by default when the options page first opens. You can clear it. Silent updates skip WinGet. External FFmpeg and the built-in updater still require a non-elevated session.
+
 ## v1.8.79
 
 - **Windows controller** — Clear the previous image when switching desktops, even at the same resolution. Monitor completed presentations and recover from H.264 texture timeouts, stalled readback and missed refresh notifications.

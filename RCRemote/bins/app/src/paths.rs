@@ -48,7 +48,7 @@ fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
 
 #[cfg(windows)]
 #[path = "../../windows_install.rs"]
-mod windows_install;
+pub(crate) mod windows_install;
 
 #[cfg(windows)]
 pub(crate) fn machine_exe() -> Option<PathBuf> {

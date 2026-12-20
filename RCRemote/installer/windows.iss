@@ -135,7 +135,8 @@ SetupLogging=yes
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "ffmpeg"; Description: "Install FFmpeg Essentials for full-chroma video (Gyan, GPLv3+, distributed separately by WinGet)"; Flags: checkedonce
+Name: "ffmpeg"; Description: "Install FFmpeg Essentials for full-chroma video (Gyan, GPLv3+, distributed separately by WinGet)"
+Name: "adminprompt"; Description: "Request administrator access at desktop startup (UAC). All authorized controllers can then operate elevated windows."
 
 [Files]
 Source: "{#BridgeScript}"; Flags: dontcopy
@@ -215,6 +216,20 @@ begin
     if CompareText(Copy(Arg, 1, Length(Prefix)), Prefix) = 0 then
       Result := Copy(Arg, Length(Prefix) + 1, Length(Arg));
   end;
+end;
+
+var
+  TasksShown: Boolean;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID <> wpSelectTasks) or TasksShown then Exit;
+  TasksShown := True;
+  // An old unchecked choice must not clear the interactive FFmpeg default.
+  // Leave unattended upgrades and explicit task selections alone.
+  if not WizardSilent and (SwitchValue('/TASKS=') = '') and
+     (SwitchValue('/MERGETASKS=') = '') and (SwitchValue('/LOADINF=') = '') then
+    WizardSelectTasks('ffmpeg');
 end;
 
 function HasOnly(Value, Alphabet: String): Boolean;
