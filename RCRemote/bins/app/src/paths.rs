@@ -149,6 +149,14 @@ pub fn received_dir() -> PathBuf {
     data_root().join("received")
 }
 
+pub fn direct_dir() -> PathBuf {
+    #[cfg(windows)]
+    let desktop = known_folder(&windows::Win32::UI::Shell::FOLDERID_Desktop);
+    #[cfg(not(windows))]
+    let desktop = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Desktop"));
+    desktop.filter(|dir| dir.is_dir()).unwrap_or_else(received_dir)
+}
+
 pub fn shared_dir() -> PathBuf {
     data_root().join("shared")
 }

@@ -109,7 +109,7 @@ impl Section {
             (Self::Bitrate, tr!("码率", "Bitrate"), tr!("查看直连状态，或设置中继传输的码率上限。", "View direct connection status or set the relay bitrate limit.")),
             (Self::Controls, tr!("操作", "Input"), tr!("管理剪贴板、仅观看模式和远控数据面板。", "Manage clipboard sync, view-only mode, and the remote session data panel.")),
             (Self::Advanced, tr!("连接方式", "Routing"), tr!("查看当前线路，或通过组织服务切换直连与中继。", "View the current route or switch between direct and relay connections through the organization service.")),
-            (Self::Files, tr!("文件", "Files"), tr!("向被控端发送文件，或从远端共享目录下载文件。", "Send files or download from the remote Shared folder.")),
+            (Self::Files, tr!("文件", "Files"), tr!("拖入发送到远端桌面，或在两端复制粘贴文件。", "Drop files onto the remote desktop or copy and paste between devices.")),
         ]
     }
 }
@@ -425,6 +425,7 @@ pub struct Session {
     monitors: usize,
     modes: Option<DisplayModes>,
     files: Option<Vec<(String, u64)>>,
+    file_notice: Option<(Instant, String)>,
     fps: u32,
     kbps: u32,
     rtt: Option<u32>,
@@ -587,6 +588,7 @@ impl Session {
             monitors: 0,
             modes: None,
             files: None,
+            file_notice: None,
             fps: 0,
             kbps: 0,
             rtt: None,
@@ -1554,9 +1556,13 @@ impl Session {
                     self.effective_cap = bitrate_cap;
                     self.host_timings = timings;
                 }
-                NetEvent::FileStatus { message, .. } => self.status = message,
+                NetEvent::FileStatus { message, .. } => {
+                    self.file_notice = Some((Instant::now(), message.clone()));
+                    self.status = message;
+                }
                 NetEvent::DownloadStatus { session, id } => {
                     if let Some(message) = self.handle.as_ref().and_then(|h| h.download_result(session, id)) {
+                        self.file_notice = Some((Instant::now(), message.clone()));
                         self.status = message;
                     }
                 }
@@ -1622,9 +1628,6 @@ impl Session {
                 handle.set_audio(true);
             }
             handle.set_clipboard_sync(self.clipboard && !self.view_only);
-            if !self.view_only {
-                handle.query_shared_files();
-            }
         }
     }
 
@@ -1876,6 +1879,12 @@ impl Session {
 
         if self.overlay && self.desktop_available && self.connected() {
             self.draw_overlay(ctx);
+        }
+        if let Some((at, message)) = &self.file_notice {
+            if self.status == *message && at.elapsed() > Duration::from_secs(8)
+                && !self.handle.as_ref().is_some_and(ClientHandle::transferring) {
+                self.status.clear();
+            }
         }
         let download_progress = self.handle.as_ref()
             .filter(|_| self.menu != Some(Section::Files))
@@ -2603,8 +2612,6 @@ impl Session {
             handle.set_clipboard_sync(self.clipboard && !self.view_only);
             if self.view_only {
                 handle.cancel_files();
-            } else {
-                handle.query_shared_files();
             }
         }
         if row(
@@ -2623,6 +2630,8 @@ impl Session {
         let Some(handle) = &self.handle else { return };
         if let Some(progress) = handle.download_progress() {
             ui.label(RichText::new(progress).strong());
+        } else if let Some((_, message)) = &self.file_notice {
+            ui.label(message);
         }
         let busy = handle.transferring();
         let enabled = !busy && !self.view_only && self.handover.is_none();
@@ -2636,25 +2645,34 @@ impl Session {
             None
         };
         let send_hint = unavailable.unwrap_or(if cfg!(windows) {
-            tr!("选择文件，或将文件拖入远程窗口。文件会保存到被控端的接收目录。", "Choose files or drop them onto the remote window to save them in the remote Received folder.")
+            tr!("选择文件，或将文件拖入远程窗口。新版被控端会保存到桌面，同名自动编号。", "Choose files or drop them onto the remote window to save them on the updated host’s desktop.")
         } else {
             tr!("请将本机文件拖入远程画面窗口发送。", "Drop a local file on the remote screen to send it.")
         });
-        if row(ui, tr!("发送文件…", "Send file…"), send_hint, false, enabled && cfg!(windows)) {
+        if row(ui, tr!("发送到远端桌面…", "Send to remote desktop…"), send_hint, false, enabled && cfg!(windows)) {
             self.pick_files_requested = Some(handle.session);
+        }
+        if cfg!(windows) && !self.view_only {
+            if row(ui, tr!("双向复制粘贴", "Copy and paste both ways"),
+                tr!("两端均支持时，在一端复制文件，在另一端的目标位置粘贴。", "Copy files on one device and paste at the destination on the other when supported."),
+                self.clipboard, true) {
+                self.clipboard = !self.clipboard;
+                handle.set_clipboard_sync(self.clipboard);
+            }
+            ui.label(tr!("在远端选中文件按 Ctrl+C，回本机按 Ctrl+V。", "Press Ctrl+C on remote files, then Ctrl+V locally."));
         }
         let refresh_hint = if self.view_only {
             tr!("退出「仅观看」后可以查看远端共享文件。", "Turn off view only to view remote shared files.")
         } else {
             tr!("重新读取被控端共享目录，更新可下载的文件列表。", "Refresh the list of downloadable files in the remote Shared folder.")
         };
-        if row(ui, tr!("刷新远端共享目录", "Refresh remote shared files"), refresh_hint, false, !self.view_only) {
+        if row(ui, tr!("旧版共享文件", "Legacy shared files"), refresh_hint, false, !self.view_only) {
             handle.query_shared_files();
         }
-        if row(ui, tr!("打开本机接收目录", "Open local Received folder"), tr!("在本机的文件管理器中查看收到的文件。", "View received files in your local file manager."), false, true)
+        if row(ui, tr!("打开本机保存位置", "Open local destination"), tr!("在本机的文件管理器中查看收到的文件。", "View received files in your local file manager."), false, true)
         {
-            if let Err(error) = super::open_folder(&crate::paths::received_dir()) {
-                self.status = tr!(format!("无法打开接收目录 / {error}"), format!("Could not open the Received folder / {error}"));
+            if let Err(error) = super::open_folder(&crate::paths::direct_dir()) {
+                self.status = tr!(format!("无法打开保存位置 / {error}"), format!("Could not open the destination / {error}"));
             }
         }
         if busy && row(ui, tr!("取消当前传输", "Cancel transfer"), tr!("停止正在进行的文件传输，远程连接继续。", "Stop the transfer and keep the remote session open."), false, true)
@@ -2663,7 +2681,7 @@ impl Session {
         }
         if let Some(files) = &self.files {
             for (name, size) in files {
-                let help = unavailable.unwrap_or(tr!("将这个共享文件下载到本机接收目录。", "Download this shared file to the local Received folder."));
+                let help = unavailable.unwrap_or(tr!("将这个文件下载到本机桌面。", "Download this file to the local desktop."));
                 let hint = tr!(format!("{help}\n{name}（{size} 字节）"), format!("{help}\n{name} ({size} bytes)"));
                 if ui
                     .push_id(name, |ui| row(ui, &tr!(format!("下载 {name} · {size} B"), format!("Download {name} · {size} B")), &hint, false, enabled))

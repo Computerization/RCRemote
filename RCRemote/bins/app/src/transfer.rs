@@ -96,9 +96,91 @@ pub fn response(success: bool, message: &str, accept: bool) -> Vec<u8> {
     data.finish()
 }
 
+pub struct DirectReceive {
+    dir: PathBuf,
+    active: Option<(rcremote::filetx::RecvState, String)>,
+}
+
+impl DirectReceive {
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir, active: None }
+    }
+
+    pub fn begin(&mut self, payload: &[u8]) -> Result<(String, u64), String> {
+        if self.active.is_some() {
+            return Err("已有文件正在接收".into());
+        }
+        let mut recv = rcremote::filetx::RecvState::new(self.dir.clone());
+        let offer = recv.begin_staged(payload)?;
+        self.active = Some((recv, offer.0.clone()));
+        Ok(offer)
+    }
+
+    pub fn write_chunk(&mut self, payload: &[u8]) -> Result<usize, String> {
+        self.active
+            .as_mut()
+            .ok_or("未收到文件信息")?
+            .0
+            .write_chunk(payload)
+    }
+
+    pub fn cancel_checked(&mut self) -> std::io::Result<()> {
+        if let Some((mut recv, _)) = self.active.take() {
+            recv.cancel_checked()?;
+        }
+        Ok(())
+    }
+
+    pub fn cancel(&mut self) {
+        self.active = None;
+    }
+
+    pub fn finish(&mut self, payload: &[u8]) -> Result<String, String> {
+        let (mut recv, name) = self.active.take().ok_or("未收到文件信息")?;
+        let staged = recv.finish(payload)?;
+        let path = Path::new(&name);
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let ext = path
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy()))
+            .unwrap_or_default();
+        let mut temp = tempfile::TempPath::try_from_path(staged).map_err(|e| e.to_string())?;
+        for index in 0..10000 {
+            let name = if index == 0 {
+                format!("{stem}{ext}")
+            } else {
+                format!("{stem} ({index}){ext}")
+            };
+            match temp.persist_noclobber(self.dir.join(&name)) {
+                Ok(()) => {
+                    let location = if self.dir == crate::paths::received_dir() {
+                        "Received"
+                    } else {
+                        "Desktop"
+                    };
+                    return Ok(format!("{location}/{name}"));
+                }
+                Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    temp = err.path
+                }
+                Err(err) => return Err(err.error.to_string()),
+            }
+        }
+        Err("同名文件过多".into())
+    }
+}
+
+pub fn location(receipt: &str) -> String {
+    if let Some(name) = receipt.strip_prefix("Desktop/") {
+        format!("{}/{name}", crate::tr!("桌面", "Desktop"))
+    } else {
+        receipt.to_owned()
+    }
+}
+
 pub enum Reply {
     Accepted { confirmed_save: bool },
-    Saved,
+    Saved(String),
     Failed(String),
 }
 
@@ -110,7 +192,7 @@ pub fn reply(kind: MsgType, data: &[u8]) -> Reply {
         (MsgType::FileAccept, true) => Reply::Accepted {
             confirmed_save: reader.u8().unwrap_or(0) == 1,
         },
-        (MsgType::FileResult, true) => Reply::Saved,
+        (MsgType::FileResult, true) => Reply::Saved(message),
         _ => Reply::Failed(if message.is_empty() {
             "对方中止了文件传输".into()
         } else {
@@ -129,6 +211,7 @@ pub fn run(
 ) -> String {
     let total = paths.len();
     let mut unconfirmed = 0;
+    let mut saved = Vec::new();
     for (index, path) in paths.iter().enumerate() {
         match send_one(path, &send, &responses, cancelled, |done, size| {
             let percent = done.saturating_mul(100) / size.max(1);
@@ -138,8 +221,8 @@ pub fn run(
                 total
             ));
         }) {
-            Ok(false) => unconfirmed += 1,
-            Ok(true) => {}
+            Ok(None) => unconfirmed += 1,
+            Ok(Some(path)) => saved.push(location(&path)),
             Err(error) => {
                 cancel();
                 return error;
@@ -147,7 +230,12 @@ pub fn run(
         }
     }
     if unconfirmed == 0 {
-        format!("已保存到远端  /  {total} 个文件")
+        if saved.iter().all(String::is_empty) {
+            format!("已保存到远端  /  {total} 个文件 · 旧版未报告保存位置，请查看 Received")
+        } else {
+            let names = saved.iter().take(3).cloned().collect::<Vec<_>>().join("、");
+            format!("已保存到远端  /  {names}  ·  共 {total} 个文件")
+        }
     } else {
         format!("文件已发送  /  {unconfirmed} 个文件的保存状态未确认")
     }
@@ -159,7 +247,7 @@ pub fn send_one(
     responses: &Receiver<Reply>,
     cancelled: &AtomicBool,
     progress: impl Fn(u64, u64),
-) -> Result<bool, String> {
+) -> Result<Option<String>, String> {
     send_one_with_preparation(path, send, responses, cancelled, false, progress)
 }
 
@@ -174,7 +262,7 @@ pub(crate) fn send_one_with_preparation(
     cancelled: &AtomicBool,
     report_preparation: bool,
     progress: impl Fn(u64, u64),
-) -> Result<bool, String> {
+) -> Result<Option<String>, String> {
     let mut file = File::open(path).map_err(|error| format!("打开文件失败（{error}）"))?;
     if !file
         .metadata()
@@ -218,7 +306,7 @@ pub(crate) fn send_one_with_preparation(
     let confirmed_save = match wait(responses, cancelled)? {
         Reply::Accepted { confirmed_save } => confirmed_save,
         Reply::Failed(error) => return Err(error),
-        Reply::Saved => return Err("收到意外的文件确认".into()),
+        Reply::Saved(_) => return Err("收到意外的文件确认".into()),
     };
     let mut seq = 0u32;
     let mut sent = 0u64;
@@ -263,12 +351,12 @@ pub(crate) fn send_one_with_preparation(
     send(MsgType::FileDone, done.finish())?;
     if confirmed_save {
         match wait(responses, cancelled)? {
-            Reply::Saved => {}
+            Reply::Saved(location) => return Ok(Some(location)),
             Reply::Failed(error) => return Err(error),
             _ => return Err("收到意外的文件确认".into()),
         }
     }
-    Ok(confirmed_save)
+    Ok(None)
 }
 
 fn wait(responses: &Receiver<Reply>, cancelled: &AtomicBool) -> Result<Reply, String> {
@@ -291,6 +379,38 @@ fn wait(responses: &Receiver<Reply>, cancelled: &AtomicBool) -> Result<Reply, St
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn direct_receive_preserves_collisions_and_cleans_up_failed_transfers() {
+        let root = tempfile::tempdir().unwrap();
+        let mut recv = DirectReceive::new(root.path().to_owned());
+        let data = b"new";
+        let crc = roll_crc(0, data);
+        let mut offer = Writer::new();
+        offer.str("../中文.txt").u64(3).u32(crc);
+        let offer = offer.finish();
+        let mut chunk = Writer::new();
+        chunk.u32(0).bytes(data);
+        let chunk = chunk.finish();
+        let mut done = Writer::new();
+        done.u64(3).u32(crc);
+        let done = done.finish();
+        recv.begin(&offer).unwrap();
+        recv.write_chunk(&chunk).unwrap();
+        assert!(!root.path().join("中文.txt").exists());
+        std::fs::write(root.path().join("中文.txt"), b"old").unwrap();
+        assert_eq!(recv.finish(&done).unwrap(), "Desktop/中文 (1).txt");
+        assert_eq!(std::fs::read(root.path().join("中文.txt")).unwrap(), b"old");
+        assert_eq!(
+            std::fs::read(root.path().join("中文 (1).txt")).unwrap(),
+            data
+        );
+        recv.begin(&offer).unwrap();
+        assert!(recv.finish(&done).is_err());
+        recv.begin(&offer).unwrap();
+        recv.cancel_checked().unwrap();
+        assert_eq!(root.path().read_dir().unwrap().count(), 2);
+    }
 
     #[test]
     fn download_preparation_coalesces_reports_within_two_seconds() {
@@ -353,7 +473,7 @@ mod tests {
                 assert_eq!(result.unwrap_err(), "文件传输已取消");
                 assert!(offer.into_inner().is_none());
             } else {
-                assert!(!result.unwrap());
+                assert!(result.unwrap().is_none());
                 let payload = offer.into_inner().unwrap();
                 let mut reader = Reader::new(&payload);
                 assert!(reader.str().is_ok());

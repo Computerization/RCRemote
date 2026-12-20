@@ -12,7 +12,7 @@ use crate::device::{self, Direction, SessionLease};
 use crate::telemetry::{HostTimings, Timing};
 use crate::transfer::{self, DOWNLOAD_FLAG};
 use rcremote::codec;
-use rcremote::filetx::RecvState;
+use crate::transfer::DirectReceive as RecvState;
 use rcremote::net::{Conn, ConnWriter};
 use rcremote::proto::*;
 use rcremote::quic::video;
@@ -1502,7 +1502,7 @@ impl ClientHandle {
         download.active = Some(IncomingFile {
             id,
             name: name.clone(),
-            recv: RecvState::new(crate::paths::received_dir()),
+            recv: RecvState::new(crate::paths::direct_dir()),
             last: Instant::now(),
             phase: DownloadPhase::Preparing { checked: None },
         });
@@ -2641,7 +2641,7 @@ fn download_frame(
                 tr!("正在下载文件  /  0%", "Downloading file / 0%")
             } else {
                 active.take();
-                tr!("无法保存下载文件，请检查接收文件夹是否存在同名文件", "Could not save the download. Check the Received folder for a file with the same name.")
+                tr!("无法保存下载文件，请检查写入权限及可用空间", "Could not save the download. Check permissions and free space.")
             };
             out.send_tagged(
                 MsgType::FileAccept,
@@ -2673,19 +2673,19 @@ fn download_frame(
             }
         }
         MsgType::FileDone => {
-            let saved = file.recv.finish(&frame.payload).is_ok();
+            let receipt = file.recv.finish(&frame.payload);
+            let saved = receipt.is_ok();
             active.take();
-            let message = if saved {
-                tr!("文件已保存到本机接收文件夹", "File saved to the local Received folder")
-            } else {
-                tr!("下载文件校验失败", "Download verification failed")
+            let message = match receipt {
+                Ok(path) => format!("{} {}", tr!("已保存到本机", "Saved locally to"), transfer::location(&path)),
+                Err(_) => tr!("下载文件校验或保存失败", "Download verification or save failed").to_owned(),
             };
             out.send_tagged(
                 MsgType::FileResult,
                 id,
-                transfer::response(saved, message, false),
+                transfer::response(saved, &message, false),
             );
-            Some(message.into())
+            Some(message)
         }
         MsgType::FileResult => {
             let transfer::Reply::Failed(error) = transfer::reply(kind, &frame.payload) else {
@@ -3307,7 +3307,7 @@ mod tests {
 
     #[test]
     fn encrypted_file_session_handles_multiple_chunks_and_cancels_download() {
-        use super::{transfer, Frame, Reader, RecvState, Writer, BULK_PING, FILE_PING, FILE_WINDOW_CHUNKS};
+        use super::{transfer, Frame, Reader, Writer, BULK_PING, FILE_PING, FILE_WINDOW_CHUNKS};
         let listener = Listener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let token = "LOCAL-TEST-TOKEN";
@@ -3330,7 +3330,7 @@ mod tests {
             .map(|n| (n % 249) as u8)
             .collect();
         std::fs::write(&path, &content).unwrap();
-        let mut host_receiver = RecvState::new(host_dest.clone());
+        let mut host_receiver = rcremote::filetx::RecvState::new(host_dest.clone());
         let receive = |host: &mut Conn, expected: MsgType| loop {
             let frame = host.recv_timeout(timeout).unwrap().unwrap();
             if frame.msg_type == MsgType::Ping as u16 && frame.seq & BULK_PING == 0 {
@@ -3426,7 +3426,7 @@ mod tests {
             assert_eq!(request.payload, name.as_bytes());
             request
         };
-        let local = crate::paths::received_dir().join(&name);
+        let local = crate::paths::direct_dir().join(&name);
         assert!(handle.download_file(name.clone()));
         let preparing = receive_request(&mut host);
         handle.transfers.download.lock().unwrap().active.as_mut().unwrap().last =
@@ -3489,7 +3489,7 @@ mod tests {
             handle.download_progress().as_deref(),
             Some(crate::tr!("正在下载文件  /  0%", "Downloading file / 0%")),
         );
-        assert!(local.exists());
+        assert!(!local.exists());
         handle.cancel_files();
         assert_eq!(receive(&mut host, MsgType::FileCancel).seq, request.seq);
         assert!(!local.exists());
@@ -3520,8 +3520,7 @@ mod tests {
         assert_eq!(std::fs::read(&local).unwrap(), content);
         wait_event(&events_rx, timeout, |event| {
             matches!(event, NetEvent::DownloadStatus { session, id } if *id == next.seq
-                && handle.download_result(*session, *id).as_deref()
-                    == Some(crate::tr!("文件已保存到本机接收文件夹", "File saved to the local Received folder")))
+                && handle.download_result(*session, *id).is_some_and(|message| message.ends_with(&name)))
         });
         handle.disconnect();
         assert_eq!(receive(&mut host, MsgType::Disconnect).seq, 0);

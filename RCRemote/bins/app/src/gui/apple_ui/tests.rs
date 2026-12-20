@@ -160,7 +160,8 @@ fn switching_to_english_preserves_the_connection_editor_and_localizes_navigation
             w.point(local, true);
             let local = w.point(local, false);
             text_bounds(&local, "Remote Access");
-            node(&local, "Open Received Files");
+            node(&local, "Open destination");
+            node(&local, "Legacy Received Files");
         });
     }
 }

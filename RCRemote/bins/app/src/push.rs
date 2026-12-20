@@ -950,12 +950,13 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                             continue;
                         }
                         Err(error) if texture.is_some() => {
-                            // On a rejected D3D surface, materialize the retained snapshot
-                            // on the next tick, even
-                            // if the desktop is static. Start a new prediction chain.
+                            // Reacquire the desktop and announce a fresh epoch before BGRA.
+                            // A rejected texture can belong to a stale duplication session.
                             let codec = stream_codec_label(true, hevc, av1, desktop_codec);
                             rcremote::warn2!("[host:{:016x}] video_path=bgra_{codec} frame={frame_id} size={width}x{height} fps={fps} fallback={error}", ctx.session);
                             gpu_allowed = false;
+                            cap.display_changed();
+                            cap.needs_keyframe = true;
                             hardware = h264::HardwareStream::default();
                             previous = None;
                             need_keyframe = true;

@@ -267,7 +267,7 @@ fn clipboard_file_replies_do_not_complete_or_cancel_normal_downloads() {
     for _ in 0..2 {
         assert!(matches!(
             file_responses.try_recv(),
-            Ok(transfer::Reply::Saved)
+            Ok(transfer::Reply::Saved(_))
         ));
     }
     assert!(file_responses.try_recv().is_err());
@@ -341,7 +341,10 @@ fn stalled_bulk_upload_preserves_control_and_replies_on_the_right_stream() {
     send.send(Frame::new(MsgType::Ping, 5, vec![])).unwrap();
     send.send(Frame::new(MsgType::Ping, BULK_PING_FLAG | 5, vec![]))
         .unwrap();
-    assert_eq!(expect(&bulk_out, MsgType::FileResult, 13).payload[0], 1);
+    let receipt = expect(&bulk_out, MsgType::FileResult, 13);
+    let mut reader = Reader::new(&receipt.payload);
+    assert_eq!(reader.u8().unwrap(), 1);
+    assert_eq!(reader.str().unwrap(), "Desktop/fixture.txt");
     expect(&bulk_out, MsgType::Pong, BULK_PING_FLAG | 5);
     assert_eq!(std::fs::read(dir.join("fixture.txt")).unwrap(), data);
 

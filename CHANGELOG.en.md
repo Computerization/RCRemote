@@ -4,6 +4,12 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.8.76
+
+- **Direct transfers** — Drop files into the session to save them on the updated host's desktop. Duplicate names receive a number. The receipt shows the final name after verification. If no desktop is available, files go to Received.
+- **Copy and paste** — With clipboard sync enabled on both Windows devices, copy files on one and paste at the destination on the other. Files shows the last transfer status and loads legacy shares on demand.
+- **Video recovery** — When a Windows hardware encoder rejects a texture, the host restarts desktop capture and signals a new video epoch to the controller.
+
 ## v1.8.75
 
 - **Sign-in screen and UAC** — Fixed secure-desktop bridge startup for desktop-app direct connections and organization connections, which could remain on “Waiting for desktop” during lock screens or administrator prompts. Install this version's machine-wide Setup on the host and run the app as the enrolled Windows account.

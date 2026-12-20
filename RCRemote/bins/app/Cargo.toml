@@ -1,6 +1,6 @@
 [package]
 name = "rcr"
-version = "1.8.75"
+version = "1.8.76"
 edition = "2021"
 build = "build.rs"
 description = "RCRemote 单一可执行文件（主控端 + 被控端 + 中继 + 诊断）"
@@ -10,6 +10,7 @@ name = "rcr"
 path = "src/main.rs"
 
 [dependencies]
+tempfile = "3.27"
 rcremote = { path = "../..", features = ["hub", "quic"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
 serde = { version = "1", features = ["derive"] }

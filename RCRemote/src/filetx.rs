@@ -290,6 +290,15 @@ impl RecvState {
     }
 
     pub fn begin(&mut self, payload: &[u8]) -> Result<(String, u64), String> {
+        self.begin_at(payload, None)
+    }
+
+    /// Keep the offered name separate from the incomplete file on disk.
+    pub fn begin_staged(&mut self, payload: &[u8]) -> Result<(String, u64), String> {
+        self.begin_at(payload, Some(&format!("RCRemote-{}.part", crate::crypto::gen_token())))
+    }
+
+    fn begin_at(&mut self, payload: &[u8], temporary: Option<&str>) -> Result<(String, u64), String> {
         if self.file.is_some() {
             return Err("已有文件正在接收".into());
         }
@@ -297,7 +306,7 @@ impl RecvState {
         let name = r.str()?;
         let size = r.u64()?;
         let crc = r.u32()?;
-        let path = resolve_dest(&self.receive_dir, &name)?;
+        let path = resolve_dest(&self.receive_dir, temporary.unwrap_or(&name))?;
         // create_new 不会跟随已有末级链接，也不会覆盖同名文件。
         let file = OpenOptions::new().write(true).create_new(true).open(&path)
             .map_err(|e| format!("创建接收文件失败（同名文件不会覆盖）: {e}"))?;

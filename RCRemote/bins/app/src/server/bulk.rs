@@ -5,7 +5,7 @@ use crate::clip_files;
 use crate::clip_sync::{send_parts, ClipboardSync};
 use crate::transfer::{self, DOWNLOAD_FLAG};
 use rcremote::clipboard::WriteReceipt;
-use rcremote::filetx::RecvState;
+use crate::transfer::DirectReceive as RecvState;
 use rcremote::net::{ConnReader, ConnWriter};
 use rcremote::proto::{Frame, MsgType, Writer, DOWNLOAD_PROGRESS_QUERY};
 use rcremote::{info, util, warn2};
@@ -180,7 +180,7 @@ pub(super) struct Traffic {
 
 impl Traffic {
     pub(super) fn new(session: u64) -> Self {
-        let recv_dir = crate::paths::received_dir();
+        let recv_dir = crate::paths::direct_dir();
         let _ = std::fs::create_dir_all(&recv_dir);
         Self::with_recv_dir(session, recv_dir)
     }
@@ -489,7 +489,7 @@ impl Traffic {
                     }
                     Err(_) => {
                         warn2!("[host:{session:016x}] file_offer_rejected");
-                        out.u8(0).str("远端无法接收文件，可能存在同名文件");
+                        out.u8(0).str("远端无法创建临时文件，请检查写入权限及可用空间");
                     }
                 }
                 Self::on_bulk(
@@ -511,7 +511,8 @@ impl Traffic {
             }
             MsgType::FileDone if accepts_file_frame(self.receiving_file, frame.seq) => {
                 self.receiving_file = None;
-                let saved = self.recv.finish(&frame.payload).is_ok();
+                let receipt = self.recv.finish(&frame.payload);
+                let saved = receipt.is_ok();
                 if saved {
                     info!("[host:{session:016x}] file_saved");
                 } else {
@@ -521,7 +522,7 @@ impl Traffic {
                     writer,
                     frame.seq,
                     saved,
-                    if saved { "" } else { "远端校验失败" },
+                    receipt.as_deref().unwrap_or("远端校验或保存失败"),
                 )?;
             }
             MsgType::FileCancel if accepts_file_frame(self.receiving_file, frame.seq) => {

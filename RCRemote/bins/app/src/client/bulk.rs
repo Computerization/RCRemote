@@ -70,6 +70,11 @@ pub(super) fn dispatch(
                             _ => unreachable!(),
                         },
                     });
+                } else if kind == MsgType::FileDone && incoming.receipt(id).is_ok() {
+                    emit(events, NetEvent::FileStatus {
+                        session: event_session,
+                        message: crate::tr!("远端文件已复制，在本机目标位置按 Ctrl+V 粘贴", "Remote files copied. Press Ctrl+V at the local destination.").into(),
+                    });
                 }
                 out.send_tagged(MsgType::from_u16(reply.msg_type).unwrap(), id, reply.payload);
             }

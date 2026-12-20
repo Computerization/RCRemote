@@ -206,8 +206,9 @@ impl Controller {
         group(ui, tr!("文件目录", "File Locations"), |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (label, directory) in [
-                    (tr!("打开接收目录", "Open Received Files"), crate::paths::received_dir()),
-                    (tr!("打开共享目录", "Open Shared Files"), crate::paths::shared_dir()),
+                    (tr!("打开保存位置", "Open destination"), crate::paths::direct_dir()),
+                    (tr!("旧版接收目录", "Legacy Received Files"), crate::paths::received_dir()),
+                    (tr!("旧版共享目录", "Open Shared Files"), crate::paths::shared_dir()),
                 ] {
                     if button(ui, label, true, false).clicked() {
                         if let Err(error) = crate::gui::open_folder(&directory) {

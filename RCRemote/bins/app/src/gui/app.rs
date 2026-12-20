@@ -1291,10 +1291,11 @@ impl Controller {
                     .corner_radius(3).stroke((1.0_f32, theme::color(palette.rule))).show(ui, |ui| {
                     ui.set_width(204.0);
                     for (label, path) in [
-                        (tr!("打开接收目录", "Open Received folder"), crate::paths::received_dir()),
-                        (tr!("打开共享目录", "Open Shared folder"), crate::paths::shared_dir()),
+                        (tr!("打开保存位置", "Open destination"), crate::paths::direct_dir()),
+                        (tr!("旧版接收目录", "Legacy Received folder"), crate::paths::received_dir()),
+                        (tr!("旧版共享目录", "Open Shared folder"), crate::paths::shared_dir()),
                     ] {
-                        if ui.add_sized([204.0, 44.0], egui::Button::new(label)).clicked() {
+                        if ui.add_sized([204.0, 28.0], egui::Button::new(label)).clicked() {
                             if let Err(error) = super::open_folder(&path) {
                                 self.status = tr!(format!("无法打开目录 / {error}"), format!("Could not open folder / {error}"));
                             }

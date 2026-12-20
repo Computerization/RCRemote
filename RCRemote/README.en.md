@@ -141,7 +141,8 @@ On the controller, enter **`relay://relay.example.net:9100/MY-ROOM EXAMPLE-REPLA
 ## Using a session
 
 - **Input** enables clipboard sync by default. Copy on one computer and paste on the other. The menu also offers view-only mode, remote audio playback, and locking the host on disconnect. Remote audio is off by default.
-- **Files** accepts files dragged into a session. Windows also provides a file picker. Hosts can open the Shared folder under **Options** on Home. Controllers can download files under **Controls → Files**. Incoming files go into Received, preserving originals with the same name.
+- **Direct transfers** — Drop files into the session to save them on the updated host's desktop. Duplicate names receive a number. The receipt shows the final name after verification. If no desktop is available, files go to Received.
+- **Copy and paste** — With clipboard sync enabled on both Windows devices, copy files on one and paste at the destination on the other. Files shows the last transfer status and loads legacy shares on demand. For a specific folder, press Ctrl+C on the source and Ctrl+V at the destination. Update both devices to see the final name. Older hosts still save to Received.
 - **Controls** lets you change quality and bitrate. **Displays** lists host display modes and lets you choose one or all monitors. **Input → Remote session data** shows the route, frame rate, bitrate, and round-trip time.
 - Use **Full screen** or **Exit full screen** at the top of the session window. Click the remote desktop to send mouse and keyboard input.
 - Clipboard sync supports Unicode text and, when supported by both endpoints, screenshots. You can also send files through the **Files** menu.
