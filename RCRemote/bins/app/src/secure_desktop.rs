@@ -32,7 +32,7 @@ use windows::Win32::Foundation::{
     CloseHandle, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_PIPE_BUSY, HANDLE, HLOCAL,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
+    ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
     GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
@@ -43,7 +43,7 @@ use windows::Win32::Storage::FileSystem::{
     OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, PeekNamedPipe};
+use windows::Win32::System::Pipes::{GetNamedPipeServerProcessId, GetNamedPipeServerSessionId, PeekNamedPipe};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_HANDLE,
@@ -387,7 +387,7 @@ fn system_owned_pipe(handle: HANDLE) -> bool {
     unsafe {
         if GetSecurityInfo(
             handle,
-            SE_KERNEL_OBJECT,
+            SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION,
             Some(&mut owner),
             None,
@@ -680,6 +680,7 @@ pub fn write_message(handle: HANDLE, body: &[u8]) -> Result<(), String> {
 // GUI 侧客户端
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 struct Shared {
     /// 已完成握手并完成 SYSTEM 服务端校验。
     connected: AtomicBool,
@@ -687,7 +688,6 @@ struct Shared {
     active: AtomicBool,
     epoch: AtomicU64,
     generation: AtomicU64,
-    seen: AtomicU64,
     /// 当前安全桌面的种类（AtomicU8 编码，见 `SecureKind::to_wire`）。
     kind: AtomicU8,
     frame: Mutex<Option<Arc<SecureFrame>>>,
@@ -695,6 +695,29 @@ struct Shared {
 }
 
 impl Shared {
+    fn publish_frame(&self, frame: SecureFrame) {
+        let mut latest = self.frame.lock().unwrap_or_else(|e| e.into_inner());
+        *latest = Some(Arc::new(frame));
+        self.generation.fetch_add(1, Ordering::Release);
+        self.active.store(true, Ordering::Release);
+    }
+
+    fn frame_since(&self, seen: &mut u64) -> Option<Arc<SecureFrame>> {
+        // Keep the frame and its generation together. Each capture stream has
+        // its own cursor, so another monitor or controller cannot consume it.
+        let latest = self.frame.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.active.load(Ordering::Acquire) {
+            return None;
+        }
+        let generation = self.generation.load(Ordering::Acquire);
+        if generation == *seen {
+            return None;
+        }
+        let frame = latest.clone()?;
+        *seen = generation;
+        Some(frame)
+    }
+
     fn disconnect(&self) {
         self.connected.store(false, Ordering::Release);
         self.active.store(false, Ordering::Release);
@@ -713,22 +736,16 @@ fn shared() -> Option<&'static Shared> {
     SHARED.get().map(Arc::as_ref)
 }
 
+#[cfg(test)]
+pub(crate) fn client_started() -> bool {
+    THREAD.get().is_some()
+}
+
 /// 启动（仅一次）连接桥接的后台线程。服务未安装时线程会低频重试，几乎不占资源。
 pub fn ensure_started() {
     THREAD.get_or_init(|| {
         let shared = SHARED
-            .get_or_init(|| {
-                Arc::new(Shared {
-                    connected: AtomicBool::new(false),
-                    active: AtomicBool::new(false),
-                    epoch: AtomicU64::new(0),
-                    generation: AtomicU64::new(0),
-                    seen: AtomicU64::new(0),
-                    kind: AtomicU8::new(0),
-                    frame: Mutex::new(None),
-                    writer: Mutex::new(None),
-                })
-            })
+            .get_or_init(|| Arc::new(Shared::default()))
             .clone();
         let _ = std::thread::Builder::new()
             .name("secure-desktop-client".into())
@@ -812,15 +829,14 @@ fn connect_once(shared: &Arc<Shared>, name: &str) -> Result<(), ConnectError> {
     let mut server_pid = 0u32;
     unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid) }
         .map_err(|e| ConnectError::Loud(format!("查询管道服务端失败: {e}")))?;
-    let mut server_session = 0;
-    if !system_owned_pipe(handle)
-        || unsafe { ProcessIdToSessionId(server_pid, &mut server_session) }.is_err()
-        || server_session != current_session_id()
-    {
+    if !system_owned_pipe(handle) {
         return Err(ConnectError::Loud(format!(
             "拒绝非 SYSTEM 的管道服务端（pid {server_pid}）"
         )));
     }
+    // The ordinary user cannot open a SYSTEM process for ProcessIdToSessionId.
+    // Query the peer's session through the already-open local pipe instead.
+    validate_pipe_session(handle, current_session_id()).map_err(ConnectError::Loud)?;
     let key = read_key().map_err(ConnectError::Loud)?;
     write_message(
         handle,
@@ -866,6 +882,16 @@ fn connect_once(shared: &Arc<Shared>, name: &str) -> Result<(), ConnectError> {
     })
 }
 
+fn validate_pipe_session(handle: HANDLE, expected: u32) -> Result<(), String> {
+    let mut session = 0;
+    unsafe { GetNamedPipeServerSessionId(handle, &mut session) }
+        .map_err(|error| format!("查询管道服务端会话失败: {error}"))?;
+    if session != expected {
+        return Err(format!("管道服务端会话不符: {session} != {expected}"));
+    }
+    Ok(())
+}
+
 fn receive_frames(shared: &Shared, handle: HANDLE, connection: u64) -> Result<(), ConnectError> {
     loop {
         if !shared.connected.load(Ordering::Acquire) {
@@ -881,11 +907,16 @@ fn receive_frames(shared: &Shared, handle: HANDLE, connection: u64) -> Result<()
                 if shared.epoch.load(Ordering::Acquire) == 0 {
                     return Err(ConnectError::Loud("未登记安全桌面代次".into()));
                 }
-                *shared.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(frame));
-                shared.generation.fetch_add(1, Ordering::Release);
-                shared.active.store(true, Ordering::Release);
+                if !shared.active.load(Ordering::Acquire) {
+                    rcremote::info!(
+                        "secure_desktop_first_frame epoch={} width={} height={}",
+                        shared.epoch.load(Ordering::Acquire), frame.width, frame.height
+                    );
+                }
+                shared.publish_frame(frame);
             }
             Ok(ToClient::Desktop { epoch, kind }) => {
+                rcremote::info!("secure_desktop_transition epoch={epoch} kind={kind:?}");
                 shared.active.store(false, Ordering::Release);
                 shared.kind.store(kind.to_wire(), Ordering::Release);
                 let epoch = if epoch == 0 {
@@ -920,19 +951,9 @@ pub fn secure_kind() -> Option<SecureKind> {
         .then(|| SecureKind::from_wire(s.kind.load(Ordering::Acquire)))
 }
 
-/// 取尚未被采集线程消费的最新安全桌面帧。
-pub fn take_frame() -> Option<Arc<SecureFrame>> {
-    let s = shared()?;
-    if !s.active.load(Ordering::Acquire) {
-        return None;
-    }
-    let generation = s.generation.load(Ordering::Acquire);
-    if generation == s.seen.load(Ordering::Acquire) {
-        return None;
-    }
-    let frame = s.frame.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-    s.seen.store(generation, Ordering::Release);
-    Some(frame)
+/// 取此采集流尚未消费的最新安全桌面帧。
+pub fn take_frame(seen: &mut u64) -> Option<Arc<SecureFrame>> {
+    shared()?.frame_since(seen)
 }
 
 pub(crate) fn active_input_epoch() -> Option<u64> {
@@ -1186,5 +1207,56 @@ mod tests {
     #[test]
     fn pipe_name_is_session_scoped() {
         assert_eq!(pipe_name(3), r"\\.\pipe\RCRemoteSecureDesktop-3");
+    }
+
+    #[test]
+    fn pipe_session_validation_accepts_its_session_and_rejects_another() {
+        use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+        use windows::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT};
+        let name = wide(&format!(r"\\.\pipe\RCRemote-session-test-{}", std::process::id()));
+        let server = unsafe {
+            CreateNamedPipeW(PCWSTR(name.as_ptr()), PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, None)
+        };
+        assert_ne!(server, INVALID_HANDLE_VALUE);
+        let _server = Pipe(server);
+        let client = Pipe(unsafe {
+            CreateFileW(PCWSTR(name.as_ptr()), PIPE_CLIENT_ACCESS, FILE_SHARE_NONE,
+                None, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None)
+        }.unwrap());
+        let session = current_session_id();
+        assert!(validate_pipe_session(client.0, session).is_ok());
+        assert!(validate_pipe_session(client.0, session.wrapping_add(1)).is_err());
+        assert_eq!(system_owned_pipe(client.0), current_user_sid().as_deref() == Some(SYSTEM_SID));
+    }
+
+    #[test]
+    fn secure_frames_reach_each_controller_and_new_monitor_independently() {
+        let shared = Shared::default();
+        let frame = |value| SecureFrame {
+            origin: (0, 0), width: 1, height: 1, stride: 4, pixels: vec![value; 4],
+        };
+        let (mut first, mut second, mut late_monitor) = (0, 0, 0);
+        assert!(shared.frame_since(&mut first).is_none());
+        shared.publish_frame(frame(1));
+        let a = shared.frame_since(&mut first).unwrap();
+        assert!(shared.frame_since(&mut first).is_none());
+        let b = shared.frame_since(&mut second).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+
+        shared.publish_frame(frame(2));
+        shared.publish_frame(frame(3));
+        for cursor in [&mut first, &mut second, &mut late_monitor] {
+            assert_eq!(shared.frame_since(cursor).unwrap().pixels, vec![3; 4]);
+            assert!(shared.frame_since(cursor).is_none());
+        }
+        shared.disconnect();
+        assert!(shared.frame_since(&mut first).is_none());
+        assert!(shared.frame_since(&mut 0).is_none());
+        shared.publish_frame(frame(4));
+        for cursor in [&mut first, &mut second, &mut late_monitor] {
+            assert_eq!(shared.frame_since(cursor).unwrap().pixels, vec![4; 4]);
+        }
     }
 }

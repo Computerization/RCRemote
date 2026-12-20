@@ -523,6 +523,10 @@ pub fn run(cfg: Arc<ServerConfig>) -> Result<(), String> {
 }
 
 pub fn run_listener(cfg: Arc<ServerConfig>, listener: quic::Listener) -> Result<(), String> {
+    // The GUI owns its listener and does not pass through run().
+    if !is_prelogin() {
+        crate::secure_desktop::ensure_started();
+    }
     let addr = listener.local_addr().map_err(|error| error.to_string())?;
     info!("正在监听 UDP / QUIC {addr}");
     let active = Arc::new(AtomicU64::new(0));
@@ -582,6 +586,10 @@ pub(crate) fn handle_client_with_offer(
     offer_id: Option<&str>,
     on_authenticated: impl FnOnce(&PeerInfo),
 ) -> Result<(), String> {
+    // Hub offers (direct, punched and relayed) can bypass both listener entry points.
+    if !is_prelogin() {
+        crate::secure_desktop::ensure_started();
+    }
     // Input must be injected on the active Winlogon desktop.
     let _winlogon = if is_prelogin() {
         Some(crate::prelogin::Attached::attach().ok_or("无法附着登录桌面")?)
@@ -1307,6 +1315,62 @@ fn run_download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gui_and_hub_hosts_start_the_secure_desktop_client() {
+        const CHILD: &str = "RCR_TEST_SECURE_DESKTOP_ENTRY";
+        if let Ok(entry) = std::env::var(CHILD) {
+            assert!(!crate::secure_desktop::client_started());
+            let config = Arc::new(ServerConfig::default());
+            if entry == "gui" {
+                let listener = quic::Listener::bind(("127.0.0.1", 0)).unwrap();
+                let host = std::thread::spawn(move || run_listener(config, listener));
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !crate::secure_desktop::client_started() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let started = crate::secure_desktop::client_started();
+                util::request_shutdown();
+                host.join().unwrap().unwrap();
+                assert!(started, "GUI listener omitted secure desktop startup");
+            } else {
+                let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                let (socket, peer) = listener.accept().unwrap();
+                drop(client);
+                let transport = rcremote::transport::DirectTransport::from_stream(socket, peer).unwrap();
+                assert!(handle_client_with_offer(
+                    Box::new(transport), "test", config, Some("test-offer"),
+                    |_| panic!("closed peer must not authenticate"),
+                ).is_err());
+                assert!(crate::secure_desktop::client_started(), "Hub offer omitted secure desktop startup");
+                util::request_shutdown();
+            }
+            return;
+        }
+        // Separate processes keep the once-only client and shutdown flags from
+        // hiding a missing entry point or affecting other hosting tests.
+        for entry in ["gui", "hub"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "server::tests::gui_and_hub_hosts_start_the_secure_desktop_client", "--nocapture"])
+                .env(CHILD, entry)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("{entry} startup test timed out");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let result = child.wait_with_output().unwrap();
+            assert!(result.status.success(), "{entry}: {} {}",
+                String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        }
+    }
 
     #[test]
     fn secure_revocation_releases_only_final_owners_and_defers_queue_pressure() {

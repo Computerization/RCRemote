@@ -67,6 +67,7 @@ pub struct Capturer {
     recover_retry_at: Instant,
     /// 上一轮是否在用 UAC 安全桌面桥接帧（用于进出安全桌面时强制关键帧）。
     secure_streaming: bool,
+    secure_generation: u64,
 }
 
 impl Capturer {
@@ -104,12 +105,13 @@ impl Capturer {
             recovering: false,
             recover_retry_at: Instant::now(),
             secure_streaming: false,
+            secure_generation: 0,
         }
     }
 
     pub fn new_with(monitor: usize, force_gdi: bool) -> Result<Self, String> {
         let mut cap = Self::uninitialized(monitor, force_gdi);
-        if !cap.poll_desktop() {
+        if !cap.poll_desktop() || crate::secure_desktop::secure_active() {
             return Ok(cap);
         }
         if matches!(cap.inner, Backend::Dxgi(_)) {
@@ -125,7 +127,7 @@ impl Capturer {
                         return Ok(cap);
                     }
                     Err(e) => {
-                        if !cap.poll_desktop() {
+                        if !cap.poll_desktop() || crate::secure_desktop::secure_active() {
                             return Ok(cap);
                         }
                         if attempt == 3 {
@@ -135,7 +137,7 @@ impl Capturer {
                         }
                     }
                 }
-                if !cap.poll_desktop() {
+                if !cap.poll_desktop() || crate::secure_desktop::secure_active() {
                     return Ok(cap);
                 }
             }
@@ -345,7 +347,7 @@ impl Capturer {
     /// 用 SYSTEM 桥接回传的安全桌面整屏帧，裁剪出本监视器区域。
     /// 几何与正常采集保持一致，主控端输入映射无需改动。
     fn grab_secure(&mut self) -> Result<Option<Captured>, String> {
-        let Some(frame) = crate::secure_desktop::take_frame() else {
+        let Some(frame) = crate::secure_desktop::take_frame(&mut self.secure_generation) else {
             return Ok(None);
         };
         if frame.width <= 0 || frame.height <= 0 || frame.pixels.is_empty() {
@@ -630,6 +632,9 @@ impl Capturer {
     }
 
     pub fn backend_name(&self) -> &'static str {
+        if self.secure_streaming {
+            return "Winlogon";
+        }
         match self.inner {
             Backend::Dxgi(_) => "DXGI",
             Backend::Gdi(_) => "GDI",

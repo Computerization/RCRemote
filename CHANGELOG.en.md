@@ -4,6 +4,12 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.8.75
+
+- **Sign-in screen and UAC** — Fixed secure-desktop bridge startup for desktop-app direct connections and organization connections, which could remain on “Waiting for desktop” during lock screens or administrator prompts. Install this version's machine-wide Setup on the host and run the app as the enrolled Windows account.
+- **Standard-user connections** — Query the SYSTEM bridge's session through its named pipe so ordinary users are not rejected for lacking access to the system process. SYSTEM ownership and Windows session checks remain enforced.
+- **Multiple views** — Each remote view reads secure-desktop frames independently, so controllers and monitor windows no longer consume one another's screen updates.
+
 ## v1.8.74
 
 - **HEVC and AV1** — Codec switches retain the decodable frame sequence and allow time for out-of-order video packets to arrive. When video keeps arriving without decoded output, Windows can retry the same codec with pixel readback. If output still stalls, the app follows the session's codec fallback policy.
