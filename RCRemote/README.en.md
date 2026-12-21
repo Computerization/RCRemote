@@ -171,7 +171,7 @@ After connecting from **My Devices**, open **Controls → Routing** to see the c
 
 ## Controls → Video codec
 
-- **Automatic** prefers HEVC, then AV1 and H.264 when available on both ends, falling back to desktop delta. The label shows the codec of the most recently displayed frame. If initialization or decoding fails, you can retry a supported codec without reconnecting.
+- **Automatic** tries supported codecs in order of H.264, HEVC, then AV1, and falls back to desktop delta. The label shows the codec of the most recently displayed frame. If initialization or decoding fails, you can retry a supported codec without reconnecting.
 - **Adaptive desktop delta** sends changed regions. Turn on 24-bit true color in the submenu. RCRemote saves this preference per device.
 - **H.264, HEVC, and AV1 hardware encoding** suit motion and scrolling. Windows uses Media Foundation. Linux uses VA-API or NVIDIA NVENC/NVDEC. Macs use VideoToolbox for H.264 and HEVC encoding and AV1 decoding on compatible chips. Availability depends on the host encoder and controller decoder. Windows HEVC and AV1 controllers also need D3D11 texture presentation.
 - **Lossless full RGB** preserves 24-bit color in changed regions. It works well for text, diagrams, and static screens. Rapid changes can require more bandwidth.

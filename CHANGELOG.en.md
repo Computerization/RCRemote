@@ -4,6 +4,10 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.8.81
+
+- **Video codec** — Automatic selection prefers H.264, then falls back to HEVC, AV1, and desktop delta in that order.
+
 ## v1.8.80
 
 - **Windows administrator access** — Machine Setup selects the startup UAC prompt by default. When an administrator with a split token opens the desktop app normally, approving UAC lets all authorized controllers interact with elevated windows. Cancel to run with normal permissions.

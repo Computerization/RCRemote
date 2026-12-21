@@ -2407,7 +2407,13 @@ impl Session {
                 VideoMode::Auto,
                 tr!("自动选择", "Automatic"),
                 active,
-                tr!("优先选择 HEVC，其次是已协商支持的 AV1、H.264，再回退到桌面差分。右侧显示最近呈现画面的实际编码。", "Prefer HEVC, then AV1 or H.264 when supported, then desktop delta. The label shows the codec of the latest displayed frame."),
+                tr!("按 H.264、HEVC、AV1 的顺序尝试双方支持的编码，最后回退到桌面差分。右侧显示最近呈现画面的实际编码。", "Try H.264 first, followed by HEVC and AV1 when supported. Fall back to desktop delta. The label shows the codec of the latest displayed frame."),
+            ),
+            (
+                VideoMode::H264,
+                tr!("H.264 硬件编码", "H.264 hardware encoding"),
+                tr!("兼容性广", "Broad compatibility"),
+                tr!("使用被控端的 H.264 硬件编码，减少动态画面的带宽用量。", "Use the remote host's H.264 hardware encoder to reduce bandwidth for motion."),
             ),
             (
                 VideoMode::Hevc,
@@ -2420,12 +2426,6 @@ impl Session {
                 "AV1",
                 tr!("高效压缩 · 新硬件", "Efficient · New hardware"),
                 tr!("使用本次连接协商的 AV1 硬件编码和解码，双方需具备兼容硬件。压缩效率较高，实际速度取决于硬件和驱动。", "Use AV1 hardware encoding and decoding negotiated for this connection. Both devices need compatible hardware. AV1 offers efficient compression, while speed depends on the hardware and drivers."),
-            ),
-            (
-                VideoMode::H264,
-                tr!("H.264 硬件编码", "H.264 hardware encoding"),
-                tr!("兼容性广", "Broad compatibility"),
-                tr!("使用被控端的 H.264 硬件编码，减少动态画面的带宽用量。", "Use the remote host's H.264 hardware encoder to reduce bandwidth for motion."),
             ),
             (
                 VideoMode::H264444,

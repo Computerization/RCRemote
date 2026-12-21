@@ -644,7 +644,7 @@ pub(crate) fn handle_client_with_offer(
     }
     conn.send(&Frame::new(MsgType::VideoCodec, 0, vec![VIDEO_CODEC_EPOCH, 0]))
         .map_err(|error| error.to_string())?;
-    for mode in [VIDEO_CODEC_HEVC, VIDEO_CODEC_AV1, VIDEO_CODEC_H264, VIDEO_CODEC_H264_444, VIDEO_CODEC_AVC444, VIDEO_CODEC_RAW, VIDEO_CODEC_LOSSLESS] {
+    for mode in [VIDEO_CODEC_H264, VIDEO_CODEC_HEVC, VIDEO_CODEC_AV1, VIDEO_CODEC_H264_444, VIDEO_CODEC_AVC444, VIDEO_CODEC_RAW, VIDEO_CODEC_LOSSLESS] {
         if video_codecs.supports(mode) {
             conn.send(&Frame::new(MsgType::VideoCodec, 0, vec![mode]))
                 .map_err(|error| error.to_string())?;

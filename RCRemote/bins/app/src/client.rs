@@ -2792,6 +2792,9 @@ mod tests {
         let (events, _) = mpsc::channel();
         out.modes.test_caps(VIDEO_DECODER_MASK);
         out.choose(VideoMode::Auto);
+        assert_eq!(out.modes.wire.load(Ordering::Acquire), VIDEO_CODEC_H264);
+        let h264 = out.video_codec.lock().unwrap().attempt().unwrap();
+        assert!(out.fallback_video(Some(h264), None, true, &events, true));
         assert_eq!(out.modes.wire.load(Ordering::Acquire), VIDEO_CODEC_HEVC);
         let hevc = out.video_codec.lock().unwrap().attempt().unwrap();
         out.queue.lock().unwrap().clear();
@@ -2808,9 +2811,7 @@ mod tests {
         let av1_request = out.video_codec_request.load(Ordering::Acquire);
         assert!(!out.fallback_video(None, Some(av1_request - 1), true, &events, false));
         assert!(out.fallback_video(None, Some(av1_request), true, &events, false));
-        assert_eq!(out.modes.wire.load(Ordering::Acquire), VIDEO_CODEC_H264);
-        let h264 = out.video_codec.lock().unwrap().attempt().unwrap();
-        assert!(out.fallback_h264(Some(h264), true, &events));
+        assert_eq!(out.modes.wire.load(Ordering::Acquire), VIDEO_CODEC_DESKTOP);
         out.choose(VideoMode::Auto);
         assert_eq!(out.modes.wire.load(Ordering::Acquire), VIDEO_CODEC_DESKTOP);
     }

@@ -530,11 +530,11 @@ fn stream_desktop<D: Desktop>(
     if direct {
         control::announce(writer, rcremote::proto::VIDEO_CODEC_RAW)?;
     }
-    if state.hevc {
-        control::announce(writer, rcremote::proto::VIDEO_CODEC_HEVC)?;
-    }
     if state.vt {
         control::announce(writer, rcremote::proto::VIDEO_CODEC_H264)?;
+    }
+    if state.hevc {
+        control::announce(writer, rcremote::proto::VIDEO_CODEC_HEVC)?;
     }
     desktop.set_control_cursor_hidden(true);
     let result = (|| {

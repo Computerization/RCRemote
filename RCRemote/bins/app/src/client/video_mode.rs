@@ -118,7 +118,7 @@ impl Modes {
             supported(id).then_some(id)
         } else {
             Some(
-                [VIDEO_CODEC_HEVC, VIDEO_CODEC_AV1, VIDEO_CODEC_H264]
+                [VIDEO_CODEC_H264, VIDEO_CODEC_HEVC, VIDEO_CODEC_AV1]
                     .into_iter()
                     .find(|&id| supported(id))
                     .unwrap_or(VIDEO_CODEC_DESKTOP),
@@ -306,7 +306,7 @@ mod tests {
         assert_eq!(*out.modes.requested.lock().unwrap(), VideoMode::Desktop);
     }
     #[test]
-    fn auto_prefers_hevc_then_av1_then_h264() {
+    fn auto_prefers_h264_then_hevc_then_av1() {
         let modes = Modes::default();
         assert!(modes.advertise(VIDEO_CODEC_AV1, false));
         assert_eq!(modes.resolve(VideoMode::Auto, |_| true), Some(VIDEO_CODEC_AV1));
@@ -314,15 +314,18 @@ mod tests {
         assert_eq!(modes.resolve(VideoMode::Av1, |_| true), Some(VIDEO_CODEC_AV1));
         assert!(modes.advertise(VIDEO_CODEC_H264, false));
         assert!(modes.advertise(VIDEO_CODEC_HEVC, false));
-        assert_eq!(modes.resolve(VideoMode::Auto, |_| true), Some(VIDEO_CODEC_HEVC));
-        assert_eq!(
-            modes.resolve(VideoMode::Auto, |id| id != VIDEO_CODEC_HEVC),
-            Some(VIDEO_CODEC_AV1)
-        );
-        modes.mark_failed(VIDEO_CODEC_AV1);
-        modes.mark_failed(VIDEO_CODEC_HEVC);
-        assert_eq!(modes.resolve(VideoMode::Av1, |_| true), None);
         assert_eq!(modes.resolve(VideoMode::Auto, |_| true), Some(VIDEO_CODEC_H264));
+        assert_eq!(
+            modes.resolve(VideoMode::Auto, |id| id != VIDEO_CODEC_H264),
+            Some(VIDEO_CODEC_HEVC)
+        );
+        modes.mark_failed(VIDEO_CODEC_H264);
+        assert_eq!(modes.resolve(VideoMode::Auto, |_| true), Some(VIDEO_CODEC_HEVC));
+        modes.mark_failed(VIDEO_CODEC_HEVC);
+        assert_eq!(modes.resolve(VideoMode::Auto, |_| true), Some(VIDEO_CODEC_AV1));
+        modes.mark_failed(VIDEO_CODEC_AV1);
+        assert_eq!(modes.resolve(VideoMode::Av1, |_| true), None);
+        assert_eq!(modes.resolve(VideoMode::Auto, |_| true), Some(VIDEO_CODEC_DESKTOP));
     }
 
     #[test]
