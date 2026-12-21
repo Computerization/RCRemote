@@ -8,6 +8,18 @@ RCRemote controls Windows PCs and Macs that have enabled sharing. The Windows ap
 
 Windows x64 supports controller, host and relay roles. Linux x64 and macOS on Apple Silicon provide graphical controllers. Linux also has standalone relay builds. The final Intel Mac release is v1.5.0.
 
+[RCU](https://github.com/RulerCor/RCU) · [RCFRP](https://github.com/RulerCor/RCFRP) · [RCPROXY](https://github.com/RulerCor/RCPROXY)
+
+## Use RCU
+
+Install [RCU](https://github.com/RulerCor/RCU/releases/latest), then run `rcu up` and `rcu open`. Choose a role under **Modules → RCRemote** on the target host.
+
+- On Windows, get the official machine installer and select **Launch Setup**. Installation and upgrades require Windows approval and may interrupt active sessions. Open a registered client from RCU. Use Windows apps settings for machine removal. Removing Setup or rolling back an RCU plan leaves the system installation in place.
+- Linux x64 and macOS ARM64 clients need a graphical session and platform permissions. Start and stop the installed module in RCU.
+- Organization services and relays use separate configurations. Keep invitations, connection codes and keys out of plans. Prepare and back up native configuration on the target.
+
+[RCU deployment guide](https://github.com/RulerCor/RCU/blob/main/docs/deployment.en.md) · [Desktop plan](https://github.com/Computerization/RCRemote/blob/main/rcu.plan.json)
+
 ## Frozen picture on a Windows controller
 
 Update the controller to v1.8.79 or later. If the toolbar still works, select Quality → Recover picture. This clears the old picture and uses adaptive desktop delta for this connection. Your saved codec preference applies on reconnect.

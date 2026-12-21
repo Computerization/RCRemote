@@ -8,6 +8,18 @@ RCRemote 用于控制 Windows 电脑或已开启共享的 Mac。Windows 桌面�
 
 Windows 版本可作主控、被控或中继。Linux x64 和 Apple Silicon Mac 都提供图形主控端，Linux 另有独立中继。
 
+[RCU](https://github.com/RulerCor/RCU) · [RCFRP](https://github.com/RulerCor/RCFRP) · [RCPROXY](https://github.com/RulerCor/RCPROXY)
+
+## 使用 RCU
+
+安装 [RCU](https://github.com/RulerCor/RCU/releases/latest) 后执行 `rcu up` 和 `rcu open`。在「模块 → RCRemote」选择适合目标系统的角色。
+
+- Windows 桌面版先获取官方机器级安装包，再选择「运行安装包」。安装和升级需要 Windows 确认，可能中断活动会话。已登记的客户端可从 RCU 打开，卸载系统客户端请使用 Windows 应用管理。删除下载包或回滚 RCU 方案不改变系统安装。
+- Linux x64 和 macOS ARM64 桌面版需要图形会话和平台授权。安装模块之后可在 RCU 内启停。
+- 组织服务和中继独立配置。部署方案不包含邀请、连接码或密钥。请在目标机单独准备并备份原生配置。
+
+[RCU 部署手册](https://github.com/RulerCor/RCU/blob/main/docs/deployment.md) · [桌面版方案](https://github.com/Computerization/RCRemote/blob/main/rcu.plan.json)
+
 ## Windows 主控画面停住时
 
 请将主控端更新到 v1.8.79 或更高版本。如果仍能打开顶部菜单，选择「画质 → 恢复画面」。当前连接将清除旧画面并改用自适应桌面差分，重新连接时仍按原偏好选择编码。

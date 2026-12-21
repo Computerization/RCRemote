@@ -6,6 +6,8 @@ Use RCRemote on Windows, Linux, or macOS to control a Windows PC or a Mac with s
 
 [Download](#download) · [Quick start](#quick-start) · [User guide](RCRemote/README.en.md) · [Release notes](CHANGELOG.en.md) · [Build from source](#build-from-source)
 
+**RC family** · [RCU](https://github.com/RulerCor/RCU) · [RCFRP](https://github.com/RulerCor/RCFRP) · [RCPROXY](https://github.com/RulerCor/RCPROXY)
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/rcremote-en-dark.webp">
   <img src="docs/images/rcremote-en-light.webp" alt="RCRemote for Linux with the connection code field on the left and local access status on the right" width="100%">
@@ -25,6 +27,20 @@ Use RCRemote on Windows, Linux, or macOS to control a Windows PC or a Mac with s
 **Upgrading an older installation** — Download only `rcr-windows-x64-machine-setup.exe`. For per-user installs of v1.8.52 or earlier, quit RCRemote from the tray, run the installer, and approve the administrator prompt. You can keep the old installation in place until Setup runs. After migration, use in-app updates. RCRemote uses the `.sha256` and `.manifest` files for verification and automatic updates.
 
 On Linux x64, extract the archive and run `./rcr-client` on a desktop with OpenGL. On Apple Silicon, extract and open `RCRemote.app` on macOS 12 or later. The app is ad hoc signed and has yet to be notarized by Apple. [System requirements and video acceleration](RCRemote/README.en.md#linux-and-macos-controllers)
+
+## Deploy with RCU
+
+[RCU CORE](https://github.com/RulerCor/RCU/blob/main/docs/deployment.en.md) manages the `rcremote` desktop client, `rcremote-hub` organization service and `rcremote-relay` standalone relay. Standalone installation remains available below. To get the desktop client through RCU, run these commands on the target platform.
+
+```sh
+rcu up
+rcu install rcremote
+rcu open
+```
+
+On Windows x64 select **Launch Setup** or run `rcu setup rcremote` and approve the Windows prompts. Removing Setup in RCU keeps the installed client. On Linux x64 and macOS ARM64, run `rcu start rcremote` in a graphical session. Prepare server configuration before starting a service.
+
+[Descriptor](https://github.com/Computerization/RCRemote/blob/main/rcu.json) · [Disabled desktop plan](https://github.com/Computerization/RCRemote/blob/main/rcu.plan.json) · [Organization service and relays](RCRemote/bins/hub/README.md)
 
 ## Quick start
 

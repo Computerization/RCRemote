@@ -1,0 +1,169 @@
+{
+  "apiVersion": "rcu/v1",
+  "product": "RCRemote",
+  "repository": "Computerization/RCRemote",
+  "version": "v1.8.84",
+  "roles": [
+    {
+      "id": "rcremote",
+      "title": "桌面客户端",
+      "titleEn": "Desktop client",
+      "description": "Windows 使用官方系统安装包并由用户确认安装。Linux 与 macOS 需要图形桌面。",
+      "descriptionEn": "Windows uses the official machine installer with user confirmation. Linux and macOS require a graphical desktop.",
+      "driver": "rcremote",
+      "packages": {
+        "windows-amd64": {
+          "file": "rcr-windows-x64-machine-setup.exe",
+          "size": 7028594,
+          "sha256": "0b25034d076b93a279498ad02c0d79df3326b90ab5dff7e5be7dc30874d88502",
+          "entry": "rcr-windows-x64-machine-setup.exe",
+          "setup": true
+        },
+        "linux-amd64": {
+          "file": "rcr-client-linux-x64.tar.gz",
+          "size": 9170506,
+          "sha256": "73a15624854dd52a073bbfa0d94c6746ad11e44168f218c0ffb6a04359f40ad3",
+          "entry": "rcr-client-linux-x64/rcr-client"
+        },
+        "darwin-arm64": {
+          "file": "rcr-client-macos-arm64.zip",
+          "size": 7800393,
+          "sha256": "efd142e1efdab3e723b210a49a78a3f37e8aa85feaa67a5ef3bc57d1bf22029d",
+          "entry": "RCRemote.app/Contents/MacOS/RCRemote"
+        }
+      }
+    },
+    {
+      "id": "rcremote-hub",
+      "title": "组织服务",
+      "titleEn": "Organization Hub",
+      "description": "管理设备授权和中继调度。本机模式需要已启用设备流的 GitHub OAuth 应用 ID 和管理员数字 ID。",
+      "descriptionEn": "Manage device access and relay scheduling. Local mode requires a GitHub OAuth client ID with Device Flow and a numeric administrator ID.",
+      "driver": "rcremote-hub",
+      "fields": [
+        {
+          "key": "mode",
+          "label": "配置方式",
+          "labelEn": "Configuration",
+          "kind": "choice",
+          "default": "local",
+          "options": [
+            "local",
+            "native"
+          ]
+        },
+        {
+          "key": "port",
+          "label": "管理端口",
+          "labelEn": "Console port",
+          "kind": "port",
+          "default": "9800"
+        },
+        {
+          "key": "clientId",
+          "label": "GitHub OAuth 应用 ID",
+          "labelEn": "GitHub OAuth client ID",
+          "kind": "oauth"
+        },
+        {
+          "key": "owner",
+          "label": "管理员 GitHub 数字 ID",
+          "labelEn": "Admin GitHub numeric ID",
+          "kind": "account"
+        },
+        {
+          "key": "mbps",
+          "label": "单会话带宽上限（Mbps）",
+          "labelEn": "Session limit (Mbps)",
+          "kind": "number",
+          "default": "30",
+          "min": 1,
+          "max": 150
+        }
+      ],
+      "packages": {
+        "windows-amd64": {
+          "file": "rcrhub-windows-x64.exe",
+          "size": 6192128,
+          "sha256": "9454aae0db96503ed9d6564925fc883d1050582c8b76997033847609fa50ee4a",
+          "entry": "rcrhub-windows-x64.exe"
+        },
+        "linux-amd64": {
+          "file": "rcrhub-linux-x64",
+          "size": 12585128,
+          "sha256": "82a0ab6a70433dd15baa422483c7b57aef4201cb3d12570f2ad918c9c33b5c9d",
+          "entry": "rcrhub-linux-x64"
+        }
+      }
+    },
+    {
+      "id": "rcremote-relay",
+      "title": "远程桌面中继",
+      "titleEn": "Desktop relay",
+      "description": "为跨网连接转发加密会话。启动会对外监听 UDP，首次启动在实例目录生成独立密钥。",
+      "descriptionEn": "Forward encrypted sessions across networks. Starting opens a UDP listener and creates a private key in the instance directory.",
+      "driver": "rcremote-relay",
+      "fields": [
+        {
+          "key": "host",
+          "label": "对外主机名或 IPv4",
+          "labelEn": "Public hostname or IPv4",
+          "kind": "host"
+        },
+        {
+          "key": "port",
+          "label": "UDP 端口",
+          "labelEn": "UDP port",
+          "kind": "port",
+          "default": "9100"
+        },
+        {
+          "key": "rooms",
+          "label": "最大房间数",
+          "labelEn": "Room limit",
+          "kind": "number",
+          "default": "64",
+          "min": 1,
+          "max": 4096
+        },
+        {
+          "key": "managed",
+          "label": "中继方式",
+          "labelEn": "Relay mode",
+          "kind": "choice",
+          "default": "personal",
+          "options": [
+            "personal",
+            "managed"
+          ]
+        }
+      ],
+      "packages": {
+        "windows-amd64": {
+          "file": "rcrrelay-windows-x64.exe",
+          "size": 2732544,
+          "sha256": "7a6c30dd6b536d07042a2da79c1e57e6a2be27e73d840ce775bacf930c71fde3",
+          "entry": "rcrrelay-windows-x64.exe"
+        },
+        "linux-amd64": {
+          "file": "rcrrelay-linux-x64",
+          "size": 7077696,
+          "sha256": "daa62aa2a6ee1fd4a15397e92ba0a58cc5a733518847fbec65de120685e02401",
+          "entry": "rcrrelay-linux-x64"
+        },
+        "linux-arm64": {
+          "file": "rcrrelay-linux-arm64",
+          "size": 6900456,
+          "sha256": "3496adbcb702dfe074dd6d1adefc1450e7e39218d94221e1c55da52e9590653e",
+          "entry": "rcrrelay-linux-arm64"
+        },
+        "linux-arm": {
+          "file": "rcrrelay-linux-armv7",
+          "size": 7491552,
+          "sha256": "922f9f2e487def7495a60e1f3f62925230ea6e5463c4f2253ecfb8acf3fdb1b7",
+          "entry": "rcrrelay-linux-armv7"
+        }
+      }
+    }
+  ]
+}

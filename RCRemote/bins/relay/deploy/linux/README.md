@@ -1,5 +1,9 @@
 # Linux 托管中继删除
 
+[RCU](https://github.com/RulerCor/RCU) · [RCFRP](https://github.com/RulerCor/RCFRP) · [RCPROXY](https://github.com/RulerCor/RCPROXY)
+
+**RCU 管理的中继** 由 CORE 负责进程和程序文件。先在组织服务确认房间已清空并移除调度，再执行 `rcu stop ID` 和 `rcu remove ID`。实例数据与 `relay.key` 仍会保留，请单独按组织策略处理。下文的卸载服务仅适用于独立 systemd 部署，不要在同一实例上混用。[组织配置](../../../hub/README.md) · [RCU 部署手册](https://github.com/RulerCor/RCU/blob/main/docs/deployment.md)
+
 独立的 Linux systemd 节点可以接入 Hub 的「删除节点并清空记录」。管理员确认后，节点等待所有托管和独立房间清空，再启动本机卸载服务。卸载服务只操作该节点的部署目录、专属日志和 systemd 单元。
 
 以下示例以节点 ID `shanghai-1` 为例。Hub、中继命令和服务文件使用相同的 ID。

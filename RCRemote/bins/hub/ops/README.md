@@ -4,6 +4,10 @@
 
 先为快照准备独立的私有目录。脚本首次备份可创建末级目录，其父目录须已存在。快照包含设备目录、令牌哈希、审计及数据库中其他 Hub 状态，须按生产数据管理。脚本只处理显式指定的 SQLite 数据库和生成的快照清单。Hub 配置、密钥文件、环境变量、服务日志和 TLS 文件应由现有部署流程独立管理。
 
+[RCU](https://github.com/RulerCor/RCU) · [RCFRP](https://github.com/RulerCor/RCFRP) · [RCPROXY](https://github.com/RulerCor/RCPROXY)
+
+**RCU 托管实例** 使用 `rcu status --json` 确认目标机数据路径。本机模式读取 `rcremote-local.json`，数据库默认位于该实例下的 `state/hub.sqlite3`。原生模式按 `hub.json` 解析。离线恢复前先执行 `rcu stop ID`，确认进程退出。`rcu rollback` 只回滚部署版本和运行配置，数据库与密钥须单独恢复。[组织部署](../README.md) · [RCU 运维手册](https://github.com/RulerCor/RCU/blob/main/docs/deployment.md)
+
 以下占位路径由运维者替换。命令从 `bins/hub/ops/` 目录执行。
 
 ```sh

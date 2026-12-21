@@ -2,6 +2,18 @@
 
 组织部署独立的 rcrhub，并按网络覆盖和带宽需求部署托管中继。配置身份签发方后，主控和被控端可用已有的 GitHub 登录和组织接入码加入。已接入的 Windows 设备随客户端保持在线，获准的主控可从首页设备列表直接连接。组织服务负责授权、在线目录和线路调度。画面、输入、声音和文件沿端到端连接，通过直连或者组织中继传输。
 
+[RCU](https://github.com/RulerCor/RCU) · [RCFRP](https://github.com/RulerCor/RCFRP) · [RCPROXY](https://github.com/RulerCor/RCPROXY)
+
+## 通过 RCU 管理
+
+RCU CORE 管理版本、运行状态和部署方案。RCRemote 的组织 Hub 负责设备授权、在线目录与线路调度。两个服务各自使用独立的配置与管理入口。
+
+- 本机试用时执行 `rcu up` 和 `rcu install rcremote-hub`。在管理台填入启用 Device Flow 的 GitHub OAuth Client ID 与管理员数字 ID，再启动。默认监听 `127.0.0.1:9800`，在实例目录的 `keys/` 生成密钥，使用 `state/hub.sqlite3`。`rcremote-local.json` 由 CORE 生成。
+- 正式组织配置使用 `rcu install rcremote-hub --as org mode=native`。按下文准备 `hub.json`、数据库目录、管理员密钥、加入密钥及中继密钥，放在 `data/org/` 并核对相对路径，再执行 `rcu start org`。不要让两个服务同时读写同一数据库。
+- 使用 `rcu install rcremote-relay --as edge managed=managed` 准备组织中继。按实际网络填写 `host` 和 `port` 后再启动。通过安全通道把实例目录中的 `relay.key` 配置到组织服务。每个实例仅指定一个进程管理器和升级来源。
+
+[RCU 部署手册](https://github.com/RulerCor/RCU/blob/main/docs/deployment.md) · [模块描述](https://github.com/Computerization/RCRemote/blob/main/rcu.json) · [数据库维护](ops/README.md)
+
 ## 部署组织服务
 
 1. 在 GitHub 创建自己的 OAuth App，开启 **Device Flow**，记录 Client ID。服务端请求设备授权码，并读取 GitHub 数字用户 ID 和用户名。每个组织共用一个 OAuth App。[GitHub OAuth 应用设置](https://github.com/settings/developers)

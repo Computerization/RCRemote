@@ -1,0 +1,10 @@
+{
+  "apiVersion": "rcu/v1",
+  "modules": [
+    {
+      "id": "rcremote",
+      "module": "rcremote",
+      "enabled": false
+    }
+  ]
+}

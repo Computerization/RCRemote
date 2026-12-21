@@ -6,6 +6,8 @@
 
 [下载](#下载) · [快速上手](#快速上手) · [使用说明](RCRemote/README.md) · [版本记录](CHANGELOG.md) · [从源码构建](#从源码构建)
 
+**RC 系列**　[RCU](https://github.com/RulerCor/RCU) · [RCFRP](https://github.com/RulerCor/RCFRP) · [RCPROXY](https://github.com/RulerCor/RCPROXY)
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/rcremote-zh-CN-dark.webp">
   <img src="docs/images/rcremote-zh-CN-light.webp" alt="RCRemote 的 Linux 主控端首页，左侧输入连接码，右侧显示本机远程访问状态" width="100%">
@@ -25,6 +27,20 @@
 **从旧版升级**　只需下载 `rcr-windows-x64-machine-setup.exe`。使用按用户安装的 v1.8.52 或更早版本时，先从托盘退出 RCRemote，再运行安装包并确认管理员提示，无需提前卸载。迁移后可使用应用内更新。`.sha256` 和 `.manifest` 分别用于校验和自动更新，无需手动下载。
 
 Linux x64 解压后在支持 OpenGL 的桌面环境运行 `./rcr-client`。Apple Silicon Mac 需要 macOS 12 或更新版本，解压后打开 `RCRemote.app`。应用使用临时签名，尚未经过 Apple 公证。[系统要求与视频加速](RCRemote/README.md#linux-和-macos-主控端)
+
+## 用 RCU 统一部署
+
+[RCU CORE](https://github.com/RulerCor/RCU/blob/main/docs/deployment.md) 可以管理桌面客户端 `rcremote`、组织服务 `rcremote-hub` 和独立中继 `rcremote-relay`。RCRemote 仍可按下文直接安装。通过 RCU 获取桌面版时，先在目标平台运行以下命令。
+
+```sh
+rcu up
+rcu install rcremote
+rcu open
+```
+
+Windows x64 在管理台选择「运行安装包」，或执行 `rcu setup rcremote` 后按系统提示确认。删除 RCU 内的安装包会保留系统客户端。Linux x64 和 macOS ARM64 在图形会话中执行 `rcu start rcremote`。服务器角色请先准备各自的配置。
+
+[模块描述](https://github.com/Computerization/RCRemote/blob/main/rcu.json) · [桌面版停用方案](https://github.com/Computerization/RCRemote/blob/main/rcu.plan.json) · [组织服务与中继](RCRemote/bins/hub/README.md)
 
 ## 快速上手
 

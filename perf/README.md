@@ -1,5 +1,9 @@
 # RCRemote performance regression checks
 
+[RCRemote](../README.en.md) · [RCU](https://github.com/RulerCor/RCU) · [RCFRP](https://github.com/RulerCor/RCFRP) · [RCPROXY](https://github.com/RulerCor/RCPROXY)
+
+For a deployment managed by [RCU CORE](https://github.com/RulerCor/RCU/blob/main/docs/deployment.en.md), record the RCRemote version and role used for each run. Keep native performance logs separate from the deployment plan. RCU operation events describe process changes and do not measure video quality.
+
 Run the comparator locally with Node.js 22 or later. It uses the Node standard library and has no package installation step.
 
 ```sh
