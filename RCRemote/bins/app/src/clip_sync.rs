@@ -774,7 +774,7 @@ impl<C: Clipboard> ClipboardSync<C> {
 // failure, and never inject a paste of unrelated data after the deadline.
 const PASTE_WAIT: Duration = Duration::from_millis(400);
 
-fn retry_for_paste<T>(mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
+pub(crate) fn retry_for_paste<T>(mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
     let deadline = Instant::now() + PASTE_WAIT;
     loop {
         if let Some(value) = attempt() {

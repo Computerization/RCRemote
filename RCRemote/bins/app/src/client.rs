@@ -495,6 +495,30 @@ impl PasteKeys {
     }
 }
 
+#[cfg(windows)]
+fn clipboard_file_batch(
+    cached: &mut Option<(ClipboardVersion, u32)>,
+    version: ClipboardVersion,
+    paste: bool,
+    send: impl FnOnce() -> Result<u32, String>,
+    prepare: impl Fn(u32) -> Result<(), ()>,
+) -> Result<u32, String> {
+    if let Some((_, id)) = cached.filter(|(sent, _)| *sent == version) {
+        if !paste || prepare(id).is_ok() {
+            return Ok(id);
+        }
+    }
+    // A staged file batch can still exist after Windows replaced the clipboard.
+    // Re-send once for this explicit paste, then keep only the accepted batch.
+    *cached = None;
+    let id = send()?;
+    if paste && prepare(id).is_err() {
+        return Err(tr!("被控端无法确认文件剪贴板。", "The remote device could not confirm the file clipboard.").into());
+    }
+    *cached = Some((version, id));
+    Ok(id)
+}
+
 fn clipboard_worker(
     out: &Outbox,
     session: u64,
@@ -549,23 +573,36 @@ fn clipboard_worker(
             };
             if let Some((local, paths)) = files {
                 let version = ClipboardVersion { local, peer_epoch: epoch };
-                let id = if focus_epoch.is_none() {
+                let still_active = || {
+                    focus_epoch.is_some()
+                        && CLIPBOARD_FOCUS.lock().unwrap().active_epoch(session) == focus_epoch
+                };
+                let send = || {
+                    if !still_active() {
+                        Err(tr!("活动会话已切换。", "The active session changed.").into())
+                    } else if !out.clipboard_files.load(Ordering::Acquire) {
+                        Err(tr!("请更新被控端以支持文件剪贴板。", "Update the remote device to sync clipboard files.").into())
+                    } else if SystemClipboard.paste_sequence() != local
+                        || out.clipboard_epoch.load(Ordering::Acquire) != epoch
+                    {
+                        Err(tr!("传输前剪贴板已更改。", "The clipboard changed before the transfer.").into())
+                    } else {
+                        transfers.send_clipboard_files(out, epoch, paths)
+                    }
+                };
+                let id = if !still_active() {
                     Err(tr!("活动会话已切换。", "The active session changed.").into())
-                } else if !out.clipboard_files.load(Ordering::Acquire) {
-                    Err(tr!("请更新被控端以支持文件剪贴板。", "Update the remote device to sync clipboard files.").into())
-                } else if let Some((_, id)) = sent_files.filter(|(sent, _)| *sent == version) {
-                    Ok(id)
                 } else {
-                    transfers.send_clipboard_files(out, epoch, paths)
+                    clipboard_file_batch(&mut sent_files, version, request.is_some(), send, |id| {
+                        out.write_clipboard(ClipboardWork::Prepare(id), epoch)
+                    })
                 };
                 match id {
                     Ok(id) => {
-                        sent_files = Some((version, id));
                         if let Some(request) = request {
-                            let result = out.write_clipboard(ClipboardWork::Prepare(id), epoch);
-                            if CLIPBOARD_FOCUS.lock().unwrap().active_epoch(session) != focus_epoch {
+                            if !still_active() {
                                 cancelled(tr!("活动会话已切换。", "The active session changed."));
-                            } else if result.and_then(|_| out.write_clipboard(ClipboardWork::Paste(request.stroke, id), epoch)).is_err() {
+                            } else if out.write_clipboard(ClipboardWork::Paste(request.stroke, id), epoch).is_err() {
                                 sent_files = None;
                                 cancelled(tr!("被控端无法确认文件剪贴板。", "The remote device could not confirm the file clipboard."));
                             }
@@ -2467,12 +2504,10 @@ fn receive(
                 // The queue drained every usable packet before asking for a
                 // new keyframe. Let the decoder finish any pending output.
             } else {
+                // A gap breaks decoder references, but the last decoded frame
+                // still belongs to this screen epoch and can stay on screen.
                 decoder.reset();
                 presentation.damage.clear();
-                #[cfg(windows)]
-                if presentation.sink_source.is_some() {
-                    presentation.clear_sink(&out);
-                }
             }
             last_recovery = Instant::now();
             out.send(MsgType::RequestKeyFrame, Vec::new());
@@ -2760,6 +2795,33 @@ mod tests {
     use rcremote::quic::Listener;
     use rcremote::transport::TransportKind;
     use std::{net::UdpSocket, sync::mpsc};
+
+    #[cfg(windows)]
+    #[test]
+    fn file_paste_resends_a_stale_batch_once_and_uses_only_the_confirmed_batch() {
+        use super::{clipboard_file_batch, ClipboardVersion};
+        use std::cell::RefCell;
+
+        let version = ClipboardVersion { local: 1, peer_epoch: 2 };
+        let mut cached = Some((version, 3));
+        let prepared = RefCell::new(Vec::new());
+        let id = clipboard_file_batch(&mut cached, version, true, || Ok(4), |id| {
+            prepared.borrow_mut().push(id);
+            if id == 3 { Err(()) } else { Ok(()) }
+        });
+        assert_eq!(id, Ok(4));
+        assert_eq!(*prepared.borrow(), [3, 4]);
+        assert!(cached.is_some_and(|(_, id)| id == 4));
+
+        prepared.borrow_mut().clear();
+        let id = clipboard_file_batch(&mut cached, version, true, || Ok(5), |id| {
+            prepared.borrow_mut().push(id);
+            Err(())
+        });
+        assert!(id.is_err());
+        assert_eq!(*prepared.borrow(), [4, 5]);
+        assert!(cached.is_none());
+    }
 
     #[test]
     fn av1_reselect_rejects_old_epochs_and_other_codecs() {
@@ -3271,6 +3333,76 @@ mod tests {
 
         send_video(3, 1);
         writer.send(&Frame::new(MsgType::Disconnect, 0, Vec::new())).unwrap();
+        wait_event(&events_rx, timeout, |event| matches!(event, NetEvent::Disconnected(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quic_video_gap_keeps_the_presented_frame_until_recovery() {
+        use rcremote::{codec, proto::Frame, util};
+
+        let listener = Listener::bind("127.0.0.1:0").unwrap();
+        let token = "LOCAL-TEST-TOKEN";
+        let timeout = Duration::from_secs(5);
+        let (events_tx, events_rx) = mpsc::channel();
+        let handle = start(listener.local_addr().unwrap().to_string(), token.into(), true, events_tx);
+        let (sink_tx, sink_rx) = mpsc::channel();
+        handle.set_video_sink(Some(std::sync::Arc::new(move |frame| {
+            let _ = sink_tx.send(frame.map(|frame| (frame.epoch, frame.frame_id)));
+        })));
+        let (transport, _) = listener.accept(timeout).unwrap().establish(TransportKind::Direct).unwrap();
+        let mut host = Conn::new(Box::new(transport)).unwrap();
+        authenticate_host(&mut host, &Mutex::new(token.into()), true).unwrap();
+        wait_event(&events_rx, timeout, |event| matches!(event, NetEvent::Connected(..)));
+        let (mut control, mut writer) = host.into_split();
+        let sender = writer.video_sender().unwrap();
+
+        let mut screen = Writer::new();
+        screen.u16(1).u16(1).u8(0).u16(0).u8(0);
+        let screen = screen.finish();
+        writer.send(&Frame::new(MsgType::ScreenInfo, 1, screen.clone())).unwrap();
+        assert_eq!(sink_rx.recv_timeout(timeout).unwrap(), None);
+
+        let send_video = |frame_id, mode: codec::FrameMode, pixels: &[u8; 4], tiles: &[codec::TileDesc]| {
+            let begin = codec::FrameBegin {
+                frame_id,
+                width: 1,
+                height: 1,
+                stride: 4,
+                fmt: codec::FMT_BGRA,
+                chunks: 0,
+                comp: 0,
+                crc: util::crc32(pixels),
+                monitor: 0,
+                ts_ms: 0,
+                mode: mode as u8,
+                tile: codec::TILE as u16,
+                tile_count: tiles.len() as u16,
+            };
+            assert!(sender.send(1, &begin, tiles, pixels, timeout, true).unwrap().delivered);
+        };
+        send_video(1, codec::FrameMode::Full, &[1, 2, 3, 255], &[]);
+        assert_eq!(sink_rx.recv_timeout(timeout).unwrap(), Some((1, 1)));
+
+        // Skip frame 2 so the receive queue expires frame 3 behind the gap.
+        let tile = codec::TileDesc { x: 0, y: 0, w: 1, h: 1, off: 0, len: 4 };
+        send_video(3, codec::FrameMode::Tiles, &[4, 5, 6, 255], &[tile]);
+        let deadline = Instant::now() + timeout;
+        loop {
+            let frame = control.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap().unwrap();
+            if frame.msg_type == MsgType::RequestKeyFrame as u16 {
+                break;
+            }
+        }
+        assert_eq!(sink_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        send_video(4, codec::FrameMode::Full, &[7, 8, 9, 255], &[]);
+        assert_eq!(sink_rx.recv_timeout(timeout).unwrap(), Some((1, 4)));
+        writer.send(&Frame::new(MsgType::ScreenInfo, 2, screen)).unwrap();
+        assert_eq!(sink_rx.recv_timeout(timeout).unwrap(), None);
+
+        handle.disconnect();
         wait_event(&events_rx, timeout, |event| matches!(event, NetEvent::Disconnected(_)));
     }
 

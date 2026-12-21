@@ -142,10 +142,21 @@ function Assert-Version($Fixture, [string] $KeyHash = '', [string] $LocalPort = 
     # Read the Unicode Shell property. WScript.Shell can return an ANSI or
     # short-name alias when the install folder is outside the system code page.
     $programs = [Environment]::GetFolderPath('CommonPrograms')
-    $link = (New-Object -ComObject Shell.Application).NameSpace($programs).ParseName("$name.lnk")
-    $target = $link.ExtendedProperty('System.Link.TargetParsingPath')
-    if (-not $target -or [IO.Path]::GetFullPath($target) -ne $paths[0]) {
-        throw "Start menu shortcut points to '$target', expected '$($paths[0])'."
+    $folder = (New-Object -ComObject Shell.Application).NameSpace($programs)
+    $shortcuts = [ordered]@{
+        "$name.lnk" = ''
+        "$name (standard permissions).lnk" = '--no-admin-prompt'
+    }
+    foreach ($shortcut in $shortcuts.Keys) {
+        $link = $folder.ParseName($shortcut)
+        if (-not $link) { throw "Missing Start menu shortcut: $shortcut" }
+        $target = $link.ExtendedProperty('System.Link.TargetParsingPath')
+        if (-not $target -or [IO.Path]::GetFullPath($target) -ne $paths[0]) {
+            throw "Start menu shortcut '$shortcut' points to '$target', expected '$($paths[0])'."
+        }
+        if ([string] $link.GetLink.Arguments -ne $shortcuts[$shortcut]) {
+            throw "Start menu shortcut '$shortcut' has unexpected launch arguments."
+        }
     }
     foreach ($file in $paths) {
         if ((Get-FileHash -LiteralPath $file).Hash -ne $Fixture.Hash) { throw "Incorrect installed image: $file" }

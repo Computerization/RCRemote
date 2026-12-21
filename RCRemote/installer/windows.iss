@@ -145,6 +145,7 @@ Source: "{#UpdaterExe}"; DestName: "rcr-updater.exe"; Flags: dontcopy
 
 [Icons]
 Name: "{commonprograms}\{#InstallName}"; Filename: "{app}\rcr.exe"; WorkingDir: "{app}"
+Name: "{commonprograms}\{#InstallName} (standard permissions)"; Filename: "{app}\rcr.exe"; Parameters: "--no-admin-prompt"; WorkingDir: "{app}"
 Name: "{commondesktop}\{#InstallName}"; Filename: "{app}\rcr.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]

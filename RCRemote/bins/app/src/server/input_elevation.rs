@@ -69,7 +69,7 @@ impl Tracker {
             return None;
         }
         Some(Observation {
-            host: process_elevation(unsafe { GetCurrentProcess() }),
+            host: current_process_elevation(),
             target: cursor_window_elevation(),
         })
     }
@@ -178,6 +178,11 @@ fn window_elevation(window: HWND) -> Elevation {
         }
         result
     }
+}
+
+pub(crate) fn current_process_elevation() -> Elevation {
+    static ELEVATED: std::sync::OnceLock<Elevation> = std::sync::OnceLock::new();
+    *ELEVATED.get_or_init(|| process_elevation(unsafe { GetCurrentProcess() }))
 }
 
 fn process_elevation(process: HANDLE) -> Elevation {

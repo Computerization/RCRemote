@@ -136,6 +136,9 @@ impl Worker {
     }
 
     pub(super) fn paste_error(&self, seq: u32, reason: &'static str) {
+        if clip_files::has_flag(seq) {
+            warn2!("clipboard_file_paste_rejected transfer={seq} reason={reason}");
+        }
         let _ = self.errors.send((seq, reason));
     }
 
@@ -382,7 +385,7 @@ impl Traffic {
                             if !self.clipboard_enabled || !self.file_clipboard_peer {
                                 return Err("粘贴已取消：剪贴板文件同步未启用。");
                             }
-                            self.file_clipboard.receipt(transfer)
+                            self.file_clipboard.prepare_paste(transfer)
                         } else {
                             self.clipboard.prepare_remote_paste(transfer)
                         }
@@ -393,7 +396,12 @@ impl Traffic {
                         .send(&reply)
                         .map_err(|error| error.to_string())?;
                     if let Some(reason) = error {
-                        send_error(&paste.control, frame.seq, reason)?;
+                        if clip_files::has_flag(frame.seq) {
+                            // The controller can retry a cached file batch after a rejection.
+                            warn2!("[host:{session:016x}] clipboard_file_prepare_rejected transfer={} reason={reason}", frame.seq);
+                        } else {
+                            send_error(&paste.control, frame.seq, reason)?;
+                        }
                     }
                 }
             }

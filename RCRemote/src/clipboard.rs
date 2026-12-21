@@ -569,7 +569,10 @@ impl PreparedClipboard {
                             Some((format, ClipboardMemory::new(bytes)?))
                         })
                         .collect::<Vec<_>>();
-                    if values.is_empty() {
+                    let files = self.0.iter().any(|(format, _)| *format == Format::FileDrop);
+                    if values.is_empty()
+                        || (files && !values.iter().any(|(format, _)| *format == CF_HDROP))
+                    {
                         return Err(WriteError::Failed);
                     }
                     let marker = if let Some((_, stamp)) = sync {
@@ -588,7 +591,11 @@ impl PreparedClipboard {
                     }
                     let mut published = false;
                     for (format, value) in values {
-                        published |= value.transfer(format).is_some();
+                        let written = value.transfer(format).is_some();
+                        if format == CF_HDROP && !written {
+                            return Err(WriteError::Failed);
+                        }
+                        published |= written;
                     }
                     published.then_some(()).ok_or(WriteError::Failed)
                 })();

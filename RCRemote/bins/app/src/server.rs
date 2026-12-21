@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 mod bulk;
 mod caret;
-mod input_elevation;
+pub(crate) mod input_elevation;
 
 use crate::client::INPUT_ELEVATION_MISMATCH;
 

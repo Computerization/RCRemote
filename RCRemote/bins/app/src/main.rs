@@ -111,7 +111,7 @@ fn main() {
                 token = value(i).clone();
             }
             #[cfg(windows)]
-            "--admin-restart" if args.len() == 2 => {}
+            "--admin-restart" | "--no-admin-prompt" if args.len() == 2 => {}
             "--hide" => hide = true,
             "--help" | "-h" => {
                 print_help();

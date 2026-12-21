@@ -88,6 +88,15 @@ impl Incoming {
             .ok_or("粘贴已取消：文件剪贴板尚未同步。")
     }
 
+    pub(crate) fn prepare_paste(&self, id: u32) -> Result<WriteReceipt, &'static str> {
+        let receipt = self.receipt(id)?;
+        match crate::clip_sync::retry_for_paste(|| receipt.is_current()) {
+            Some(true) => Ok(receipt),
+            Some(false) => Err("粘贴已取消：被控端剪贴板已更改。"),
+            None => Err("粘贴已取消：被控端剪贴板正被占用，请重试。"),
+        }
+    }
+
     pub(crate) fn handle(&mut self, frame: Frame, source: u64) -> Option<Frame> {
         self.handle_with(frame, |paths, sequence| {
             clipboard::set_synchronized_files(paths, sequence, source)

@@ -4,6 +4,12 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.8.82
+
+- **Video recovery** — The Windows controller keeps the last good picture during a gap in the current screen's video stream and resumes when the recovery keyframe arrives.
+- **File paste** — With both Windows devices updated, the controller can resend files during the same paste if the remote clipboard entry expired. It sends the paste shortcut after the host confirms the clipboard is ready.
+- **File drag and drop** — Windows Machine Setup adds a Start menu shortcut named “RCRemote (standard permissions)” for dragging files from File Explorer. When running as administrator, choose files through “Files → Send to remote desktop…”.
+
 ## v1.8.81
 
 - **Video codec** — Automatic selection prefers H.264, then falls back to HEVC, AV1, and desktop delta in that order.
