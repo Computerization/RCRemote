@@ -12,7 +12,7 @@ Windows x64 supports controller, host and relay roles. Linux x64 and macOS on Ap
 
 Update the controller to v1.8.79 or later. If the toolbar still works, select Quality → Recover picture. This clears the old picture and uses adaptive desktop delta for this connection. Your saved codec preference applies on reconnect.
 
-If clicks fail only in elevated windows, check the permissions of RCRemote on the host. Updating both ends enables elevation warnings. A warning alone cannot confirm that Windows rejected a click.
+If clicks fail only in elevated windows, install machine Setup v1.8.83 or later on the host and check for “Ready · Elevated-window control” in Settings.
 
 ## Windows idle sleep and locking
 
@@ -24,20 +24,21 @@ Starting with v1.8.72, the Windows machine-wide installer lets you choose a fold
 
 ## Windows Setup options
 
-- **Windows administrator access** — Machine Setup selects the startup UAC prompt by default. When an administrator with a split token opens the desktop app normally, approving UAC lets all authorized controllers interact with elevated windows. Cancel to run with normal permissions.
+- **Windows seamless control** — Starting with v1.8.83, a normal launch supports Explorer drag/drop, clipboard, external FFmpeg and in-app updates. The installed service handles keyboard and mouse input for elevated windows and secure desktops, without switching launch permissions. All authorized controllers can operate elevated windows through the service.
 - **FFmpeg** — Interactive installs and upgrades select FFmpeg Essentials by default when the options page first opens. You can clear it. Silent updates skip WinGet. External FFmpeg and the built-in updater still require a non-elevated session.
 
-Starting with v1.8.80, Setup remembers your administrator prompt preference. Run Setup again to change it. The sign-in startup setting stays unchanged. Standard accounts, portable copies and update verification processes skip this prompt. To use external FFmpeg or the in-app updater, quit the desktop app, reopen it and cancel the startup UAC prompt.
+Upgrading retires the previous startup elevation preference and removes the separate “standard permissions” shortcut while preserving user settings and sign-in startup. Use machine Setup to update both the desktop app and service; portable copies do not install the service. Manually choosing Run as administrator still imposes Windows cross-integrity drag/drop restrictions.
 
 ## Windows lock screen, sign-in, and UAC
 
-If an installer is unresponsive after UAC approval, right-click the RCRemote tray icon on the host and choose **Restart as administrator**. This option requires a machine installation and an administrator running with a limited UAC split token. Cancel to keep the current session. Approval requires reconnecting and grants elevated control to all authorized users. Proceed only if you trust them. Quit and launch normally when finished and before updating.
+The v1.8.83 service automatically routes input between the ordinary desktop, elevated windows, and UAC/lock screens without quitting or reconnecting. Normal desktop capture continues through the existing capture path. Rerun machine Setup to repair a disconnected service; manual administrator restart in the tray remains a fallback when the service is unavailable.
 
 Machine Setup configures the secure desktop service to stream the lock screen, Windows sign-in screen, and UAC administrator prompts in the existing remote session window. **Install the machine-wide Setup for v1.8.75 or later on the host.** Version 1.8.75 fixes bridge startup for desktop-app direct and organization connections, bridge connection failures under standard user permissions, and competing secure desktop frame readers across multiple windows. Updating only the controller does not fix an older host's bridge.
 
 After installation, open RCRemote as the Windows account enrolled during Setup and check the secure desktop status in Settings:
 
-- **Connected**: the desktop app is connected to the bridge service.
+- **Ready · Elevated-window control**: the normal-desktop input bridge is ready; the GUI can remain non-elevated.
+- **Connected**: the desktop app is connected to the bridge service and awaiting desktop state.
 - **Streaming secure desktop (lock / sign-in / UAC)**: the bridge is supplying secure desktop frames.
 - **Service running · Disconnected**: the service has started, but the desktop app is not connected to the bridge. This does not confirm that video is available.
 - **Service not installed / Service stopped / Enrollment unverified**: check that machine-wide installation completed, the service is running, and the current Windows account is the enrolled account.

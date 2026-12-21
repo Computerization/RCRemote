@@ -418,7 +418,7 @@ fn draw_settings(
         tr!("关闭窗口时", "On Window Close"),
         tr!("语言", "Language"),
         super::diagnostic_settings::label(),
-        tr!("UAC 安全桌面", "UAC Secure Desktop"),
+        tr!("管理员窗口与 UAC", "Elevated Windows & UAC"),
     ];
     let windows = state.settings_platform == SettingsPlatform::Windows;
     let update_status = state.update_status.label();
@@ -643,7 +643,7 @@ fn setting_note(setting: SettingRow, state: &Snapshot) -> &'static str {
             "When you close the window, ask what to do, keep accepting connections in the system tray, or quit.",
         ),
         Diagnostics => super::diagnostic_settings::help(),
-        SecureDesktop => tr!("系统级安装后，先用登记账号打开一次 RCRemote，才可尝试在开机登录前连接。登录前仅提供画面与键鼠，交接时可能短暂断开；请在目标电脑验证锁屏、登录和 UAC。", "After machine Setup, open RCRemote once as the enrolled user to enable pre-login access. Only video and keyboard/mouse are available before sign-in; handover can briefly disconnect. Verify lock, sign-in and UAC on the target PC."),
+        SecureDesktop => tr!("系统安装版可在普通启动时控制管理员窗口、锁屏和 UAC，同时保留文件拖放。先用登记账号打开一次 RCRemote，才可尝试开机登录前连接；登录前仅提供画面与键鼠，登录交接可能短暂断开。", "Machine Setup enables elevated-window, lock-screen and UAC control during a normal launch, alongside file drag/drop. Open RCRemote once as the enrolled user for pre-login access. Only video and keyboard/mouse are available before sign-in; sign-in handover may briefly disconnect."),
         Language => tr!(
             "选择后立即切换界面语言。",
             "Choose a language to apply it immediately.",

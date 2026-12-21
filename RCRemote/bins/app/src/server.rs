@@ -164,7 +164,7 @@ struct DesktopHolds {
 }
 
 static DESKTOP_HOLDS: Mutex<DesktopHolds> = Mutex::new(DesktopHolds::new());
-static SECURE_HOLDS: Mutex<SecureHolds> = Mutex::new(SecureHolds {
+static BRIDGE_HOLDS: Mutex<BridgeInputHolds> = Mutex::new(BridgeInputHolds {
     epoch: None,
     holds: DesktopHolds::new(),
     retrying: false,
@@ -174,16 +174,16 @@ const RELEASE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputDesktop {
     Normal,
-    Secure(u64),
+    Bridge(u64),
 }
 
-struct SecureHolds {
+struct BridgeInputHolds {
     epoch: Option<u64>,
     holds: DesktopHolds,
     retrying: bool,
 }
 
-impl SecureHolds {
+impl BridgeInputHolds {
     fn for_epoch(&mut self, epoch: Option<u64>) -> &mut DesktopHolds {
         if self.epoch != epoch {
             self.epoch = epoch;
@@ -199,7 +199,7 @@ impl SecureHolds {
         self.retrying = true;
         std::thread::spawn(|| loop {
             {
-                let mut secure = SECURE_HOLDS.lock().unwrap();
+                let mut secure = BRIDGE_HOLDS.lock().unwrap();
                 let epoch = crate::secure_desktop::active_input_epoch();
                 let holds = secure.for_epoch(epoch);
                 let pending = epoch.is_some_and(|epoch| {
@@ -215,8 +215,8 @@ impl SecureHolds {
     }
 }
 
-fn forward_secure_input(epoch: u64, submit: impl FnOnce()) {
-    let mut secure = SECURE_HOLDS.lock().unwrap();
+fn forward_bridge_input(epoch: u64, submit: impl FnOnce()) {
+    let mut secure = BRIDGE_HOLDS.lock().unwrap();
     let active = crate::secure_desktop::active_input_epoch();
     if !secure.for_epoch(active).has_pending() && active == Some(epoch) {
         submit();
@@ -261,6 +261,12 @@ impl DesktopHolds {
     fn retry_pending(&mut self, mut release: impl FnMut(HeldInput) -> bool) -> bool {
         self.owners.retain(|input, owners| !owners.is_empty() || !release(*input));
         self.has_pending()
+    }
+
+    fn holds_modifier(&self, session: u64, left: u16, right: u16) -> bool {
+        [left, right].into_iter().filter_map(HeldInput::from_vk).any(|input| {
+            self.owners.get(&input).is_some_and(|owners| owners.contains(&session))
+        })
     }
 
     fn has_pending(&self) -> bool {
@@ -408,12 +414,20 @@ impl SessionState {
         if self.desktop_input_blocked {
             return None;
         }
-        if let Some(epoch) = crate::secure_desktop::active_input_epoch() {
+        let normal = crate::capture::is_input_desktop().unwrap_or(false);
+        if let Some(epoch) = crate::secure_desktop::active_input_epoch()
+            .filter(|_| normal || crate::secure_desktop::secure_active())
+        {
             self.release_normal_input();
-            return Some(InputDesktop::Secure(epoch));
+            return Some(InputDesktop::Bridge(epoch));
         }
-        if crate::capture::is_input_desktop().unwrap_or(false) {
-            self.release_secure_input();
+        if normal {
+            // A connected bridge may be between desktop announcements. Do not
+            // briefly inject through the GUI and split a key chord across routes.
+            if crate::secure_desktop::connected() {
+                return None;
+            }
+            self.release_bridge_input();
             return Some(InputDesktop::Normal);
         }
         // Input can observe a switch before capture does.
@@ -429,8 +443,8 @@ impl SessionState {
                 holds.update(self.input_session, input, down, submit_held_input);
                 holds.ensure_retry_worker();
             }
-            InputDesktop::Secure(epoch) => {
-                let mut secure = SECURE_HOLDS.lock().unwrap();
+            InputDesktop::Bridge(epoch) => {
+                let mut secure = BRIDGE_HOLDS.lock().unwrap();
                 let active = crate::secure_desktop::active_input_epoch();
                 let holds = secure.for_epoch(active);
                 if active == Some(epoch) && (!down || !holds.has_pending()) {
@@ -444,19 +458,20 @@ impl SessionState {
     }
 
     fn holds_modifier(&self, left: u16, right: u16) -> bool {
-        let holds = DESKTOP_HOLDS.lock().unwrap();
-        [left, right].into_iter().filter_map(HeldInput::from_vk).any(|input| {
-            holds.owners.get(&input).is_some_and(|owners| owners.contains(&self.input_session))
-        })
+        if let Some(epoch) = crate::secure_desktop::active_input_epoch() {
+            let mut bridge = BRIDGE_HOLDS.lock().unwrap();
+            return bridge.for_epoch(Some(epoch)).holds_modifier(self.input_session, left, right);
+        }
+        DESKTOP_HOLDS.lock().unwrap().holds_modifier(self.input_session, left, right)
     }
 
     fn release_desktop_input(&self) {
-        self.release_secure_input();
+        self.release_bridge_input();
         self.release_normal_input();
     }
 
-    fn release_secure_input(&self) {
-        let mut secure = SECURE_HOLDS.lock().unwrap();
+    fn release_bridge_input(&self) {
+        let mut secure = BRIDGE_HOLDS.lock().unwrap();
         let active = crate::secure_desktop::active_input_epoch();
         let holds = secure.for_epoch(active);
         if let Some(epoch) = active {
@@ -1000,8 +1015,10 @@ fn handle_control(
                 h,
             };
             match s.input_desktop().filter(|desktop| Some(*desktop) == input_desktop) {
-                Some(InputDesktop::Secure(epoch)) => forward_secure_input(epoch, || {
-                    crate::secure_desktop::inject_mouse(epoch, msg);
+                Some(InputDesktop::Bridge(epoch)) => forward_bridge_input(epoch, || {
+                    if crate::secure_desktop::inject_mouse(epoch, msg) {
+                        s.last_motion = Some(Instant::now());
+                    }
                 }),
                 Some(InputDesktop::Normal) => {
                     s.injector.inject_mouse(msg);
@@ -1037,7 +1054,7 @@ fn handle_control(
             let msg = MouseMsg::Wheel { delta, horizontal };
             let mut s = state.lock().unwrap();
             match s.input_desktop().filter(|desktop| Some(*desktop) == input_desktop) {
-                Some(InputDesktop::Secure(epoch)) => forward_secure_input(epoch, || {
+                Some(InputDesktop::Bridge(epoch)) => forward_bridge_input(epoch, || {
                     crate::secure_desktop::inject_mouse(epoch, msg);
                 }),
                 Some(InputDesktop::Normal) => s.injector.inject_mouse(msg),
@@ -1065,7 +1082,7 @@ fn handle_control(
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
                 match desktop {
-                    InputDesktop::Secure(epoch) => forward_secure_input(epoch, || {
+                    InputDesktop::Bridge(epoch) => forward_bridge_input(epoch, || {
                         crate::secure_desktop::inject_unicode(epoch, &units);
                     }),
                     InputDesktop::Normal => s.injector.inject_key(KeyMsg::Unicode(units)),
@@ -1352,6 +1369,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bridged_paste_modifiers_belong_to_the_controller_and_current_desktop() {
+        let mut bridge = BridgeInputHolds { epoch: None, holds: DesktopHolds::new(), retrying: false };
+        let ctrl = HeldInput::from_vk(0xA2).unwrap();
+        let shift = HeldInput::from_vk(0xA1).unwrap();
+        let holds = bridge.for_epoch(Some(1));
+        holds.update(11, ctrl, true, |_, _| true);
+        holds.update(22, shift, true, |_, _| true);
+        assert!(holds.holds_modifier(11, 0xA2, 0xA3));
+        assert!(!holds.holds_modifier(22, 0xA2, 0xA3));
+        assert!(holds.holds_modifier(22, 0xA0, 0xA1));
+        holds.update(11, ctrl, false, |_, _| false);
+        assert!(!holds.holds_modifier(11, 0xA2, 0xA3), "pending release cannot authorize paste");
+        assert!(!bridge.for_epoch(Some(2)).holds_modifier(22, 0xA0, 0xA1));
+        assert!(!bridge.for_epoch(None).holds_modifier(22, 0xA0, 0xA1));
+    }
+
+    #[test]
     fn gui_and_hub_hosts_start_the_secure_desktop_client() {
         const CHILD: &str = "RCR_TEST_SECURE_DESKTOP_ENTRY";
         if let Ok(entry) = std::env::var(CHILD) {
@@ -1409,7 +1443,7 @@ mod tests {
 
     #[test]
     fn secure_revocation_releases_only_final_owners_and_defers_queue_pressure() {
-        let mut secure = SecureHolds { epoch: None, holds: DesktopHolds::new(), retrying: false };
+        let mut secure = BridgeInputHolds { epoch: None, holds: DesktopHolds::new(), retrying: false };
         let key = HeldInput::from_vk(0x11).unwrap();
         let first_button = HeldInput::Button(0);
         let other_button = HeldInput::Button(1);
@@ -1432,7 +1466,7 @@ mod tests {
 
     #[test]
     fn secure_revocation_never_replays_old_holds_into_another_epoch() {
-        let mut secure = SecureHolds { epoch: None, holds: DesktopHolds::new(), retrying: false };
+        let mut secure = BridgeInputHolds { epoch: None, holds: DesktopHolds::new(), retrying: false };
         let button = HeldInput::Button(0);
         let holds = secure.for_epoch(Some(1));
         holds.update(1, button, true, |_, _| true);

@@ -56,6 +56,10 @@ Name: "{group}\{#InstallName}"; Filename: "{app}\rcr.exe"; WorkingDir: "{app}"
 Name: "{userdesktop}\{#InstallName}"; Filename: "{app}\rcr.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 #endif
 
+[InstallDelete]
+; Normal startup now supports both drag/drop and elevated-window input.
+Type: files; Name: "{commonprograms}\{#InstallName} (standard permissions).lnk"
+
 [UninstallDelete]
 Type: files; Name: "{app}\rcr-machine-migration"
 Type: files; Name: "{app}\rcr-machine-migrated"
@@ -136,7 +140,6 @@ SetupLogging=yes
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "ffmpeg"; Description: "Install FFmpeg Essentials for full-chroma video (Gyan, GPLv3+, distributed separately by WinGet)"
-Name: "adminprompt"; Description: "Request administrator access at desktop startup (UAC). All authorized controllers can then operate elevated windows."
 
 [Files]
 Source: "{#BridgeScript}"; Flags: dontcopy
@@ -145,12 +148,15 @@ Source: "{#UpdaterExe}"; DestName: "rcr-updater.exe"; Flags: dontcopy
 
 [Icons]
 Name: "{commonprograms}\{#InstallName}"; Filename: "{app}\rcr.exe"; WorkingDir: "{app}"
-Name: "{commonprograms}\{#InstallName} (standard permissions)"; Filename: "{app}\rcr.exe"; Parameters: "--no-admin-prompt"; WorkingDir: "{app}"
 Name: "{commondesktop}\{#InstallName}"; Filename: "{app}\rcr.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\rcr-updater.exe"; Parameters: "--install-ffmpeg"; WorkingDir: "{app}"; StatusMsg: "Checking FFmpeg Essentials for full-chroma video..."; Flags: skipifsilent runasoriginaluser waituntilterminated; Tasks: ffmpeg
 Filename: "{app}\rcr-updater.exe"; Parameters: "--launch-installed"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,RCRemote}"; Flags: postinstall skipifsilent runasoriginaluser nowait; Check: CanLaunchOriginalUser
+
+[InstallDelete]
+; Normal startup now supports both drag/drop and elevated-window input.
+Type: files; Name: "{commonprograms}\{#InstallName} (standard permissions).lnk"
 
 [UninstallDelete]
 Type: dirifempty; Name: "{app}"

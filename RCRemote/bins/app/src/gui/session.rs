@@ -2708,7 +2708,7 @@ impl Session {
         #[cfg(not(windows))]
         let elevated = false;
         let send_hint = unavailable.unwrap_or(if elevated {
-            tr!("当前窗口以管理员权限运行。请点击选择文件。要从资源管理器拖入，请退出 RCRemote，再从开始菜单打开 RCRemote (standard permissions)。", "This window is running as administrator. Click to choose files. To drag from File Explorer, quit RCRemote and open RCRemote (standard permissions) from Start.")
+            tr!("当前窗口是手动以管理员身份打开的。可点击选择文件；正常启动 RCRemote 即可同时使用拖放和后台管理员窗口控制。", "This window was opened as administrator. Click to choose files; a normal RCRemote launch supports both drag/drop and elevated-window control through the installed service.")
         } else if cfg!(windows) {
             tr!("选择文件，或将文件拖入远程窗口。新版被控端会保存到桌面，同名自动编号。", "Choose files or drop them onto the remote window to save them on the updated host’s desktop.")
         } else {

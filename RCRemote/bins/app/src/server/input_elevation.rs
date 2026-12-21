@@ -222,7 +222,7 @@ mod tests {
         let mut tracker = Tracker::default();
         let now = Instant::now();
         assert!(!tracker.reserve_sample(None, false, now));
-        assert!(!tracker.reserve_sample(Some(InputDesktop::Secure(1)), false, now));
+        assert!(!tracker.reserve_sample(Some(InputDesktop::Bridge(1)), false, now));
         let normal = Some(InputDesktop::Normal);
         assert!(!tracker.reserve_sample(normal, true, now));
         assert!(tracker.reserve_sample(normal, false, now));

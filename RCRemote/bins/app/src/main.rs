@@ -180,11 +180,8 @@ fn main() {
         None
     };
 
-    // Acquire the singleton first: reopening a running GUI must not prompt.
-    #[cfg(windows)]
-    if args.len() == 1 && rcr::request_startup_admin() {
-        return;
-    }
+    // Keep the GUI at the shell's integrity level for clipboard and OLE drag/drop.
+    // The installed service handles elevated-window and secure-desktop input.
 
     rcremote::info!(
         "[app] started version={} mode={}",

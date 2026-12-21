@@ -4,7 +4,7 @@
 //! 输入桌面切到 "Winlogon" 安全桌面（锁屏 / 登录界面 / 欢迎屏幕、UAC 同意提示、
 //! 系统提示），工作线程就附着到该桌面：用 GDI 抓取整个虚拟屏幕、用 SendInput
 //! 注入远端输入，再经命名管道把画面回传给普通用户 GUI 进程里的客户端
-//! （`secure_desktop`）。桌面切回 "Default" 时桥接脱离，GUI 进程恢复普通采集，
+//! （`secure_desktop`）。桌面切回 "Default" 时桥接继续注入输入，GUI 进程恢复普通采集，
 //! 连接与编码链路始终不中断 —— 主控端在同一个窗口里连续操作。
 //!
 //! 线程模型：
@@ -21,7 +21,7 @@ use rcremote::input::{HeldInput, InputInjector, KeyMsg, MouseMsg};
 use std::collections::{BTreeMap, VecDeque};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -100,6 +100,7 @@ struct Shared {
     queue: Mutex<VecDeque<InputCmd>>,
     stop: AtomicBool,
     epoch: AtomicU32,
+    wake: Condvar,
 }
 
 /// 进程入口：创建命名管道并循环服务客户端，直到进程被服务回收。
@@ -245,6 +246,7 @@ fn serve(handle: HANDLE, config: &Config, key: &[u8; KEY_LEN], stopping: &impl F
         queue: Mutex::new(VecDeque::new()),
         stop: AtomicBool::new(false),
         epoch: AtomicU32::new(0),
+        wake: Condvar::new(),
     });
     let worker_shared = shared.clone();
     // HANDLE 含裸指针、非 Send；以地址传入闭包，在工作线程内重建。
@@ -255,6 +257,7 @@ fn serve(handle: HANDLE, config: &Config, key: &[u8; KEY_LEN], stopping: &impl F
     let Ok(worker) = worker else { return };
     let read_result = read_loop(handle, &shared, stopping);
     shared.stop.store(true, Ordering::Release);
+    shared.wake.notify_one();
     let _ = worker.join();
     if let Err(e) = read_result {
         secure_desktop::log_line(&format!("桥接客户端断开: {e}"));
@@ -406,6 +409,7 @@ fn read_loop(handle: HANDLE, shared: &Shared, stopping: &impl Fn() -> bool) -> R
             }
             if queue.len() < 256 {
                 queue.push_back(cmd);
+                shared.wake.notify_one();
                 break;
             }
             if matches!(cmd, InputCmd::Move { .. }) {
@@ -450,32 +454,55 @@ fn worker(handle: HANDLE, shared: Arc<Shared>) {
         std::path::PathBuf::from(String::from_utf16_lossy(&system_directory[..length]))
             .join("consent.exe");
 
+    let mut attached_name: Option<&str> = None;
     while !shared.stop.load(Ordering::Acquire) {
-        // Winlogon 桌面是所有系统安全界面（锁屏 / 登录、UAC、系统提示）的共同宿主。
-        // 只要它是输入桌面就持续采集，不区分具体是哪一种提示。
-        let secure = input_desktop_name().as_deref() == Some("Winlogon");
-        if secure {
+        // Only supported interactive desktops receive input. An inaccessible
+        // or unknown desktop revokes the route, never guesses Default.
+        let current_name = input_desktop_name();
+        let target = bridge_desktop(current_name.as_deref());
+        let current_kind = if target == Some("Winlogon") {
+            classify_secure_desktop(&consent_path)
+        } else {
+            SecureKind::Unknown
+        };
+        if target != attached_name || current_kind != kind {
+            shared.epoch.store(0, Ordering::Release);
+            shared.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            holds.release_all();
+            gdi = None;
+            if let Some(desktop) = attached.take() {
+                if unsafe { SetThreadDesktop(original) }.is_err() {
+                    secure_desktop::log_line("恢复工作线程桌面失败");
+                    break;
+                }
+                let _ = unsafe { CloseDesktop(desktop) };
+            }
+            attached_name = None;
+            kind = SecureKind::Unknown;
+            if send_desktop(handle, &shared, 0, kind).is_err() { break; }
+        }
+        if let Some(name) = target {
             if attached.is_none() {
                 if let Ok(desktop) = unsafe {
-                    OpenInputDesktop(
-                        DESKTOP_CONTROL_FLAGS(0),
-                        false,
-                        DESKTOP_ACCESS_FLAGS(GENERIC_ALL_ACCESS),
-                    )
+                    OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false,
+                        DESKTOP_ACCESS_FLAGS(GENERIC_ALL_ACCESS))
                 } {
-                    if desktop_name(desktop).as_deref() == Some("Winlogon")
+                    if desktop_name(desktop).as_deref() == Some(name)
                         && unsafe { SetThreadDesktop(desktop) }.is_ok()
                     {
                         attached = Some(desktop);
-                        gdi = None;
-                        kind = classify_secure_desktop(&consent_path);
+                        attached_name = Some(name);
+                        kind = current_kind;
                         epoch = epoch.wrapping_add(1).max(1);
                         shared.epoch.store(epoch, Ordering::Release);
-                        if send_desktop(handle, &shared, epoch, kind).is_err() {
-                            break;
-                        }
+                        let announced = if name == "Default" {
+                            send_normal_desktop(handle, &shared, epoch)
+                        } else {
+                            send_desktop(handle, &shared, epoch, kind)
+                        };
+                        if announced.is_err() { break; }
                         secure_desktop::log_line(&format!(
-                            "桥接已附着安全桌面 kind={kind:?} epoch={epoch}"
+                            "输入桥接已附着 {name} kind={kind:?} epoch={epoch}"
                         ));
                     } else {
                         let _ = unsafe { CloseDesktop(desktop) };
@@ -483,100 +510,51 @@ fn worker(handle: HANDLE, shared: Arc<Shared>) {
                 }
             }
             if attached.is_some() {
-                if gdi.is_none() {
-                    match SecureGdi::new() {
-                        Ok(capture) => gdi = Some(capture),
-                        Err(error) => {
-                            secure_desktop::log_line(&format!("初始化安全桌面抓屏失败: {error}"));
-                            break;
-                        }
-                    }
-                }
-                // A prompt can be replaced by another secure desktop (UAC → lock
-                // screen) without leaving Winlogon. Re-announce so the controller
-                // updates its caption and discards queued input for the old one.
-                let current = classify_secure_desktop(&consent_path);
-                if current != kind && input_desktop_name().as_deref() == Some("Winlogon") {
-                    kind = current;
-                    epoch = epoch.wrapping_add(1).max(1);
-                    shared.epoch.store(epoch, Ordering::Release);
-                    shared
-                        .queue
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clear();
-                    holds.release_all();
-                    if send_desktop(handle, &shared, epoch, kind).is_err() {
-                        break;
-                    }
-                    secure_desktop::log_line(&format!(
-                        "安全桌面切换 kind={kind:?} epoch={epoch}"
-                    ));
-                }
-                if let Some(cap) = gdi.as_mut() {
-                    let frame = match cap.capture() {
-                        Ok(Some(frame)) => Some(frame),
-                        Ok(None) => {
-                            if last_send.elapsed() >= KEEPALIVE_INTERVAL {
-                                cap.last_frame()
-                            } else {
-                                None
+                if name == "Winlogon" {
+                    if gdi.is_none() {
+                        match SecureGdi::new() {
+                            Ok(capture) => gdi = Some(capture),
+                            Err(error) => {
+                                secure_desktop::log_line(&format!("初始化安全桌面抓屏失败: {error}"));
+                                break;
                             }
                         }
-                        Err(e) => {
-                            secure_desktop::log_line(&format!("桥接抓屏失败: {e}"));
+                    }
+                    let cap = gdi.as_mut().unwrap();
+                    let frame = match cap.capture() {
+                        Ok(Some(frame)) => Some(frame),
+                        Ok(None) if last_send.elapsed() >= KEEPALIVE_INTERVAL => cap.last_frame(),
+                        Ok(None) => None,
+                        Err(error) => {
+                            secure_desktop::log_line(&format!("桥接抓屏失败: {error}"));
                             break;
                         }
                     };
-                    if let Some(frame) =
-                        frame.filter(|_| input_desktop_name().as_deref() == Some("Winlogon"))
-                    {
+                    if let Some(frame) = frame.filter(|_| input_desktop_name().as_deref() == Some(name)) {
                         let body = encode_frame(&frame);
                         let guard = shared.write_lock.lock().unwrap_or_else(|e| e.into_inner());
                         let ok = secure_desktop::write_message(handle, &body).is_ok();
                         drop(guard);
-                        if !ok {
-                            break;
-                        }
+                        if !ok { break; }
                         last_send = Instant::now();
                     }
                 }
                 drain_inputs(&shared, &mut injector, &mut holds, || {
-                    input_desktop_name().as_deref() == Some("Winlogon")
+                    input_desktop_name().as_deref() == Some(name)
                 });
-                std::thread::sleep(FRAME_INTERVAL);
-            } else {
-                std::thread::sleep(IDLE_INTERVAL);
-            }
-        } else {
-            if let Some(desktop) = attached {
-                shared.epoch.store(0, Ordering::Release);
-                shared
-                    .queue
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                holds.release_all();
-                gdi = None;
-                if unsafe { SetThreadDesktop(original) }.is_err() {
-                    secure_desktop::log_line("恢复工作线程桌面失败");
-                    break;
+                if name == "Winlogon" {
+                    std::thread::sleep(FRAME_INTERVAL);
+                } else {
+                    // Input wakes immediately; idle desktop changes are checked
+                    // at 20 Hz without capturing the ordinary user's screen.
+                    let queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = shared.wake.wait_timeout_while(queue, Duration::from_millis(50),
+                        |queue| queue.is_empty() && !shared.stop.load(Ordering::Acquire));
                 }
-                attached = None;
-                kind = SecureKind::Unknown;
-                let _ = unsafe { CloseDesktop(desktop) };
-                if send_desktop(handle, &shared, 0, SecureKind::Unknown).is_err() {
-                    break;
-                }
-                secure_desktop::log_line("桥接已离开安全桌面");
+                continue;
             }
-            shared
-                .queue
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-            std::thread::sleep(IDLE_INTERVAL);
         }
+        std::thread::sleep(IDLE_INTERVAL);
     }
 
     // 退出前恢复线程桌面并释放资源。
@@ -590,6 +568,14 @@ fn worker(handle: HANDLE, shared: Arc<Shared>) {
         } else {
             secure_desktop::log_line("工作线程退出时恢复桌面失败");
         }
+    }
+}
+
+fn bridge_desktop(name: Option<&str>) -> Option<&'static str> {
+    match name {
+        Some("Default") => Some("Default"),
+        Some("Winlogon") => Some("Winlogon"),
+        _ => None,
     }
 }
 
@@ -713,6 +699,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bridge_never_routes_an_unknown_or_unavailable_desktop_to_default() {
+        assert_eq!(bridge_desktop(Some("Default")), Some("Default"));
+        assert_eq!(bridge_desktop(Some("Winlogon")), Some("Winlogon"));
+        assert_eq!(bridge_desktop(None), None);
+        assert_eq!(bridge_desktop(Some("Screen-saver")), None);
+    }
+
+    #[test]
     fn secure_bridge_retries_only_releases_for_delivered_presses() {
         let mut holds = BridgeHolds::default();
         let released = HeldInput::Button(0);
@@ -738,6 +732,13 @@ fn send_desktop(handle: HANDLE, shared: &Shared, epoch: u32, kind: SecureKind) -
     let mut body = vec![wire::DESKTOP];
     body.extend_from_slice(&epoch.to_le_bytes());
     body.push(kind.to_wire());
+    secure_desktop::write_message(handle, &body)
+}
+
+fn send_normal_desktop(handle: HANDLE, shared: &Shared, epoch: u32) -> Result<(), String> {
+    let _guard = shared.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut body = vec![wire::NORMAL_DESKTOP];
+    body.extend_from_slice(&epoch.to_le_bytes());
     secure_desktop::write_message(handle, &body)
 }
 

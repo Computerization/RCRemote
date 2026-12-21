@@ -20,6 +20,9 @@ pub(super) fn status() -> &'static str {
         last.set(Some(sample));
         sample
     });
+    if service == ServiceStatus::Running && enrolled && secure_desktop::normal_input_ready() {
+        return tr!("已就绪 · 可控制管理员窗口", "Ready · Elevated-window control");
+    }
     label(service, enrolled, secure_desktop::connected(), secure_desktop::secure_active())
 }
 

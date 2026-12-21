@@ -9,12 +9,13 @@
 //!
 //! 只要输入桌面是 Winlogon，桥接就持续回传画面（锁屏、解锁 / 登录、UAC、系统提示
 //! 均在同一窗口内连续显示，主控端可以直接输入密码解锁或确认 UAC）。
+//! Default 桌面只转发键鼠输入，普通画面、剪贴板和文件拖放继续由用户进程处理。
 //!
 //! 桥接端校验登记的客户端 SID、会话、映像路径和握手密钥。密钥可由 SYSTEM、
 //! Administrators 和登记的 SID 读取，登记 SID 的权限仅限读取。客户端校验管道
 //! 由 SYSTEM 所有且服务端处于同一会话。
 //!
-//! 线协议 v3 使用小端编码，每条消息为 `[u32 长度][u8 类型][负载]`，长度含类型字节。
+//! 线协议 v4 使用小端编码，每条消息为 `[u32 长度][u8 类型][负载]`，长度含类型字节。
 //! Desktop 消息公布提示框代次（0 表示关闭）与当前安全桌面的种类；输入消息携带
 //! 相同代次。会话撤销使用普通 Key/Button 抬起消息，桥接在桌面结束或管道退出时
 //! 清理仍持有的输入。
@@ -62,7 +63,7 @@ use windows::Win32::UI::Shell::{
 };
 
 pub const SERVICE_NAME: &str = "RCRemoteSecureDesktop";
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 pub const KEY_LEN: usize = 32;
 const SYSTEM_SID: &str = "S-1-5-18";
 const RETRY_MIN: Duration = Duration::from_millis(500);
@@ -115,6 +116,8 @@ pub mod wire {
     pub const DESKTOP: u8 = 0x81;
     pub const FRAME: u8 = 0x82;
     pub const PONG: u8 = 0x83;
+    /// Default 桌面输入就绪；普通画面仍由 GUI 采集。
+    pub const NORMAL_DESKTOP: u8 = 0x84;
     /// 一条消息（含长度前缀）的上限：8K 全屏 BGRA 也只有 ~132MB，这里按 64MB 截断。
     pub const MAX_MESSAGE_BYTES: usize = 64 << 20;
 }
@@ -140,6 +143,7 @@ impl SecureFrame {
 pub enum ToClient {
     HelloAck { ok: bool, reason: String },
     Desktop { epoch: u32, kind: SecureKind },
+    NormalDesktop { epoch: u32 },
     Frame(SecureFrame),
     Pong,
 }
@@ -299,6 +303,13 @@ pub fn decode(body: &[u8]) -> Result<ToClient, String> {
     let mut c = Cursor::new(body);
     let kind = c.u8()?;
     match kind {
+        wire::NORMAL_DESKTOP => {
+            let epoch = c.u32()?;
+            if epoch == 0 || c.remaining() != 0 {
+                return Err("普通桌面状态无效".into());
+            }
+            Ok(ToClient::NormalDesktop { epoch })
+        }
         wire::HELLO_ACK => {
             let ok = c.u8()? == 1;
             let len = c.u32()? as usize;
@@ -686,6 +697,8 @@ struct Shared {
     connected: AtomicBool,
     /// 桥接正在提供安全桌面画面（只在首帧到达后置位）。
     active: AtomicBool,
+    /// SYSTEM 桥接附着 Default 桌面，输入不依赖安全桌面画面。
+    normal: AtomicBool,
     epoch: AtomicU64,
     generation: AtomicU64,
     /// 当前安全桌面的种类（AtomicU8 编码，见 `SecureKind::to_wire`）。
@@ -695,6 +708,25 @@ struct Shared {
 }
 
 impl Shared {
+    fn set_desktop(&self, connection: u64, epoch: u32, kind: SecureKind, normal: bool) {
+        // Revoke the old route before publishing any part of the new one.
+        self.epoch.store(0, Ordering::Release);
+        self.active.store(false, Ordering::Release);
+        self.normal.store(normal, Ordering::Release);
+        self.kind.store(kind.to_wire(), Ordering::Release);
+        *self.frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if epoch != 0 {
+            self.epoch.store(connection | u64::from(epoch), Ordering::Release);
+        }
+    }
+
+    fn input_epoch(&self) -> Option<u64> {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let ready = self.active.load(Ordering::Acquire) || self.normal.load(Ordering::Acquire);
+        (epoch != 0 && self.connected.load(Ordering::Acquire) && ready
+            && self.epoch.load(Ordering::Acquire) == epoch).then_some(epoch)
+    }
+
     fn publish_frame(&self, frame: SecureFrame) {
         let mut latest = self.frame.lock().unwrap_or_else(|e| e.into_inner());
         *latest = Some(Arc::new(frame));
@@ -721,6 +753,7 @@ impl Shared {
     fn disconnect(&self) {
         self.connected.store(false, Ordering::Release);
         self.active.store(false, Ordering::Release);
+        self.normal.store(false, Ordering::Release);
         self.epoch.store(0, Ordering::Release);
         self.kind.store(0, Ordering::Release);
         *self.frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -904,7 +937,7 @@ fn receive_frames(shared: &Shared, handle: HANDLE, connection: u64) -> Result<()
         let body = read_message(handle).map_err(ConnectError::Loud)?;
         match decode(&body) {
             Ok(ToClient::Frame(frame)) => {
-                if shared.epoch.load(Ordering::Acquire) == 0 {
+                if shared.epoch.load(Ordering::Acquire) == 0 || shared.normal.load(Ordering::Acquire) {
                     return Err(ConnectError::Loud("未登记安全桌面代次".into()));
                 }
                 if !shared.active.load(Ordering::Acquire) {
@@ -917,15 +950,11 @@ fn receive_frames(shared: &Shared, handle: HANDLE, connection: u64) -> Result<()
             }
             Ok(ToClient::Desktop { epoch, kind }) => {
                 rcremote::info!("secure_desktop_transition epoch={epoch} kind={kind:?}");
-                shared.active.store(false, Ordering::Release);
-                shared.kind.store(kind.to_wire(), Ordering::Release);
-                let epoch = if epoch == 0 {
-                    0
-                } else {
-                    connection | u64::from(epoch)
-                };
-                shared.epoch.store(epoch, Ordering::Release);
-                *shared.frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                shared.set_desktop(connection, epoch, kind, false);
+            }
+            Ok(ToClient::NormalDesktop { epoch }) => {
+                rcremote::info!("desktop_input_bridge_ready epoch={epoch}");
+                shared.set_desktop(connection, epoch, SecureKind::Unknown, true);
             }
             Ok(ToClient::Pong) | Ok(ToClient::HelloAck { .. }) => {}
             Err(e) => return Err(ConnectError::Loud(format!("桥接消息解析失败: {e}"))),
@@ -936,6 +965,10 @@ fn receive_frames(shared: &Shared, handle: HANDLE, connection: u64) -> Result<()
 /// 已与桥接完成握手（不代表安全桌面当前可见）。
 pub fn connected() -> bool {
     shared().is_some_and(|s| s.connected.load(Ordering::Acquire))
+}
+
+pub fn normal_input_ready() -> bool {
+    shared().is_some_and(|s| s.normal.load(Ordering::Acquire) && s.input_epoch().is_some())
 }
 
 /// 桥接正在提供 Winlogon 安全桌面的画面。
@@ -957,10 +990,7 @@ pub fn take_frame(seen: &mut u64) -> Option<Arc<SecureFrame>> {
 }
 
 pub(crate) fn active_input_epoch() -> Option<u64> {
-    let s = shared()?;
-    let epoch = s.epoch.load(Ordering::Acquire);
-    (epoch != 0 && s.connected.load(Ordering::Acquire) && s.active.load(Ordering::Acquire))
-        .then_some(epoch)
+    shared()?.input_epoch()
 }
 
 fn send(epoch: u64, msg: ToBridge<'_>) -> bool {
@@ -988,7 +1018,7 @@ fn send(epoch: u64, msg: ToBridge<'_>) -> bool {
     }
 }
 
-/// 把鼠标消息转发到安全桌面；安全桌面不可见时返回 false（调用方走原路径）。
+/// 转发到已公布的桌面代次；失败时不能再向另一个桌面重复注入。
 pub(crate) fn inject_mouse(epoch: u64, msg: MouseMsg) -> bool {
     let msg = match msg {
         MouseMsg::Move { x, y, abs: _, w, h } => ToBridge::Move { x, y, w, h },
@@ -1079,6 +1109,47 @@ pub fn enrolled_here() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_input_does_not_publish_secure_video_and_transitions_revoke_epochs() {
+        let shared = Shared::default();
+        shared.connected.store(true, Ordering::Release);
+        let connection = 7u64 << 32;
+        shared.set_desktop(connection, 1, SecureKind::Unknown, true);
+        assert_eq!(shared.input_epoch(), Some(connection | 1));
+        assert!(!shared.active.load(Ordering::Acquire));
+        assert!(shared.frame_since(&mut 0).is_none());
+
+        shared.set_desktop(connection, 2, SecureKind::Consent, false);
+        assert_eq!(shared.input_epoch(), None, "secure input waits for a visible frame");
+        shared.publish_frame(SecureFrame {
+            origin: (0, 0), width: 1, height: 1, stride: 4, pixels: vec![0; 4],
+        });
+        assert_eq!(shared.input_epoch(), Some(connection | 2));
+        shared.set_desktop(connection, 3, SecureKind::Unknown, true);
+        assert_eq!(shared.input_epoch(), Some(connection | 3));
+        assert!(shared.frame_since(&mut 0).is_none(), "no stale UAC frame on Default");
+        shared.disconnect();
+        assert_eq!(shared.input_epoch(), None);
+        shared.connected.store(true, Ordering::Release);
+        shared.set_desktop(8u64 << 32, 1, SecureKind::Unknown, true);
+        assert_ne!(shared.input_epoch(), Some(connection | 1), "reconnect cannot replay input");
+        shared.set_desktop(8u64 << 32, 0, SecureKind::Unknown, false);
+        assert_eq!(shared.input_epoch(), None);
+    }
+
+    #[test]
+    fn normal_desktop_protocol_requires_nonzero_epoch_and_exact_payload() {
+        assert_eq!(decode(&[wire::NORMAL_DESKTOP, 9, 0, 0, 0]),
+            Ok(ToClient::NormalDesktop { epoch: 9 }));
+        for body in [
+            vec![wire::NORMAL_DESKTOP, 0, 0, 0, 0],
+            vec![wire::NORMAL_DESKTOP, 9],
+            vec![wire::NORMAL_DESKTOP, 9, 0, 0, 0, 1],
+        ] {
+            assert!(decode(&body).is_err());
+        }
+    }
 
     fn roundtrip(msg: ToBridge<'_>) {
         let body = encode(msg);

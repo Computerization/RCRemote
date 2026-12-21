@@ -145,7 +145,6 @@ function Assert-Version($Fixture, [string] $KeyHash = '', [string] $LocalPort = 
     $folder = (New-Object -ComObject Shell.Application).NameSpace($programs)
     $shortcuts = [ordered]@{
         "$name.lnk" = ''
-        "$name (standard permissions).lnk" = '--no-admin-prompt'
     }
     foreach ($shortcut in $shortcuts.Keys) {
         $link = $folder.ParseName($shortcut)
@@ -259,8 +258,8 @@ try {
     Wait-TestProcess (Start-Setup $first 'default-install') $true
     Assert-Version $first
     $choices = (Get-ItemPropertyValue -LiteralPath $installKey -Name 'Inno Setup: Selected Tasks') -split ','
-    if ('adminprompt' -notin $choices -or 'ffmpeg' -notin $choices) {
-        throw "Missing default desktop tasks: $choices"
+    if ('adminprompt' -in $choices -or 'ffmpeg' -notin $choices) {
+        throw "Unexpected default desktop tasks: $choices"
     }
     Uninstall-Fixture
     if (Test-Path -LiteralPath $installKey) { throw 'Uninstall left a stale installation path.' }
@@ -268,7 +267,7 @@ try {
     $default = $app
     $customParent = Join-Path ([IO.Path]::GetPathRoot($default)) "$name Apps"
     $app = Join-Path $customParent ("RCRemote " + [char]0x8FDC + [char]0x7A0B)
-    Wait-TestProcess (Start-Setup $first 'custom-install' @('/MERGETASKS=!adminprompt', "/DIR=`"$app`"")) $true
+    Wait-TestProcess (Start-Setup $first 'custom-install' @("/DIR=`"$app`"")) $true
     Assert-Version $first
     Wait-TestProcess (Start-Setup $second 'redirect-upgrade' @("/DIR=`"$default`"")) $false
     if (Test-Path -LiteralPath (Join-Path $default 'rcr.exe')) { throw 'Upgrade created a second installation.' }
@@ -278,10 +277,18 @@ try {
         Get-NetFirewallPortFilter | Set-NetFirewallPortFilter -LocalPort '9000-9010'
     Test-HealthVote $second $false
     Assert-Version $first $keyHash '9000-9010'
+    # Emulate the saved choices and extra shortcut of the previous release.
+    Set-ItemProperty -LiteralPath $installKey -Name 'Inno Setup: Selected Tasks' -Value 'ffmpeg,adminprompt'
+    $legacyShortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) "$name (standard permissions).lnk"
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($legacyShortcut)
+    $link.TargetPath = Join-Path $app 'rcr.exe'
+    $link.Arguments = '--no-admin-prompt'
+    $link.Save()
     Test-DesktopExit (Join-Path $app 'rcr.exe') { Test-HealthVote $second $true }
     Assert-Version $second $keyHash
+    if (Test-Path -LiteralPath $legacyShortcut) { throw 'Upgrade left the retired permissions shortcut.' }
     if ('adminprompt' -in ((Get-ItemPropertyValue -LiteralPath $installKey -Name 'Inno Setup: Selected Tasks') -split ',')) {
-        throw 'Silent upgrade did not preserve the administrator prompt opt-out.'
+        throw 'Silent upgrade restored the retired administrator prompt task.'
     }
     Wait-TestProcess (Start-Setup $bad 'service-start-failure') $false
     Assert-Version $second $keyHash
