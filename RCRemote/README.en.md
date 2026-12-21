@@ -12,7 +12,7 @@ Windows x64 supports controller, host and relay roles. Linux x64 and macOS on Ap
 
 Update the controller to v1.8.79 or later. If the toolbar still works, select Quality → Recover picture. This clears the old picture and uses adaptive desktop delta for this connection. Your saved codec preference applies on reconnect.
 
-If clicks fail only in elevated windows, install machine Setup v1.8.83 or later on the host and check for “Ready · Elevated-window control” in Settings.
+If clicks fail only in elevated windows, install machine Setup v1.8.84 or later on the host and check for “Ready · Elevated-window control” in Settings.
 
 ## Windows idle sleep and locking
 
@@ -24,14 +24,14 @@ Starting with v1.8.72, the Windows machine-wide installer lets you choose a fold
 
 ## Windows Setup options
 
-- **Windows seamless control** — Starting with v1.8.83, a normal launch supports Explorer drag/drop, clipboard, external FFmpeg and in-app updates. The installed service handles keyboard and mouse input for elevated windows and secure desktops, without switching launch permissions. All authorized controllers can operate elevated windows through the service.
+- **Windows seamless control** — Starting with v1.8.84, a normal launch supports Explorer drag/drop, clipboard, external FFmpeg and in-app updates. The installed service handles keyboard and mouse input for elevated windows and secure desktops, without switching launch permissions. All authorized controllers can operate elevated windows through the service.
 - **FFmpeg** — Interactive installs and upgrades select FFmpeg Essentials by default when the options page first opens. You can clear it. Silent updates skip WinGet. External FFmpeg and the built-in updater still require a non-elevated session.
 
 Upgrading retires the previous startup elevation preference and removes the separate “standard permissions” shortcut while preserving user settings and sign-in startup. Use machine Setup to update both the desktop app and service; portable copies do not install the service. Manually choosing Run as administrator still imposes Windows cross-integrity drag/drop restrictions.
 
 ## Windows lock screen, sign-in, and UAC
 
-The v1.8.83 service automatically routes input between the ordinary desktop, elevated windows, and UAC/lock screens without quitting or reconnecting. Normal desktop capture continues through the existing capture path. Rerun machine Setup to repair a disconnected service; manual administrator restart in the tray remains a fallback when the service is unavailable.
+The v1.8.84 service automatically routes input between the ordinary desktop, elevated windows, and UAC/lock screens without quitting or reconnecting. Normal desktop capture continues through the existing capture path. Rerun machine Setup to repair a disconnected service; manual administrator restart in the tray remains a fallback when the service is unavailable.
 
 Machine Setup configures the secure desktop service to stream the lock screen, Windows sign-in screen, and UAC administrator prompts in the existing remote session window. **Install the machine-wide Setup for v1.8.75 or later on the host.** Version 1.8.75 fixes bridge startup for desktop-app direct and organization connections, bridge connection failures under standard user permissions, and competing secure desktop frame readers across multiple windows. Updating only the controller does not fix an older host's bridge.
 

@@ -279,11 +279,11 @@ try {
     Assert-Version $first $keyHash '9000-9010'
     # Emulate the saved choices and extra shortcut of the previous release.
     Set-ItemProperty -LiteralPath $installKey -Name 'Inno Setup: Selected Tasks' -Value 'ffmpeg,adminprompt'
-    $legacyShortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) "$name (standard permissions).lnk"
-    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($legacyShortcut)
-    $link.TargetPath = Join-Path $app 'rcr.exe'
-    $link.Arguments = '--no-admin-prompt'
-    $link.Save()
+    $programs = [Environment]::GetFolderPath('CommonPrograms')
+    $legacyShortcut = Join-Path $programs "$name (standard permissions).lnk"
+    # Reuse Setup's Unicode shortcut; WScript.Shell can reject its target path
+    # when the test's Chinese folder name is outside the runner's code page.
+    Copy-Item -LiteralPath (Join-Path $programs "$name.lnk") -Destination $legacyShortcut
     Test-DesktopExit (Join-Path $app 'rcr.exe') { Test-HealthVote $second $true }
     Assert-Version $second $keyHash
     if (Test-Path -LiteralPath $legacyShortcut) { throw 'Upgrade left the retired permissions shortcut.' }

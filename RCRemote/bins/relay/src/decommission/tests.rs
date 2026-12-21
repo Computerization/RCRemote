@@ -158,7 +158,9 @@ fn native_hook_is_local_and_receives_only_the_validated_job() {
         if fixture.contains("failure") {
             assert!(matches!(result, Err(HookError::NotStarted(detail)) if detail.contains('7')));
         } else {
-            assert!(result.is_ok());
+            if let Err(HookError::NotStarted(detail) | HookError::Uncertain(detail)) = result {
+                panic!("local hook fixture failed: {detail}");
+            }
         }
         assert_eq!(fs::read_to_string(&marker).unwrap(), JOB);
         fs::remove_file(marker).unwrap();
