@@ -43,6 +43,8 @@ enum Grab {
 
 pub struct Capturer {
     inner: Backend,
+    window: Option<crate::window_capture::Stream>,
+    pub(crate) window_surface: Option<crate::window_capture::Window>,
     pub width: i32,
     pub height: i32,
     pub stride: usize,
@@ -81,6 +83,8 @@ impl Capturer {
 
     fn uninitialized(monitor: usize, force_gdi: bool) -> Self {
         Self {
+            window: None,
+            window_surface: None,
             inner: if Self::prefers_dxgi(monitor, force_gdi) {
                 Backend::Dxgi(None)
             } else {
@@ -233,6 +237,10 @@ impl Capturer {
     }
 
     pub(crate) fn interrupt_capture(&mut self) {
+        if let Some(window) = &mut self.window {
+            window.suspend();
+            self.window_surface = None;
+        }
         self.inner = if Self::prefers_dxgi(self.monitor_index, self.force_gdi) {
             Backend::Dxgi(None)
         } else {
@@ -304,6 +312,24 @@ impl Capturer {
 
     /// 抓一帧，`Ok(None)` 表示本轮无新内容。可请求 DXGI 提供桌面更新范围。
     pub(crate) fn grab_stream(&mut self, collect_damage: bool, gpu: bool) -> Result<Option<Captured>, String> {
+        if let Some(window) = &mut self.window {
+            if crate::secure_desktop::secure_active() || !is_input_desktop().unwrap_or(false) {
+                window.suspend();
+                self.window_surface = None;
+                return Ok(None);
+            }
+            let Some(frame) = window.grab()? else { return Ok(None) };
+            let width = frame.bounds.right - frame.bounds.left;
+            let height = frame.bounds.bottom - frame.bounds.top;
+            self.needs_keyframe |= self.window_surface != Some(frame.window)
+                || (self.width, self.height) != (width, height);
+            self.window_surface = Some(frame.window);
+            self.width = width;
+            self.height = height;
+            self.stride = width as usize * 4;
+            self.origin = (frame.bounds.left, frame.bounds.top);
+            return Ok(Some(Captured::Pixels(frame.data)));
+        }
         // UAC 安全桌面：绕过 DXGI/GDI，直接用 SYSTEM 桥接回传的整屏帧裁剪到本监视器。
         if crate::secure_desktop::secure_active() {
             return self.grab_secure();
@@ -466,6 +492,10 @@ impl Capturer {
 
     /// 把用完的缓冲还回来复用，避免下一帧重新分配（4K 一次 33MB）
     pub fn recycle(&mut self, buf: Vec<u8>) {
+        if let Some(window) = &mut self.window {
+            window.recycle(buf);
+            return;
+        }
         match &mut self.inner {
             Backend::Dxgi(slot) => {
                 if let Some(d) = slot.as_mut() {
@@ -655,6 +685,9 @@ impl Capturer {
     }
 
     pub fn backend_name(&self) -> &'static str {
+        if self.window.is_some() {
+            return "WGC";
+        }
         if self.secure_streaming {
             return "Winlogon";
         }
@@ -662,6 +695,15 @@ impl Capturer {
             Backend::Dxgi(_) => "DXGI",
             Backend::Gdi(_) => "GDI",
         }
+    }
+
+    pub(crate) fn select_window(&mut self, target: Option<crate::window_capture::Window>) {
+        let desktop_interrupted = self.desktop_interrupted;
+        self.interrupt_capture();
+        self.desktop_interrupted = desktop_interrupted;
+        self.window = target.map(crate::window_capture::Stream::new);
+        self.window_surface = None;
+        self.needs_keyframe = true;
     }
 
     /// 按目标帧率调整抓屏等待上限

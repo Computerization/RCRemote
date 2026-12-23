@@ -4,6 +4,11 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.0
+
+- Session video fills the window. Controls, window selection, and full screen share an auto-hiding dock at the top center. Closing the session window disconnects it.
+- With an updated Windows host that supports Windows Graphics Capture, open Windows and select a running app. Use it in the standalone session window with mouse, keyboard, and clipboard, and return to the full desktop from the same menu.
+
 ## v1.8.82
 
 - **Video recovery** — The Windows controller keeps the last good picture during a gap in the current screen's video stream and resumes when the recovery keyframe arrives.

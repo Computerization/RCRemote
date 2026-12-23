@@ -110,6 +110,9 @@ pub enum NetEvent {
     Connected(rcremote::transport::TransportKind, rcremote::peer::PeerInfo),
     Connecting(String),
     DisplayModes(crate::display::DisplayModes),
+    WindowModeAvailable,
+    RemoteWindows(Vec<(u32, String)>),
+    WindowSurface { request: u32, epoch: u32, title: String },
     HardwareVideoAvailable,
     HardwareVideoFallback,
     DesktopAvailable(bool),
@@ -169,6 +172,7 @@ pub enum NetEvent {
 struct Outgoing {
     kind: MsgType,
     seq: u32,
+    input_epoch: u32,
     payload: Vec<u8>,
     queued: Instant,
     flushed: Option<SyncSender<()>>,
@@ -194,6 +198,7 @@ enum ClipboardWork {
 
 #[derive(Clone, Copy)]
 struct PasteStroke {
+    input_epoch: u32,
     vk: u8,
     modifiers: u8,
 }
@@ -269,6 +274,17 @@ fn is_input(kind: MsgType) -> bool {
     )
 }
 
+fn input_frame(kind: MsgType, seq: u32, payload: Vec<u8>, epoch: u32) -> Frame {
+    if epoch == 0 || !is_input(kind) {
+        return Frame::new(kind, seq, payload);
+    }
+    let mut writer = Writer::new();
+    writer.u16(kind as u16).u32(seq);
+    let mut input = writer.finish();
+    input.extend(payload);
+    Frame::new(MsgType::WindowInput, epoch, input)
+}
+
 // Keep the newest pure movement between writes. Flush it immediately when
 // another command arrives so clicks, drags, and wheel input stay in order.
 const POINTER_WRITE_INTERVAL: Duration = Duration::from_micros(8_333);
@@ -318,6 +334,7 @@ struct Outbox {
     #[cfg(all(test, target_os = "macos"))]
     input_writes: std::sync::OnceLock<Sender<InputWriteSample>>,
     clipboard_epoch: AtomicU64,
+    input_epoch: AtomicU32,
     cached_image_transfer: AtomicU32,
     video_codec: Mutex<VideoCodecSelection>,
     modes: video_mode::Modes,
@@ -450,6 +467,7 @@ impl PasteKeys {
                 request(PasteRequest {
                     version,
                     stroke: PasteStroke {
+                        input_epoch: message.input_epoch,
                         vk: *vk,
                         modifiers: self.modifiers,
                     },
@@ -823,11 +841,16 @@ impl Outbox {
             return;
         }
         let queued = Instant::now();
+        let input_epoch = self.input_epoch.load(Ordering::Acquire);
+        if is_input(kind) && input_epoch == u32::MAX {
+            return;
+        }
         if queue_message(
             &mut queue,
             Outgoing {
                 kind,
                 seq,
+                input_epoch,
                 payload,
                 queued,
                 flushed,
@@ -1054,12 +1077,17 @@ impl Outbox {
                                 continue;
                             }
                             ClipboardWork::Paste(stroke, transfer) => {
+                                if stroke.input_epoch != self.input_epoch.load(Ordering::Acquire) {
+                                    let _ = done.send(());
+                                    continue;
+                                }
                                 keys.replay(stroke, |vk, down| {
                                     let seq = if vk == stroke.vk && down { transfer } else { 0 };
-                                    send(Frame::new(
+                                    send(input_frame(
                                         MsgType::KeyEvent,
                                         seq,
                                         vec![0, vk, 0, u8::from(down)],
+                                        stroke.input_epoch,
                                     ))
                                 })?
                             }
@@ -1083,7 +1111,7 @@ impl Outbox {
             let measured = self.input_writes.get().filter(|_| is_input(message.kind))
                 .map(|samples| (samples, message.payload.clone()));
             let write_started = Instant::now();
-            send(Frame::new(message.kind, seq, message.payload))?;
+            send(input_frame(message.kind, seq, message.payload, message.input_epoch))?;
             if message.kind == MsgType::MouseMove {
                 pointer_due = Instant::now() + POINTER_WRITE_INTERVAL;
             }
@@ -1291,6 +1319,20 @@ impl ClientHandle {
 
     fn send(&self, kind: MsgType, payload: Vec<u8>) {
         self.out.send(kind, payload);
+    }
+
+    pub(crate) fn list_windows(&self) {
+        self.out.send_tagged(MsgType::WindowList, 1, Vec::new());
+    }
+
+    pub(crate) fn select_window(&self, request: u32, id: u32) {
+        self.out.send_tagged(MsgType::SelectWindow, request, id.to_le_bytes().to_vec());
+    }
+
+    pub(crate) fn set_input_epoch(&self, epoch: u32) {
+        if self.out.input_epoch.swap(epoch, Ordering::AcqRel) != epoch {
+            self.out.clipboard_epoch.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     pub(crate) fn set_ime_tracking(&self, enabled: bool) {
@@ -1730,7 +1772,7 @@ pub(crate) fn start_organization_with_frame_wake(
 
 type Established = (Conn, rcremote::peer::PeerInfo, Option<(DeviceId, SessionLease)>);
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 pub(crate) fn start_authenticated_for_test(
     conn: Conn,
     version: String,
@@ -2559,6 +2601,27 @@ fn receive(
             Some(MsgType::DisplayModes) => {
                 if let Ok(modes) = crate::display::DisplayModes::read(&f.payload) {
                     emit(events, NetEvent::DisplayModes(modes));
+                }
+            }
+            Some(MsgType::WindowList) if f.seq == 0 && f.payload.is_empty() => {
+                emit(events, NetEvent::WindowModeAvailable);
+            }
+            Some(MsgType::WindowList) if f.seq == 1 => {
+                let mut reader = Reader::new(&f.payload);
+                if let Ok(count @ 0..=96) = reader.u16() {
+                    let windows = (0..count).map(|_| Ok((reader.u32()?, reader.str()?)))
+                        .collect::<Result<Vec<_>, String>>();
+                    if let Ok(windows) = windows {
+                        if reader.remaining() == 0 {
+                            emit(events, NetEvent::RemoteWindows(windows));
+                        }
+                    }
+                }
+            }
+            Some(MsgType::WindowSurface) => {
+                let mut reader = Reader::new(&f.payload);
+                if let (Ok(request), Ok(title)) = (reader.u32(), reader.str()) {
+                    emit(events, NetEvent::WindowSurface { request, epoch: f.seq, title });
                 }
             }
             Some(MsgType::ScreenInfo) => {
@@ -4118,6 +4181,7 @@ mod input_tests {
                 Outgoing {
                     kind,
                     seq: 0,
+                    input_epoch: 0,
                     payload: vec![index as u8],
                     queued: Instant::now(),
                     flushed: None,

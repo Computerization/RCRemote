@@ -418,6 +418,10 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut next_prompt_probe = Instant::now();
     // Winlogon desktop label most recently announced to the controller.
     let mut secure_label = None::<u8>;
+    let mut window_request = 0;
+    let mut window_selected = false;
+    let mut window_failed = false;
+    let mut window_secure_pause = false;
 
     loop {
         let desktop_active = cap.poll_desktop();
@@ -440,6 +444,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             display_request,
             desktop_interrupted_by_input,
             last_motion,
+            window_selection,
         ) = {
             let mut s = ctx.state.lock().unwrap();
             (
@@ -461,6 +466,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 if desktop_active { s.display_request.take() } else { None },
                 std::mem::take(&mut s.desktop_interrupted_by_input),
                 s.last_motion,
+                s.take_window_selection(),
             )
         };
         if !alive || util::is_shutdown() {
@@ -469,9 +475,23 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         if desktop_interrupted_by_input {
             cap.interrupt_capture();
         }
-        if cap.take_desktop_interruption() {
+        if let Some((request, target)) = window_selection {
+            window_request = request;
+            window_selected = target.is_some();
+            window_failed = false;
+            cap.select_window(target);
+            if let Some((change, _)) = display_change.take() {
+                change.restore();
+            }
+        }
+        let secure_pause = window_selected && crate::secure_desktop::secure_active();
+        if secure_pause && !window_secure_pause {
+            cap.interrupt_capture();
+        }
+        window_secure_pause = secure_pause;
+        let desktop_interrupted = cap.take_desktop_interruption();
+        if desktop_interrupted || window_selection.is_some() {
             first_frame = silence::FirstFrame::default();
-            ctx.state.lock().unwrap().block_desktop_input();
             previous = None;
             latest = None;
             pending = None;
@@ -480,6 +500,12 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             last_sent = None;
             hardware = h264::HardwareStream::default();
             need_keyframe = true;
+        }
+        if desktop_interrupted {
+            let mut state = ctx.state.lock().unwrap();
+            state.block_desktop_input();
+            state.clear_window_surface();
+            drop(state);
             send_desktop_available(&ctx.writer, false)?;
             uac_hint = false;
             secure_label = None;
@@ -489,7 +515,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             }
             desktop_waiting = true;
         }
-        if !desktop_active {
+        if !desktop_active || secure_pause {
             let now = Instant::now();
             if desktop_waiting && now >= next_prompt_probe {
                 next_prompt_probe = now + Duration::from_millis(750);
@@ -511,7 +537,9 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         // kind once per transition so the controller can label the picture. The
         // first byte stays 0 because the desktop is not paused; a paused desktop
         // keeps using the UAC probe hint below.
-        if let Some(kind) = if crate::server::is_prelogin() {
+        if let Some(kind) = if window_selected {
+            None
+        } else if crate::server::is_prelogin() {
             Some(crate::secure_desktop::SecureKind::Logon)
         } else {
             crate::secure_desktop::secure_kind()
@@ -531,6 +559,10 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             ctx.writer.lock().unwrap().send(&Frame::new(
                 MsgType::DesktopPauseHint, 0, vec![0, 0],
             )).map_err(|error| error.to_string())?;
+        }
+        if window_failed {
+            std::thread::sleep(Duration::from_millis(60));
+            continue;
         }
         adaptive.configure(&policy, profile, bitrate);
         let elapsed = last_report.elapsed();
@@ -671,7 +703,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             last_tick = None;
         }
 
-        if let Some((index, resolution)) = display_request {
+        if let Some((index, resolution)) = display_request.filter(|_| !window_selected) {
             if usize::from(index) != monitor || display_change.is_some() {
                 send_error(&ctx.writer, "请选择当前的单个远端屏幕，等待上一次切换完成")?;
             } else {
@@ -725,7 +757,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             )?;
         }
 
-        if monitor != cap.monitor_index {
+        if !window_selected && monitor != cap.monitor_index {
             pending = None;
             if let Err(e) = cap.switch_monitor(monitor) {
                 rcremote::warn2!(
@@ -809,6 +841,19 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 .then_some((cap.monitor_index, cap.origin, cap.width, cap.height));
             let capture_started = Instant::now();
             let grabbed = cap.grab_stream(damage_matches_baseline, hardware_video && gpu_allowed);
+            if window_selected {
+                if let Err(error) = &grabbed {
+                    rcremote::warn2!("window_capture_failed video_session=0x{video_session:08x} error={error}");
+                    ctx.state.lock().unwrap().clear_window_surface();
+                    cap.select_window(None);
+                    let mut payload = Writer::new();
+                    payload.u32(window_request).str("");
+                    ctx.writer.lock().unwrap().send(&Frame::new(MsgType::WindowSurface, 0, payload.finish()))
+                        .map_err(|error| error.to_string())?;
+                    window_failed = true;
+                    continue;
+                }
+            }
             let capture_time = capture_started.elapsed();
             let acquisition = cap.take_dxgi_acquisitions();
             let silent = matches!(grabbed, Ok(None)) && acquisition.timeouts > 0
@@ -863,8 +908,9 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                     state.origin = cap.origin;
                     state.size = (cap.width, cap.height);
                 }
-                epoch = epoch.wrapping_add(1).max(1);
-                send_screen_info(&ctx.writer, &cap, epoch, active_codec, codec_request)?;
+                epoch = next_screen_epoch(epoch);
+                ctx.state.lock().unwrap().set_window_surface(window_request, epoch, cap.window_surface);
+                send_screen_info(&ctx.writer, &cap, epoch, active_codec, codec_request, window_request)?;
                 rcremote::info!("video_epoch_sent video_session=0x{video_session:08x} codec={active_codec} request={codec_request} epoch={epoch} width={} height={}", cap.width, cap.height);
                 codec_epoch_pending = false;
                 rcremote::info!(
@@ -877,8 +923,9 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 );
             }
             if codec_epoch_pending && epoch != 0 && !cap.needs_keyframe {
-                epoch = epoch.wrapping_add(1).max(1);
-                send_screen_info(&ctx.writer, &cap, epoch, active_codec, codec_request)?;
+                epoch = next_screen_epoch(epoch);
+                ctx.state.lock().unwrap().set_window_surface(window_request, epoch, cap.window_surface);
+                send_screen_info(&ctx.writer, &cap, epoch, active_codec, codec_request, window_request)?;
                 rcremote::info!("video_epoch_sent video_session=0x{video_session:08x} codec={active_codec} request={codec_request} epoch={epoch} width={} height={}", cap.width, cap.height);
                 codec_epoch_pending = false;
             }
@@ -1471,12 +1518,17 @@ fn encode_raw_tiles(
     Some((tiles, payload))
 }
 
+fn next_screen_epoch(epoch: u32) -> u32 {
+    if epoch >= u32::MAX - 1 { 1 } else { epoch + 1 }
+}
+
 fn send_screen_info(
     writer: &Mutex<ConnWriter>,
     cap: &Capturer,
     epoch: u32,
     video_codec: u8,
     codec_request: u32,
+    window_request: u32,
 ) -> Result<(), String> {
     let mut w = Writer::new();
     let monitors = crate::capture::enumerate_monitor_infos();
@@ -1496,6 +1548,15 @@ fn send_screen_info(
     w.i32(cap.origin.0).i32(cap.origin.1);
     let modes = DisplayModes::enumerate(cap.monitor_index as u8, &monitors);
     let mut tx = writer.lock().unwrap();
+    if window_request != 0 {
+        let title = cap.window_surface.map(|window| window.title()).map(|title| {
+            if title.is_empty() { crate::tr!("远端窗口", "Remote window").to_owned() } else { title }
+        }).unwrap_or_default();
+        let mut payload = Writer::new();
+        payload.u32(window_request).str(&title);
+        tx.send(&Frame::new(MsgType::WindowSurface, epoch, payload.finish()))
+            .map_err(|error| error.to_string())?;
+    }
     if codec_request != 0 {
         let mut payload = vec![VIDEO_CODEC_EPOCH, video_codec];
         payload.extend_from_slice(&epoch.to_le_bytes());

@@ -106,6 +106,14 @@ pub enum MsgType {
     DesktopPauseHint = 56,
     /// Start a batch of files for the clipboard, after both ends negotiate support.
     ClipboardFiles = 57,
+    /// Empty host announcement or controller request. Host replies with a list.
+    WindowList = 58,
+    /// Controller selects a catalog entry, or zero to return to the desktop.
+    SelectWindow = 59,
+    /// The scope of the following ScreenInfo epoch, or a window capture failure.
+    WindowSurface = 60,
+    /// A regular input message bound to a particular window surface epoch.
+    WindowInput = 61,
 }
 
 pub const VIDEO_CODEC_DESKTOP: u8 = 0;
@@ -184,6 +192,10 @@ impl MsgType {
             55 => PreparePaste,
             56 => DesktopPauseHint,
             57 => ClipboardFiles,
+            58 => WindowList,
+            59 => SelectWindow,
+            60 => WindowSurface,
+            61 => WindowInput,
             _ => return None,
         })
     }

@@ -380,9 +380,109 @@ pub struct SessionState {
     pub origin: (i32, i32),
     pub size: (i32, i32),
     pub alive: Arc<AtomicBool>,
+    windows: WindowsSession,
+}
+
+#[derive(Default)]
+struct WindowsSession {
+    available: bool,
+    catalog: Vec<(u32, crate::window_capture::Window)>,
+    next_id: u32,
+    request: u32,
+    pub(crate) pending: Option<Option<crate::window_capture::Window>>,
+    scoped: bool,
+    surface: Option<(u32, crate::window_capture::Window)>,
+    pointer: Option<windows::Win32::Foundation::POINT>,
 }
 
 impl SessionState {
+    pub(crate) fn take_window_selection(&mut self) -> Option<(u32, Option<crate::window_capture::Window>)> {
+        self.windows.pending.take().map(|target| (self.windows.request, target))
+    }
+
+    pub(crate) fn set_window_surface(&mut self, request: u32, epoch: u32, target: Option<crate::window_capture::Window>) {
+        if request == 0 || request != self.windows.request || self.windows.pending.is_some() {
+            return;
+        }
+        if self.windows.surface.is_some() {
+            self.release_desktop_input();
+        }
+        self.windows.scoped = target.is_some();
+        self.windows.surface = target.map(|window| (epoch, window));
+        self.windows.pointer = None;
+    }
+
+    pub(crate) fn clear_window_surface(&mut self) {
+        if self.windows.scoped {
+            self.windows.surface = None;
+            self.windows.pointer = None;
+            self.release_desktop_input();
+        }
+    }
+
+    fn accepts_input_scope(&self, epoch: Option<u32>) -> bool {
+        if self.windows.scoped {
+            epoch.is_some_and(|epoch| self.windows.surface.is_some_and(|(current, _)| current == epoch))
+                && !crate::secure_desktop::secure_active()
+        } else {
+            epoch.is_none()
+        }
+    }
+
+    fn window_bounds(&self) -> Option<windows::Win32::Foundation::RECT> {
+        let (_, window) = self.windows.surface?;
+        let bounds = window.bounds()?;
+        ((bounds.right - bounds.left, bounds.bottom - bounds.top) == self.size).then_some(bounds)
+    }
+
+    fn pointer_in_window(&self) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let Some((_, window)) = self.windows.surface else { return false };
+        let Some(bounds) = self.window_bounds() else { return false };
+        let mut cursor = windows::Win32::Foundation::POINT::default();
+        (unsafe { GetCursorPos(&mut cursor).is_ok() })
+            && self.windows.pointer.is_some_and(|point| point.x.abs_diff(cursor.x) <= 2 && point.y.abs_diff(cursor.y) <= 2)
+            && (bounds.left..bounds.right).contains(&cursor.x)
+            && (bounds.top..bounds.bottom).contains(&cursor.y)
+            && window.under_pointer(cursor)
+    }
+
+    fn inject_pointer(&mut self, desktop: InputDesktop, point: (i32, i32)) {
+        let (x, y, w, h) = crate::capture::virtual_bounds();
+        let input = MouseMsg::Move { x: point.0 - x, y: point.1 - y, abs: true, w, h };
+        match desktop {
+            InputDesktop::Bridge(epoch) => forward_bridge_input(epoch, || {
+                if crate::secure_desktop::inject_mouse(epoch, input) {
+                    self.last_motion = Some(Instant::now());
+                }
+            }),
+            InputDesktop::Normal => {
+                self.injector.inject_mouse(input);
+                self.last_motion = Some(Instant::now());
+            }
+        }
+    }
+
+    fn prepare_window_click(&mut self, desktop: InputDesktop) -> bool {
+        if self.pointer_in_window() {
+            return true;
+        }
+        let (Some((_, window)), Some(point), Some(bounds)) =
+            (self.windows.surface, self.windows.pointer, self.window_bounds())
+        else {
+            return false;
+        };
+        if !(bounds.left..bounds.right).contains(&point.x) || !(bounds.top..bounds.bottom).contains(&point.y) {
+            return false;
+        }
+        window.activate(false);
+        if !window.under_pointer(point) {
+            return false;
+        }
+        self.inject_pointer(desktop, (point.x, point.y));
+        self.pointer_in_window()
+    }
+
     pub(crate) fn block_desktop_input(&mut self) {
         self.desktop_input_blocked = true;
         self.release_desktop_input();
@@ -653,6 +753,11 @@ pub(crate) fn handle_client_with_offer(
         Vec::new(),
     ))
     .map_err(|error| error.to_string())?;
+    let window_mode = !is_prelogin() && crate::window_capture::supported();
+    if window_mode {
+        conn.send(&Frame::new(MsgType::WindowList, 0, Vec::new()))
+            .map_err(|error| error.to_string())?;
+    }
     crate::full_chroma::wait_detection(std::time::Duration::from_secs(5));
     for codec in [VIDEO_CODEC_H264_444, VIDEO_CODEC_AVC444] {
         if crate::full_chroma::encode_available(codec) { video_codecs.full_chroma |= 1 << codec; }
@@ -698,6 +803,7 @@ pub(crate) fn handle_client_with_offer(
         origin: (0, 0),
         size: crate::capture::GdiCapturer::virtual_desktop(),
         alive: alive.clone(),
+        windows: WindowsSession { available: window_mode, ..Default::default() },
     }));
 
     let bulk_stream = conn.take_bulk();
@@ -777,7 +883,7 @@ pub(crate) fn handle_client_with_offer(
             }
         }
         match reader.recv() {
-            Ok(Some(frame)) => {
+            Ok(Some(mut frame)) => {
                 last_rx = Instant::now();
                 if frame.uses_bulk_stream() {
                     if let Some(legacy) = legacy.as_mut() {
@@ -787,6 +893,20 @@ pub(crate) fn handle_client_with_offer(
                     }
                     continue;
                 }
+                let scope = if frame.msg_type == MsgType::WindowInput as u16 {
+                    let scope = frame.seq;
+                    let mut reader = Reader::new(&frame.payload);
+                    let (Ok(kind), Ok(seq)) = (reader.u16(), reader.u32()) else { continue };
+                    if !matches!(MsgType::from_u16(kind), Some(MsgType::MouseMove | MsgType::MouseButton | MsgType::MouseWheel | MsgType::KeyEvent)) {
+                        continue;
+                    }
+                    frame.msg_type = kind;
+                    frame.seq = seq;
+                    frame.payload.drain(..6);
+                    Some(scope)
+                } else {
+                    None
+                };
                 let kind = MsgType::from_u16(frame.msg_type);
                 if is_prelogin() && !prelogin_control_allowed(kind) {
                     continue;
@@ -802,7 +922,8 @@ pub(crate) fn handle_client_with_offer(
                 );
                 let started = Instant::now();
                 let input_desktop = if input {
-                    let Some(desktop) = state.lock().unwrap().input_desktop() else {
+                    let mut state = state.lock().unwrap();
+                    let Some(desktop) = state.accepts_input_scope(scope).then(|| state.input_desktop()).flatten() else {
                         desktop_blocked += 1;
                         continue;
                     };
@@ -859,7 +980,7 @@ pub(crate) fn handle_client_with_offer(
                     _ => {}
                 }
                 InputInjector::take_rejected();
-                if let Err(reason) = handle_control(frame, &state, &writer, session, input_desktop, &mut input_elevation) {
+                if let Err(reason) = handle_control(frame, &state, &writer, session, input_desktop, scope, &mut input_elevation) {
                     break reason;
                 }
                 if input {
@@ -957,6 +1078,7 @@ fn handle_control(
     writer: &Mutex<ConnWriter>,
     session: u64,
     input_desktop: Option<InputDesktop>,
+    input_scope: Option<u32>,
     input_elevation: &mut input_elevation::Tracker,
 ) -> Result<(), String> {
     let mt = match MsgType::from_u16(f.msg_type) {
@@ -964,6 +1086,54 @@ fn handle_control(
         None => return Ok(()),
     };
     match mt {
+        MsgType::WindowList if f.seq == 1 && f.payload.is_empty() => {
+            if !state.lock().unwrap().windows.available {
+                return Ok(());
+            }
+            let entries = if crate::capture::is_input_desktop().unwrap_or(false) {
+                crate::window_capture::catalog()
+            } else {
+                Vec::new()
+            };
+            let mut payload = Writer::new();
+            payload.u16(entries.len() as u16);
+            {
+                let mut s = state.lock().unwrap();
+                let previous = std::mem::take(&mut s.windows.catalog);
+                for (window, title) in entries {
+                    let id = previous.iter().find(|(_, entry)| *entry == window).map(|(id, _)| *id)
+                        .unwrap_or_else(|| {
+                            s.windows.next_id = s.windows.next_id.wrapping_add(1).max(1);
+                            s.windows.next_id
+                        });
+                    s.windows.catalog.push((id, window));
+                    payload.u32(id).str(&title);
+                }
+            }
+            writer.lock().unwrap().send(&Frame::new(MsgType::WindowList, 1, payload.finish()))
+                .map_err(|error| error.to_string())?;
+        }
+        MsgType::SelectWindow if f.seq != 0 && f.payload.len() == 4 => {
+            let id = Reader::new(&f.payload).u32()?;
+            let mut s = state.lock().unwrap();
+            if !s.windows.available {
+                return Ok(());
+            }
+            let target = s.windows.catalog.iter().find(|(entry, _)| *entry == id).map(|(_, window)| *window);
+            if id != 0 && target.is_none() {
+                drop(s);
+                let mut payload = Writer::new();
+                payload.u32(f.seq).str("");
+                writer.lock().unwrap().send(&Frame::new(MsgType::WindowSurface, 0, payload.finish()))
+                    .map_err(|error| error.to_string())?;
+                return Ok(());
+            }
+            s.windows.request = f.seq;
+            s.windows.scoped = true;
+            s.clear_window_surface();
+            s.windows.pending = Some(target);
+            s.display_request = None;
+        }
         MsgType::Ping => {
             let _ = reply_ping(writer, f.seq);
         }
@@ -1002,29 +1172,28 @@ fn handle_control(
             let x = r.i32()?;
             let y = r.i32()?;
             let mut s = state.lock().unwrap();
+            if !s.accepts_input_scope(input_scope) {
+                return Ok(());
+            }
             let (width, height) = s.size;
-            let (origin_x, origin_y) = s.origin;
-            let (virtual_x, virtual_y, w, h) = crate::capture::virtual_bounds();
-            let x = origin_x - virtual_x + x.clamp(0, width.saturating_sub(1).max(0));
-            let y = origin_y - virtual_y + y.clamp(0, height.saturating_sub(1).max(0));
-            let msg = MouseMsg::Move {
-                x,
-                y,
-                abs: true,
-                w,
-                h,
-            };
-            match s.input_desktop().filter(|desktop| Some(*desktop) == input_desktop) {
-                Some(InputDesktop::Bridge(epoch)) => forward_bridge_input(epoch, || {
-                    if crate::secure_desktop::inject_mouse(epoch, msg) {
-                        s.last_motion = Some(Instant::now());
-                    }
-                }),
-                Some(InputDesktop::Normal) => {
-                    s.injector.inject_mouse(msg);
-                    s.last_motion = Some(Instant::now());
+            let (origin_x, origin_y) = if let Some((_, window)) = s.windows.surface {
+                let Some(bounds) = s.window_bounds() else { return Ok(()) };
+                let point = windows::Win32::Foundation::POINT {
+                    x: bounds.left + x.clamp(0, width - 1),
+                    y: bounds.top + y.clamp(0, height - 1),
+                };
+                s.windows.pointer = Some(point);
+                if !window.under_pointer(point) {
+                    return Ok(());
                 }
-                None => {}
+                (bounds.left, bounds.top)
+            } else {
+                s.origin
+            };
+            let x = origin_x + x.clamp(0, width.saturating_sub(1).max(0));
+            let y = origin_y + y.clamp(0, height.saturating_sub(1).max(0));
+            if let Some(desktop) = s.input_desktop().filter(|desktop| Some(*desktop) == input_desktop) {
+                s.inject_pointer(desktop, (x, y));
             }
         }
         MsgType::MouseButton => {
@@ -1039,7 +1208,13 @@ fn handle_control(
                 None
             };
             let mut s = state.lock().unwrap();
+            if !s.accepts_input_scope(input_scope) {
+                return Ok(());
+            }
             if let Some(desktop) = s.input_desktop().filter(|desktop| Some(*desktop) == input_desktop) {
+                if down && input_scope.is_some() && !s.prepare_window_click(desktop) {
+                    return Ok(());
+                }
                 s.update_held_input(desktop, HeldInput::Button(button), down);
                 drop(s);
                 if let Some(elevation) = elevation {
@@ -1053,6 +1228,9 @@ fn handle_control(
             let horizontal = r.u8().unwrap_or(0) == 1;
             let msg = MouseMsg::Wheel { delta, horizontal };
             let mut s = state.lock().unwrap();
+            if !s.accepts_input_scope(input_scope) || (input_scope.is_some() && !s.pointer_in_window()) {
+                return Ok(());
+            }
             match s.input_desktop().filter(|desktop| Some(*desktop) == input_desktop) {
                 Some(InputDesktop::Bridge(epoch)) => forward_bridge_input(epoch, || {
                     crate::secure_desktop::inject_mouse(epoch, msg);
@@ -1065,16 +1243,30 @@ fn handle_control(
             let mut r = Reader::new(&f.payload);
             let kind = r.u8()?;
             let mut s = state.lock().unwrap();
+            if !s.accepts_input_scope(input_scope) {
+                return Ok(());
+            }
+            let window_focused = s.windows.surface.is_none_or(|(_, window)| window.focused());
             let Some(desktop) = s.input_desktop().filter(|desktop| Some(*desktop) == input_desktop) else {
                 return Ok(());
             };
             if kind == 0 {
                 let vk = r.u16()?;
                 let down = r.u8()? == 1;
+                if input_scope.is_some() && down &&
+                    (!window_focused || matches!(vk, 0x5b | 0x5c)
+                        || (matches!(vk, 0x09 | 0x1b) && s.holds_modifier(0xa4, 0xa5))
+                        || (vk == 0x1b && s.holds_modifier(0xa2, 0xa3)))
+                {
+                    return Ok(());
+                }
                 if let Some(input) = HeldInput::from_vk(vk) {
                     s.update_held_input(desktop, input, down);
                 }
             } else {
+                if !window_focused {
+                    return Ok(());
+                }
                 let n = r.u32()? as usize;
                 let bytes = r.take(n)?;
                 let units: Vec<u16> = bytes
@@ -1173,13 +1365,19 @@ fn handle_control(
             let mut reader = Reader::new(&f.payload);
             let monitor = reader.u8()?;
             if let Ok(resolution) = crate::display::Resolution::read(&mut reader) {
-                state.lock().unwrap().display_request = Some((monitor, resolution));
+                let mut s = state.lock().unwrap();
+                if !s.windows.scoped {
+                    s.display_request = Some((monitor, resolution));
+                }
             }
         }
         MsgType::SelectMonitor => {
             let mut r = Reader::new(&f.payload);
             let idx = r.u8()? as usize;
             let mut s = state.lock().unwrap();
+            if s.windows.scoped {
+                return Ok(());
+            }
             s.monitor = idx;
             s.want_keyframe = true;
             info!("[host:{session:016x}] switch_monitor index={idx}");

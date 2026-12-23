@@ -68,3 +68,5 @@ mod updater;
 
 #[cfg(all(test, windows))]
 mod live_full_chroma;
+#[cfg(windows)]
+mod window_capture;
