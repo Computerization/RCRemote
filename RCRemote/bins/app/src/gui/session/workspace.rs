@@ -293,7 +293,7 @@ impl Session {
         let window = self.workspace.windows.get_mut(&request).unwrap();
         if let (Some(handle), Some(size)) = (
             &self.handle,
-            window.resize.take(ctx, window.texture.is_some()),
+            window.resize.take(ctx, window.texture.is_some().then_some(window.size)),
         ) {
             handle.resize_window(window.epoch, size);
         }
@@ -330,8 +330,8 @@ impl Session {
                 if let Some(texture) = &window.texture {
                     let available = ui.max_rect().shrink(chrome::BORDER);
                     let size = egui::vec2(window.size[0] as f32, window.size[1] as f32);
-                    let scale = (available.width() / size.x).min(available.height() / size.y);
-                    let area = egui::Rect::from_center_size(available.center(), size * scale);
+                    let area = window.resize.picture_rect(available, size);
+                    ui.set_clip_rect(ui.clip_rect().intersect(available));
                     let response = ui.allocate_rect(area, egui::Sense::click_and_drag());
                     ui.painter().image(
                         texture.id(),
@@ -339,8 +339,10 @@ impl Session {
                         egui::Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)),
                         Color32::WHITE,
                     );
+                    let moving = !window.menu && !dock.clicked()
+                        && chrome::caption_drag(ui, area, dock.rect);
                     if let Some(handle) = self.handle.as_ref().filter(|_| bound) {
-                        let mode = if dock.clicked() {
+                        let mode = if dock.clicked() || moving {
                             CanvasInput::Blocked
                         } else if window.menu {
                             CanvasInput::PressToFocus

@@ -22,7 +22,10 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
-use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, GetSystemMetricsForDpi, SetThreadDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub(crate) const MAX_WINDOWS: usize = 96;
@@ -181,11 +184,31 @@ impl Window {
         let mut outer = RECT::default();
         unsafe {
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-            if style & WS_THICKFRAME.0 == 0 || IsZoomed(hwnd).as_bool() {
+            if style & WS_THICKFRAME.0 == 0 {
                 return;
             }
             let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            if GetWindowRect(hwnd, &mut outer).is_ok() {
+            if IsZoomed(hwnd).as_bool() {
+                // Update the normal placement and restore in one request to
+                // keep Windows from showing the old restored size first.
+                let mut placement = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                if GetWindowPlacement(hwnd, &mut placement).is_ok() {
+                    let dpi = GetDpiForWindow(hwnd);
+                    let padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    let horizontal = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padding;
+                    let vertical = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + padding;
+                    placement.rcNormalPosition.right = placement.rcNormalPosition.left + width as i32 + 2 * horizontal;
+                    placement.rcNormalPosition.bottom = placement.rcNormalPosition.top + height as i32 + vertical;
+                    placement.flags = WPF_ASYNCWINDOWPLACEMENT;
+                    placement.showCmd = SW_SHOWNORMAL.0 as u32;
+                    let _ = SetWindowPlacement(hwnd, &placement);
+                }
+            } else if (bounds.right - bounds.left, bounds.bottom - bounds.top) != (width as i32, height as i32)
+                && GetWindowRect(hwnd, &mut outer).is_ok()
+            {
                 let trim_x = (outer.right - outer.left - (bounds.right - bounds.left)).max(0);
                 let trim_y = (outer.bottom - outer.top - (bounds.bottom - bounds.top)).max(0);
                 let _ = SetWindowPos(hwnd, None, 0, 0, width as i32 + trim_x, height as i32 + trim_y,
@@ -532,7 +555,7 @@ mod tests {
         }
     }
 
-    fn fixture(auxiliary: bool) -> (Window, std::thread::JoinHandle<()>) {
+    fn fixture(auxiliary: bool, extended_style: WINDOW_EX_STYLE) -> (Window, std::thread::JoinHandle<()>) {
         let (send, receive) = mpsc::channel();
         let thread = std::thread::spawn(move || unsafe {
             let (class, title, x, y) = if auxiliary {
@@ -553,7 +576,7 @@ mod tests {
                 0
             );
             let window = CreateWindowExW(
-                WS_EX_TOPMOST,
+                extended_style,
                 class,
                 title,
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
@@ -631,11 +654,49 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an unlocked Windows desktop"]
+    fn maximized_window_restores_to_the_requested_visible_size() {
+        let (window, gui) = fixture(false, WS_EX_NOACTIVATE);
+        let _ = unsafe { ShowWindowAsync(window.hwnd(), SW_MAXIMIZE) };
+        let maximized = || unsafe { IsZoomed(window.hwnd()) }.as_bool();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !maximized() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(maximized(), "test window did not maximize");
+        let target = [531, 403];
+        let visible_size = || window.bounds().map(|bounds| {
+            [(bounds.right - bounds.left) as u32, (bounds.bottom - bounds.top) as u32]
+        });
+        let reached = || !maximized() && visible_size().is_some_and(|[width, height]| {
+            width.abs_diff(target[0]) <= 1 && height.abs_diff(target[1]) <= 1
+        });
+        // Wait for the asynchronous window and compositor updates before
+        // retrying the requested size, as the controller does for a new frame.
+        for _ in 0..3 {
+            window.resize(target[0], target[1]);
+            let deadline = Instant::now() + Duration::from_millis(350);
+            while !reached() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if reached() { break; }
+        }
+        let restored = !maximized();
+        let size = visible_size();
+        unsafe { PostMessageW(window.hwnd(), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
+        gui.join().unwrap();
+        assert!(restored, "test window did not restore");
+        assert!(size.is_some_and(|[width, height]| {
+            width.abs_diff(target[0]) <= 1 && height.abs_diff(target[1]) <= 1
+        }), "requested {target:?}, got {size:?}");
+    }
+
+    #[test]
     #[ignore = "requires an unlocked Windows desktop and foreground access"]
     fn window_stream_loopback_selects_scopes_and_returns_to_desktop() {
         assert!(supported());
-        let (window, gui) = fixture(false);
-        let (auxiliary, auxiliary_gui) = fixture(true);
+        let (window, gui) = fixture(false, WS_EX_TOPMOST);
+        let (auxiliary, auxiliary_gui) = fixture(true, WS_EX_TOPMOST);
         let listener = Listener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let token = "window-fixture";
@@ -738,6 +799,25 @@ mod tests {
         let (root_epoch, root_title) = surface(&receive, 1);
         assert_eq!(root_title, title);
         assert_eq!(picture(&receive, root_epoch).width, frame.width);
+        let _ = unsafe { ShowWindowAsync(window.hwnd(), SW_MAXIMIZE) };
+        let (maximized_epoch, _) = surface(&receive, 1);
+        let _ = picture(&receive, maximized_epoch);
+        assert!(unsafe { IsZoomed(window.hwnd()) }.as_bool());
+        let target = [531, 403];
+        handle.resize_window(maximized_epoch, target);
+        let (mut restored_epoch, _) = surface(&receive, 1);
+        assert!(!unsafe { IsZoomed(window.hwnd()) }.as_bool());
+        let mut restored = picture(&receive, restored_epoch);
+        // A maximized window has different DWM margins. The controller can
+        // repeat its final intent on the restored epoch with measured margins.
+        if restored.width.abs_diff(target[0]) > 1 || restored.height.abs_diff(target[1]) > 1 {
+            handle.resize_window(restored_epoch, target);
+            (restored_epoch, _) = surface(&receive, 1);
+            restored = picture(&receive, restored_epoch);
+        }
+        let bounds = window.bounds().unwrap();
+        assert_eq!([(bounds.right - bounds.left) as u32, (bounds.bottom - bounds.top) as u32], [restored.width, restored.height]);
+        assert!(restored.width.abs_diff(target[0]) <= 1 && restored.height.abs_diff(target[1]) <= 1);
         let aux_picture = |size: Option<[u32; 2]>| event(&receive, |message| match message {
             NetEvent::WindowPictures(latest) => match latest.lock().unwrap().remove(&7) {
                 Some(crate::window_workspace::Update::Picture(picture)) if size.is_none_or(|size| size == picture.surface_size) => Some(picture),
@@ -783,7 +863,7 @@ mod tests {
         handle.select_window(3, id);
         let (second_epoch, second_title) = surface(&receive, 3);
         assert_eq!(second_title, title);
-        assert_eq!(picture(&receive, second_epoch).width, frame.width);
+        assert_eq!(picture(&receive, second_epoch).width, restored.width);
         unsafe { PostMessageW(window.hwnd(), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
         gui.join().unwrap();
         assert_eq!(surface(&receive, 3).0, 0);

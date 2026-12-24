@@ -12,6 +12,21 @@ pub(super) struct Picture {
 }
 
 impl Picture {
+    pub fn hardware_window(width: usize, height: usize) -> Self {
+        // Keep ScreenInfo and hit testing at the actual window size. The
+        // encoder needs even dimensions and has an independent pixel limit.
+        let width = width as f64;
+        let height = height as f64;
+        let scale = (4096.0 / width.max(height))
+            .min((f64::from(4096 * 2304) / (width * height)).sqrt())
+            .min(1.0);
+        Self {
+            width: ((width * scale) as usize & !1).max(1),
+            height: ((height * scale) as usize & !1).max(1),
+            format: codec::FMT_BGRA,
+        }
+    }
+
     pub fn new(width: usize, height: usize, true_color: bool, stage: Stage) -> Self {
         let longest = width.max(height);
         let edge = usize::from(stage.max_edge);
@@ -124,6 +139,29 @@ impl Picture {
         Arc::new(output)
     }
 
+    pub fn window_hardware_pixels(
+        self,
+        source: &Arc<Vec<u8>>,
+        width: usize,
+        height: usize,
+        stride: usize,
+    ) -> Arc<Vec<u8>> {
+        if (self.width, self.height, self.stride()) == (width, height, stride) {
+            return source.clone();
+        }
+        if !(self.width..=self.width + 1).contains(&width)
+            || !(self.height..=self.height + 1).contains(&height)
+        {
+            return self.pixels(source, width, height, stride);
+        }
+        let row_bytes = self.stride();
+        let mut cropped = Vec::with_capacity(row_bytes * self.height);
+        for row in source.chunks_exact(stride).take(self.height) {
+            cropped.extend_from_slice(&row[..row_bytes]);
+        }
+        Arc::new(cropped)
+    }
+
     pub fn encode_lossless(
         self,
         bgra: &[u8],
@@ -151,6 +189,17 @@ fn full_payload(source: Cow<'_, [u8]>, level: u32, limit: usize) -> Option<Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_encoder_aligns_odd_bounds_and_copies_whole_pixels() {
+        let picture = Picture::hardware_window(2461, 1900);
+        assert_eq!((picture.width, picture.height), (2460, 1900));
+        let picture = Picture::hardware_window(5, 3);
+        let source = Arc::new((0..60).collect());
+        let pixels = picture.window_hardware_pixels(&source, 5, 3, 20);
+        assert_eq!(pixels[..16], source[..16]);
+        assert_eq!(pixels[16..], source[20..36]);
+    }
 
     #[test]
     fn box_scaling_keeps_aspect_ratio_and_respects_capture_stride() {

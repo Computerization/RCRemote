@@ -670,6 +670,22 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a Windows hardware HEVC encoder"]
+    fn native_hevc_encodes_the_aligned_odd_window() {
+        let (width, height) = (2461, 1900);
+        let picture = Picture::hardware_window(width, height);
+        let source = Arc::new(vec![128; width * height * 4]);
+        let data = picture.window_hardware_pixels(&source, width, height, width * 4);
+        let mut stream = HardwareStream::default();
+        let frame = (0..12).find_map(|id| {
+            stream.prepare(picture, data.clone(), None, (60, 0), id, 0, id == 0, true, rcremote::proto::VIDEO_CODEC_HEVC)
+                .unwrap_or_else(|error| panic!("HEVC could not encode the odd window: {error}"))
+        }).expect("HEVC recovery frame");
+        assert!(frame.begin.is_keyframe());
+        assert_eq!((frame.begin.width, frame.begin.height), (2460, 1900));
+    }
+
+    #[test]
     #[ignore = "requires a Windows hardware H.264 encoder"]
     fn native_static_bitrate_changes_drain_to_idle() {
         let picture = Picture { width: 640, height: 360, format: codec::FMT_BGRA };

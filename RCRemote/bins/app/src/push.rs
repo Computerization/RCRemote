@@ -987,7 +987,10 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 window.rate_waits += u64::from(pending.is_some() || latest_needs_encoding);
                 continue;
             }
-            let picture = if hardware_video || desktop_codec != VIDEO_CODEC_DESKTOP {
+            let hardware_window = hardware_video && cap.window_surface.is_some();
+            let picture = if hardware_window {
+                Picture::hardware_window(width, height)
+            } else if hardware_video || desktop_codec != VIDEO_CODEC_DESKTOP {
                 Picture { width, height, format: codec::FMT_BGRA }
             } else {
                 Picture::new(width, height, true_color, stage).for_update(
@@ -1007,8 +1010,13 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 let start = Instant::now();
                 // GPU frames never feed the CPU scaler or delta path. Only their
                 // compressed payload and metadata survive the synchronous submit.
-                let data = latest.as_ref().map(|source| picture.pixels(source, width, height, stride))
-                    .unwrap_or_default();
+                let data = latest.as_ref().map(|source| {
+                    if hardware_window {
+                        picture.window_hardware_pixels(source, width, height, stride)
+                    } else {
+                        picture.pixels(source, width, height, stride)
+                    }
+                }).unwrap_or_default();
                 let damage = if damage_matches_baseline && changed && latest.as_ref().is_some_and(|source| Arc::ptr_eq(source, &data)) {
                     cap.damage()
                 } else {

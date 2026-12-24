@@ -377,6 +377,7 @@ pub struct SessionState {
     pub paused: bool,
     pub injector: InputInjector,
     pub(crate) last_motion: Option<Instant>,
+    last_window_click_rejected: Option<Instant>,
     input_session: u64,
     desktop_input_blocked: bool,
     pub(crate) desktop_interrupted_by_input: bool,
@@ -531,6 +532,18 @@ impl SessionState {
         window.activate(false);
         if !window.under_pointer(point) {
             return false;
+        }
+        // Bridge motion is queued on its own thread. Position the pointer on
+        // the verified Default desktop before reading it back, and keep the
+        // matching move ordered ahead of the button in the bridge queue.
+        if matches!(desktop, InputDesktop::Bridge(_)) {
+            use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+            if crate::secure_desktop::secure_active()
+                || !crate::capture::is_input_desktop().unwrap_or(false)
+                || unsafe { SetCursorPos(point.x, point.y) }.is_err()
+            {
+                return false;
+            }
         }
         self.inject_pointer(desktop, (point.x, point.y));
         self.pointer_in_window(scope)
@@ -852,6 +865,7 @@ pub(crate) fn handle_client_with_offer(
         paused: false,
         injector: InputInjector::new(),
         last_motion: None,
+        last_window_click_rejected: None,
         input_session: session,
         desktop_input_blocked: false,
         desktop_interrupted_by_input: false,
@@ -1173,7 +1187,11 @@ fn handle_control(
         }
         MsgType::WindowFocus if f.payload.is_empty() => {
             let mut s = state.lock().unwrap();
-            if s.accepts_input_scope(Some(f.seq)) && s.input_desktop() == Some(InputDesktop::Normal) {
+            if s.window_input(f.seq).is_some()
+                && s.accepts_input_scope(Some(f.seq))
+                && s.input_desktop().is_some()
+                && crate::capture::is_input_desktop().unwrap_or(false)
+            {
                 s.change_input_scope(Some(f.seq));
                 if let Some(surface) = s.window_input(f.seq) {
                     surface.window.activate(false);
@@ -1332,8 +1350,15 @@ fn handle_control(
             let Some(input_scope) = s.resolve_input_scope(input_scope, input_desktop) else { return Ok(()) };
             s.change_input_scope(input_scope);
             if let Some(desktop) = s.input_desktop().filter(|desktop| Some(*desktop) == input_desktop) {
-                if down && input_scope.is_some_and(|scope| !s.prepare_window_click(desktop, scope)) {
-                    return Ok(());
+                if let Some(scope) = input_scope.filter(|_| down) {
+                    if !s.prepare_window_click(desktop, scope) {
+                        if s.last_window_click_rejected.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                            s.last_window_click_rejected = Some(Instant::now());
+                            let geometry_current = s.window_bounds(scope).is_some();
+                            rcremote::info!("[host:{session:016x}] window_click_rejected epoch={scope} geometry_current={geometry_current}");
+                        }
+                        return Ok(());
+                    }
                 }
                 s.update_held_input(desktop, HeldInput::Button(button), down);
                 drop(s);

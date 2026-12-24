@@ -1874,7 +1874,7 @@ impl Session {
             egui::Window::new(&self.title)
                 .id(self.id.0)
                 .open(&mut open)
-                .show(ctx, |ui| self.picture(ui, CanvasInput::Enabled));
+                .show(ctx, |ui| self.picture(ui, CanvasInput::Enabled, egui::Rect::NOTHING));
             !open
         } else {
             if std::mem::take(&mut self.focus_requested) {
@@ -1959,7 +1959,7 @@ impl Session {
         // the exposed picture dismiss it before drawing it again.
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::from_rgb(16, 17, 19)))
-            .show(ctx, |ui| self.picture(ui, input));
+            .show(ctx, |ui| self.picture(ui, input, dock.rect));
 
         if self.menu.is_some() {
             let width = (screen.width() - 24.0).clamp(1.0, 460.0);
@@ -2032,7 +2032,7 @@ impl Session {
         false
     }
 
-    fn picture(&mut self, ui: &mut Ui, input: CanvasInput) {
+    fn picture(&mut self, ui: &mut Ui, input: CanvasInput, dock: egui::Rect) {
         if self.window_system_prompt_active() {
             self.system_prompt_notice(ui);
             return;
@@ -2076,7 +2076,9 @@ impl Session {
         }
         if self.handle.is_some() {
             let size = if self.screen_size.contains(&0) { self.size } else { self.screen_size };
-            let input = if self.view_only { CanvasInput::Blocked } else { input };
+            let moving = self.window_view.scoped() && input == CanvasInput::Enabled
+                && chrome::caption_drag(ui, area, dock);
+            let input = if self.view_only || moving { CanvasInput::Blocked } else { input };
             let epoch = self.window_view.input_epoch();
             let bound = self.bind_primary_input(ui.ctx(), epoch);
             if bound && self.input.forward(ui, &response, self.handle.as_ref().unwrap(), size, input, self.window_view.scoped())
@@ -2107,9 +2109,16 @@ impl Session {
             return None;
         }
         let available = ui.max_rect().shrink(gutter);
-        let [width, height] = self.size.map(|value| value.max(1) as f32);
-        let scale = (available.width() / width).min(available.height() / height);
-        let area = egui::Rect::from_center_size(available.center(), egui::vec2(width, height) * scale);
+        let scoped = self.window_view.scoped();
+        let size = if scoped && !self.screen_size.contains(&0) { self.screen_size } else { self.size };
+        let [width, height] = size.map(|value| value.max(1) as f32);
+        let area = if scoped {
+            ui.set_clip_rect(ui.clip_rect().intersect(available));
+            self.window_picture_rect(available, egui::vec2(width, height))
+        } else {
+            let scale = (available.width() / width).min(available.height() / height);
+            egui::Rect::from_center_size(available.center(), egui::vec2(width, height) * scale)
+        };
         let response = ui.allocate_rect(area, egui::Sense::click_and_drag());
         if let Some(texture) = self.texture.handle.as_ref().filter(|_| !has_gpu) {
             ui.painter().image(

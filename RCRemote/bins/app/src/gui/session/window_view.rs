@@ -39,11 +39,18 @@ pub(super) fn system_prompt_text(label: u8) -> &'static str {
 
 #[derive(Default)]
 pub(super) struct ResizeSync {
-    observed: Option<egui::Vec2>,
+    observed: Option<(egui::Vec2, f32)>,
     settle: Option<(egui::Vec2, f64)>,
-    pending: Option<[u32; 2]>,
-    send_at: f64,
+    pending: Option<ResizeIntent>,
+    picture_scale: Option<f32>,
     suspended: bool,
+}
+
+struct ResizeIntent {
+    size: [u32; 2],
+    scale: Option<f32>,
+    send_at: f64,
+    remaining: u8,
 }
 
 impl ResizeSync {
@@ -53,16 +60,17 @@ impl ResizeSync {
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(next));
     }
 
-    pub(super) fn take(&mut self, ctx: &Context, ready: bool) -> Option<[u32; 2]> {
-        let (inner, suspended, time) = ctx.input(|input| {
+    pub(super) fn take(&mut self, ctx: &Context, remote: Option<[u32; 2]>) -> Option<[u32; 2]> {
+        let (suspended, time) = ctx.input(|input| {
             let viewport = input.viewport();
             (
-                viewport.inner_rect.map(|r| r.size()),
                 viewport.fullscreen == Some(true) || viewport.minimized == Some(true),
                 input.time,
             )
         });
-        let inner = inner?;
+        // The egui screen rect comes from the current native client area.
+        // ViewportInfo can still describe the preceding size during a resize.
+        let inner = ctx.screen_rect().size();
         let scale = ctx.pixels_per_point();
         let was_suspended = std::mem::replace(&mut self.suspended, suspended);
         if suspended || was_suspended || self.settle.is_some() {
@@ -75,30 +83,58 @@ impl ResizeSync {
                     (until - time).max(0.0),
                 ));
             }
-            self.observed = Some(inner);
+            self.observed = Some((inner, scale));
             self.pending = None;
             return None;
         }
         if self
             .observed
-            .replace(inner)
-            .is_some_and(|previous| (previous - inner).length() > 1.0)
+            .replace((inner, scale))
+            .is_some_and(|(previous, previous_scale)| previous_scale == scale
+                && ((previous - inner) * scale).length() >= 1.0)
         {
             let picture = (inner - egui::Vec2::splat(2.0 * chrome::BORDER)) * scale;
-            self.pending = Some([
-                picture.x.round().max(1.0) as u32,
-                picture.y.round().max(1.0) as u32,
-            ]);
+            self.pending = Some(ResizeIntent {
+                size: [picture.x.round().max(1.0) as u32, picture.y.round().max(1.0) as u32],
+                scale: self.pending.as_ref().and_then(|pending| pending.scale).or(self.picture_scale),
+                send_at: time + 0.10,
+                remaining: 3,
+            });
         }
-        if !ready || self.pending.is_none() {
+        let pending = self.pending.as_mut()?;
+        // Windows can round a DPI-virtualized application's visible bounds.
+        if remote.is_some_and(|[width, height]| {
+            width.abs_diff(pending.size[0]) <= 1 && height.abs_diff(pending.size[1]) <= 1
+        }) {
+            self.pending = None;
             return None;
         }
-        if time < self.send_at {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(self.send_at - time));
+        if time < pending.send_at {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(pending.send_at - time));
             return None;
         }
-        self.send_at = time + 0.075;
-        self.pending.take()
+        if pending.remaining == 0 {
+            self.pending = None;
+            return None;
+        }
+        // A request tagged with the preceding epoch may reach the host after
+        // it changes size. Keep the final intent until a matching frame arrives.
+        remote?;
+        pending.remaining -= 1;
+        pending.send_at = time + 0.35;
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(0.35));
+        Some(pending.size)
+    }
+
+    pub(super) fn picture_rect(&mut self, available: egui::Rect, size: egui::Vec2) -> egui::Rect {
+        let fitted_scale = (available.width() / size.x).min(available.height() / size.y);
+        if let Some(scale) = self.pending.as_ref().and_then(|pending| pending.scale) {
+            let preview = size * scale;
+            let top_left = available.min + (available.size() - preview).max(egui::Vec2::ZERO) * 0.5;
+            return egui::Rect::from_min_size(top_left, preview);
+        }
+        self.picture_scale = Some(fitted_scale);
+        egui::Rect::from_center_size(available.center(), size * fitted_scale)
     }
 }
 
@@ -145,6 +181,9 @@ impl WindowView {
         if self.request != request || request == 0 {
             return false;
         }
+        if self.title != title {
+            self.resize.pending = None;
+        }
         self.epoch = epoch;
         self.title_dirty |= self.title != title;
         self.title = title;
@@ -182,6 +221,35 @@ impl WindowView {
             self.resize.fit(ctx, next);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn final_resize_survives_a_new_frame_epoch_and_uses_current_client_area() {
+    let ctx = Context::default();
+    let mut resize = ResizeSync::default();
+    let mut step = |width, time, remote, expected| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 300.0))),
+            time: Some(time),
+            ..Default::default()
+        };
+        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().inner_rect = Some(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0)),
+        );
+        let _ = ctx.run(raw, |ctx| assert_eq!(resize.take(ctx, remote), expected));
+    };
+    let previous = Some([396, 296]);
+    let target = Some([534, 296]);
+    step(400.0, 0.0, previous, None);
+    step(520.0, 0.10, previous, None);
+    step(538.0, 0.14, previous, None);
+    step(538.0, 0.26, previous, target);
+    step(538.0, 0.63, None, None);
+    step(538.0, 0.68, Some([516, 296]), target);
+    let rounded = Some([535, 295]);
+    step(538.0, 0.74, rounded, None);
+    step(538.0, 1.20, rounded, None);
 }
 
 impl Session {
@@ -315,6 +383,7 @@ impl Session {
             window.wants_window = id != 0;
             window.selected_id = id;
             window.fit_once = id != 0;
+            window.resize = ResizeSync::default();
             window.ready = false;
             window.failed = false;
             handle.select_window(window.request, id);
@@ -509,10 +578,14 @@ impl Session {
         }
         if window.wants_window {
             if let (Some(handle), Some(size)) =
-                (&self.handle, window.resize.take(ctx, window.ready))
+                (&self.handle, window.resize.take(ctx, window.ready.then_some(self.screen_size)))
             {
                 handle.resize_window(window.epoch, size);
             }
         }
+    }
+
+    pub(super) fn window_picture_rect(&mut self, available: egui::Rect, size: egui::Vec2) -> egui::Rect {
+        self.window_view.resize.picture_rect(available, size)
     }
 }

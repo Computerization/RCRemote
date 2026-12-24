@@ -4,6 +4,12 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.3
+
+- **Move windows.** Drag the middle of an app's title bar to move its view on the controller. The app menus and caption buttons at either end remain usable.
+- **Resize windows.** Drag a view's edge to resize the app on the host. A maximized app restores to a regular window before matching the requested size. This works in both the main view and additional windows.
+- **Window video and clicks.** Hardware video aligns odd window dimensions for encoders such as HEVC while using the actual window size for input. Fixed a timing issue that could drop a click before the Windows input service finished moving the pointer.
+
 ## v1.9.2
 
 - **Window cursors** — With both devices updated, a remote app can change the controller cursor to a resize arrow, text caret, hand, wait indicator, or other standard shape, even while the mouse is stationary. Local window edges indicate the resize direction during a drag.

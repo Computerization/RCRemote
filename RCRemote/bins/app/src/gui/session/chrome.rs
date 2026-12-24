@@ -173,60 +173,49 @@ pub(super) fn window_border(ctx: &Context, id: egui::Id) {
     let min = rect.min;
     let max = rect.max;
     let cut = EDGE * 2.0;
-    let x = rect.center().x;
     let at = |left, top, right, bottom| {
         Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom))
     };
     let edges = [
         (
             at(min.x, min.y, min.x + cut, min.y + cut),
-            Some(NorthWest),
+            NorthWest,
             CursorIcon::ResizeNwSe,
         ),
         (
             at(max.x - cut, min.y, max.x, min.y + cut),
-            Some(NorthEast),
+            NorthEast,
             CursorIcon::ResizeNeSw,
         ),
         (
             at(min.x, max.y - cut, min.x + cut, max.y),
-            Some(SouthWest),
+            SouthWest,
             CursorIcon::ResizeNeSw,
         ),
         (
             at(max.x - cut, max.y - cut, max.x, max.y),
-            Some(SouthEast),
+            SouthEast,
             CursorIcon::ResizeNwSe,
         ),
         (
             at(min.x, min.y + cut, min.x + EDGE, max.y - cut),
-            Some(West),
+            West,
             CursorIcon::ResizeHorizontal,
         ),
         (
             at(max.x - EDGE, min.y + cut, max.x, max.y - cut),
-            Some(East),
+            East,
             CursorIcon::ResizeHorizontal,
         ),
         (
             at(min.x + cut, max.y - EDGE, max.x - cut, max.y),
-            Some(South),
+            South,
             CursorIcon::ResizeVertical,
         ),
         (
-            at(min.x + cut, min.y, x - 26.0, min.y + EDGE),
-            Some(North),
+            at(min.x + cut, min.y, max.x - cut, min.y + EDGE),
+            North,
             CursorIcon::ResizeVertical,
-        ),
-        (
-            at(x + 26.0, min.y, max.x - cut, min.y + EDGE),
-            Some(North),
-            CursorIcon::ResizeVertical,
-        ),
-        (
-            at(x - 26.0, min.y, x + 26.0, min.y + EDGE),
-            None,
-            CursorIcon::Grab,
         ),
     ];
     for (index, (edge, direction, cursor)) in edges.into_iter().enumerate() {
@@ -243,26 +232,48 @@ pub(super) fn window_border(ctx: &Context, id: egui::Id) {
             .show(ctx, |ui| {
                 let (_, response) = ui.allocate_exact_size(edge.size(), Sense::click_and_drag());
                 let response = response.on_hover_and_drag_cursor(cursor);
-                if direction.is_none() && response.hovered() {
-                    ui.painter().line_segment(
-                        [
-                            edge.center() - egui::vec2(9.0, 0.0),
-                            edge.center() + egui::vec2(9.0, 0.0),
-                        ],
-                        Stroke::new(2.0_f32, WINDOW_COLOR),
-                    );
-                }
                 if response.is_pointer_button_down_on()
                     && ctx.input(|input| input.pointer.primary_pressed())
                 {
-                    let command = direction.map_or(
-                        egui::ViewportCommand::StartDrag,
-                        egui::ViewportCommand::BeginResize,
-                    );
-                    ctx.send_viewport_cmd(command);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
                 }
             });
     }
+}
+
+/// The middle of the displayed caption moves this viewport. Leave the app's
+/// menus and caption buttons at either end available to the remote canvas.
+pub(super) fn caption_drag(ui: &egui::Ui, picture: Rect, dock: Rect) -> bool {
+    let ctx = ui.ctx();
+    if ctx.embed_viewports() || ctx.input(|i| i.viewport().fullscreen == Some(true)) {
+        return false;
+    }
+    let screen = ctx.screen_rect();
+    let center = picture.center().x;
+    let half = (picture.width() * 0.22).min(260.0);
+    let caption = Rect::from_min_max(
+        egui::pos2(center - half, picture.top()),
+        egui::pos2(center + half, picture.top() + 27.0),
+    ).intersect(screen.shrink(EDGE));
+    let owns = |pos| caption.contains(pos) && !dock.contains(pos);
+    let (hover, pressed) = ctx.input(|i| (
+        i.pointer.hover_pos().is_some_and(owns),
+        i.events.iter().any(|event| matches!(event, egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed: true, ..
+        } if owns(*pos))),
+    ));
+    if pressed {
+        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    if hover {
+        ctx.set_cursor_icon(if pressed { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+        let grip = egui::pos2(center, caption.top() + 2.0);
+        ui.painter().line_segment(
+            [grip - egui::vec2(11.0, 0.0), grip + egui::vec2(11.0, 0.0)],
+            Stroke::new(2.0_f32, WINDOW_COLOR),
+        );
+    }
+    pressed
 }
 
 #[cfg(test)]
@@ -282,6 +293,35 @@ fn window_border_shows_direction_at_the_visible_edge() {
     assert_eq!(hover(399.0, 299.0), egui::CursorIcon::ResizeNwSe);
     assert_eq!(hover(170.0, 299.0), egui::CursorIcon::ResizeVertical);
     assert_eq!(hover(170.0, 150.0), egui::CursorIcon::Default);
+}
+
+#[cfg(test)]
+#[test]
+fn visible_caption_owns_drag_in_a_letterboxed_view() {
+    let ctx = Context::default();
+    ctx.set_embed_viewports(false);
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 500.0));
+    let picture = Rect::from_min_size(egui::pos2(95.0, 40.0), egui::vec2(610.0, 420.0));
+    let dock = Rect::from_min_size(egui::pos2(430.0, 40.0), egui::vec2(44.0, 44.0));
+    for (pos, expected) in [
+        (egui::pos2(385.0, 55.0), true),
+        (egui::pos2(440.0, 55.0), false),
+        (egui::pos2(690.0, 55.0), false),
+        (egui::pos2(385.0, 120.0), false),
+    ] {
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(screen), events: vec![pointer(true), pointer(false)], ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert_eq!(caption_drag(ui, picture, dock), expected);
+            });
+        });
+        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert_eq!(commands.iter().any(|cmd| matches!(cmd, egui::ViewportCommand::StartDrag)), expected);
+    }
 }
 
 impl Session {
