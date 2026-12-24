@@ -183,6 +183,11 @@ impl ConnWriter {
 
 impl ConnReader {
     #[cfg(feature = "quic")]
+    pub fn open_window_workspace(&self, controller: bool) -> std::io::Result<(Self, ConnWriter)> {
+        Ok(Conn::new(self.transport.open_bulk_stream(controller)?)?.into_split())
+    }
+
+    #[cfg(feature = "quic")]
     pub fn video_receiver(&self) -> Option<crate::quic::video::Receiver> {
         self.transport.quic_connection().map(crate::quic::video::Receiver::new)
     }

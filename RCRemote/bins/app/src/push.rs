@@ -451,7 +451,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 s.alive.load(Ordering::Acquire),
                 s.fps,
                 s.quality,
-                s.bitrate_kbps,
+                s.workspace_bitrate().0,
                 s.paused,
                 s.monitor,
                 s.true_color,
@@ -1519,7 +1519,7 @@ fn encode_raw_tiles(
 }
 
 fn next_screen_epoch(epoch: u32) -> u32 {
-    if epoch >= u32::MAX - 1 { 1 } else { epoch + 1 }
+    if epoch >= crate::window_workspace::EXTRA_EPOCH_START - 1 { 1 } else { epoch + 1 }
 }
 
 fn send_screen_info(

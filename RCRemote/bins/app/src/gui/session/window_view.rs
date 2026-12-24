@@ -1,4 +1,4 @@
-use super::{button, row, Context, RichText, Section, Session, Ui};
+use super::{button, chrome, row, Context, RichText, Section, Session, Ui};
 use crate::client::FrameInfo;
 use crate::tr;
 use eframe::egui;
@@ -17,9 +17,86 @@ pub(super) struct WindowView {
     title_dirty: bool,
     fit_once: bool,
     desktop_size: Option<(egui::Vec2, bool)>,
+    decorated: Option<bool>,
+    resize: ResizeSync,
+}
+
+#[derive(Default)]
+pub(super) struct ResizeSync {
+    observed: Option<egui::Vec2>,
+    settle: Option<(egui::Vec2, f64)>,
+    pending: Option<[u32; 2]>,
+    send_at: f64,
+    suspended: bool,
+}
+
+impl ResizeSync {
+    pub(super) fn fit(&mut self, ctx: &Context, next: egui::Vec2) {
+        self.settle = Some((next, ctx.input(|input| input.time) + 0.25));
+        self.pending = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(next));
+    }
+
+    pub(super) fn take(&mut self, ctx: &Context, ready: bool) -> Option<[u32; 2]> {
+        let (inner, suspended, time) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (
+                viewport.inner_rect.map(|r| r.size()),
+                viewport.fullscreen == Some(true) || viewport.minimized == Some(true),
+                input.time,
+            )
+        });
+        let inner = inner?;
+        let scale = ctx.pixels_per_point();
+        let was_suspended = std::mem::replace(&mut self.suspended, suspended);
+        if suspended || was_suspended || self.settle.is_some() {
+            if self.settle.is_some_and(|(expected, until)| {
+                (expected - inner).length() <= 2.0 || time >= until
+            }) {
+                self.settle = None;
+            } else if let Some((_, until)) = self.settle {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                    (until - time).max(0.0),
+                ));
+            }
+            self.observed = Some(inner);
+            self.pending = None;
+            return None;
+        }
+        if self
+            .observed
+            .replace(inner)
+            .is_some_and(|previous| (previous - inner).length() > 1.0)
+        {
+            let picture = (inner - egui::Vec2::splat(2.0 * chrome::BORDER)) * scale;
+            self.pending = Some([
+                picture.x.round().max(1.0) as u32,
+                picture.y.round().max(1.0) as u32,
+            ]);
+        }
+        if !ready || self.pending.is_none() {
+            return None;
+        }
+        if time < self.send_at {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(self.send_at - time));
+            return None;
+        }
+        self.send_at = time + 0.075;
+        self.pending.take()
+    }
 }
 
 impl WindowView {
+    pub(super) fn input_epoch(&self) -> u32 {
+        if !self.wants_window {
+            0
+        } else if self.ready {
+            self.epoch
+        } else {
+            u32::MAX
+        }
+    }
+
     pub(super) fn pending(&self) -> bool {
         (self.request != 0 || self.wants_window) && !self.ready
     }
@@ -31,11 +108,13 @@ impl WindowView {
     pub(super) fn disconnected(&mut self) {
         let reselect = self.scoped();
         let desktop_size = self.desktop_size.take();
+        let decorated = self.decorated;
         *self = Self {
             wants_window: reselect,
             failed: reselect,
             title_dirty: true,
             desktop_size,
+            decorated,
             ..Self::default()
         };
     }
@@ -75,9 +154,10 @@ impl WindowView {
         let max = monitor.unwrap_or_else(|| ctx.screen_rect().size()) * 0.82;
         let picture = egui::vec2(size[0] as f32, size[1] as f32) / ctx.pixels_per_point();
         let factor = (max.x / picture.x).min(max.y / picture.y).min(1.0);
-        let next = (picture * factor).max(egui::vec2(450.0, 320.0));
+        let next = (picture * factor + egui::Vec2::splat(2.0 * chrome::BORDER))
+            .max(egui::vec2(360.0, 240.0));
         if inner.is_none_or(|rect| (rect.size() - next).length() > 16.0) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(next));
+            self.resize.fit(ctx, next);
         }
     }
 }
@@ -91,17 +171,32 @@ impl Session {
         }
     }
 
-    fn choose_window(&mut self, id: u32) {
+    pub(super) fn choose_window(&mut self, id: u32) {
+        if id != 0 && self.workspace.contains_app(id) {
+            self.open_app_window(id);
+            return;
+        }
+        if id != 0 && self.window_view.scoped() && self.workspace.available {
+            if self.window_view.selected_id == id && !self.window_view.failed {
+                self.menu = None;
+                return;
+            }
+            if !self.window_view.failed {
+                self.open_app_window(id);
+                return;
+            }
+        }
+        self.block_window_input();
         let Some(handle) = &self.handle else { return };
-        self.input.release(handle);
         if !self.window_view.available && id == 0 {
             let desktop_size = self.window_view.desktop_size.take();
+            let decorated = self.window_view.decorated;
             self.window_view = WindowView {
                 title_dirty: true,
                 desktop_size,
+                decorated,
                 ..WindowView::default()
             };
-            handle.set_input_epoch(0);
             handle.request_keyframe();
         } else {
             let window = &mut self.window_view;
@@ -112,7 +207,6 @@ impl Session {
             window.fit_once = id != 0;
             window.ready = false;
             window.failed = false;
-            handle.set_input_epoch(u32::MAX);
             handle.select_window(window.request, id);
         }
         self.clear_window_picture();
@@ -200,7 +294,7 @@ impl Session {
                                     ui,
                                     title,
                                     title,
-                                    Some(*id) == current,
+                                    Some(*id) == current || self.workspace.contains_app(*id),
                                     self.handover.is_none(),
                                 )
                             })
@@ -227,7 +321,7 @@ impl Session {
         }
         ui.centered_and_justified(|ui| {
             let label = if self.window_view.failed {
-                tr!("远端窗口已关闭或无法采集。请从顶部窗口菜单重新选择。", "The remote window closed or could not be captured. Use the top menu to pick another view.")
+                tr!("远端窗口已关闭或无法采集。请从控制中心重新选择。", "The remote window closed or could not be captured. Pick another window in Controls.")
             } else if self.window_view.wants_window && !self.desktop_available {
                 tr!("正在等待窗口画面。若远端需要系统确认，可切回远程桌面。", "Waiting for the window. Switch to Remote desktop if Windows needs confirmation.")
             } else if self.window_view.wants_window {
@@ -264,19 +358,13 @@ impl Session {
             return;
         }
         window.ready = true;
-        if let Some(handle) = &self.handle {
-            handle.set_input_epoch(if window.wants_window { frame.epoch } else { 0 });
-        }
         if std::mem::take(&mut window.fit_once) {
             window.fit(ctx, [frame.width, frame.height]);
         }
     }
 
     pub(super) fn block_window_input(&mut self) {
-        if let Some(handle) = &self.handle {
-            self.input.release(handle);
-            handle.set_input_epoch(u32::MAX);
-        }
+        self.unbind_primary_input();
     }
 
     pub(super) fn sync_window_title(&mut self, ctx: &Context) {
@@ -288,6 +376,30 @@ impl Session {
                 format!("{} · {}", self.window_view.title, self.title)
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+    }
+
+    pub(super) fn sync_window_geometry(&mut self, ctx: &Context) {
+        if ctx.embed_viewports() {
+            return;
+        }
+        let window = &mut self.window_view;
+        let decorate = !window.wants_window;
+        if window.decorated.replace(decorate) != Some(decorate) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(decorate));
+            let min = if decorate {
+                egui::vec2(450.0, 320.0)
+            } else {
+                egui::vec2(360.0, 240.0)
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min));
+        }
+        if window.wants_window {
+            if let (Some(handle), Some(size)) =
+                (&self.handle, window.resize.take(ctx, window.ready))
+            {
+                handle.resize_window(window.epoch, size);
+            }
         }
     }
 }

@@ -22,6 +22,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub(crate) const MAX_WINDOWS: usize = 96;
@@ -81,7 +82,7 @@ impl Window {
         HWND(self.handle as *mut _)
     }
 
-    fn visible(self) -> bool {
+    pub(crate) fn visible(self) -> bool {
         let hwnd = self.hwnd();
         if Self::from_handle(hwnd) != Some(self) || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             return false;
@@ -101,7 +102,7 @@ impl Window {
         String::from_utf16_lossy(&text[..len]).trim().to_owned()
     }
 
-    fn minimized(self) -> bool {
+    pub(crate) fn minimized(self) -> bool {
         unsafe { IsIconic(self.hwnd()) }.as_bool()
     }
 
@@ -166,6 +167,32 @@ impl Window {
 
     pub(crate) fn focused(self) -> bool {
         unsafe { GetForegroundWindow() == self.hwnd() }
+    }
+
+    pub(crate) fn resize(self, width: u32, height: u32) {
+        if !(1..=16384).contains(&width)
+            || !(1..=16384).contains(&height)
+            || width as usize * height as usize > rcremote::assembler::MAX_FRAME_PIXELS
+        {
+            return;
+        }
+        let Some(bounds) = self.bounds() else { return };
+        let hwnd = self.hwnd();
+        let mut outer = RECT::default();
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            if style & WS_THICKFRAME.0 == 0 || IsZoomed(hwnd).as_bool() {
+                return;
+            }
+            let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            if GetWindowRect(hwnd, &mut outer).is_ok() {
+                let trim_x = (outer.right - outer.left - (bounds.right - bounds.left)).max(0);
+                let trim_y = (outer.bottom - outer.top - (bounds.bottom - bounds.top)).max(0);
+                let _ = SetWindowPos(hwnd, None, 0, 0, width as i32 + trim_x, height as i32 + trim_y,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            }
+            if !previous.is_invalid() { let _ = SetThreadDpiAwarenessContext(previous); }
+        }
     }
 }
 
@@ -323,6 +350,8 @@ impl Source {
             windows::core::Type::from_abi(result)?
         };
         let session = pool.CreateCaptureSession(&item)?;
+        // The controller already draws its own pointer over the native viewport.
+        let _ = session.SetIsCursorCaptureEnabled(false);
         let closed = Arc::new(AtomicBool::new(false));
         let signal = closed.clone();
         let closed_token = item.Closed(&TypedEventHandler::new(move |_, _| {
@@ -440,6 +469,7 @@ mod tests {
     static LAST_CHAR: AtomicUsize = AtomicUsize::new(0);
     static CHAR_COUNT: AtomicUsize = AtomicUsize::new(0);
     static CLICKS: AtomicUsize = AtomicUsize::new(0);
+    const CLOSE_FIXTURE_POPUP: u32 = WM_APP + 1;
 
     unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         match msg {
@@ -458,12 +488,24 @@ mod tests {
             }
             WM_APP => {
                 unsafe {
-                    MessageBoxW(
-                        hwnd,
-                        w!("A dialog from the captured app."),
+                    let popup = CreateWindowExW(
+                        WS_EX_TOPMOST,
+                        w!("STATIC"),
                         w!("RCRemote Window Stream Dialog"),
-                        MB_OK,
-                    );
+                        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                        220, 220, 350, 190,
+                        hwnd, None, GetModuleHandleW(None).unwrap(), None,
+                    ).unwrap();
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, popup.0 as isize);
+                    let _ = SetForegroundWindow(popup);
+                }
+                LRESULT(0)
+            }
+            CLOSE_FIXTURE_POPUP => {
+                unsafe {
+                    let popup = HWND(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut _);
+                    let _ = DestroyWindow(popup);
+                    let _ = SetForegroundWindow(hwnd);
                 }
                 LRESULT(0)
             }
@@ -471,10 +513,14 @@ mod tests {
         }
     }
 
-    fn fixture() -> (Window, std::thread::JoinHandle<()>) {
+    fn fixture(auxiliary: bool) -> (Window, std::thread::JoinHandle<()>) {
         let (send, receive) = mpsc::channel();
         let thread = std::thread::spawn(move || unsafe {
-            let class = w!("RCRemoteWindowStreamFixture");
+            let (class, title, x, y) = if auxiliary {
+                (w!("RCRemoteAuxiliaryWindowFixture"), w!("RCRemote Auxiliary Window Test"), 650, 110)
+            } else {
+                (w!("RCRemoteWindowStreamFixture"), w!("RCRemote Window Stream Test"), 120, 125)
+            };
             let instance = GetModuleHandleW(None).unwrap();
             let brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x002050e0));
             assert_ne!(
@@ -490,10 +536,10 @@ mod tests {
             let window = CreateWindowExW(
                 WS_EX_TOPMOST,
                 class,
-                w!("RCRemote Window Stream Test"),
+                title,
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                160,
-                160,
+                x,
+                y,
                 482,
                 359,
                 None,
@@ -561,7 +607,8 @@ mod tests {
     #[ignore = "requires an unlocked Windows desktop and foreground access"]
     fn window_stream_loopback_selects_scopes_and_returns_to_desktop() {
         assert!(supported());
-        let (window, gui) = fixture();
+        let (window, gui) = fixture(false);
+        let (auxiliary, auxiliary_gui) = fixture(true);
         let listener = Listener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let token = "window-fixture";
@@ -585,18 +632,15 @@ mod tests {
         let (send, receive) = mpsc::channel();
         let handle = client::start_authenticated_for_test(connection, version, send);
         event(&receive, |event| {
-            matches!(event, NetEvent::WindowModeAvailable).then_some(())
+            matches!(event, NetEvent::WindowWorkspaceAvailable(true)).then_some(())
         });
         handle.set_video_mode(VideoMode::Desktop);
         handle.list_windows();
-        let id = event(&receive, |message| match message {
-            NetEvent::RemoteWindows(entries) => Some(
-                entries
-                    .into_iter()
-                    .find(|(_, title)| title == "RCRemote Window Stream Test")
-                    .unwrap()
-                    .0,
-            ),
+        let (id, auxiliary_id) = event(&receive, |message| match message {
+            NetEvent::RemoteWindows(entries) => {
+                let id = |title| entries.iter().find(|(_, entry)| entry == title).unwrap().0;
+                Some((id("RCRemote Window Stream Test"), id("RCRemote Auxiliary Window Test")))
+            }
             _ => None,
         });
         handle.select_window(1, id);
@@ -647,11 +691,43 @@ mod tests {
         assert_eq!(dialog_title, "RCRemote Window Stream Dialog");
         assert_ne!(dialog_epoch, epoch);
         assert_ne!(picture(&receive, dialog_epoch).width, frame.width);
-        let dialog = unsafe { FindWindowW(None, w!("RCRemote Window Stream Dialog")).unwrap() };
-        unsafe { PostMessageW(dialog, WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
+        unsafe { PostMessageW(window.hwnd(), CLOSE_FIXTURE_POPUP, WPARAM(0), LPARAM(0)).unwrap() };
         let (root_epoch, root_title) = surface(&receive, 1);
         assert_eq!(root_title, title);
         assert_eq!(picture(&receive, root_epoch).width, frame.width);
+        let aux_picture = |size: Option<[u32; 2]>| event(&receive, |message| match message {
+            NetEvent::WindowPictures(latest) => match latest.lock().unwrap().remove(&7) {
+                Some(crate::window_workspace::Update::Picture(picture)) if size.is_none_or(|size| size == picture.surface_size) => Some(picture),
+                _ => None,
+            },
+            _ => None,
+        });
+        handle.open_window(7, auxiliary_id);
+        let aux = aux_picture(None::<[u32; 2]>);
+        assert!(aux.epoch >= crate::window_workspace::EXTRA_EPOCH_START);
+        let resized = [aux.surface_size[0] + 75, aux.surface_size[1] + 45];
+        handle.resize_window(aux.epoch, resized);
+        let aux_resized = aux_picture(Some(resized));
+        assert_ne!(aux.epoch, aux_resized.epoch);
+        let bounds = auxiliary.bounds().unwrap();
+        assert_eq!([(bounds.right - bounds.left) as u32, (bounds.bottom - bounds.top) as u32], resized);
+        handle.set_input_epoch(aux_resized.epoch);
+        handle.send_mouse_move(100, 100);
+        handle.send_mouse_button(0, true);
+        handle.send_mouse_button(0, false);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !auxiliary.focused() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
+        assert!(auxiliary.focused());
+        handle.set_input_epoch(aux.epoch);
+        handle.send_text(&[b'X'.into()]);
+        handle.set_input_epoch(aux_resized.epoch);
+        handle.send_text(&['窗' as u16]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while LAST_CHAR.load(Ordering::Acquire) != '窗' as usize && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
+        assert_eq!(LAST_CHAR.load(Ordering::Acquire), '窗' as usize);
+        assert_eq!(CHAR_COUNT.load(Ordering::Acquire), 2);
+        handle.close_window(7);
+        assert!(auxiliary.visible(), "closing a view leaves its remote application running");
         handle.select_window(2, 0);
         let (desktop_epoch, desktop_title) = surface(&receive, 2);
         assert_ne!(desktop_epoch, 0);
@@ -669,6 +745,8 @@ mod tests {
         let (epoch, title) = surface(&receive, 4);
         assert!(title.is_empty());
         assert_eq!(picture(&receive, epoch).width, desktop.width);
+        unsafe { PostMessageW(auxiliary.hwnd(), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
+        auxiliary_gui.join().unwrap();
         handle.disconnect();
         rcremote::util::request_shutdown();
         host.join().unwrap();

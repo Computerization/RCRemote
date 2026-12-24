@@ -114,6 +114,14 @@ pub enum MsgType {
     WindowSurface = 60,
     /// A regular input message bound to a particular window surface epoch.
     WindowInput = 61,
+    /// Requested visible bounds in physical pixels for the specified window epoch.
+    WindowResize = 62,
+    /// Negotiates the auxiliary window stream and opens or closes catalog entries.
+    WindowWorkspace = 63,
+    /// A complete image for one auxiliary window, carried on the workspace stream.
+    WindowPicture = 64,
+    /// Focus a scoped window by its current epoch.
+    WindowFocus = 65,
 }
 
 pub const VIDEO_CODEC_DESKTOP: u8 = 0;
@@ -196,6 +204,10 @@ impl MsgType {
             59 => SelectWindow,
             60 => WindowSurface,
             61 => WindowInput,
+            62 => WindowResize,
+            63 => WindowWorkspace,
+            64 => WindowPicture,
+            65 => WindowFocus,
             _ => return None,
         })
     }

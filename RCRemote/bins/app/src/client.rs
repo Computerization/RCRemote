@@ -111,6 +111,9 @@ pub enum NetEvent {
     Connecting(String),
     DisplayModes(crate::display::DisplayModes),
     WindowModeAvailable,
+    WindowWorkspaceAvailable(bool),
+    WindowWorkspaceRejected(u32),
+    WindowPictures(crate::window_workspace::Latest),
     RemoteWindows(Vec<(u32, String)>),
     WindowSurface { request: u32, epoch: u32, title: String },
     HardwareVideoAvailable,
@@ -1329,6 +1332,28 @@ impl ClientHandle {
         self.out.send_tagged(MsgType::SelectWindow, request, id.to_le_bytes().to_vec());
     }
 
+    pub(crate) fn resize_window(&self, epoch: u32, [width, height]: [u32; 2]) {
+        let mut wire = Writer::new();
+        wire.u32(width).u32(height);
+        self.out.send_tagged(MsgType::WindowResize, epoch, wire.finish());
+    }
+
+    pub(crate) fn focus_window(&self, epoch: u32) {
+        self.out.send_tagged(MsgType::WindowFocus, epoch, Vec::new());
+    }
+
+    pub(crate) fn open_window(&self, request: u32, id: u32) {
+        self.out.send_tagged(MsgType::WindowWorkspace, request, id.to_le_bytes().to_vec());
+    }
+
+    pub(crate) fn close_window(&self, request: u32) {
+        self.out.send_tagged(MsgType::WindowWorkspace, request, Vec::new());
+    }
+
+    pub(crate) fn restore_window(&self, request: u32) {
+        self.out.send_tagged(MsgType::WindowWorkspace, request, vec![1]);
+    }
+
     pub(crate) fn set_input_epoch(&self, epoch: u32) {
         if self.out.input_epoch.swap(epoch, Ordering::AcqRel) != epoch {
             self.out.clipboard_epoch.fetch_add(1, Ordering::AcqRel);
@@ -1343,7 +1368,12 @@ impl ClientHandle {
     }
 
     pub(crate) fn remote_caret(&self, screen_size: [u32; 2]) -> Option<[f32; 4]> {
-        self.caret.lock().unwrap().normalized(screen_size)
+        let caret = self.caret.lock().unwrap();
+        if (crate::window_workspace::EXTRA_EPOCH_START..u32::MAX).contains(&self.out.input_epoch.load(Ordering::Acquire)) {
+            caret.normalized_window(screen_size)
+        } else {
+            caret.normalized(screen_size)
+        }
     }
 
     pub fn send_mouse_move(&self, x: i32, y: i32) {
@@ -2192,6 +2222,7 @@ fn receive(
         return tr!("画面需要 QUIC 会话", "Video requires a QUIC session").into();
     };
     let mut video_epoch = 0;
+    let mut workspace_attempted = false;
     let mut codec_epochs = false;
     let mut confirmed_codec_epoch = None;
     let mut blocked_epoch = None;
@@ -2605,6 +2636,21 @@ fn receive(
             }
             Some(MsgType::WindowList) if f.seq == 0 && f.payload.is_empty() => {
                 emit(events, NetEvent::WindowModeAvailable);
+            }
+            Some(MsgType::WindowWorkspace) if f.seq == 0 && f.payload.is_empty() && !workspace_attempted => {
+                workspace_attempted = true;
+                out.send_tagged(MsgType::WindowWorkspace, 0, Vec::new());
+                if let Ok((reader, writer)) = reader.open_window_workspace(true) {
+                    let events = events.clone();
+                    emit(&events, NetEvent::WindowWorkspaceAvailable(true));
+                    std::thread::spawn(move || {
+                        crate::window_workspace::receive(reader, writer, |latest| emit(&events, NetEvent::WindowPictures(latest)));
+                        emit(&events, NetEvent::WindowWorkspaceAvailable(false));
+                    });
+                }
+            }
+            Some(MsgType::WindowWorkspace) if f.seq != 0 && f.payload.as_slice() == [0] => {
+                emit(events, NetEvent::WindowWorkspaceRejected(f.seq));
             }
             Some(MsgType::WindowList) if f.seq == 1 => {
                 let mut reader = Reader::new(&f.payload);

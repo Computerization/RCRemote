@@ -4,6 +4,13 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.1
+
+- **Window controls** — A teal outline identifies the remote app, which keeps its own title bar. Drag a local window edge to request a resize on the host. The window picture shows the controller pointer.
+- **Chinese input** — Window mode uses the controller's input method. Pinyin and candidates appear near the insertion point, and confirmed text goes to the remote app.
+- **Multiple windows** — With both devices updated, one session can show up to four Windows apps at once. Additional windows have independent local views that can be resized or closed individually.
+- **Session controls** — The draggable controls stay visible. The collapsed icon identifies the desktop, an app window, or a waiting state. Open it to switch windows or enter full screen.
+
 ## v1.9.0
 
 - Session video fills the window. Controls, window selection, and full screen share an auto-hiding dock at the top center. Closing the session window disconnects it.

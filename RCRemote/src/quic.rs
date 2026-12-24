@@ -73,7 +73,7 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
     config
         .max_idle_timeout(Some(Duration::from_secs(18).try_into().unwrap()))
         .keep_alive_interval(Some(Duration::from_secs(4)))
-        .max_concurrent_bidi_streams(2u32.into())
+        .max_concurrent_bidi_streams(3u32.into())
         .max_concurrent_uni_streams(INITIAL_VIDEO_STREAMS.into())
         .datagram_receive_buffer_size(None);
     Arc::new(config)

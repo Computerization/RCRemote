@@ -23,6 +23,9 @@ pub struct RemoteInput {
     offered_focus: bool,
     recovery: InputRecovery,
     coordinate_space: Option<(egui::ViewportId, f32)>,
+    local_ime: bool,
+    preedit: String,
+    ime_anchor: Option<Pos2>,
     #[cfg(windows)]
     window: windows::CanvasWindow,
 }
@@ -69,6 +72,10 @@ impl RemoteInput {
     }
 
     pub fn release(&mut self, handle: &ClientHandle) {
+        if std::mem::take(&mut self.local_ime) {
+            handle.set_ime_tracking(false);
+        }
+        self.preedit.clear();
         handle.set_clipboard_active(false);
         self.paste = paste::Shortcut::default();
         #[cfg(windows)]
@@ -91,6 +98,7 @@ impl RemoteInput {
         handle: &ClientHandle,
         size: [u32; 2],
         mode: CanvasInput,
+        local_ime: bool,
     ) -> bool {
         let ctx = ui.ctx();
         if self.coordinate_space_changed(ctx) {
@@ -180,6 +188,10 @@ impl RemoteInput {
             self.window.watch();
         }
         handle.set_clipboard_active(true);
+        if local_ime || self.local_ime {
+            handle.set_ime_tracking(local_ime);
+        }
+        self.local_ime = local_ime;
         if canvas.gained_focus() {
             // egui installs a focus filter once the widget has held focus for a pass.
             ctx.request_repaint();
@@ -221,6 +233,7 @@ impl RemoteInput {
                     self.cursor = Some(pos);
                     let button = button as u8;
                     if pressed && on_canvas(pos) && self.buttons.insert(button) {
+                        self.ime_anchor = Some(egui::pos2((pos.x - area.left()) / area.width(), (pos.y - area.top()) / area.height()));
                         send_position(handle, pos, area, size);
                         handle.send_mouse_button(button, true);
                     } else if !pressed && self.buttons.remove(&button) {
@@ -248,6 +261,10 @@ impl RemoteInput {
                     repeat,
                     modifiers,
                 } => {
+                    if pressed && local_ime && (!self.preedit.is_empty() || matches!(events.get(index + 1),
+                        Some(Event::Ime(egui::ImeEvent::Preedit(_) | egui::ImeEvent::Commit(_))))) {
+                        continue;
+                    }
                     #[cfg(windows)]
                     let native = windows::decode(key, physical_key);
                     #[cfg(windows)]
@@ -316,9 +333,40 @@ impl RemoteInput {
                         self.shortcut(handle, b'V');
                     }
                 }
-                Event::Text(ref text) if forward => send_text(handle, text),
+                Event::Text(ref text) if forward && self.preedit.is_empty() => send_text(handle, text),
+                Event::Ime(egui::ImeEvent::Preedit(ref text)) if local_ime => {
+                    self.preedit.clone_from(text);
+                }
+                Event::Ime(egui::ImeEvent::Commit(ref text)) if local_ime => {
+                    self.preedit.clear();
+                    send_text(handle, text);
+                }
+                Event::Ime(egui::ImeEvent::Disabled) => self.preedit.clear(),
                 _ => {}
             }
+        }
+        if local_ime {
+            let cursor_rect = if let Some([left, top, right, bottom]) = handle.remote_caret(size) {
+                egui::Rect::from_min_max(area.lerp_inside(egui::vec2(left, top)), area.lerp_inside(egui::vec2(right, bottom)))
+            } else {
+                let anchor = self.ime_anchor.unwrap_or(egui::pos2(0.04, 0.1));
+                egui::Rect::from_min_size(area.lerp_inside(anchor.to_vec2()), egui::vec2(1.0, 18.0))
+            };
+            // egui-winit 0.31 positions the native candidate UI with `rect`.
+            ctx.output_mut(|output| output.ime = Some(egui::output::IMEOutput { rect: cursor_rect, cursor_rect }));
+            if !self.preedit.is_empty() {
+                let palette = super::theme::palette();
+                let ink = super::theme::color(palette.bar_ink);
+                let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, canvas.id.with("ime-preedit")));
+                let text = painter.layout(self.preedit.clone(), egui::FontId::proportional(15.0), ink, (visible.width() - 16.0).max(40.0));
+                let size = text.size() + egui::vec2(12.0, 6.0);
+                let left = cursor_rect.left().min(visible.right() - size.x).max(visible.left());
+                let top = (cursor_rect.top() - size.y - 2.0).max(visible.top());
+                let bounds = Rect::from_min_size(egui::pos2(left, top), size);
+                painter.rect_filled(bounds, 5, super::theme::color(palette.bar));
+                painter.galley(bounds.min + egui::vec2(6.0, 3.0), text, ink);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         #[cfg(windows)]
         let modifiers = if routed_shortcut { windows::physical_modifiers() } else { modifiers };

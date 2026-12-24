@@ -42,6 +42,10 @@ impl State {
         }
         viewport.normalize(self.position?)
     }
+
+    pub(super) fn normalized_window(&self, size: [u32; 2]) -> Option<[f32; 4]> {
+        Viewport { origin: [0, 0], size }.normalize(self.position?)
+    }
 }
 
 struct Viewport {

@@ -1,0 +1,322 @@
+use super::{button, hint, theme, Section, Session};
+use crate::tr;
+use eframe::egui::{self, Color32, Context, Pos2, Rect, Sense, Stroke};
+
+const DOCK_SIZE: f32 = 44.0;
+pub(super) const BORDER: f32 = 2.0;
+const EDGE: f32 = 6.0;
+const WINDOW_COLOR: Color32 = Color32::from_rgb(75, 217, 195);
+
+pub(super) fn dock(
+    ctx: &Context,
+    id: egui::Id,
+    position: &mut Option<Pos2>,
+    open: bool,
+    window: bool,
+    ready: bool,
+) -> egui::Response {
+    let screen = ctx.screen_rect();
+    let clamp = |pos: Pos2| {
+        let minimum = screen.min + egui::vec2(8.0, 8.0);
+        let maximum = (screen.max - egui::Vec2::splat(DOCK_SIZE + 8.0)).max(minimum);
+        Pos2::new(
+            pos.x.clamp(minimum.x, maximum.x),
+            pos.y.clamp(minimum.y, maximum.y),
+        )
+    };
+    let pos = clamp(
+        position.unwrap_or_else(|| screen.right_bottom() - egui::Vec2::splat(DOCK_SIZE + 12.0)),
+    );
+    let pal = theme::palette();
+    let response = egui::Area::new(id.with("session-dock"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let (rect, response) =
+                ui.allocate_exact_size(egui::Vec2::splat(DOCK_SIZE), Sense::click_and_drag());
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    tr!("控制中心", "Controls"),
+                )
+            });
+            let painter = ui.painter();
+            let center = rect.center();
+            let fill = theme::color(if open { pal.accent } else { pal.bar });
+            let ink = theme::color(if open { pal.on_accent } else { pal.bar_ink });
+            let stroke = Stroke::new(1.65_f32, ink);
+            painter.circle_filled(
+                center + egui::vec2(0.0, 2.0),
+                22.0,
+                Color32::from_black_alpha(110),
+            );
+            painter.circle_filled(
+                center,
+                21.0,
+                if response.hovered() && !open {
+                    theme::color(pal.panel)
+                } else {
+                    fill
+                },
+            );
+            painter.circle_stroke(
+                center,
+                21.0,
+                Stroke::new(
+                    1.0_f32,
+                    if window {
+                        WINDOW_COLOR
+                    } else {
+                        theme::color(pal.rule)
+                    },
+                ),
+            );
+            if open {
+                for direction in [-1.0, 1.0] {
+                    painter.line_segment(
+                        [
+                            center + egui::vec2(-5.0, -5.0 * direction),
+                            center + egui::vec2(5.0, 5.0 * direction),
+                        ],
+                        stroke,
+                    );
+                }
+            } else {
+                let shape =
+                    Rect::from_center_size(center - egui::vec2(0.0, 1.0), egui::vec2(18.0, 12.0));
+                painter.rect_stroke(shape, 2, stroke, egui::StrokeKind::Inside);
+                if window {
+                    painter.hline(shape.x_range(), shape.top() + 4.0, stroke);
+                } else {
+                    painter.hline(
+                        center.x - 4.0..=center.x + 4.0,
+                        shape.bottom() + 3.0,
+                        stroke,
+                    );
+                }
+                if !ready {
+                    painter.circle_filled(shape.right_bottom(), 3.2, theme::color(pal.accent));
+                }
+            }
+            response
+        })
+        .inner;
+    if response.dragged() {
+        *position = Some(clamp(pos + response.drag_delta()));
+        ctx.request_repaint();
+    }
+    hint(
+        response,
+        tr!("控制中心 · 拖动可移动", "Controls · drag to move"),
+    )
+}
+
+pub(super) fn panel_bounds(screen: Rect, dock: Rect, width: f32) -> (Rect, egui::Align2) {
+    let left = (dock.center().x - width / 2.0).clamp(
+        screen.left() + 8.0,
+        (screen.right() - width - 8.0).max(screen.left() + 8.0),
+    );
+    let bottom = screen.bottom() - 8.0;
+    let top = screen.top() + 8.0;
+    let below = dock.bottom() + 8.0;
+    let above = dock.top() - 8.0;
+    if (bottom - below).max(above - top) < 440.0 {
+        let left_edge = screen.left() + 8.0;
+        let right_edge = screen.right() - 8.0;
+        let gap = 8.0;
+        let left_space = dock.left() - gap - left_edge;
+        let right_space = right_edge - dock.right() - gap;
+        let side_width = left_space.max(right_space).min(width);
+        if side_width >= width.min(330.0) {
+            let x = if left_space >= right_space { dock.left() - gap - side_width } else { dock.right() + gap };
+            let pivot = if dock.center().y > screen.center().y { egui::Align2::LEFT_BOTTOM } else { egui::Align2::LEFT_TOP };
+            return (Rect::from_min_max(egui::pos2(x, top), egui::pos2(x + side_width, bottom)), pivot);
+        }
+    }
+    if bottom - below >= 244.0 || bottom - below >= above - top {
+        (
+            Rect::from_min_max(
+                egui::pos2(left, below.min(bottom - 1.0)),
+                egui::pos2(left + width, bottom),
+            ),
+            egui::Align2::LEFT_TOP,
+        )
+    } else {
+        (
+            Rect::from_min_max(
+                egui::pos2(left, top),
+                egui::pos2(left + width, above.max(top + 1.0)),
+            ),
+            egui::Align2::LEFT_BOTTOM,
+        )
+    }
+}
+
+pub(super) fn window_border(ctx: &Context, id: egui::Id) {
+    use egui::{CursorIcon, ResizeDirection::*};
+    let rect = ctx.screen_rect();
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        id.with("window-outline"),
+    ))
+    .rect_stroke(
+        rect,
+        0,
+        Stroke::new(BORDER, WINDOW_COLOR),
+        egui::StrokeKind::Inside,
+    );
+    if ctx.input(|input| input.viewport().maximized == Some(true)) {
+        return;
+    }
+    let min = rect.min;
+    let max = rect.max;
+    let cut = EDGE * 2.0;
+    let x = rect.center().x;
+    let at = |left, top, right, bottom| {
+        Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom))
+    };
+    let edges = [
+        (
+            at(min.x, min.y, min.x + cut, min.y + cut),
+            Some(NorthWest),
+            CursorIcon::ResizeNwSe,
+        ),
+        (
+            at(max.x - cut, min.y, max.x, min.y + cut),
+            Some(NorthEast),
+            CursorIcon::ResizeNeSw,
+        ),
+        (
+            at(min.x, max.y - cut, min.x + cut, max.y),
+            Some(SouthWest),
+            CursorIcon::ResizeNeSw,
+        ),
+        (
+            at(max.x - cut, max.y - cut, max.x, max.y),
+            Some(SouthEast),
+            CursorIcon::ResizeNwSe,
+        ),
+        (
+            at(min.x, min.y + cut, min.x + EDGE, max.y - cut),
+            Some(West),
+            CursorIcon::ResizeHorizontal,
+        ),
+        (
+            at(max.x - EDGE, min.y + cut, max.x, max.y - cut),
+            Some(East),
+            CursorIcon::ResizeHorizontal,
+        ),
+        (
+            at(min.x + cut, max.y - EDGE, max.x - cut, max.y),
+            Some(South),
+            CursorIcon::ResizeVertical,
+        ),
+        (
+            at(min.x + cut, min.y, x - 26.0, min.y + EDGE),
+            Some(North),
+            CursorIcon::ResizeVertical,
+        ),
+        (
+            at(x + 26.0, min.y, max.x - cut, min.y + EDGE),
+            Some(North),
+            CursorIcon::ResizeVertical,
+        ),
+        (
+            at(x - 26.0, min.y, x + 26.0, min.y + EDGE),
+            None,
+            CursorIcon::Grab,
+        ),
+    ];
+    for (index, (edge, direction, cursor)) in edges.into_iter().enumerate() {
+        if !edge.is_positive() {
+            continue;
+        }
+        egui::Area::new(id.with(("window-edge", index)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(edge.min)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                let (_, response) = ui.allocate_exact_size(edge.size(), Sense::click_and_drag());
+                let response = response.on_hover_cursor(cursor);
+                if direction.is_none() && response.hovered() {
+                    ui.painter().line_segment(
+                        [
+                            edge.center() - egui::vec2(9.0, 0.0),
+                            edge.center() + egui::vec2(9.0, 0.0),
+                        ],
+                        Stroke::new(2.0_f32, WINDOW_COLOR),
+                    );
+                }
+                if response.is_pointer_button_down_on()
+                    && ctx.input(|input| input.pointer.primary_pressed())
+                {
+                    let command = direction.map_or(
+                        egui::ViewportCommand::StartDrag,
+                        egui::ViewportCommand::BeginResize,
+                    );
+                    ctx.send_viewport_cmd(command);
+                }
+            });
+    }
+}
+
+impl Session {
+    pub(super) fn session_actions(&mut self, ui: &mut egui::Ui, fullscreen: bool) -> bool {
+        let mut dismissed = false;
+        ui.horizontal(|ui| {
+            let windows = self.menu == Some(Section::Windows);
+            ui.spacing_mut().interact_size.x =
+                ((ui.available_width() - 16.0) / 3.0).clamp(72.0, 130.0);
+            let label = if windows {
+                tr!("控制中心", "Controls")
+            } else {
+                tr!("窗口", "Windows")
+            };
+            if button(
+                ui,
+                label,
+                tr!("远程桌面与应用窗口", "Remote desktop and apps"),
+                true,
+                windows,
+                self.connected(),
+            )
+            .clicked()
+            {
+                if windows {
+                    self.menu = Some(Section::Display);
+                } else {
+                    self.show_window_picker();
+                }
+            }
+            let label = if fullscreen {
+                tr!("退出全屏", "Exit full screen")
+            } else {
+                tr!("全屏", "Full screen")
+            };
+            if button(ui, label, "Ctrl+Alt+F11", true, false, true).clicked() {
+                self.menu = None;
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+                dismissed = true;
+            }
+            if self.window_view.scoped()
+                && button(
+                    ui,
+                    tr!("关闭视图", "Close view"),
+                    tr!("返回远程桌面", "Return to the remote desktop"),
+                    true,
+                    false,
+                    true,
+                )
+                .clicked()
+            {
+                self.choose_window(0);
+                dismissed = true;
+            }
+        });
+        ui.add_space(8.0);
+        dismissed
+    }
+}

@@ -24,6 +24,10 @@ mod gpu_video;
 mod video_plane;
 #[path = "session/window_view.rs"]
 mod window_view;
+#[path = "session/workspace.rs"]
+mod workspace;
+#[path = "session/chrome.rs"]
+mod chrome;
 
 use crate::tr;
 use super::{
@@ -240,6 +244,7 @@ impl Candidate {
                 }
                 NetEvent::DisplayModes(modes) => video.modes = Some(modes),
                 NetEvent::WindowModeAvailable => video.window_mode_available = true,
+                NetEvent::WindowWorkspaceAvailable(available) => video.workspace_available = available,
                 NetEvent::HardwareVideoAvailable => video.hardware_video_available = true,
                 NetEvent::Stat { rtt, .. } => video.observe_rtt(Instant::now(), rtt),
                 NetEvent::DesktopAvailable(available) => {
@@ -311,6 +316,7 @@ struct CandidateVideo {
     modes: Option<DisplayModes>,
     hardware_video_available: bool,
     window_mode_available: bool,
+    workspace_available: bool,
     paused: bool,
     rtt_samples: [Option<(Instant, u32)>; 2],
     latest: Option<LatestFrame>,
@@ -458,8 +464,8 @@ pub struct Session {
     audio: bool,
     menu: Option<Section>,
     window_view: window_view::WindowView,
-    controls_visible: bool,
-    controls_intro_until: Option<f64>,
+    workspace: workspace::Workspace,
+    dock_position: Option<egui::Pos2>,
     relay_menu_open: bool,
     delta_menu_open: bool,
     overlay: bool,
@@ -525,7 +531,19 @@ impl SessionWindow {
         let state = Arc::downgrade(&self.state);
         ctx.show_viewport_deferred(id, self.builder.clone(), move |ctx, class| {
             if let Some(state) = state.upgrade() {
-                state.lock().unwrap().draw_viewport(ctx, class, managed);
+                let children = {
+                    let mut session = state.lock().unwrap();
+                    session.draw_viewport(ctx, class, managed);
+                    session.workspace.viewports(ctx)
+                };
+                for (request, child, builder) in children {
+                    let state = Arc::downgrade(&state);
+                    ctx.show_viewport_deferred(child, builder, move |ctx, class| {
+                        if let Some(state) = state.upgrade().filter(|_| class != egui::ViewportClass::Embedded) {
+                            state.lock().unwrap().draw_app_window(ctx, request);
+                        }
+                    });
+                }
             }
         });
         if repaint && !ctx.embed_viewports() {
@@ -625,8 +643,8 @@ impl Session {
             audio: false,
             menu: None,
             window_view: window_view::WindowView::default(),
-            controls_visible: false,
-            controls_intro_until: None,
+            workspace: workspace::Workspace::default(),
+            dock_position: None,
             relay_menu_open: false,
             delta_menu_open: false,
             overlay: false,
@@ -1206,6 +1224,7 @@ impl Session {
         let device = video.device.or(self.authenticated_device);
         self.attach_dial(next, handover.bitrate);
         self.window_view.available = video.window_mode_available;
+        self.workspace.available = video.workspace_available;
         self.texture.handle = last_frame;
         self.rtt = None;
         self.kbps = 0;
@@ -1381,6 +1400,8 @@ impl Session {
             }
             self.save_changed_preferences(previous);
         }
+        self.release_workspace_input();
+        self.workspace = workspace::Workspace::default();
         if let Some(handle) = self.handle.take() {
             self.input.release(&handle);
             if self.route.is_some() {
@@ -1478,6 +1499,9 @@ impl Session {
                 }
                 NetEvent::DisplayModes(modes) => self.modes = Some(modes),
                 NetEvent::WindowModeAvailable => self.window_view.available = true,
+                NetEvent::WindowWorkspaceAvailable(available) => self.workspace_available(available),
+                NetEvent::WindowWorkspaceRejected(request) => self.app_window_closed(request),
+                NetEvent::WindowPictures(latest) => self.receive_app_windows(latest),
                 NetEvent::RemoteWindows(windows) => self.window_view.catalog = Some(windows),
                 NetEvent::WindowSurface { request, epoch, title } => {
                     if self.window_view.surface(request, epoch, title) {
@@ -1508,15 +1532,14 @@ impl Session {
                     self.monitors = monitors;
                     self.pending_frame = None;
                     self.handover_frame = None;
-                    if let Some(handle) = &self.handle {
-                        self.input.release(handle);
-                    }
+                    self.unbind_primary_input();
                 }
                 NetEvent::Frame(latest) => self.pending_frame = Some(latest),
                 NetEvent::DesktopAvailable(available) => {
                     self.desktop_available = available;
                     self.uac_pause_hint = false;
                     if !available {
+                        self.pause_app_windows();
                         self.secure_desktop = None;
                         self.menu = None;
                         self.pick_files_requested = None;
@@ -1547,6 +1570,7 @@ impl Session {
                 }
                 NetEvent::SecureDesktop(label) => {
                     self.secure_desktop = (label != 0).then_some(label);
+                    if label != 0 { self.pause_app_windows(); }
                     // The secure desktop is a different input surface: drop any
                     // local modifier or button state and require a fresh press.
                     if let Some(handle) = &self.handle {
@@ -1818,6 +1842,7 @@ impl Session {
         self.present_gpu_fallback(ctx);
         self.present_pending_frame(ctx);
         self.sync_window_title(ctx);
+        self.sync_window_geometry(ctx);
         let closed = if embedded {
             let mut open = true;
             egui::Window::new(&self.title)
@@ -1886,49 +1911,15 @@ impl Session {
             self.menu = if self.menu.is_some() || self.waiting_for_desktop() { None } else { Some(Section::Display) };
         }
         let screen = ctx.screen_rect();
-        let reveal = egui::Rect::from_center_size(
-            screen.center_top() + egui::vec2(0.0, 33.0), egui::vec2(410.0, 66.0),
-        );
-        let (time, pointer, pressed) = ctx.input(|i| (i.time, i.pointer.hover_pos(), i.pointer.any_down()));
-        let intro_until = *self.controls_intro_until.get_or_insert(time + 2.5);
-        if time < intro_until {
-            ctx.request_repaint_after(Duration::from_secs_f64(intro_until - time));
+        let scoped = self.window_view.scoped();
+        if scoped && !fullscreen {
+            chrome::window_border(ctx, self.id.0);
         }
-        self.controls_visible = time < intro_until || self.menu.is_some() || self.window_view.pending()
-            || (!pressed || self.controls_visible) && pointer.is_some_and(|position| reveal.contains(position));
-        if self.controls_visible {
-            egui::Area::new(self.id.0.with("session-dock"))
-                .order(egui::Order::Foreground)
-                .fade_in(false)
-                .anchor(egui::Align2::CENTER_TOP, [0.0, 10.0])
-                .show(ctx, |ui| {
-                    egui::Frame::NONE.fill(theme::color(pal.bar)).corner_radius(22)
-                        .stroke(egui::Stroke::new(1.0_f32, theme::color(pal.rule)))
-                        .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 12, spread: 0, color: Color32::from_black_alpha(108) })
-                        .inner_margin(egui::Margin::symmetric(6, 5)).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().interact_size.x = tr!(80.0, 116.0);
-                                let controls = self.menu.is_some_and(|section| section != Section::Windows);
-                                let label = if controls { tr!("收起控制", "Hide controls") } else { tr!("控制中心", "Controls") };
-                                if button(ui, label, tr!("画面、操作和文件设置。快捷键 Ctrl+Alt+空格。", "Display, input and files. Shortcut: Ctrl+Alt+Space."), true, controls, !self.waiting_for_desktop()).clicked() {
-                                    toggled = true;
-                                    self.menu = (!controls).then_some(Section::Display);
-                                }
-                                let windows = self.menu == Some(Section::Windows);
-                                let label = if self.window_view.scoped() { tr!("窗口模式", "Window mode") } else { tr!("窗口", "Windows") };
-                                if button(ui, label, tr!("使用单个远端应用窗口，或返回远程桌面。", "Use one remote application window or return to the desktop."), true, windows || self.window_view.scoped(), self.connected()).clicked() {
-                                    toggled = true;
-                                    if windows { self.menu = None; } else { self.show_window_picker(); }
-                                }
-                                let label = if fullscreen { tr!("退出全屏", "Exit full screen") } else { tr!("全屏", "Full screen") };
-                                if button(ui, label, tr!("切换全屏。快捷键 Ctrl+Alt+F11。", "Toggle full screen. Shortcut: Ctrl+Alt+F11."), true, false, true).clicked() {
-                                    toggled = true;
-                                    self.menu = None;
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
-                                }
-                            });
-                        });
-                });
+        let ready = self.connected() && self.desktop_available && !self.window_view.pending();
+        let dock = chrome::dock(ctx, self.id.0, &mut self.dock_position, self.menu.is_some(), scoped, ready);
+        if dock.clicked() {
+            toggled = true;
+            self.menu = if self.menu.is_some() { None } else { Some(Section::Display) };
         }
 
         let input = if toggled || (menu_was_open && escape) {
@@ -1946,11 +1937,12 @@ impl Session {
 
         if self.menu.is_some() {
             let width = (screen.width() - 24.0).clamp(1.0, 460.0);
-            let origin = screen.center_top() + egui::vec2(-width / 2.0, 64.0);
-            let bounds = egui::Rect::from_min_size(origin, egui::vec2(width, (screen.height() - 76.0).max(1.0)));
+            let (bounds, pivot) = chrome::panel_bounds(screen, dock.rect, width);
+            let origin = pivot.pos_in_rect(&bounds);
             let panel = egui::Area::new(self.id.0.with("session-controls"))
                 .order(egui::Order::Foreground)
                 .fade_in(false)
+                .pivot(pivot)
                 .fixed_pos(origin)
                 .constrain_to(bounds)
                 .show(ctx, |ui| {
@@ -1963,10 +1955,14 @@ impl Session {
                         .show(ui, |ui| {
                             let available = bounds.size() - egui::Vec2::splat(26.0);
                             ui.set_width(available.x);
+                            if self.session_actions(ui, fullscreen) {
+                                return;
+                            }
+                            let height = (available.y - 48.0).max(1.0);
                             if self.menu == Some(Section::Windows) {
-                                self.window_picker(ui, available.y);
+                                self.window_picker(ui, height);
                             } else {
-                                self.controls(ui, available, rates);
+                                self.controls(ui, egui::vec2(available.x, height), rates);
                             }
                         })
                 })
@@ -2035,7 +2031,7 @@ impl Session {
             });
             return;
         }
-        let available = ui.max_rect();
+        let available = if self.window_view.scoped() { ui.max_rect().shrink(chrome::BORDER) } else { ui.max_rect() };
         let [width, height] = self.size.map(|value| value.max(1) as f32);
         let scale = (available.width() / width).min(available.height() / height);
         let area = egui::Rect::from_center_size(available.center(), egui::vec2(width, height) * scale);
@@ -2050,15 +2046,8 @@ impl Session {
         }
         #[cfg(windows)]
         {
-            // A top-level composition plane would cover egui popups. Return
-            // composition to the GL layer while any floating controls are up.
-            let direct = self.native_viewport.load(Ordering::Acquire)
-                && !self.controls_visible && self.menu.is_none() && !self.overlay && self.status.is_empty()
-                && !self.control_notice.as_ref().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(8))
-                && (self.view_only || !self.input.awaiting_rearm())
-                && self.handle.as_ref().and_then(ClientHandle::download_progress).is_none()
-                && !ui.ctx().input(|i| i.viewport().minimized.unwrap_or(false));
-            self.gpu_video.paint(ui, area, direct);
+            // The floating control must remain above the video.
+            self.gpu_video.paint(ui, area, false);
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.gpu_video.paint(ui, area, false);
@@ -2084,10 +2073,12 @@ impl Session {
                 Color32::WHITE,
             );
         }
-        if let Some(handle) = &self.handle {
+        if self.handle.is_some() {
             let size = if self.screen_size.contains(&0) { self.size } else { self.screen_size };
             let input = if self.view_only { CanvasInput::Blocked } else { input };
-            if self.input.forward(ui, &response, handle, size, input)
+            let epoch = self.window_view.input_epoch();
+            let bound = self.bind_primary_input(ui.ctx(), epoch);
+            if bound && self.input.forward(ui, &response, self.handle.as_ref().unwrap(), size, input, self.window_view.scoped())
                 && input == CanvasInput::PressToFocus
             {
                 self.menu = None;
@@ -4669,8 +4660,7 @@ pub(super) mod tests {
                 _ => None,
             })
             .unwrap();
-        let controls = visible_text(&output, "控制中心").unwrap().center();
-        let fullscreen = visible_text(&output, "全屏").unwrap().center();
+        let controls = egui::pos2(1046.0, 646.0);
         let click = |pos| vec![pointer(pos, true), pointer(pos, false)];
         let open = |s: &mut Session, time| {
             draw(s, time, click(controls));
@@ -4725,8 +4715,8 @@ pub(super) mod tests {
 
         let menu = open(&mut session, 0.1);
         let section = visible_text(&menu, "帧率").unwrap().center();
-        let target = egui::pos2(canvas.left() + 0.875 * canvas.width(), canvas.center().y);
-        let margin = egui::pos2(canvas.right() + 20.0, target.y);
+        let target = egui::pos2(canvas.left() + 0.125 * canvas.width(), canvas.center().y);
+        let margin = egui::pos2(canvas.left() - 20.0, target.y);
         draw(&mut session, 0.2, vec![pointer(section, true)]);
         draw(&mut session, 0.3, vec![Event::PointerMoved(target), pointer(target, false)]);
         assert_eq!(session.menu, Some(Section::Display));
@@ -4734,18 +4724,18 @@ pub(super) mod tests {
 
         draw(&mut session, 0.4, vec![pointer(target, true)]);
         assert_eq!(session.menu, None);
-        assert_eq!(read_input(&session), [Move(1400, 450), Button(true)]);
+        assert_eq!(read_input(&session), [Move(200, 450), Button(true)]);
         draw(&mut session, 0.5, vec![Event::PointerMoved(margin)]);
-        assert_eq!(read_input(&session), [Move(1600, 450)]);
+        assert_eq!(read_input(&session), [Move(0, 450)]);
         draw(&mut session, 0.6, vec![pointer(margin, false)]);
-        assert_eq!(read_input(&session), [Move(1600, 450), Button(false)]);
+        assert_eq!(read_input(&session), [Move(0, 450), Button(false)]);
 
         open(&mut session, 0.7);
         draw(&mut session, 0.8, click(target));
         assert_eq!(session.menu, None);
         assert_eq!(
             read_input(&session),
-            [Move(1400, 450), Button(true), Move(1400, 450), Button(false)]
+            [Move(200, 450), Button(true), Move(200, 450), Button(false)]
         );
 
         open(&mut session, 0.9);
@@ -4760,7 +4750,8 @@ pub(super) mod tests {
         assert!(read_input(&session).is_empty(), "view only blocks remote input");
 
         session.view_only = false;
-        open(&mut session, 1.3);
+        let output = open(&mut session, 1.3);
+        let fullscreen = visible_text(&output, "全屏").unwrap().center();
         let output = draw(&mut session, 1.4, click(fullscreen));
         assert_eq!(session.menu, None);
         assert!(output.viewport_output[&ViewportId::ROOT]
@@ -4794,7 +4785,7 @@ pub(super) mod tests {
         draw(&mut session, 1.9, click(target));
         assert_eq!(
             read_input(&session),
-            [Move(1400, 450), Button(true), Move(1400, 450), Button(false)]
+            [Move(200, 450), Button(true), Move(200, 450), Button(false)]
         );
     }
 
@@ -4823,7 +4814,6 @@ pub(super) mod tests {
             "H.264 硬件编码",
             "HEVC 硬件编码",
             "差分压缩",
-            "原始像素传输",
             "等待画面",
             "AV1",
         ] {
@@ -4842,16 +4832,22 @@ pub(super) mod tests {
         draw(&mut session, 1.7, vec![pointer(av1, false)]);
         assert_eq!(session.preferred_video_mode, VideoMode::Auto);
         assert!(visible_text(&output, "24 位真彩色 · 关").is_none());
-        let position = visible_text(&output, "差分压缩").unwrap().center();
-        draw(&mut session, 1.8, vec![Event::PointerMoved(position), pointer(position, true)]);
-        draw(&mut session, 1.9, vec![pointer(position, false)]);
-        let output = draw(&mut session, 2.0, vec![]);
+        let wheel = Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -250.0), modifiers: egui::Modifiers::NONE };
+        let mut scrolled = draw(&mut session, 1.8, vec![Event::PointerMoved(av1), wheel]);
+        for tick in 1..=25 {
+            scrolled = draw(&mut session, 1.8 + f64::from(tick) / 60.0, vec![]);
+        }
+        assert!(visible_text(&scrolled, "原始像素传输").is_some());
+        let position = visible_text(&scrolled, "差分压缩").unwrap().center();
+        draw(&mut session, 2.3, vec![Event::PointerMoved(position), pointer(position, true)]);
+        draw(&mut session, 2.4, vec![pointer(position, false)]);
+        let output = draw(&mut session, 2.5, vec![]);
         assert!(visible_text(&output, "24 位真彩色 · 关").is_some());
         assert!(visible_text(&output, "自适应桌面差分").is_some());
         assert!(visible_text(&output, "无损全 RGB").is_some());
         let position = visible_text(&output, "24 位真彩色 · 关").unwrap().center();
-        draw(&mut session, 2.1, vec![Event::PointerMoved(position), pointer(position, true)]);
-        draw(&mut session, 2.2, vec![pointer(position, false)]);
+        draw(&mut session, 2.6, vec![Event::PointerMoved(position), pointer(position, true)]);
+        draw(&mut session, 2.7, vec![pointer(position, false)]);
         assert!(!session.true_color);
     }
 
@@ -4887,7 +4883,7 @@ pub(super) mod tests {
         assert!(visible_text(&output, help).is_none());
         click(&mut session, 1.9, egui::pos2(444.0, 312.0));
         assert_eq!(session.menu, None);
-        click(&mut session, 2.1, pos("收起控制"));
+        click(&mut session, 2.1, egui::pos2(416.0, 286.0));
         assert_eq!(session.menu, Some(Section::Display));
         draw(
             &mut session,

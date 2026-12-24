@@ -1,5 +1,6 @@
 use rcremote::net::ConnWriter;
 use rcremote::proto::{DesktopCaret, Frame, MsgType};
+use super::SessionState;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::POINT;
@@ -32,7 +33,7 @@ impl Tracker {
         self.last_poll = None;
     }
 
-    pub(super) fn poll(&mut self, writer: &Mutex<ConnWriter>) -> std::io::Result<()> {
+    pub(super) fn poll(&mut self, writer: &Mutex<ConnWriter>, state: &Mutex<SessionState>) -> std::io::Result<()> {
         let Some(seq) = self.subscription else {
             return Ok(());
         };
@@ -43,7 +44,7 @@ impl Tracker {
             return Ok(());
         }
         self.last_poll = Some(Instant::now());
-        let Some(current) = probe_caret(writer, foreground_caret) else {
+        let Some(current) = probe_caret(writer, || scoped_caret(state)) else {
             return Ok(());
         };
         if current != self.last_sent {
@@ -55,6 +56,24 @@ impl Tracker {
         }
         Ok(())
     }
+}
+
+fn scoped_caret(state: &Mutex<SessionState>) -> Option<DesktopCaret> {
+    let (scope, scoped) = {
+        let state = state.lock().unwrap();
+        (state.windows.input_scope, state.windows.scoped)
+    };
+    let Some(epoch) = scope else { return if scoped { None } else { foreground_caret() } };
+    let (window, bounds) = state.lock().unwrap().window_bounds(epoch)?;
+    if !window.focused() || crate::secure_desktop::secure_active() { return None; }
+    let caret = foreground_caret()?;
+    if epoch < crate::window_workspace::EXTRA_EPOCH_START { return Some(caret); }
+    Some(DesktopCaret {
+        left: caret.left - bounds.left,
+        right: caret.right - bounds.left,
+        top: caret.top - bounds.top,
+        bottom: caret.bottom - bounds.top,
+    })
 }
 
 // Avoid querying the desktop when this best-effort update cannot send.

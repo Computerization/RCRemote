@@ -70,3 +70,4 @@ mod updater;
 mod live_full_chroma;
 #[cfg(windows)]
 mod window_capture;
+mod window_workspace;
