@@ -236,10 +236,13 @@ pub(super) fn window_border(ctx: &Context, id: egui::Id) {
         egui::Area::new(id.with(("window-edge", index)))
             .order(egui::Order::Foreground)
             .fixed_pos(edge.min)
+            .default_size(edge.size())
+            .sense(Sense::hover())
+            .constrain(false)
             .fade_in(false)
             .show(ctx, |ui| {
                 let (_, response) = ui.allocate_exact_size(edge.size(), Sense::click_and_drag());
-                let response = response.on_hover_cursor(cursor);
+                let response = response.on_hover_and_drag_cursor(cursor);
                 if direction.is_none() && response.hovered() {
                     ui.painter().line_segment(
                         [
@@ -260,6 +263,25 @@ pub(super) fn window_border(ctx: &Context, id: egui::Id) {
                 }
             });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn window_border_shows_direction_at_the_visible_edge() {
+    let ctx = Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
+    let draw = |events| {
+        ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+            window_border(ctx, egui::Id::new("test-window-border"));
+        }).platform_output.cursor_icon
+    };
+    draw(Vec::new());
+    draw(Vec::new());
+    let hover = |x, y| draw(vec![egui::Event::PointerMoved(egui::pos2(x, y))]);
+    assert_eq!(hover(399.0, 150.0), egui::CursorIcon::ResizeHorizontal);
+    assert_eq!(hover(399.0, 299.0), egui::CursorIcon::ResizeNwSe);
+    assert_eq!(hover(170.0, 299.0), egui::CursorIcon::ResizeVertical);
+    assert_eq!(hover(170.0, 150.0), egui::CursorIcon::Default);
 }
 
 impl Session {

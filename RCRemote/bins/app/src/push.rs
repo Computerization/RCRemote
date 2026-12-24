@@ -421,7 +421,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut window_request = 0;
     let mut window_selected = false;
     let mut window_failed = false;
-    let mut window_secure_pause = false;
+    let mut window_secure = None;
 
     loop {
         let desktop_active = cap.poll_desktop();
@@ -484,11 +484,11 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 change.restore();
             }
         }
-        let secure_pause = window_selected && crate::secure_desktop::secure_active();
-        if secure_pause && !window_secure_pause {
+        let secure = window_selected.then(crate::secure_desktop::active_secure_epoch).flatten();
+        if window_secure != secure {
             cap.interrupt_capture();
         }
-        window_secure_pause = secure_pause;
+        window_secure = secure;
         let desktop_interrupted = cap.take_desktop_interruption();
         if desktop_interrupted || window_selection.is_some() {
             first_frame = silence::FirstFrame::default();
@@ -515,7 +515,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             }
             desktop_waiting = true;
         }
-        if !desktop_active || secure_pause {
+        if !desktop_active {
             let now = Instant::now();
             if desktop_waiting && now >= next_prompt_probe {
                 next_prompt_probe = now + Duration::from_millis(750);
@@ -537,9 +537,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         // kind once per transition so the controller can label the picture. The
         // first byte stays 0 because the desktop is not paused; a paused desktop
         // keeps using the UAC probe hint below.
-        if let Some(kind) = if window_selected {
-            None
-        } else if crate::server::is_prelogin() {
+        if let Some(kind) = if crate::server::is_prelogin() {
             Some(crate::secure_desktop::SecureKind::Logon)
         } else {
             crate::secure_desktop::secure_kind()
@@ -560,7 +558,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 MsgType::DesktopPauseHint, 0, vec![0, 0],
             )).map_err(|error| error.to_string())?;
         }
-        if window_failed {
+        if window_failed && window_secure.is_none() {
             std::thread::sleep(Duration::from_millis(60));
             continue;
         }
@@ -841,7 +839,11 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 .then_some((cap.monitor_index, cap.origin, cap.width, cap.height));
             let capture_started = Instant::now();
             let grabbed = cap.grab_stream(damage_matches_baseline, hardware_video && gpu_allowed);
-            if window_selected {
+            if window_selected && cap.secure_epoch != window_secure {
+                cap.interrupt_capture();
+                continue;
+            }
+            if window_selected && window_secure.is_none() {
                 if let Err(error) = &grabbed {
                     rcremote::warn2!("window_capture_failed video_session=0x{video_session:08x} error={error}");
                     ctx.state.lock().unwrap().clear_window_surface();
@@ -909,7 +911,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                     state.size = (cap.width, cap.height);
                 }
                 epoch = next_screen_epoch(epoch);
-                ctx.state.lock().unwrap().set_window_surface(window_request, epoch, cap.window_surface);
+                ctx.state.lock().unwrap().set_window_surface(window_request, epoch, cap.window_surface, window_secure);
                 send_screen_info(&ctx.writer, &cap, epoch, active_codec, codec_request, window_request)?;
                 rcremote::info!("video_epoch_sent video_session=0x{video_session:08x} codec={active_codec} request={codec_request} epoch={epoch} width={} height={}", cap.width, cap.height);
                 codec_epoch_pending = false;
@@ -924,7 +926,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             }
             if codec_epoch_pending && epoch != 0 && !cap.needs_keyframe {
                 epoch = next_screen_epoch(epoch);
-                ctx.state.lock().unwrap().set_window_surface(window_request, epoch, cap.window_surface);
+                ctx.state.lock().unwrap().set_window_surface(window_request, epoch, cap.window_surface, window_secure);
                 send_screen_info(&ctx.writer, &cap, epoch, active_codec, codec_request, window_request)?;
                 rcremote::info!("video_epoch_sent video_session=0x{video_session:08x} codec={active_codec} request={codec_request} epoch={epoch} width={} height={}", cap.width, cap.height);
                 codec_epoch_pending = false;

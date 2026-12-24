@@ -261,6 +261,7 @@ impl Session {
     }
 
     pub(super) fn draw_app_window(&mut self, ctx: &Context, request: u32) {
+        let system_prompt = self.window_system_prompt_active();
         let Some(window) = self.workspace.windows.get_mut(&request) else {
             return;
         };
@@ -272,6 +273,10 @@ impl Session {
             window.fit = false;
             self.app_window_closed(request);
             ctx.request_repaint_of(self.id);
+            return;
+        }
+        if system_prompt {
+            egui::CentralPanel::default().show(ctx, |ui| self.system_prompt_notice(ui));
             return;
         }
         if std::mem::take(&mut window.focus) {

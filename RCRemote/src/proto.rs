@@ -122,6 +122,9 @@ pub enum MsgType {
     WindowPicture = 64,
     /// Focus a scoped window by its current epoch.
     WindowFocus = 65,
+    /// Controller subscribes to a window epoch (u32 LE), or cancels with an
+    /// empty payload. Host echoes the subscription sequence with a cursor shape.
+    WindowCursor = 66,
 }
 
 pub const VIDEO_CODEC_DESKTOP: u8 = 0;
@@ -208,6 +211,47 @@ impl MsgType {
             63 => WindowWorkspace,
             64 => WindowPicture,
             65 => WindowFocus,
+            66 => WindowCursor,
+            _ => return None,
+        })
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindowCursor {
+    #[default]
+    Arrow = 0,
+    Text = 1,
+    Hand = 2,
+    Crosshair = 3,
+    ResizeHorizontal = 4,
+    ResizeVertical = 5,
+    ResizeNwSe = 6,
+    ResizeNeSw = 7,
+    Move = 8,
+    Wait = 9,
+    Progress = 10,
+    NotAllowed = 11,
+    Help = 12,
+}
+
+impl WindowCursor {
+    pub fn decode(payload: &[u8]) -> Option<Self> {
+        Some(match payload {
+            [0] => Self::Arrow,
+            [1] => Self::Text,
+            [2] => Self::Hand,
+            [3] => Self::Crosshair,
+            [4] => Self::ResizeHorizontal,
+            [5] => Self::ResizeVertical,
+            [6] => Self::ResizeNwSe,
+            [7] => Self::ResizeNeSw,
+            [8] => Self::Move,
+            [9] => Self::Wait,
+            [10] => Self::Progress,
+            [11] => Self::NotAllowed,
+            [12] => Self::Help,
             _ => return None,
         })
     }

@@ -112,6 +112,7 @@ pub mod wire {
     pub const KEY: u8 = 5;
     pub const UNICODE: u8 = 6;
     pub const PING: u8 = 7;
+    pub const MACHINE_UPDATE: u8 = 8;
     pub const HELLO_ACK: u8 = 0x80;
     pub const DESKTOP: u8 = 0x81;
     pub const FRAME: u8 = 0x82;
@@ -121,6 +122,10 @@ pub mod wire {
     /// 一条消息（含长度前缀）的上限：8K 全屏 BGRA 也只有 ~132MB，这里按 64MB 截断。
     pub const MAX_MESSAGE_BYTES: usize = 64 << 20;
 }
+
+pub(crate) const MACHINE_UPDATE_CAPABILITY: &str = "machine-update";
+// Reserved writer route for authenticated local maintenance, independent of input epochs.
+const MAINTENANCE_ROUTE: u64 = u64::MAX;
 
 #[derive(Debug, PartialEq)]
 pub struct SecureFrame {
@@ -695,6 +700,7 @@ pub fn write_message(handle: HANDLE, body: &[u8]) -> Result<(), String> {
 struct Shared {
     /// 已完成握手并完成 SYSTEM 服务端校验。
     connected: AtomicBool,
+    machine_update: AtomicBool,
     /// 桥接正在提供安全桌面画面（只在首帧到达后置位）。
     active: AtomicBool,
     /// SYSTEM 桥接附着 Default 桌面，输入不依赖安全桌面画面。
@@ -752,6 +758,7 @@ impl Shared {
 
     fn disconnect(&self) {
         self.connected.store(false, Ordering::Release);
+        self.machine_update.store(false, Ordering::Release);
         self.active.store(false, Ordering::Release);
         self.normal.store(false, Ordering::Release);
         self.epoch.store(0, Ordering::Release);
@@ -880,17 +887,18 @@ fn connect_once(shared: &Arc<Shared>, name: &str) -> Result<(), ConnectError> {
     )
     .map_err(|e| ConnectError::Loud(e))?;
     let first = read_message_limit(handle, 4096).map_err(ConnectError::Loud)?;
-    match decode(&first) {
-        Ok(ToClient::HelloAck { ok: true, .. }) => {}
+    let machine_update = match decode(&first) {
+        Ok(ToClient::HelloAck { ok: true, reason }) => reason == MACHINE_UPDATE_CAPABILITY,
         Ok(ToClient::HelloAck { ok: false, reason }) => {
             return Err(ConnectError::Loud(format!("桥接拒绝握手: {reason}")));
         }
         Ok(other) => return Err(ConnectError::Loud(format!("握手应答异常: {other:?}"))),
         Err(e) => return Err(ConnectError::Loud(format!("握手应答解析失败: {e}"))),
-    }
+    };
     rcremote::info!("安全桌面桥接已连接（服务端 pid {server_pid}）");
     let (sender, receiver) = mpsc::sync_channel::<(u64, Vec<u8>)>(64);
     *shared.writer.lock().unwrap_or_else(|e| e.into_inner()) = Some(sender);
+    shared.machine_update.store(machine_update, Ordering::Release);
     shared.connected.store(true, Ordering::Release);
     let pipe_address = pipe.0 .0 as usize;
     std::thread::scope(|scope| {
@@ -900,7 +908,7 @@ fn connect_once(shared: &Arc<Shared>, name: &str) -> Result<(), ConnectError> {
                 if !shared.connected.load(Ordering::Acquire) {
                     break;
                 }
-                if shared.epoch.load(Ordering::Acquire) == epoch
+                if (epoch == MAINTENANCE_ROUTE || shared.epoch.load(Ordering::Acquire) == epoch)
                     && write_message(handle, &body).is_err()
                 {
                     shared.disconnect();
@@ -967,6 +975,19 @@ pub fn connected() -> bool {
     shared().is_some_and(|s| s.connected.load(Ordering::Acquire))
 }
 
+pub(crate) fn machine_update_ready() -> bool {
+    shared().is_some_and(|s| s.machine_update.load(Ordering::Acquire) && connected())
+}
+
+pub(crate) fn request_machine_update(token: &str, version: &str) -> bool {
+    let Some(state) = shared().filter(|_| machine_update_ready()) else { return false };
+    let mut body = vec![wire::MACHINE_UPDATE];
+    body.extend_from_slice(token.as_bytes());
+    body.extend_from_slice(version.as_bytes());
+    state.writer.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        .is_some_and(|writer| writer.try_send((MAINTENANCE_ROUTE, body)).is_ok())
+}
+
 pub fn normal_input_ready() -> bool {
     shared().is_some_and(|s| s.normal.load(Ordering::Acquire) && s.input_epoch().is_some())
 }
@@ -985,8 +1006,23 @@ pub fn secure_kind() -> Option<SecureKind> {
 }
 
 /// 取此采集流尚未消费的最新安全桌面帧。
-pub fn take_frame(seen: &mut u64) -> Option<Arc<SecureFrame>> {
-    shared()?.frame_since(seen)
+pub(crate) fn take_frame(seen: &mut u64) -> Option<(u64, Arc<SecureFrame>)> {
+    let state = shared()?;
+    let epoch = active_secure_epoch()?;
+    let mut generation = *seen;
+    let frame = state.frame_since(&mut generation)?;
+    if active_secure_epoch() != Some(epoch) {
+        return None;
+    }
+    *seen = generation;
+    Some((epoch, frame))
+}
+
+pub(crate) fn active_secure_epoch() -> Option<u64> {
+    let state = shared()?;
+    let epoch = state.input_epoch()?;
+    (state.active.load(Ordering::Acquire) && state.epoch.load(Ordering::Acquire) == epoch)
+        .then_some(epoch)
 }
 
 pub(crate) fn active_input_epoch() -> Option<u64> {

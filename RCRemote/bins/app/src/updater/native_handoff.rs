@@ -43,10 +43,17 @@ pub(super) fn install(
     request: Option<&str>,
     staging_root: &Path,
     migration: bool,
+    require_broker: bool,
 ) -> Result<(), String> {
     let install_dir = current.parent().ok_or("missing app directory")?;
     fs::create_dir_all(staging_root).map_err(|error| format!("create staging root: {error}"))?;
     let dir = staging_root.join(format!("{STAGE_PREFIX}{}", rcremote::crypto::gen_token()));
+    let token = dir.file_name().and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(STAGE_PREFIX)).ok_or("Invalid update transaction")?;
+    let brokered = !migration && crate::secure_desktop::machine_update_ready();
+    if require_broker && !brokered {
+        return Err("The installed update service is not available".into());
+    }
     let staged = dir.join(ASSET);
     let staged_helper = dir.join(HELPER);
     let armed = dir.join("armed");
@@ -85,10 +92,22 @@ pub(super) fn install(
             .env("RCR_INSTALLED_SHA256", &update.checksums.installed)
             .env("RCR_UPDATE_LOG", logs.join("rcr.log"))
             .env_remove("RCR_SETUP_LOG");
+        command.env_remove("RCR_UPDATE_BACKGROUND");
+        if brokered {
+            command.env("RCR_UPDATE_BACKGROUND", "1");
+        }
         let helper = retry_locked(|| command.spawn())
             .map_err(|error| format!("could not launch update helper: {error}"))?;
         let helper = child.insert(helper);
-        wait_for_helper(helper, &armed, Duration::from_secs(10))
+        wait_for_helper(helper, &armed, Duration::from_secs(10))?;
+        if brokered && (!crate::secure_desktop::request_machine_update(token, &update.version)
+            || !wait_for_broker(token, Duration::from_secs(8)))
+        {
+            let _ = helper.kill();
+            let _ = helper.wait();
+            return Err("The installed update service did not accept the request".into());
+        }
+        Ok(())
     })();
 
     // On success the helper owns the recovery files. On failure, never
@@ -104,6 +123,27 @@ pub(super) fn install(
         let _ = fs::remove_dir(&dir);
     }
     result
+}
+
+fn wait_for_broker(token: &str, timeout: Duration) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Threading::{OpenEventW, SYNCHRONIZATION_ACCESS_RIGHTS};
+
+    let name = crate::secure_desktop::wide(&format!(r"Local\RCRemote-update-{token}-broker-done"));
+    let deadline = Instant::now() + timeout;
+    loop {
+        // The worker creates this event last, after its success event exists.
+        if let Ok(handle) = unsafe {
+            OpenEventW(SYNCHRONIZATION_ACCESS_RIGHTS(0x100000), false, PCWSTR(name.as_ptr()))
+        } {
+            let _accepted = crate::secure_desktop::Pipe(handle);
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn stage_helper(install_dir: &Path, dir: &Path) -> Result<Command, String> {
@@ -272,7 +312,7 @@ mod tests {
                     installed: "22".repeat(32),
                 },
             };
-            let error = install(update, &current, &current, None, &root.0, false).unwrap_err();
+            let error = install(update, &current, &current, None, &root.0, false, false).unwrap_err();
             let expected = if helper_present {
                 "could not launch"
             } else {

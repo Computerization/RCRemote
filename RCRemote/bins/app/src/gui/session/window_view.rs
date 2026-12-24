@@ -1,4 +1,4 @@
-use super::{button, chrome, row, Context, RichText, Section, Session, Ui};
+use super::{button, chrome, row, CanvasInput, Context, RemoteInput, RichText, Section, Session, Ui};
 use crate::client::FrameInfo;
 use crate::tr;
 use eframe::egui;
@@ -19,6 +19,22 @@ pub(super) struct WindowView {
     desktop_size: Option<(egui::Vec2, bool)>,
     decorated: Option<bool>,
     resize: ResizeSync,
+}
+
+#[derive(Default)]
+pub(super) struct SystemPrompt {
+    dismissed: bool,
+    shown: bool,
+    epoch: Option<u32>,
+    input: RemoteInput,
+}
+
+pub(super) fn system_prompt_text(label: u8) -> &'static str {
+    match label {
+        1 => tr!("请在下面确认远端 Windows 提示", "Respond to the Windows prompt below"),
+        2 => tr!("远端 Windows 已锁定或正在等待登录", "Remote Windows is locked or waiting for sign-in"),
+        _ => tr!("远端 Windows 安全桌面", "Remote Windows secure desktop"),
+    }
 }
 
 #[derive(Default)]
@@ -105,6 +121,12 @@ impl WindowView {
         self.wants_window || self.pending()
     }
 
+    #[cfg(test)]
+    pub(super) fn test_select(&mut self, request: u32) {
+        self.wants_window = true;
+        self.request = request;
+    }
+
     pub(super) fn disconnected(&mut self) {
         let reselect = self.scoped();
         let desktop_size = self.desktop_size.take();
@@ -163,6 +185,94 @@ impl WindowView {
 }
 
 impl Session {
+    pub(super) fn window_system_prompt_active(&self) -> bool {
+        (self.window_view.scoped() || self.workspace.has_windows())
+            && (self.secure_desktop.is_some() || self.uac_pause_hint)
+    }
+
+    fn system_prompt_id(&self) -> egui::ViewportId {
+        egui::ViewportId(self.id.0.with("system-prompt"))
+    }
+
+    pub(super) fn system_prompt_viewport(&self) -> Option<(egui::ViewportId, egui::ViewportBuilder)> {
+        (self.window_system_prompt_active() && !self.system_prompt.dismissed).then(|| {
+            let builder = egui::ViewportBuilder::default()
+                .with_title(tr!("远端 Windows 系统提示", "Remote Windows system prompt"))
+                .with_inner_size([960.0, 640.0])
+                .with_min_inner_size([420.0, 280.0]);
+            (self.system_prompt_id(), builder)
+        })
+    }
+
+    pub(super) fn repaint_system_prompt(&self, ctx: &Context) {
+        if self.window_system_prompt_active() && !self.system_prompt.dismissed {
+            ctx.request_repaint_of(self.system_prompt_id());
+        }
+    }
+
+    pub(super) fn release_system_prompt(&mut self, dismissed: bool) {
+        if self.system_prompt.epoch.is_some() {
+            if let Some(handle) = &self.handle {
+                self.system_prompt.input.release(handle);
+                handle.set_input_epoch(u32::MAX);
+            }
+        }
+        self.system_prompt = SystemPrompt { dismissed, ..Default::default() };
+    }
+
+    pub(super) fn system_prompt_notice(&mut self, ui: &mut Ui) {
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.38).max(0.0));
+            ui.label(tr!("远端 Windows 正在等待系统操作", "Remote Windows is waiting for system input"));
+            if ui.button(tr!("查看系统提示", "Show system prompt")).clicked() {
+                self.system_prompt.dismissed = false;
+                self.system_prompt.shown = false;
+                self.repaint_system_prompt(ui.ctx());
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            }
+        });
+    }
+
+    pub(super) fn draw_system_prompt(&mut self, ctx: &Context) {
+        if !self.window_system_prompt_active() {
+            return;
+        }
+        if ctx.input(|input| input.viewport().close_requested()) {
+            self.release_system_prompt(true);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            return;
+        }
+        if !std::mem::replace(&mut self.system_prompt.shown, true) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let Some(label) = self.secure_desktop else {
+                ui.centered_and_justified(|ui| {
+                    ui.label(tr!("等待被控端提供安全桌面画面", "Waiting for the host to share its secure desktop"));
+                });
+                return;
+            };
+            ui.label(system_prompt_text(label));
+            ui.add_space(6.0);
+            ui.allocate_ui_with_layout(ui.available_size(), egui::Layout::top_down(egui::Align::Min), |ui| {
+                if !self.desktop_available {
+                    super::desktop_wait::indicator(ui, tr!("正在获取系统提示画面", "Opening the system prompt…"));
+                    return;
+                }
+                let Some(response) = self.paint_remote_picture(ui, 0.0) else { return };
+                let epoch = if self.window_view.scoped() { self.window_view.epoch } else { 0 };
+                let Some(handle) = self.handle.as_ref().filter(|_| !self.view_only) else { return };
+                if self.window_view.scoped() && epoch == 0 { return; }
+                if self.system_prompt.epoch != Some(epoch) {
+                    self.system_prompt.input.release(handle);
+                    handle.set_input_epoch(epoch);
+                    self.system_prompt.epoch = Some(epoch);
+                }
+                self.system_prompt.input.forward(ui, &response, handle, self.screen_size, CanvasInput::Enabled, false);
+            });
+        });
+    }
+
     pub(super) fn show_window_picker(&mut self) {
         self.menu = Some(Section::Windows);
         self.window_view.catalog = None;
@@ -343,6 +453,9 @@ impl Session {
     }
 
     pub(super) fn window_picture_ready(&mut self, ctx: &Context, frame: &FrameInfo) {
+        if self.window_system_prompt_active() {
+            return;
+        }
         let window = &mut self.window_view;
         if !window.wants_window && !ctx.input(|input| input.viewport().fullscreen.unwrap_or(false))
         {
@@ -380,7 +493,7 @@ impl Session {
     }
 
     pub(super) fn sync_window_geometry(&mut self, ctx: &Context) {
-        if ctx.embed_viewports() {
+        if ctx.embed_viewports() || self.window_system_prompt_active() {
             return;
         }
         let window = &mut self.window_view;

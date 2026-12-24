@@ -158,6 +158,19 @@ fn download_release(
     })
 }
 
+pub(crate) fn download_for_machine_service(version: &str, path: &Path) -> Result<(), String> {
+    let release = discover_release_for(rcremote::VERSION_STR, false, |url, limit| {
+        github_release::fetch_asset(url, None, MANIFEST, limit, download_request)
+    })?.filter(|release| release.version == version).ok_or("Requested update is not the latest release")?;
+    let update = download_release(release, |url, limit| {
+        github_release::fetch_asset(url, Some(version), ASSET, limit, download_request)
+    })?;
+    use std::fs::OpenOptions;
+    OpenOptions::new().write(true).create_new(true).open(path)
+        .and_then(|mut target| target.write_all(&update.setup).and_then(|_| target.sync_all()))
+        .map_err(|error| error.to_string())
+}
+
 fn version_tuple(version: &str) -> Option<[u32; 3]> {
     let mut parts = version.split('.');
     let version = [
@@ -334,15 +347,19 @@ impl Update {
             id,
             &version,
             rcremote::VERSION_STR,
-            || self.install_after_exit_with_request(Some(id)),
+            || self.install_after_exit_with_request(Some(id), false),
         )
     }
 
     pub fn install_after_exit(self) -> Result<(), String> {
-        self.install_after_exit_with_request(None)
+        self.install_after_exit_with_request(None, false)
     }
 
-    fn install_after_exit_with_request(self, request: Option<&str>) -> Result<(), String> {
+    pub(crate) fn install_unattended(self) -> Result<(), String> {
+        self.install_after_exit_with_request(None, true)
+    }
+
+    fn install_after_exit_with_request(self, request: Option<&str>, require_broker: bool) -> Result<(), String> {
         let running = std::env::current_exe().map_err(|error| error.to_string())?;
         let current = installation_target(
             &running,
@@ -361,6 +378,7 @@ impl Update {
             request,
             &native_handoff::machine_staging_root(),
             migration,
+            require_broker,
         )
     }
 }

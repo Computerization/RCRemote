@@ -1,5 +1,6 @@
 use crate::client::ClientHandle;
 use eframe::egui::{self, Event, Key, Modifiers, MouseWheelUnit, Pos2, Rect};
+use rcremote::proto::WindowCursor;
 use std::collections::BTreeSet;
 
 mod keyboard;
@@ -19,6 +20,7 @@ pub struct RemoteInput {
     keys: BTreeSet<u16>,
     buttons: BTreeSet<u8>,
     cursor: Option<Pos2>,
+    window_cursor_tracking: bool,
     paste: paste::Shortcut,
     offered_focus: bool,
     recovery: InputRecovery,
@@ -72,6 +74,9 @@ impl RemoteInput {
     }
 
     pub fn release(&mut self, handle: &ClientHandle) {
+        if std::mem::take(&mut self.window_cursor_tracking) {
+            handle.track_window_cursor(None);
+        }
         if std::mem::take(&mut self.local_ime) {
             handle.set_ime_tracking(false);
         }
@@ -98,7 +103,7 @@ impl RemoteInput {
         handle: &ClientHandle,
         size: [u32; 2],
         mode: CanvasInput,
-        local_ime: bool,
+        window_mode: bool,
     ) -> bool {
         let ctx = ui.ctx();
         if self.coordinate_space_changed(ctx) {
@@ -188,10 +193,21 @@ impl RemoteInput {
             self.window.watch();
         }
         handle.set_clipboard_active(true);
-        if local_ime || self.local_ime {
-            handle.set_ime_tracking(local_ime);
+        let cursor_pos = ui.input(|i| i.pointer.hover_pos())
+            .filter(|&pos| window_mode && on_canvas(pos));
+        if let Some(pos) = cursor_pos {
+            if handle.track_window_cursor(Some(ctx.viewport_id())) {
+                send_position(handle, pos, area, size);
+            }
+            self.window_cursor_tracking = true;
+            ctx.set_cursor_icon(window_cursor_icon(handle.window_cursor()));
+        } else if std::mem::take(&mut self.window_cursor_tracking) {
+            handle.track_window_cursor(None);
         }
-        self.local_ime = local_ime;
+        if window_mode || self.local_ime {
+            handle.set_ime_tracking(window_mode);
+        }
+        self.local_ime = window_mode;
         if canvas.gained_focus() {
             // egui installs a focus filter once the widget has held focus for a pass.
             ctx.request_repaint();
@@ -261,7 +277,7 @@ impl RemoteInput {
                     repeat,
                     modifiers,
                 } => {
-                    if pressed && local_ime && (!self.preedit.is_empty() || matches!(events.get(index + 1),
+                    if pressed && window_mode && (!self.preedit.is_empty() || matches!(events.get(index + 1),
                         Some(Event::Ime(egui::ImeEvent::Preedit(_) | egui::ImeEvent::Commit(_))))) {
                         continue;
                     }
@@ -334,10 +350,10 @@ impl RemoteInput {
                     }
                 }
                 Event::Text(ref text) if forward && self.preedit.is_empty() => send_text(handle, text),
-                Event::Ime(egui::ImeEvent::Preedit(ref text)) if local_ime => {
+                Event::Ime(egui::ImeEvent::Preedit(ref text)) if window_mode => {
                     self.preedit.clone_from(text);
                 }
-                Event::Ime(egui::ImeEvent::Commit(ref text)) if local_ime => {
+                Event::Ime(egui::ImeEvent::Commit(ref text)) if window_mode => {
                     self.preedit.clear();
                     send_text(handle, text);
                 }
@@ -345,7 +361,7 @@ impl RemoteInput {
                 _ => {}
             }
         }
-        if local_ime {
+        if window_mode {
             let cursor_rect = if let Some([left, top, right, bottom]) = handle.remote_caret(size) {
                 egui::Rect::from_min_max(area.lerp_inside(egui::vec2(left, top)), area.lerp_inside(egui::vec2(right, bottom)))
             } else {
@@ -454,6 +470,24 @@ fn focus_canvas(
         canvas.ctx.output_mut(|output| output.ime = None);
     }
     focused
+}
+
+fn window_cursor_icon(cursor: WindowCursor) -> egui::CursorIcon {
+    match cursor {
+        WindowCursor::Arrow => egui::CursorIcon::Default,
+        WindowCursor::Text => egui::CursorIcon::Text,
+        WindowCursor::Hand => egui::CursorIcon::PointingHand,
+        WindowCursor::Crosshair => egui::CursorIcon::Crosshair,
+        WindowCursor::ResizeHorizontal => egui::CursorIcon::ResizeHorizontal,
+        WindowCursor::ResizeVertical => egui::CursorIcon::ResizeVertical,
+        WindowCursor::ResizeNwSe => egui::CursorIcon::ResizeNwSe,
+        WindowCursor::ResizeNeSw => egui::CursorIcon::ResizeNeSw,
+        WindowCursor::Move => egui::CursorIcon::Move,
+        WindowCursor::Wait => egui::CursorIcon::Wait,
+        WindowCursor::Progress => egui::CursorIcon::Progress,
+        WindowCursor::NotAllowed => egui::CursorIcon::NotAllowed,
+        WindowCursor::Help => egui::CursorIcon::Help,
+    }
 }
 
 fn send_position(handle: &ClientHandle, pos: Pos2, area: Rect, size: [u32; 2]) {

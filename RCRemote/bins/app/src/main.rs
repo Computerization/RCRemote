@@ -45,6 +45,9 @@ fn main() {
             Some("--secure-desktop-service") => {
                 std::process::exit(rcr::secure_service::dispatch());
             }
+            Some("--machine-update-worker") => {
+                std::process::exit(rcr::machine_update::run());
+            }
             Some("--secure-desktop-bridge") => {
                 let session = std::env::args()
                     .nth(2)

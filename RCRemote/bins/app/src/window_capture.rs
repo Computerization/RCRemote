@@ -459,6 +459,7 @@ mod tests {
     use super::*;
     use crate::client::{self, FrameInfo, NetEvent, VideoMode};
     use crate::server::ServerConfig;
+    use rcremote::proto::WindowCursor;
     use rcremote::quic::Listener;
     use std::sync::{atomic::AtomicUsize, mpsc};
     use windows::core::w;
@@ -470,6 +471,7 @@ mod tests {
     static CHAR_COUNT: AtomicUsize = AtomicUsize::new(0);
     static CLICKS: AtomicUsize = AtomicUsize::new(0);
     const CLOSE_FIXTURE_POPUP: u32 = WM_APP + 1;
+    const SET_FIXTURE_CURSOR: u32 = WM_APP + 2;
 
     unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         match msg {
@@ -478,14 +480,31 @@ mod tests {
                 LRESULT(0)
             }
             WM_CHAR => {
-                CHAR_COUNT.fetch_add(1, Ordering::Relaxed);
-                LAST_CHAR.store(w.0, Ordering::Release);
+                if [usize::from(b'W'), usize::from(b'X'), '窗' as usize].contains(&w.0) {
+                    CHAR_COUNT.fetch_add(1, Ordering::Relaxed);
+                    LAST_CHAR.store(w.0, Ordering::Release);
+                }
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
                 CLICKS.fetch_add(1, Ordering::Relaxed);
                 LRESULT(0)
             }
+            WM_SETCURSOR if l.0 as u16 == HTCLIENT as u16 => unsafe {
+                use windows::Win32::Graphics::Gdi::ScreenToClient;
+                let mut point = POINT::default();
+                let mut client = RECT::default();
+                let _ = GetCursorPos(&mut point);
+                let _ = ScreenToClient(hwnd, &mut point);
+                let _ = GetClientRect(hwnd, &mut client);
+                let icon = if point.x < client.right / 2 { IDC_IBEAM } else { IDC_SIZENWSE };
+                SetCursor(LoadCursorW(None, icon).unwrap());
+                LRESULT(1)
+            },
+            SET_FIXTURE_CURSOR => unsafe {
+                SetCursor(LoadCursorW(None, IDC_HAND).unwrap());
+                LRESULT(0)
+            },
             WM_APP => {
                 unsafe {
                     let popup = CreateWindowExW(
@@ -603,6 +622,14 @@ mod tests {
         })
     }
 
+    fn expect_cursor(handle: &client::ClientHandle, expected: WindowCursor) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while handle.window_cursor() != expected && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(handle.window_cursor(), expected);
+    }
+
     #[test]
     #[ignore = "requires an unlocked Windows desktop and foreground access"]
     fn window_stream_loopback_selects_scopes_and_returns_to_desktop() {
@@ -673,9 +700,25 @@ mod tests {
         while CLICKS.load(Ordering::Acquire) == 0 && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
         }
-        unsafe { SetCursorPos(pointer.x, pointer.y).unwrap() };
-        assert_eq!(CLICKS.load(Ordering::Acquire), 1);
+        if CLICKS.load(Ordering::Acquire) != 1 {
+            let mut current = POINT::default();
+            unsafe { GetCursorPos(&mut current).unwrap() };
+            let mut class = [0; 128];
+            let len = unsafe { GetClassNameW(WindowFromPoint(current), &mut class) } as usize;
+            unsafe { SetCursorPos(pointer.x, pointer.y).unwrap() };
+            panic!("fixture click missed: pointer={current:?}, bounds={bounds:?}, class={}", String::from_utf16_lossy(&class[..len]));
+        }
         assert!(window.focused());
+        handle.track_window_cursor(Some(eframe::egui::ViewportId::ROOT));
+        handle.send_mouse_move(90, 100);
+        expect_cursor(&handle, WindowCursor::Text);
+        handle.send_mouse_move(frame.width as i32 - 90, 100);
+        expect_cursor(&handle, WindowCursor::ResizeNwSe);
+        unsafe { PostMessageW(window.hwnd(), SET_FIXTURE_CURSOR, WPARAM(0), LPARAM(0)).unwrap() };
+        expect_cursor(&handle, WindowCursor::Hand);
+        unsafe { SetCursorPos(bounds.left - 10, bounds.top - 10).unwrap() };
+        expect_cursor(&handle, WindowCursor::Arrow);
+        unsafe { SetCursorPos(pointer.x, pointer.y).unwrap() };
         handle.set_input_epoch(epoch.wrapping_add(1));
         handle.send_text(&[b'X'.into()]);
         handle.set_input_epoch(epoch);
@@ -718,7 +761,10 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while !auxiliary.focused() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
         assert!(auxiliary.focused());
+        handle.track_window_cursor(Some(eframe::egui::ViewportId::from_hash_of("auxiliary")));
+        expect_cursor(&handle, WindowCursor::Text);
         handle.set_input_epoch(aux.epoch);
+        assert_eq!(handle.window_cursor(), WindowCursor::Arrow);
         handle.send_text(&[b'X'.into()]);
         handle.set_input_epoch(aux_resized.epoch);
         handle.send_text(&['窗' as u16]);

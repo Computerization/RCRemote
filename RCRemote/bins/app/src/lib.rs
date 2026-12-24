@@ -18,6 +18,8 @@ pub mod frontend;
 mod full_chroma;
 mod full_chroma_session;
 pub mod gui;
+#[cfg(windows)]
+pub mod machine_update;
 mod hub;
 #[cfg(target_os = "linux")]
 mod linux_video;

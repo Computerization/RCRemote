@@ -409,6 +409,7 @@ pub struct Session {
     /// Host-reported Winlogon desktop label: 1 UAC consent, 2 lock / sign-in,
     /// 3 other. `None` while an ordinary desktop is on screen.
     secure_desktop: Option<u8>,
+    system_prompt: window_view::SystemPrompt,
     code_destination: Option<(String, String)>,
     code_retry_until: Option<Instant>,
     code_retry_at: Option<Instant>,
@@ -520,11 +521,11 @@ impl SessionWindow {
     }
 
     pub(super) fn show(&self, ctx: &Context, managed: bool) {
-        let (id, repaint) = {
+        let (id, repaint, prompt) = {
             let mut session = self.lock();
             let appearance = (theme::theme_style(), theme::palette().bar, crate::locale::language());
             let appearance_changed = session.appearance.replace(appearance) != Some(appearance);
-            (session.id, std::mem::take(&mut session.repaint) || appearance_changed)
+            (session.id, std::mem::take(&mut session.repaint) || appearance_changed, session.system_prompt_viewport())
         };
         // Egui retains this callback until it processes the removed viewport.
         // The controller still owns the connection and drops it on removal.
@@ -546,6 +547,14 @@ impl SessionWindow {
                 }
             }
         });
+        if let Some((prompt_id, builder)) = prompt {
+            let state = Arc::downgrade(&self.state);
+            ctx.show_viewport_deferred(prompt_id, builder, move |ctx, _| {
+                if let Some(state) = state.upgrade() {
+                    state.lock().unwrap().draw_system_prompt(ctx);
+                }
+            });
+        }
         if repaint && !ctx.embed_viewports() {
             ctx.request_repaint_of(id);
         }
@@ -588,6 +597,7 @@ impl Session {
             desktop_wait: None,
             uac_pause_hint: false,
             secure_desktop: None,
+            system_prompt: window_view::SystemPrompt::default(),
             code_destination: None,
             code_retry_until: None,
             code_retry_at: None,
@@ -1429,6 +1439,7 @@ impl Session {
         self.direct_degraded_since = None;
         self.uac_pause_hint = false;
         self.secure_desktop = None;
+        self.system_prompt = window_view::SystemPrompt::default();
         self.texture = VideoTexture::default();
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
@@ -1539,6 +1550,7 @@ impl Session {
                     self.desktop_available = available;
                     self.uac_pause_hint = false;
                     if !available {
+                        self.release_system_prompt(false);
                         self.pause_app_windows();
                         self.secure_desktop = None;
                         self.menu = None;
@@ -1561,16 +1573,29 @@ impl Session {
                         if self.automatic_switch_pending() {
                             self.cancel_requested = true;
                         }
+                    } else if self.secure_desktop.is_none() {
+                        self.release_system_prompt(false);
                     }
                 }
                 NetEvent::DesktopPauseHint(uac) => {
                     if !self.desktop_available {
                         self.uac_pause_hint = uac;
+                        if !uac && self.secure_desktop.is_none() {
+                            self.release_system_prompt(false);
+                        }
                     }
                 }
                 NetEvent::SecureDesktop(label) => {
                     self.secure_desktop = (label != 0).then_some(label);
-                    if label != 0 { self.pause_app_windows(); }
+                    if label != 0 {
+                        self.pause_app_windows();
+                        if self.window_system_prompt_active() {
+                            self.release_workspace_input();
+                            self.clear_window_picture();
+                        }
+                    } else {
+                        self.release_system_prompt(false);
+                    }
                     // The secure desktop is a different input surface: drop any
                     // local modifier or button state and require a fresh press.
                     if let Some(handle) = &self.handle {
@@ -1809,6 +1834,7 @@ impl Session {
             if current && self.accepts_window_frame(&frame) {
                 self.present(ctx, &frame);
                 self.window_picture_ready(ctx, &frame);
+                self.repaint_system_prompt(ctx);
             }
         }
         if !self.window_view.scoped() {
@@ -2007,6 +2033,10 @@ impl Session {
     }
 
     fn picture(&mut self, ui: &mut Ui, input: CanvasInput) {
+        if self.window_system_prompt_active() {
+            self.system_prompt_notice(ui);
+            return;
+        }
         if self.window_pending(ui) {
             return;
         }
@@ -2022,43 +2052,14 @@ impl Session {
             });
             return;
         }
-        let has_gpu = self.has_gpu_picture();
-        if self.texture.handle.is_none() && !has_gpu {
-            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
-            self.gpu_video.paint(ui, ui.max_rect(), false);
-            ui.centered_and_justified(|ui| {
-                ui.label(RichText::new(tr!("正在等待画面", "Waiting for the remote screen…")).color(Color32::WHITE));
-            });
-            return;
-        }
-        let available = if self.window_view.scoped() { ui.max_rect().shrink(chrome::BORDER) } else { ui.max_rect() };
-        let [width, height] = self.size.map(|value| value.max(1) as f32);
-        let scale = (available.width() / width).min(available.height() / height);
-        let area = egui::Rect::from_center_size(available.center(), egui::vec2(width, height) * scale);
-        let response = ui.allocate_rect(area, egui::Sense::click_and_drag());
-        if let Some(texture) = self.texture.handle.as_ref().filter(|_| !has_gpu) {
-            ui.painter().image(
-                texture.id(),
-                area,
-                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        }
-        #[cfg(windows)]
-        {
-            // The floating control must remain above the video.
-            self.gpu_video.paint(ui, area, false);
-        }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        self.gpu_video.paint(ui, area, false);
+        let gutter = if self.window_view.scoped() { chrome::BORDER } else { 0.0 };
+        let Some(response) = self.paint_remote_picture(ui, gutter) else { return };
+        let area = response.rect;
+        let available = ui.max_rect().shrink(gutter);
         // Winlogon desktops arrive through the host's SYSTEM bridge. Say what is on
         // screen so a lock screen or consent prompt is not mistaken for a freeze.
         if let Some(label) = self.secure_desktop {
-            let text = match label {
-                1 => tr!("Windows 需要确认 · 可直接点击“是”", "Windows needs confirmation · click Yes to continue"),
-                2 => tr!("Windows 已锁定或等待登录 · 可直接输入密码", "Windows is locked or waiting for sign-in · type the password"),
-                _ => tr!("正在显示 Windows 安全桌面", "Showing a Windows secure desktop"),
-            };
+            let text = window_view::system_prompt_text(label);
             let width = ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::proportional(14.0), Color32::WHITE).size().x + 24.0;
             let banner = egui::Rect::from_min_size(
                 area.center_top() - egui::vec2(width / 2.0, 32.0),
@@ -2093,6 +2094,39 @@ impl Session {
                 ui.put(banner, egui::Label::new(RichText::new(text).color(Color32::WHITE)).wrap());
             }
         }
+    }
+
+    fn paint_remote_picture(&mut self, ui: &mut Ui, gutter: f32) -> Option<egui::Response> {
+        let has_gpu = self.has_gpu_picture();
+        if self.texture.handle.is_none() && !has_gpu {
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            self.gpu_video.paint(ui, ui.max_rect(), false);
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new(tr!("正在等待画面", "Waiting for the remote screen…")).color(Color32::WHITE));
+            });
+            return None;
+        }
+        let available = ui.max_rect().shrink(gutter);
+        let [width, height] = self.size.map(|value| value.max(1) as f32);
+        let scale = (available.width() / width).min(available.height() / height);
+        let area = egui::Rect::from_center_size(available.center(), egui::vec2(width, height) * scale);
+        let response = ui.allocate_rect(area, egui::Sense::click_and_drag());
+        if let Some(texture) = self.texture.handle.as_ref().filter(|_| !has_gpu) {
+            ui.painter().image(
+                texture.id(),
+                area,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        #[cfg(windows)]
+        {
+            // The floating control must remain above the video.
+            self.gpu_video.paint(ui, area, false);
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.gpu_video.paint(ui, area, false);
+        Some(response)
     }
 
     fn has_gpu_picture(&self) -> bool {
@@ -3450,6 +3484,50 @@ pub(super) mod tests {
         session.poll();
         session.present_pending_frame(&ctx);
         assert_ne!(session.texture.handle.as_ref().unwrap().id(), previous);
+    }
+
+    #[test]
+    fn selected_app_resumes_after_the_separate_system_prompt() {
+        let mut session = Session::new(1, "Viewer".into());
+        let (events, rx) = std::sync::mpsc::channel();
+        session.events = Some(rx);
+        let ctx = Context::default();
+        session.window_view.test_select(1);
+        let screen = |w, h| NetEvent::ScreenInfo { w, h, monitor: 0, monitors: 1 };
+        let surface = |epoch, title: &str| NetEvent::WindowSurface { request: 1, epoch, title: title.into() };
+
+        events.send(screen(2, 2)).unwrap();
+        events.send(surface(41, "Remote app")).unwrap();
+        queue_frame(&events, synthetic_frame(2, 2, 0, 41, 30));
+        session.poll();
+        session.present_pending_frame(&ctx);
+        assert!(session.system_prompt_viewport().is_none());
+
+        events.send(NetEvent::DesktopAvailable(false)).unwrap();
+        events.send(NetEvent::SecureDesktop(1)).unwrap();
+        events.send(screen(4, 2)).unwrap();
+        events.send(surface(42, "")).unwrap();
+        queue_frame(&events, synthetic_frame(4, 2, 0, 42, 60));
+        session.poll();
+        assert!(session.system_prompt_viewport().is_some());
+        session.present_pending_frame(&ctx);
+        assert!(session.texture.handle.is_none());
+        events.send(NetEvent::DesktopAvailable(true)).unwrap();
+        session.poll();
+        session.present_pending_frame(&ctx);
+        assert_eq!(session.size, [4, 2]);
+
+        events.send(NetEvent::DesktopAvailable(false)).unwrap();
+        events.send(NetEvent::SecureDesktop(0)).unwrap();
+        events.send(screen(2, 2)).unwrap();
+        events.send(surface(43, "Remote app")).unwrap();
+        queue_frame(&events, synthetic_frame(2, 2, 0, 43, 90));
+        events.send(NetEvent::DesktopAvailable(true)).unwrap();
+        session.poll();
+        session.present_pending_frame(&ctx);
+        assert!(session.system_prompt_viewport().is_none());
+        assert!(session.window_view.scoped());
+        assert_eq!(session.size, [2, 2]);
     }
 
     #[test]

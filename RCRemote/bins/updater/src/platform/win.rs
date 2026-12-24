@@ -254,7 +254,10 @@ pub(super) fn retarget_legacy_startup(legacy: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) struct ElevatedSetup(Handle);
+pub(super) enum ElevatedSetup {
+    Consent(Handle),
+    Brokered { token: String, deadline: Instant },
+}
 
 impl ElevatedSetup {
     pub(super) fn start(path: &Path, token: &str) -> Result<Self> {
@@ -279,25 +282,54 @@ impl ElevatedSetup {
         launch.lpDirectory = directory.as_ptr();
         launch.nShow = SW_HIDE;
         checked(unsafe { ShellExecuteExW(&mut launch) })?;
-        Ok(Self(Handle::new(launch.hProcess)?))
+        Ok(Self::Consent(Handle::new(launch.hProcess)?))
+    }
+
+    pub(super) fn brokered(token: &str) -> Self {
+        Self::Brokered { token: token.into(), deadline: Instant::now() + Duration::from_secs(420) }
     }
 
     pub(super) fn try_wait(&self) -> Result<Option<u32>> {
-        if alive(&self.0)? {
-            return Ok(None);
+        match self {
+            Self::Consent(process) => {
+                if alive(process)? { return Ok(None); }
+                let mut code = 0;
+                checked(unsafe { GetExitCodeProcess(process.0, &mut code) })?;
+                Ok(Some(code))
+            }
+            Self::Brokered { token, deadline } => {
+                if broker_event(token, "done")? {
+                    return Ok(Some(if broker_event(token, "ok")? { 0 } else { 20 }));
+                }
+                if Instant::now() >= *deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                Ok(None)
+            }
         }
-        self.exit_code().map(Some)
     }
 
     pub(super) fn wait(&self) -> Result<u32> {
-        wait_parent(&self.0)?;
-        self.exit_code()
+        loop {
+            if let Some(code) = self.try_wait()? {
+                return Ok(code);
+            }
+            sleep(Duration::from_millis(150));
+        }
     }
+}
 
-    fn exit_code(&self) -> Result<u32> {
-        let mut code = 0;
-        checked(unsafe { GetExitCodeProcess(self.0 .0, &mut code) })?;
-        Ok(code)
+fn broker_event(token: &str, suffix: &str) -> Result<bool> {
+    let name: Vec<u16> = format!(r"Local\RCRemote-update-{token}-broker-{suffix}").encode_utf16().chain(Some(0)).collect();
+    let handle = unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) };
+    if handle.is_null() && unsafe { GetLastError() } == ERROR_FILE_NOT_FOUND {
+        return Ok(false);
+    }
+    let event = Handle::new(handle)?;
+    match unsafe { WaitForSingleObject(event.0, 0) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(io::Error::last_os_error()),
     }
 }
 

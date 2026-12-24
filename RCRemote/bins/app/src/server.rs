@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 mod bulk;
 mod caret;
+mod window_cursor;
 pub(crate) mod input_elevation;
 
 use crate::client::INPUT_ELEVATION_MISMATCH;
@@ -394,6 +395,7 @@ struct WindowsSession {
     pub(crate) pending: Option<Option<crate::window_capture::Window>>,
     scoped: bool,
     surface: Option<(u32, crate::window_capture::Window)>,
+    secure_surface: Option<(u32, u64)>,
     pointer: Option<windows::Win32::Foundation::POINT>,
     input_scope: Option<u32>,
     workspace: bool,
@@ -417,18 +419,20 @@ impl SessionState {
         self.windows.pending.take().map(|target| (self.windows.request, target))
     }
 
-    pub(crate) fn set_window_surface(&mut self, request: u32, epoch: u32, target: Option<crate::window_capture::Window>) {
+    pub(crate) fn set_window_surface(&mut self, request: u32, epoch: u32, target: Option<crate::window_capture::Window>, secure: Option<u64>) {
         if request == 0 || request != self.windows.request || self.windows.pending.is_some() {
             return;
         }
         if self.windows.surface.is_some_and(|(old_epoch, _)| self.windows.input_scope == Some(old_epoch)) {
             self.change_input_scope(None);
         }
-        self.windows.scoped = target.is_some();
+        self.windows.scoped = target.is_some() || secure.is_some();
         self.windows.surface = target.map(|window| (epoch, window));
+        self.windows.secure_surface = secure.map(|desktop| (epoch, desktop));
     }
 
     pub(crate) fn clear_window_surface(&mut self) {
+        self.windows.secure_surface = None;
         if self.windows.scoped {
             if self.windows.surface.take().is_some_and(|(epoch, _)| self.windows.input_scope == Some(epoch)) {
                 self.change_input_scope(None);
@@ -437,10 +441,27 @@ impl SessionState {
     }
 
     fn accepts_input_scope(&self, epoch: Option<u32>) -> bool {
+        if self.is_scoped_secure_input(epoch) {
+            return true;
+        }
         match epoch {
             Some(epoch) => self.window_input(epoch).is_some() && !crate::secure_desktop::secure_active(),
             None => !self.windows.scoped,
         }
+    }
+
+    fn is_scoped_secure_input(&self, epoch: Option<u32>) -> bool {
+        self.windows.secure_surface.is_some_and(|(surface, desktop)| {
+            epoch == Some(surface) && crate::secure_desktop::active_secure_epoch() == Some(desktop)
+        })
+    }
+
+    fn resolve_input_scope(&self, scope: Option<u32>, desktop: Option<InputDesktop>) -> Option<Option<u32>> {
+        if let Some((epoch, secure)) = self.windows.secure_surface.filter(|(epoch, _)| scope == Some(*epoch)) {
+            return (desktop == Some(InputDesktop::Bridge(secure)) && self.is_scoped_secure_input(Some(epoch)))
+                .then_some(None);
+        }
+        self.accepts_input_scope(scope).then_some(scope)
     }
 
     fn window_input(&self, epoch: u32) -> Option<window_workspace::Surface> {
@@ -466,10 +487,14 @@ impl SessionState {
 
     fn pointer_in_window(&self, scope: u32) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
-        let Some((window, bounds)) = self.window_bounds(scope) else { return false };
         let mut cursor = windows::Win32::Foundation::POINT::default();
         (unsafe { GetCursorPos(&mut cursor).is_ok() })
-            && self.windows.pointer.is_some_and(|point| point.x.abs_diff(cursor.x) <= 2 && point.y.abs_diff(cursor.y) <= 2)
+            && self.window_pointer_matches(scope, cursor)
+    }
+
+    fn window_pointer_matches(&self, scope: u32, cursor: windows::Win32::Foundation::POINT) -> bool {
+        let Some((window, bounds)) = self.window_bounds(scope) else { return false };
+        self.windows.pointer.is_some_and(|point| point.x.abs_diff(cursor.x) <= 2 && point.y.abs_diff(cursor.y) <= 2)
             && (bounds.left..bounds.right).contains(&cursor.x)
             && (bounds.top..bounds.bottom).contains(&cursor.y)
             && window.under_pointer(cursor)
@@ -874,6 +899,7 @@ pub(crate) fn handle_client_with_offer(
     let mut last_input_report = last_stat;
     let mut controls = 0;
     let mut caret = caret::Tracker::default();
+    let mut window_cursor = window_cursor::Tracker::default();
     let mut input_elevation = input_elevation::Tracker::default();
     let mut audio = None;
     let mut dispatch = Timing::default();
@@ -905,6 +931,9 @@ pub(crate) fn handle_client_with_offer(
             last_input_report = now;
         }
         if let Err(error) = caret.poll(&writer, &state) {
+            break error.to_string();
+        }
+        if let Err(error) = window_cursor.poll(&writer, &state) {
             break error.to_string();
         }
         if let Some(legacy) = legacy.as_mut() {
@@ -974,6 +1003,10 @@ pub(crate) fn handle_client_with_offer(
                 match kind {
                     Some(MsgType::ImeCaret) => {
                         caret.subscribe(&frame);
+                        continue;
+                    }
+                    Some(MsgType::WindowCursor) if window_mode => {
+                        window_cursor.subscribe(&frame);
                         continue;
                     }
                     Some(MsgType::KeyEvent)
@@ -1261,9 +1294,7 @@ fn handle_control(
             let x = r.i32()?;
             let y = r.i32()?;
             let mut s = state.lock().unwrap();
-            if !s.accepts_input_scope(input_scope) {
-                return Ok(());
-            }
+            let Some(input_scope) = s.resolve_input_scope(input_scope, input_desktop) else { return Ok(()) };
             s.change_input_scope(input_scope);
             let (width, height) = s.window_input(input_scope.unwrap_or(0)).map_or(s.size, |surface| surface.size);
             let (origin_x, origin_y) = if let Some(scope) = input_scope {
@@ -1298,9 +1329,7 @@ fn handle_control(
                 None
             };
             let mut s = state.lock().unwrap();
-            if !s.accepts_input_scope(input_scope) {
-                return Ok(());
-            }
+            let Some(input_scope) = s.resolve_input_scope(input_scope, input_desktop) else { return Ok(()) };
             s.change_input_scope(input_scope);
             if let Some(desktop) = s.input_desktop().filter(|desktop| Some(*desktop) == input_desktop) {
                 if down && input_scope.is_some_and(|scope| !s.prepare_window_click(desktop, scope)) {
@@ -1319,9 +1348,7 @@ fn handle_control(
             let horizontal = r.u8().unwrap_or(0) == 1;
             let msg = MouseMsg::Wheel { delta, horizontal };
             let mut s = state.lock().unwrap();
-            if !s.accepts_input_scope(input_scope) {
-                return Ok(());
-            }
+            let Some(input_scope) = s.resolve_input_scope(input_scope, input_desktop) else { return Ok(()) };
             s.change_input_scope(input_scope);
             if input_scope.is_some_and(|scope| !s.pointer_in_window(scope)) { return Ok(()); }
             match s.input_desktop().filter(|desktop| Some(*desktop) == input_desktop) {
@@ -1336,9 +1363,7 @@ fn handle_control(
             let mut r = Reader::new(&f.payload);
             let kind = r.u8()?;
             let mut s = state.lock().unwrap();
-            if !s.accepts_input_scope(input_scope) {
-                return Ok(());
-            }
+            let Some(input_scope) = s.resolve_input_scope(input_scope, input_desktop) else { return Ok(()) };
             s.change_input_scope(input_scope);
             let window_focused = input_scope.is_none_or(|scope| s.window_input(scope).is_some_and(|surface| surface.window.focused()));
             let Some(desktop) = s.input_desktop().filter(|desktop| Some(*desktop) == input_desktop) else {

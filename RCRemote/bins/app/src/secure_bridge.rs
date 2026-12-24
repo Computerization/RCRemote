@@ -238,7 +238,7 @@ fn serve(handle: HANDLE, config: &Config, key: &[u8; KEY_LEN], stopping: &impl F
         let _ = secure_desktop::write_message(handle, &body);
         return;
     }
-    if secure_desktop::write_message(handle, &hello_ack(true, "")).is_err() {
+    if secure_desktop::write_message(handle, &hello_ack(true, secure_desktop::MACHINE_UPDATE_CAPABILITY)).is_err() {
         return;
     }
     let shared = Arc::new(Shared {
@@ -351,6 +351,12 @@ fn read_loop(handle: HANDLE, shared: &Shared, stopping: &impl Fn() -> bool) -> R
             continue;
         }
         let body = secure_desktop::read_message_limit(handle, 1 + 4 + 4096 * 2 + 4)?;
+        if let [wire::MACHINE_UPDATE, request @ ..] = body.as_slice() {
+            if let Err(error) = crate::machine_update::start(request) {
+                secure_desktop::log_line(&format!("Background update was not started: {error}"));
+            }
+            continue;
+        }
         let mut c = Cursor::new(&body);
         let kind = c.u8()?;
         let cmd = match kind {

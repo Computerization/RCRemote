@@ -444,7 +444,7 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  PreviousDir, Root: String;
+  PreviousDir, Root, ExpectedHash, InstalledExe: String;
 begin
   Result := 'Choose a folder on a local fixed drive, for example D:\RCRemote.';
   Root := ExtractFileDrive(WizardDirValue) + '\';
@@ -458,6 +458,13 @@ begin
     (CompareText(RemoveBackslashUnlessRoot(PreviousDir), WizardDirValue) <> 0) then begin
     Result := 'Upgrade RCRemote in ' + PreviousDir + ' or uninstall it before choosing a different folder.';
     Exit;
+  end;
+  ExpectedHash := SwitchValue('/RCREXPECTEDSHA256=');
+  if ExpectedHash <> '' then begin
+    InstalledExe := AddBackslash(WizardDirValue) + 'rcr.exe';
+    Result := 'The installed RCRemote changed before the background update.';
+    if (Length(ExpectedHash) <> 64) or not HasOnly(ExpectedHash, '0123456789abcdefABCDEF') or
+       not FileExists(InstalledExe) or (CompareText(GetSHA256OfFile(InstalledExe), ExpectedHash) <> 0) then Exit;
   end;
   PinStagePath;
   Result := 'RCRemote could not validate the installation. For a new install, choose a new folder ' +

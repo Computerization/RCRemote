@@ -95,7 +95,7 @@ pub(crate) fn wake() {
     wake_viewport(egui::ViewportId::ROOT);
 }
 
-fn wake_viewport(id: egui::ViewportId) {
+pub(crate) fn wake_viewport(id: egui::ViewportId) {
     if let Some(ctx) = CONTEXT.get() {
         ctx.request_repaint_of(id);
     }

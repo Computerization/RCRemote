@@ -16,6 +16,7 @@ const SETUP: &str = "rcr-windows-x64-setup.exe";
 const MACHINE_SETUP: &str = "rcr-windows-x64-machine-setup.exe";
 const HELPER: &str = "rcr-updater.exe";
 const MACHINE: &str = "RCR_MACHINE_UPDATE";
+const BACKGROUND: &str = "RCR_UPDATE_BACKGROUND";
 const CANDIDATE: &str = "RCR_MACHINE_CANDIDATE";
 const MACHINE_FAILURE: &str = "RCR_MACHINE_UPDATE_FAILURE";
 const REMOTE: &str = "RCR_REMOTE_UPDATE_ID";
@@ -30,6 +31,7 @@ const VARIABLES: &[&str] = &[
     "RCR_UPDATE_LOG",
     "RCR_SETUP_LOG",
     MACHINE,
+    BACKGROUND,
     CANDIDATE,
     MACHINE_FAILURE,
     REMOTE,
@@ -366,7 +368,11 @@ impl Config {
             .and_then(|s| s.to_str())
             .and_then(|s| s.strip_prefix(".rcr-update-"))
             .ok_or_else(|| LaunchSetup.failed(0))?;
-        let installer = win::ElevatedSetup::start(setup, token).map_err(|e| LaunchSetup.io(e))?;
+        let installer = if !self.migration && env::var_os(BACKGROUND).is_some_and(|value| value == "1") {
+            win::ElevatedSetup::brokered(token)
+        } else {
+            win::ElevatedSetup::start(setup, token).map_err(|e| LaunchSetup.io(e))?
+        };
         let mut updated = None;
         let ready = loop {
             if let Some(status) = installer.try_wait().map_err(|e| PrepareSetup.io(e))? {

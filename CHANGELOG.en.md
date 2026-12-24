@@ -4,6 +4,12 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.2
+
+- **Window cursors** — With both devices updated, a remote app can change the controller cursor to a resize arrow, text caret, hand, wait indicator, or other standard shape, even while the mouse is stationary. Local window edges indicate the resize direction during a drag.
+- **System prompts** — Window mode opens a separate secure desktop window for Windows UAC and sign-in, then returns to the remote app. The host needs the installed RCRemote secure desktop service.
+- **Windows automatic updates** — Once this version is installed and automatic updates are enabled, the machine installation can use its installed service for later updates, including startup checks and rollback. Upgrading an older installation to this version still requires administrator approval once.
+
 ## v1.9.1
 
 - **Window controls** — A teal outline identifies the remote app, which keeps its own title bar. Drag a local window edge to request a resize on the host. The window picture shows the controller pointer.

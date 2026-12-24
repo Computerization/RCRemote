@@ -41,6 +41,7 @@ pub(crate) fn hardware_test_available(hevc: bool) -> bool {
     if hevc { video_decode::hevc_decode_available() } else { video_decode::h264_decode_available() }
 }
 mod video_mode;
+mod window_cursor;
 
 #[cfg(windows)]
 pub(crate) fn probe_video_decoders() {
@@ -338,6 +339,7 @@ struct Outbox {
     input_writes: std::sync::OnceLock<Sender<InputWriteSample>>,
     clipboard_epoch: AtomicU64,
     input_epoch: AtomicU32,
+    window_cursor: Mutex<window_cursor::State>,
     cached_image_transfer: AtomicU32,
     video_codec: Mutex<VideoCodecSelection>,
     modes: video_mode::Modes,
@@ -1357,7 +1359,22 @@ impl ClientHandle {
     pub(crate) fn set_input_epoch(&self, epoch: u32) {
         if self.out.input_epoch.swap(epoch, Ordering::AcqRel) != epoch {
             self.out.clipboard_epoch.fetch_add(1, Ordering::AcqRel);
+            self.track_window_cursor(None);
         }
+    }
+
+    pub(crate) fn track_window_cursor(&self, viewport: Option<eframe::egui::ViewportId>) -> bool {
+        let epoch = self.out.input_epoch.load(Ordering::Acquire);
+        let target = viewport.filter(|_| epoch != 0 && epoch != u32::MAX).map(|id| (epoch, id));
+        let mut cursor = self.out.window_cursor.lock().unwrap();
+        let Some(seq) = cursor.track(target) else { return false };
+        let payload = target.map_or_else(Vec::new, |(epoch, _)| epoch.to_le_bytes().to_vec());
+        self.out.send_tagged(MsgType::WindowCursor, seq, payload);
+        target.is_some()
+    }
+
+    pub(crate) fn window_cursor(&self) -> WindowCursor {
+        self.out.window_cursor.lock().unwrap().shape()
     }
 
     pub(crate) fn set_ime_tracking(&self, enabled: bool) {
@@ -2703,6 +2720,12 @@ fn receive(
                     if let Some(wake) = WAKE.get() {
                         wake();
                     }
+                }
+            }
+            Some(MsgType::WindowCursor) => {
+                let repaint = out.window_cursor.lock().unwrap().update(f.seq, &f.payload);
+                if let Some(viewport) = repaint {
+                    crate::gui::wake_viewport(viewport);
                 }
             }
             Some(MsgType::Pong) => pings.pong(f.seq, Instant::now()),

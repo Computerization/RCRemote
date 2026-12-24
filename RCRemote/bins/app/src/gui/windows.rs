@@ -46,6 +46,7 @@ pub struct WindowsBackend {
     downloads: Option<Receiver<UpdateEvent>>,
     available_update: Option<Release>,
     ready_update: Option<Update>,
+    unattended_install: bool,
     update_prompt: bool,
     deferred_update: String,
     remote_updates: remote_updates::RemoteUpdates,
@@ -71,6 +72,7 @@ impl WindowsBackend {
             downloads: None,
             available_update: None,
             ready_update: None,
+            unattended_install: false,
             update_prompt: false,
             deferred_update: String::new(),
             remote_updates: Default::default(),
@@ -129,6 +131,7 @@ impl WindowsBackend {
             downloads: None,
             available_update: None,
             ready_update: None,
+            unattended_install: false,
             update_prompt: false,
             deferred_update: std::fs::read_to_string(update_reminder_path()).unwrap_or_default(),
             remote_updates: remote_updates::RemoteUpdates::after_restart(),
@@ -151,6 +154,14 @@ impl WindowsBackend {
             }
             match event {
                 UpdateEvent::Available(update) => {
+                    if automatic && crate::paths::is_machine_install() && !updater::migration_pending() {
+                        self.update_prompt = false;
+                        self.available_update = None;
+                        self.unattended_install = true;
+                        self.update_status = UpdateStatus::Downloading(update.version.clone());
+                        self.downloads = Some(updater::download_in_background(update));
+                        continue;
+                    }
                     let unchanged = self.available_update.as_ref().is_some_and(|current| current.version == update.version);
                     self.update_prompt = (unchanged && self.update_prompt)
                         || !automatic || update.version != self.deferred_update;
@@ -184,6 +195,7 @@ impl WindowsBackend {
                     self.ready_update = Some(update);
                 }
                 _ => {
+                    self.unattended_install = false;
                     self.update_status = UpdateStatus::Failed;
                     self.remote_updates.finish("failed");
                 }
@@ -195,6 +207,7 @@ impl WindowsBackend {
         if self.update_prompt {
             if let Some(update) = self.available_update.take() {
                 self.update_prompt = false;
+                self.unattended_install = false;
                 self.update_status = UpdateStatus::Downloading(update.version.clone());
                 self.downloads = Some(updater::download_in_background(update));
             }
@@ -226,9 +239,11 @@ impl WindowsBackend {
     fn install_update(&mut self, ctx: &Context) {
         if let Some(update) = self.ready_update.take() {
             let version = update.version.clone();
+            let unattended = std::mem::take(&mut self.unattended_install);
             rcremote::info!("[update] handoff_start version={version}");
             let result = match self.remote_updates.id() {
                 Some(id) => update.install_after_exit_for_request(id),
+                None if unattended => update.install_unattended(),
                 None => update.install_after_exit(),
             };
             if let Err(error) = result {
@@ -436,6 +451,7 @@ impl Backend for WindowsBackend {
                     self.update_prompt = true;
                     ctx.request_repaint();
                 } else {
+                    self.unattended_install = false;
                     self.install_update(ctx);
                 }
                 return true;
@@ -609,7 +625,11 @@ impl Backend for WindowsBackend {
         if self.closing {
             return true;
         }
-        self.install_update(ctx);
+        if !self.unattended_install || (self.auto_update && crate::secure_desktop::machine_update_ready()) {
+            self.install_update(ctx);
+        } else if self.ready_update.is_some() && self.auto_update {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
         if self.closing {
             return true;
         }

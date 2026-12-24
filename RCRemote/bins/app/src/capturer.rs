@@ -67,8 +67,8 @@ pub struct Capturer {
     desktop_interrupted: bool,
     recovering: bool,
     recover_retry_at: Instant,
-    /// 上一轮是否在用 UAC 安全桌面桥接帧（用于进出安全桌面时强制关键帧）。
-    secure_streaming: bool,
+    /// 安全画面对应的桥接桌面代次。
+    pub(crate) secure_epoch: Option<u64>,
     secure_generation: u64,
 }
 
@@ -108,7 +108,7 @@ impl Capturer {
             desktop_interrupted: false,
             recovering: false,
             recover_retry_at: Instant::now(),
-            secure_streaming: false,
+            secure_epoch: None,
             secure_generation: 0,
         }
     }
@@ -237,6 +237,7 @@ impl Capturer {
     }
 
     pub(crate) fn interrupt_capture(&mut self) {
+        self.secure_generation = 0;
         if let Some(window) = &mut self.window {
             window.suspend();
             self.window_surface = None;
@@ -312,6 +313,14 @@ impl Capturer {
 
     /// 抓一帧，`Ok(None)` 表示本轮无新内容。可请求 DXGI 提供桌面更新范围。
     pub(crate) fn grab_stream(&mut self, collect_damage: bool, gpu: bool) -> Result<Option<Captured>, String> {
+        if crate::secure_desktop::secure_active() {
+            return self.grab_secure();
+        }
+        if self.secure_epoch.take().is_some() {
+            // Never reuse the pre-lock capture or its network baseline.
+            self.display_changed();
+            self.needs_keyframe = true;
+        }
         if let Some(window) = &mut self.window {
             if crate::secure_desktop::secure_active() || !is_input_desktop().unwrap_or(false) {
                 window.suspend();
@@ -329,18 +338,6 @@ impl Capturer {
             self.stride = width as usize * 4;
             self.origin = (frame.bounds.left, frame.bounds.top);
             return Ok(Some(Captured::Pixels(frame.data)));
-        }
-        // UAC 安全桌面：绕过 DXGI/GDI，直接用 SYSTEM 桥接回传的整屏帧裁剪到本监视器。
-        if crate::secure_desktop::secure_active() {
-            return self.grab_secure();
-        }
-        if self.secure_streaming {
-            // 刚离开安全桌面：强制一帧关键帧，让主控端从安全画面切回普通桌面。
-            self.secure_streaming = false;
-            // The previous duplication may have survived a brief desktop switch
-            // without an access-lost error. Never reuse its pre-lock texture.
-            self.display_changed();
-            self.needs_keyframe = true;
         }
         if !self.poll_desktop() || (self.recovering && Instant::now() < self.recover_retry_at) {
             self.consecutive_failures = 0;
@@ -376,13 +373,14 @@ impl Capturer {
     /// 用 SYSTEM 桥接回传的安全桌面整屏帧，裁剪出本监视器区域。
     /// 几何与正常采集保持一致，主控端输入映射无需改动。
     fn grab_secure(&mut self) -> Result<Option<Captured>, String> {
-        let Some(frame) = crate::secure_desktop::take_frame(&mut self.secure_generation) else {
+        let Some((epoch, frame)) = crate::secure_desktop::take_frame(&mut self.secure_generation) else {
             return Ok(None);
         };
         if frame.width <= 0 || frame.height <= 0 || frame.pixels.is_empty() {
             return Ok(None);
         }
-        let all_monitors = self.monitor_index == usize::from(rcremote::proto::ALL_MONITORS);
+        // A prompt can be outside the selected application's bounds or monitor.
+        let all_monitors = self.window.is_some() || self.monitor_index == usize::from(rcremote::proto::ALL_MONITORS);
         let (mx, my, mw, mh) = if all_monitors {
             (frame.origin.0, frame.origin.1, frame.width, frame.height)
         } else {
@@ -422,10 +420,10 @@ impl Capturer {
         self.width = cw;
         self.height = ch;
         self.stride = cw as usize * 4;
-        if !self.secure_streaming || geometry_changed {
+        if self.secure_epoch != Some(epoch) || geometry_changed {
             self.needs_keyframe = true;
         }
-        self.secure_streaming = true;
+        self.secure_epoch = Some(epoch);
         self.recovering = false;
         self.consecutive_failures = 0;
         self.failure_streak = 0;
@@ -587,7 +585,7 @@ impl Capturer {
 
     pub(crate) fn recover_silent_dxgi(&mut self) -> bool {
         if !matches!(self.inner, Backend::Dxgi(Some(_)))
-            || self.secure_streaming || crate::secure_desktop::secure_active()
+            || self.secure_epoch.is_some() || crate::secure_desktop::secure_active()
             || !is_input_desktop().unwrap_or(false)
         {
             return false;
@@ -688,7 +686,7 @@ impl Capturer {
         if self.window.is_some() {
             return "WGC";
         }
-        if self.secure_streaming {
+        if self.secure_epoch.is_some() {
             return "Winlogon";
         }
         match self.inner {
