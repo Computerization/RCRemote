@@ -35,6 +35,12 @@ pub struct Update {
     checksums: Checksums,
 }
 
+#[derive(Debug)]
+pub(crate) enum InstallHandoff {
+    ExitForSetup,
+    Background(std::process::Child),
+}
+
 struct Checksums {
     setup: String,
     installed: String,
@@ -340,26 +346,26 @@ fn installation_target(
 }
 
 impl Update {
-    pub(crate) fn install_after_exit_for_request(self, id: &str) -> Result<(), String> {
+    pub(crate) fn install_for_request(self, id: &str) -> Result<InstallHandoff, String> {
         let version = self.version.clone();
         remote_attempt::install_once(
             &remote_attempt::directory(),
             id,
             &version,
             rcremote::VERSION_STR,
-            || self.install_after_exit_with_request(Some(id), false),
+            || self.install_with_request(Some(id), false),
         )
     }
 
-    pub fn install_after_exit(self) -> Result<(), String> {
-        self.install_after_exit_with_request(None, false)
+    pub(crate) fn install(self) -> Result<InstallHandoff, String> {
+        self.install_with_request(None, false)
     }
 
-    pub(crate) fn install_unattended(self) -> Result<(), String> {
-        self.install_after_exit_with_request(None, true)
+    pub(crate) fn install_unattended(self) -> Result<InstallHandoff, String> {
+        self.install_with_request(None, true)
     }
 
-    fn install_after_exit_with_request(self, request: Option<&str>, require_broker: bool) -> Result<(), String> {
+    fn install_with_request(self, request: Option<&str>, require_broker: bool) -> Result<InstallHandoff, String> {
         let running = std::env::current_exe().map_err(|error| error.to_string())?;
         let current = installation_target(
             &running,

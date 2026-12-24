@@ -4,6 +4,11 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.4
+
+- **Organization management.** Windows and macOS clients show an in-app console in the account menu and organization page for online administrators. After GitHub admin authorization, administrators can manage users, devices, relays, sessions, policies, and audit records inside RCRemote. The Linux client opens the console in a browser.
+- **Windows updates.** The machine-installed client stays open while the update is prepared in the background. Setup closes it when ready, and the update helper verifies the new version and reopens RCRemote.
+
 ## v1.9.3
 
 - **Move windows.** Drag the middle of an app's title bar to move its view on the controller. The app menus and caption buttons at either end remain usable.

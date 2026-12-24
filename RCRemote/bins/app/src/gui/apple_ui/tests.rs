@@ -38,6 +38,8 @@ impl Window {
             account_from: Page::Home,
             organization: Agent::isolated(),
             organization_page: organization::Page::default(),
+            #[cfg(any(windows, target_os = "macos"))]
+            admin_panel: None,
             organization_from: Page::Home,
             relay_from: Page::Home,
             native_styles: Default::default(),
@@ -95,6 +97,32 @@ fn text_bounds(out: &egui::FullOutput, label: &str) -> Rect {
 fn control_center(out: &egui::FullOutput, label: &str) -> Pos2 {
     let r = node(out, label).bounds().unwrap();
     egui::pos2((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0)
+}
+
+#[test]
+fn management_entry_tracks_the_organization_administrator_in_both_styles() {
+    with_language(Language::English, || {
+        for style in [theme::ThemeStyle::Apple, theme::ThemeStyle::Endfield] {
+            let mut window = Window::new(980.0, 680.0);
+            window.app.set_page(Page::Organization);
+            window.app.organization.state.signed_in = true;
+            window.app.organization.state.online = true;
+            window.app.organization.state.account = "test-account".into();
+            window.app.organization.state.settings.url = "https://hub.example.test".into();
+            for administrator in [false, true, false] {
+                window.app.organization.state.administrator = administrator;
+                let output = window.ctx.run(RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window.size)),
+                    ..Default::default()
+                }, |ctx| window.app.frame(ctx, style));
+                let can_open = output.shapes.iter().any(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => text.galley.text() == "Open Management Console",
+                    _ => false,
+                });
+                assert_eq!(can_open, administrator, "{style:?}");
+            }
+        }
+    });
 }
 
 #[cfg(target_os = "macos")]

@@ -1,4 +1,4 @@
-use super::{remote_attempt, Update, ASSET, CREATE_NO_WINDOW};
+use super::{remote_attempt, InstallHandoff, Update, ASSET, CREATE_NO_WINDOW};
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
@@ -44,7 +44,7 @@ pub(super) fn install(
     staging_root: &Path,
     migration: bool,
     require_broker: bool,
-) -> Result<(), String> {
+) -> Result<InstallHandoff, String> {
     let install_dir = current.parent().ok_or("missing app directory")?;
     fs::create_dir_all(staging_root).map_err(|error| format!("create staging root: {error}"))?;
     let dir = staging_root.join(format!("{STAGE_PREFIX}{}", rcremote::crypto::gen_token()));
@@ -122,7 +122,13 @@ pub(super) fn install(
         let _ = fs::remove_file(&staged_helper);
         let _ = fs::remove_dir(&dir);
     }
-    result
+    result.map(|()| {
+        if brokered {
+            InstallHandoff::Background(child.expect("brokered update has an armed helper"))
+        } else {
+            InstallHandoff::ExitForSetup
+        }
+    })
 }
 
 fn wait_for_broker(token: &str, timeout: Duration) -> bool {

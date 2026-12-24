@@ -1,6 +1,6 @@
 [package]
 name = "rcr"
-version = "1.9.3"
+version = "1.9.4"
 edition = "2021"
 build = "build.rs"
 description = "RCRemote 单一可执行文件（主控端 + 被控端 + 中继 + 诊断）"
@@ -29,6 +29,9 @@ zlib-rs = { version = "0.6.9", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libloading = "0.8"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+wry = { version = "0.57.1", default-features = false }
 
 [build-dependencies]
 cc = "1"

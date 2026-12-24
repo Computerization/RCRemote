@@ -359,16 +359,12 @@ impl Config {
     fn install_machine(
         &self,
         setup: &Path,
+        token: &str,
+        brokered: bool,
         expect_listener: bool,
     ) -> std::result::Result<(), MachineFailure> {
         use MachineStage::*;
-        let token = self
-            .stage
-            .file_name()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.strip_prefix(".rcr-update-"))
-            .ok_or_else(|| LaunchSetup.failed(0))?;
-        let installer = if !self.migration && env::var_os(BACKGROUND).is_some_and(|value| value == "1") {
+        let installer = if brokered {
             win::ElevatedSetup::brokered(token)
         } else {
             win::ElevatedSetup::start(setup, token).map_err(|e| LaunchSetup.io(e))?
@@ -454,15 +450,33 @@ impl Config {
         if !win::alive(&parent)? {
             return Err(invalid());
         }
+        let token = self.stage.file_name().and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix(".rcr-update-")).ok_or_else(invalid)?;
+        let brokered = !self.migration && env::var_os(BACKGROUND).is_some_and(|value| value == "1");
+        let mut installed_pins = Some((_installed_helper, original));
+        if brokered {
+            // Setup checks the original image again. Release these handles now
+            // so it can replace the images immediately after closing the desktop.
+            drop(installed_pins.take());
+        }
         let armed = self.stage.join("armed");
         let marker = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&armed)?;
-        win::wait_parent(&parent)?;
-        drop((_installed_helper, original, marker));
+        let parent_exited = if brokered {
+            win::wait_for_broker_or_parent(token, &parent)?
+        } else {
+            win::wait_parent(&parent)?;
+            true
+        };
+        drop((installed_pins, marker));
 
-        let outcome = self.install_machine(&setup, expect_listener);
+        let outcome = if parent_exited {
+            self.install_machine(&setup, token, brokered, expect_listener)
+        } else {
+            Err(MachineStage::PrepareSetup.failed(20))
+        };
         let installed = outcome.is_ok();
         if installed && self.migration {
             if win::retarget_legacy_startup(&self.current).is_err() {
@@ -486,7 +500,7 @@ impl Config {
             // A denied consent or a successful elevated rollback leaves the verified
             // previous version at its normal path. Never launch a writable backup.
             let details = format!("{status}:{code}");
-            if self
+            if (parent_exited || !win::alive(&parent).unwrap_or(true)) && self
                 .start_rcr_with_env(
                     &self.current,
                     &old_hash,

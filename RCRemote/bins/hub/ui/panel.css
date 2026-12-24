@@ -124,6 +124,15 @@ nav a:hover { background: var(--inset); color: var(--ink); }
 .login h1 { font-size: 26px; margin-bottom: 8px; }
 .login form, #action-form { margin-top: 24px; }
 .login .primary { width: 100%; }
+
+/* The desktop window provides the organization name and return control. */
+[data-rcr-desktop] .brand,
+[data-rcr-desktop] #unlock-form,
+[data-rcr-desktop] .site-header:not(:has(#toolbar:not([hidden]))) { display: none; }
+[data-rcr-desktop] .shell { width: min(1280px, 100% - 36px); }
+[data-rcr-desktop] .header-inner { gap: 8px; }
+[data-rcr-desktop] .login { margin: clamp(24px, 8vh, 72px) auto 24px; border-top: 0; }
+
 .field { display: grid; gap: 4px; margin-bottom: 16px; }
 .field label { font-weight: 600; }
 .field input, .directory-filter input, .directory-filter select, .pager-controls input, .directory-meta select, .editor-fields input {

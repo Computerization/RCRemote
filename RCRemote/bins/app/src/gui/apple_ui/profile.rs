@@ -25,6 +25,11 @@ impl Controller {
                 ));
             }
         });
+        if organization::management_console_origin(state).is_some()
+            && button(ui, tr!("打开管理面板", "Open Management Console"), true, false).clicked()
+        {
+            self.organization_action(ui.ctx(), organization::Action::Manage);
+        }
         group(ui, tr!("本机资料", "This Device’s Profile"), |ui| {
             let settings = &self.organization.state.settings;
             let draft = self.apple_navigation.profile.get_or_insert_with(|| Draft {

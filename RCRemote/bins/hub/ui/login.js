@@ -96,7 +96,7 @@ export function bindGithubLogin(byId, canStart, startSession, feedback) {
   function cancel() {
     pending?.abort();
     pending = undefined;
-    input.value = "";
+    input.value = input.defaultValue || "";
     input.disabled = start.disabled = false;
     cancelButton.hidden = challenge.hidden = true;
     userCode.textContent = "";

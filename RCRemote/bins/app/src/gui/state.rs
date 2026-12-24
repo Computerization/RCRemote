@@ -81,6 +81,7 @@ pub enum UpdateStatus {
     Available(String),
     Downloading(String),
     Ready(String),
+    Installing(String),
     Failed,
     /// This build cannot update itself; a new version is installed by hand.
     Unsupported,
@@ -99,6 +100,7 @@ impl UpdateStatus {
             Self::Available(v) => tr!(format!("发现新版本 {v}"), format!("Version {v} available")),
             Self::Downloading(v) => tr!(format!("正在下载 {v}"), format!("Downloading {v}")),
             Self::Ready(v) => tr!(format!("{v} 已就绪"), format!("{v} ready to install")),
+            Self::Installing(v) => tr!(format!("正在准备安装 {v}"), format!("Preparing to install {v}")),
             Self::Failed => tr!("更新失败", "Update failed").into(),
             Self::Unsupported => tr!("需要手动下载", "Download manually").into(),
         }

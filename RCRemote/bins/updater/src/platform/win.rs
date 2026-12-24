@@ -298,8 +298,8 @@ impl ElevatedSetup {
                 Ok(Some(code))
             }
             Self::Brokered { token, deadline } => {
-                if broker_event(token, "done")? {
-                    return Ok(Some(if broker_event(token, "ok")? { 0 } else { 20 }));
+                if broker_event(token, "done")? == Some(true) {
+                    return Ok(Some(if broker_event(token, "ok")? == Some(true) { 0 } else { 20 }));
                 }
                 if Instant::now() >= *deadline {
                     return Err(io::ErrorKind::TimedOut.into());
@@ -319,18 +319,35 @@ impl ElevatedSetup {
     }
 }
 
-fn broker_event(token: &str, suffix: &str) -> Result<bool> {
+fn broker_event(token: &str, suffix: &str) -> Result<Option<bool>> {
     let name: Vec<u16> = format!(r"Local\RCRemote-update-{token}-broker-{suffix}").encode_utf16().chain(Some(0)).collect();
     let handle = unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) };
     if handle.is_null() && unsafe { GetLastError() } == ERROR_FILE_NOT_FOUND {
-        return Ok(false);
+        return Ok(None);
     }
     let event = Handle::new(handle)?;
     match unsafe { WaitForSingleObject(event.0, 0) } {
-        WAIT_OBJECT_0 => Ok(true),
-        WAIT_TIMEOUT => Ok(false),
+        WAIT_OBJECT_0 => Ok(Some(true)),
+        WAIT_TIMEOUT => Ok(Some(false)),
         _ => Err(io::Error::last_os_error()),
     }
+}
+
+/// Machine Setup closes the client after preparation. A rejected request or a
+/// worker failure can finish first, while the original client is still running.
+pub(super) fn wait_for_broker_or_parent(token: &str, parent: &Handle) -> Result<bool> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut connected = false;
+    while alive(parent)? {
+        match broker_event(token, "done")? {
+            Some(true) => return Ok(false),
+            Some(false) => connected = true,
+            None if connected || Instant::now() >= deadline => return Ok(false),
+            None => {}
+        }
+        sleep(Duration::from_millis(100));
+    }
+    Ok(true)
 }
 
 pub(super) struct UpdateEvents {
@@ -933,6 +950,32 @@ pub(super) fn wait_startup(child: &mut Child, expect_listener: bool) -> Result<b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_broker_keeps_waiting_and_failure_keeps_the_parent_alive() {
+        let salt = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let token = format!("test-{}-{salt}", std::process::id());
+        let name: Vec<u16> = format!(r"Local\RCRemote-update-{token}-broker-done")
+            .encode_utf16().chain(Some(0)).collect();
+        let done = Handle::new(unsafe { CreateEventW(null_mut(), 1, 0, name.as_ptr()) }).unwrap();
+        let (sent, result) = std::sync::mpsc::channel();
+        let helper = std::thread::spawn(move || {
+            let parent = Handle::new(unsafe { OpenProcess(SYNCHRONIZE, 0, std::process::id()) }).unwrap();
+            sent.send(wait_for_broker_or_parent(&token, &parent).unwrap()).unwrap();
+            assert!(alive(&parent).unwrap());
+        });
+        assert_eq!(result.recv_timeout(Duration::from_millis(250)), Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        checked(unsafe { SetEvent(done.0) }).unwrap();
+        assert!(!result.recv_timeout(Duration::from_secs(2)).unwrap());
+        helper.join().unwrap();
+    }
+
+    #[test]
+    fn a_closed_parent_allows_the_candidate_startup_phase() {
+        let closed = Handle::new(unsafe { CreateEventW(null_mut(), 1, 1, std::ptr::null()) }).unwrap();
+        assert!(wait_for_broker_or_parent("test-parent-closed", &closed).unwrap());
+    }
 
     #[test]
     fn rehomes_only_named_shortcuts_with_the_exact_legacy_target() {

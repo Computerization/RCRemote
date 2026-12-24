@@ -26,6 +26,7 @@ pub enum Action {
     Back,
     Settings,
     Join,
+    Manage,
     Login,
     Logout(SignOut),
     Connect,
@@ -174,6 +175,11 @@ impl Page {
                 if button(ui, label, menu_width, !state.signed_in, true) {
                     action = Some(Action::Join);
                 }
+                if management_console_origin(state).is_some()
+                    && button(ui, tr!("组织管理", "Organization Management"), menu_width, false, true)
+                {
+                    action = Some(Action::Manage);
+                }
                 if button(ui, tr!("设置", "Settings"), menu_width, false, true) {
                     action = Some(Action::Settings);
                 }
@@ -301,16 +307,10 @@ impl Page {
                     ));
                 }
                 ui.separator();
-                if let Some(origin) = management_console_origin(&agent.state) {
+                if management_console_origin(&agent.state).is_some() {
                     if button(ui, tr!("打开管理面板", "Open Management Console"), 190.0, false, true) {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
-                            "{origin}/api/v1/admin/console"
-                        )));
+                        action = Some(Action::Manage);
                     }
-                    help(ui, tr!(
-                        "在浏览器中使用组织管理员的 GitHub 账号登录。管理权限由服务端验证。",
-                        "Sign in with an organization administrator's GitHub account in your browser. The service verifies management permissions."
-                    ));
                 }
                 self.device_profile(ui, agent);
                 if button(ui, tr!("退出组织服务", "Leave Organization"), 144.0, false, !agent.state.busy) {
@@ -446,7 +446,7 @@ impl Page {
     }
 }
 
-fn management_console_origin(state: &State) -> Option<String> {
+pub(super) fn management_console_origin(state: &State) -> Option<String> {
     (state.signed_in && state.online && state.administrator)
         .then(|| rcremote::hub::service_url(&state.settings.url).ok())
         .flatten()

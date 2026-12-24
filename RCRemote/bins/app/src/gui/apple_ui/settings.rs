@@ -121,6 +121,7 @@ impl Controller {
                     Action::InstallUpdate,
                     tr!("安装并重启", "Install and Restart"),
                 ),
+                UpdateStatus::Installing(_) => (status.label(), Action::CheckUpdate, check),
             };
             let available = status.can_check() || action == Action::InstallUpdate;
             let mut auto = self.snapshot.auto_update;

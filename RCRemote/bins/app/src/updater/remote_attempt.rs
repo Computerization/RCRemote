@@ -59,13 +59,13 @@ fn previous(dir: &Path, id: &str, running: &str) -> io::Result<Option<&'static s
     }
 }
 
-pub(super) fn install_once(
+pub(super) fn install_once<T>(
     dir: &Path,
     id: &str,
     target: &str,
     running: &str,
-    handoff: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+    handoff: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     let newer = target.strip_prefix('v').and_then(version_tuple)
         .zip(version_tuple(running))
         .is_some_and(|(target, running)| target > running);
@@ -102,7 +102,7 @@ mod tests {
         assert_eq!(previous(&dir, id, "1.8.40").unwrap(), Some("failed"));
         assert_eq!(previous(&dir, id, "1.8.41").unwrap(), Some("updated"));
         assert_eq!(previous(&dir, id, "1.8.50").unwrap(), Some("updated"));
-        assert!(install_once(&dir, id, "v1.8.42", "1.8.40", || panic!("replayed")).is_err());
+        assert!(install_once::<()>(&dir, id, "v1.8.42", "1.8.40", || panic!("replayed")).is_err());
         install_once(&dir, "new-request", "v1.8.41", "1.8.40", || Ok(())).unwrap();
         fs::remove_file(attempt_path(&dir, id).unwrap()).unwrap();
         fs::remove_file(attempt_path(&dir, "new-request").unwrap()).unwrap();
@@ -113,11 +113,11 @@ mod tests {
     fn failed_handoff_can_retry_and_older_versions_never_arm() {
         let dir = std::env::temp_dir().join(rcremote::crypto::gen_token());
         let id = "remote-1";
-        let fail = || panic!("ineligible release reached installer");
+        let fail = || -> Result<(), String> { panic!("ineligible release reached installer") };
         assert!(install_once(&dir, id, "v1.8.39", "1.8.40", fail).is_err());
         assert!(install_once(&dir, id, "v1.8.40", "1.8.40", fail).is_err());
         assert!(!dir.exists());
-        assert!(install_once(&dir, id, "v1.8.41", "1.8.40", || Err("helper failed".into())).is_err());
+        assert!(install_once::<()>(&dir, id, "v1.8.41", "1.8.40", || Err("helper failed".into())).is_err());
         assert_eq!(previous(&dir, id, "1.8.40").unwrap(), None);
         install_once(&dir, id, "v1.8.41", "1.8.40", || Ok(())).unwrap();
         fs::remove_file(attempt_path(&dir, id).unwrap()).unwrap();

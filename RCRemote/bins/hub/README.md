@@ -76,7 +76,9 @@ rcrrelay --managed --port 9100 --public-address relay.example.org:9100 \
 
 组织服务使用 `managed.key`。独立入口启动时输出 `RCR-NODE:…`，将它交给需要登记到独立入口的 Windows 被控端。两个入口分别限制房间数。组织调度只统计托管端口的用量，部署在同一条网络上时，请为独立入口预留带宽。可用 `--quiet-invite` 避免将接入码写入服务日志。
 
-## 浏览器管理面板
+## 组织管理面板
+
+Windows 和 macOS 客户端会在账号菜单和组织服务页为在线的组织管理员显示管理入口。管理操作在 RCRemote 内进行，首次打开后按界面提示完成独立的 GitHub 管理授权。
 
 管理员可以打开组织 HTTPS 地址下的 `/api/v1/admin/console`，例如 `https://remote.example.org/api/v1/admin/console`。使用组织接入码完成 GitHub 登录后，Hub 会检查该账号的管理权限。也可使用 `admin_key_file` 内容恢复访问。主动锁定面板会撤销当前的短期管理令牌。
 

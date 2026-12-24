@@ -415,6 +415,17 @@ impl Agent {
         self.send(Command::CancelLogin);
     }
 
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) fn admin_join_code(&self, origin: &str) -> Option<String> {
+        let profile = self.local_profile.load().ok()?;
+        if !self.state.online || !self.state.administrator || profile.token.is_none()
+            || profile.github_id != self.state.github_id || profile.url != origin
+        {
+            return None;
+        }
+        rcremote::hub::join_code(origin, profile.join_secret.as_deref()).ok()
+    }
+
     pub fn logout(&mut self) -> Result<(), String> {
         let profile = self.local_profile.leave(&self.state.settings).map_err(local_profile_error)?;
         #[cfg(windows)]

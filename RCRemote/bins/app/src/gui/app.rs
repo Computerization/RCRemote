@@ -157,6 +157,8 @@ pub struct Controller {
     account_from: Page,
     organization: hub::Agent,
     organization_page: organization::Page,
+    #[cfg(any(windows, target_os = "macos"))]
+    admin_panel: Option<super::admin_panel::Panel>,
     organization_from: Page,
     relay_from: Page,
     native_styles: theme::NativeStyles,
@@ -190,6 +192,8 @@ impl Controller {
             account_from: Page::Home,
             organization,
             organization_page,
+            #[cfg(any(windows, target_os = "macos"))]
+            admin_panel: None,
             organization_from: Page::Home,
             relay_from: Page::Home,
             native_styles: theme::NativeStyles::default(),
@@ -383,6 +387,14 @@ impl Controller {
         let previous_owner = self.organization.state.github_id;
         let events = self.organization.poll();
         let state = &self.organization.state;
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.admin_panel.as_ref().is_some_and(|panel| {
+            let origin = organization::management_console_origin(state);
+            !panel.matches(origin.as_deref(), state.github_id)
+        }) {
+            self.admin_panel = None;
+            self.toast.push(tr!("组织管理已关闭，请检查组织连接和管理员权限。", "Management was closed. Check your organization connection and administrator access."));
+        }
         if was_signed_in && (!state.signed_in || previous_owner != state.github_id) {
             self.backend.cancel_remote_update();
             self.pending_update = None;
@@ -467,6 +479,20 @@ impl Controller {
             Org::Back => self.run(ctx, Action::Back, None),
             Org::Settings => self.run(ctx, Action::Settings, None),
             Org::Join => self.run(ctx, Action::Organization, None),
+            Org::Manage => {
+                if let Some(origin) = organization::management_console_origin(&self.organization.state) {
+                    #[cfg(any(windows, target_os = "macos"))]
+                    {
+                        self.admin_panel = Some(super::admin_panel::Panel::new(
+                            self.organization.admin_join_code(&origin), origin,
+                            self.organization.state.github_id,
+                        ));
+                        ctx.request_repaint();
+                    }
+                    #[cfg(not(any(windows, target_os = "macos")))]
+                    ctx.open_url(egui::OpenUrl::new_tab(format!("{origin}/api/v1/admin/console")));
+                }
+            }
             Org::Connect => self.connect(),
             Org::Cancel => self.run(ctx, Action::CancelConnect, None),
             Org::Login => {
@@ -946,13 +972,22 @@ impl Controller {
 }
 
 impl Controller {
-    /// One frame: rebuild the snapshot, paint the page, then take input.
+    #[cfg(test)]
     fn frame(&mut self, ctx: &Context, style: theme::ThemeStyle) {
+        self.draw_frame(ctx, style, None);
+    }
+
+    /// One frame: rebuild the snapshot, paint the page, then take input.
+    fn draw_frame(&mut self, ctx: &Context, style: theme::ThemeStyle, _frame: Option<&eframe::Frame>) {
         self.refresh();
         let close_modal = self.backend.handle_window(ctx);
         // Account, sessions, host state and update handoffs run before this
         // point. Only skip painting and animating the hidden launcher.
         if self.backend.root_hidden() {
+            #[cfg(any(windows, target_os = "macos"))]
+            if let Some(panel) = self.admin_panel.as_mut() {
+                panel.hide();
+            }
             self.menu = None;
             self.local_options_pressed = false;
             return;
@@ -967,6 +1002,17 @@ impl Controller {
             }
         }
         let close_modal = close_modal || update_modal;
+        #[cfg(any(windows, target_os = "macos"))]
+        if let (Some(frame), Some(panel)) = (_frame, self.admin_panel.as_mut()) {
+            if close_modal || self.snapshot.update_prompt.is_some() {
+                panel.hide();
+            } else {
+                if !panel.draw(ctx, frame) {
+                    self.admin_panel = None;
+                }
+                return;
+            }
+        }
         if close_modal {
             // The dialog has handled its buttons and Escape. A losing-focus
             // editor must not see the same Enter, paste, or IME event below.
@@ -1329,12 +1375,12 @@ impl Controller {
 }
 
 impl eframe::App for Controller {
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         self.native_styles.sync(ctx);
         self.update_account(ctx);
         self.update_organization(ctx);
         self.update_sessions(ctx);
-        self.frame(ctx, theme::theme_style());
+        self.draw_frame(ctx, theme::theme_style(), Some(frame));
     }
 }
 

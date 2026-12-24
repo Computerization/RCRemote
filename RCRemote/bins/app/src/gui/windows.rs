@@ -21,7 +21,7 @@ use eframe::egui::{self, Context};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::net::SocketAddrV4;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HWND;
 
@@ -46,6 +46,7 @@ pub struct WindowsBackend {
     downloads: Option<Receiver<UpdateEvent>>,
     available_update: Option<Release>,
     ready_update: Option<Update>,
+    install_result: Option<Receiver<Result<(), String>>>,
     unattended_install: bool,
     update_prompt: bool,
     deferred_update: String,
@@ -72,6 +73,7 @@ impl WindowsBackend {
             downloads: None,
             available_update: None,
             ready_update: None,
+            install_result: None,
             unattended_install: false,
             update_prompt: false,
             deferred_update: String::new(),
@@ -131,6 +133,7 @@ impl WindowsBackend {
             downloads: None,
             available_update: None,
             ready_update: None,
+            install_result: None,
             unattended_install: false,
             update_prompt: false,
             deferred_update: std::fs::read_to_string(update_reminder_path()).unwrap_or_default(),
@@ -148,7 +151,7 @@ impl WindowsBackend {
     fn poll_updates(&mut self) {
         while let Some((automatic, event)) = self.update_checks.as_ref().and_then(|checks| checks.events.try_recv().ok()) {
             if (automatic && !self.auto_update) || self.downloads.is_some()
-                || self.ready_update.is_some() || self.remote_updates.active()
+                || self.ready_update.is_some() || self.install_result.is_some() || self.remote_updates.active()
             {
                 continue;
             }
@@ -238,21 +241,50 @@ impl WindowsBackend {
 
     fn install_update(&mut self, ctx: &Context) {
         if let Some(update) = self.ready_update.take() {
-            let version = update.version.clone();
+            let request = self.remote_updates.id().map(str::to_owned);
             let unattended = std::mem::take(&mut self.unattended_install);
-            rcremote::info!("[update] handoff_start version={version}");
-            let result = match self.remote_updates.id() {
-                Some(id) => update.install_after_exit_for_request(id),
-                None if unattended => update.install_unattended(),
-                None => update.install_after_exit(),
-            };
+            self.update_status = UpdateStatus::Installing(update.version.clone());
+            let (tx, rx) = mpsc::channel();
+            self.install_result = Some(rx);
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let version = update.version.clone();
+                rcremote::info!("[update] handoff_start version={version}");
+                let result = match request.as_deref() {
+                    Some(id) => update.install_for_request(id),
+                    None if unattended => update.install_unattended(),
+                    None => update.install(),
+                };
+                let result = result.and_then(|handoff| {
+                    rcremote::info!("[update] handoff_ready version={version}");
+                    if let updater::InstallHandoff::Background(mut helper) = handoff {
+                        // Setup closes the desktop after verifying its payload.
+                        // If it fails earlier, the helper exits and the desktop stays open.
+                        let status = helper.wait().map_err(|e| e.to_string())?;
+                        if !status.success() {
+                            return Err(tr!("后台安装未完成，可以重新检查更新。", "Background installation did not finish. Check for updates to retry.").into());
+                        }
+                    }
+                    Ok(())
+                });
+                if let Err(error) = &result {
+                    rcremote::warn2!("[update] handoff_failed version={version} error={error}");
+                }
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            });
+        }
+        if let Some(result) = self.install_result.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err("Update worker stopped unexpectedly".into())),
+        }) {
+            self.install_result = None;
             if let Err(error) = result {
                 self.update_status = UpdateStatus::Failed;
                 self.remote_updates.finish("failed");
-                rcremote::warn2!("[update] handoff_failed version={version} error={error}");
-                self.notice = tr!(format!("无法安装更新 / {error}"), format!("Could not install the update / {error}"));
+                self.notice = error;
             } else {
-                rcremote::info!("[update] handoff_ready version={version}");
                 self.remote_updates.handed_off();
                 self.quit(ctx);
             }
@@ -297,7 +329,7 @@ impl Backend for WindowsBackend {
         }
         let Some(checks) = self.update_checks.as_ref().filter(|_| {
             !self.closing && !self.remote_updates.active()
-                && self.downloads.is_none() && self.ready_update.is_none()
+                && self.downloads.is_none() && self.ready_update.is_none() && self.install_result.is_none()
         }) else {
             self.remote_updates.report(id, "failed");
             return;
@@ -313,7 +345,7 @@ impl Backend for WindowsBackend {
     }
 
     fn cancel_remote_update(&mut self) {
-        if self.remote_updates.active() {
+        if self.remote_updates.active() && self.install_result.is_none() {
             self.remote_updates = Default::default();
             self.downloads = None;
             self.ready_update = None;

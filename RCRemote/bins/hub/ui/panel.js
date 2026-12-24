@@ -780,7 +780,7 @@ import { createListCollapse } from "./list-collapse.js";
     for (const id of ["operation-status", "refresh-status", "action-error"]) feedback(id);
     setUnlocked(false);
     feedback("login-status", message, tone);
-    if (focus) key.focus();
+    if (focus) (document.documentElement?.dataset.rcrDesktop ? byId("github-start") : key).focus();
   }
 
   async function refresh(current, initial = false) {
@@ -796,7 +796,7 @@ import { createListCollapse } from "./list-collapse.js";
     current.refreshing = false;
     if (overview.reason?.status === 401 || overview.reason?.status === 403 || updates.reason?.status === 401) {
       lock(current.github
-        ? "此 GitHub 会话缺少管理员权限或已失效，请重新登录或使用管理员密钥。"
+        ? "此 GitHub 会话缺少管理员权限或已失效，请重新登录。"
         : "管理员密钥无效或访问已被撤销，请重新解锁。", "error");
       return;
     }
