@@ -26,6 +26,7 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, GetSystemMetricsForDpi, SetThreadDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub(crate) const MAX_WINDOWS: usize = 96;
@@ -85,9 +86,13 @@ impl Window {
         HWND(self.handle as *mut _)
     }
 
+    fn exists(self) -> bool {
+        Self::from_handle(self.hwnd()) == Some(self)
+    }
+
     pub(crate) fn visible(self) -> bool {
         let hwnd = self.hwnd();
-        if Self::from_handle(hwnd) != Some(self) || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        if !self.exists() || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             return false;
         }
         let mut cloaked = 0u32;
@@ -97,6 +102,10 @@ impl Window {
                 && cloaked == 0
                 && (GetWindowDisplayAffinity(hwnd, &mut affinity).is_err() || affinity == 0)
         }
+    }
+
+    pub(crate) fn temporarily_hidden(self) -> bool {
+        !self.visible() && self.exists()
     }
 
     pub(crate) fn title(self) -> String {
@@ -136,15 +145,27 @@ impl Window {
         if foreground != self.hwnd()
             && unsafe { GetAncestor(foreground, GA_ROOTOWNER) } == self.hwnd()
         {
-            if let Some(dialog) = Self::from_handle(foreground).filter(|w| w.visible()) {
+            if let Some(dialog) = self.owned_dialog(foreground) {
                 return dialog;
             }
         }
         // Keep an owned dialog in view if an unrelated local app takes focus.
         let popup = unsafe { GetLastActivePopup(self.hwnd()) };
-        Self::from_handle(popup)
-            .filter(|w| w.visible() && !w.minimized() && !w.title().is_empty())
-            .unwrap_or(self)
+        self.owned_dialog(popup).unwrap_or(self)
+    }
+
+    fn owned_dialog(self, hwnd: HWND) -> Option<Self> {
+        let dialog = Self::from_handle(hwnd)?;
+        if dialog == self || !dialog.visible() || dialog.minimized() {
+            return None;
+        }
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        if style & WS_EX_NOACTIVATE.0 != 0 {
+            return None;
+        }
+        let owner_enabled = unsafe { IsWindowEnabled(self.hwnd()) }.as_bool();
+        // Untitled transient popups must not take over the mirrored view.
+        (!owner_enabled || !dialog.title().is_empty()).then_some(dialog)
     }
 
     pub(crate) fn bounds(self) -> Option<RECT> {
@@ -183,8 +204,12 @@ impl Window {
         let hwnd = self.hwnd();
         let mut outer = RECT::default();
         unsafe {
+            if GetAncestor(hwnd, GA_ROOTOWNER) != hwnd {
+                return;
+            }
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-            if style & WS_THICKFRAME.0 == 0 {
+            if !allows_resize(style) {
+                rcremote::dbg2!("window_resize_fixed_frame requested={}x{}", width, height);
                 return;
             }
             let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -198,25 +223,47 @@ impl Window {
                 if GetWindowPlacement(hwnd, &mut placement).is_ok() {
                     let dpi = GetDpiForWindow(hwnd);
                     let padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
-                    let horizontal = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padding;
-                    let vertical = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + padding;
+                    let (horizontal, vertical) = if style & WS_THICKFRAME.0 != 0 {
+                        (GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padding,
+                         GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + padding)
+                    } else {
+                        (0, 0)
+                    };
                     placement.rcNormalPosition.right = placement.rcNormalPosition.left + width as i32 + 2 * horizontal;
                     placement.rcNormalPosition.bottom = placement.rcNormalPosition.top + height as i32 + vertical;
                     placement.flags = WPF_ASYNCWINDOWPLACEMENT;
                     placement.showCmd = SW_SHOWNORMAL.0 as u32;
-                    let _ = SetWindowPlacement(hwnd, &placement);
+                    if let Err(error) = SetWindowPlacement(hwnd, &placement) {
+                        rcremote::warn2!("window_resize_restore_failed code={:#x}", error.code().0);
+                    }
                 }
-            } else if (bounds.right - bounds.left, bounds.bottom - bounds.top) != (width as i32, height as i32)
-                && GetWindowRect(hwnd, &mut outer).is_ok()
-            {
+            } else if GetWindowRect(hwnd, &mut outer).is_ok() {
                 let trim_x = (outer.right - outer.left - (bounds.right - bounds.left)).max(0);
                 let trim_y = (outer.bottom - outer.top - (bounds.bottom - bounds.top)).max(0);
-                let _ = SetWindowPos(hwnd, None, 0, 0, width as i32 + trim_x, height as i32 + trim_y,
-                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                // Enqueue even a request for the current size. A preceding
+                // asynchronous resize might still be waiting on the app thread.
+                if let Err(error) = SetWindowPos(hwnd, None, 0, 0, width as i32 + trim_x, height as i32 + trim_y,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) {
+                    rcremote::warn2!("window_resize_native_failed code={:#x}", error.code().0);
+                }
             }
             if !previous.is_invalid() { let _ = SetThreadDpiAwarenessContext(previous); }
         }
     }
+}
+
+fn allows_resize(style: u32) -> bool {
+    // Apps with custom chrome can advertise maximization without a native sizing frame.
+    style & WS_THICKFRAME.0 != 0
+        || (style & WS_CAPTION.0 != WS_CAPTION.0 && style & WS_MAXIMIZEBOX.0 != 0)
+}
+
+#[cfg(test)]
+#[test]
+fn custom_chrome_with_maximize_can_resize_but_fixed_dialogs_cannot() {
+    assert!(allows_resize(WS_OVERLAPPEDWINDOW.0));
+    assert!(allows_resize((WS_POPUP | WS_SYSMENU | WS_MAXIMIZEBOX).0));
+    assert!(!allows_resize((WS_POPUP | WS_CAPTION | WS_SYSMENU).0));
 }
 
 pub(crate) fn catalog() -> Vec<(Window, String)> {
@@ -275,10 +322,16 @@ impl Stream {
     }
 
     pub(crate) fn grab(&mut self) -> Result<Option<Pixels>, String> {
-        let target = self.root.active_surface();
         if !self.root.visible() {
+            if self.root.exists() {
+                if self.source.is_some() {
+                    self.suspend();
+                }
+                return Ok(None);
+            }
             return Err("window closed or unavailable".into());
         }
+        let target = self.root.active_surface();
         let Some(bounds) = target.bounds() else {
             return if self.source.is_none() && self.waiting_since.elapsed() < Duration::from_secs(4)
             {
@@ -298,6 +351,10 @@ impl Stream {
         }
         let source = self.source.as_mut().unwrap();
         if source.closed.load(Ordering::Acquire) {
+            if target != self.root {
+                self.suspend();
+                return Ok(None);
+            }
             return Err("window capture closed".into());
         }
         let pixels = source
@@ -651,6 +708,35 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(handle.window_cursor(), expected);
+    }
+
+    #[test]
+    #[ignore = "requires an unlocked Windows desktop"]
+    fn hiding_a_live_window_keeps_its_stream_open() {
+        let (window, gui) = fixture(false, WS_EX_NOACTIVATE);
+        let mut stream = Stream {
+            root: window,
+            source: None,
+            buffered: Vec::new(),
+            waiting_since: Instant::now(),
+        };
+        let _ = unsafe { ShowWindowAsync(window.hwnd(), SW_HIDE) };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !window.temporarily_hidden() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let hidden = window.temporarily_hidden();
+        let waiting = matches!(stream.grab(), Ok(None));
+        let _ = unsafe { ShowWindowAsync(window.hwnd(), SW_SHOWNOACTIVATE) };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !window.visible() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let shown = window.visible();
+        unsafe { PostMessageW(window.hwnd(), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
+        gui.join().unwrap();
+        assert!(hidden && waiting && shown);
+        assert!(stream.grab().is_err());
     }
 
     #[test]

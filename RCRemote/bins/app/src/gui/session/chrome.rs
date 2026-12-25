@@ -253,7 +253,7 @@ pub(super) fn caption_drag(ui: &egui::Ui, picture: Rect, dock: Rect) -> bool {
     let half = (picture.width() * 0.22).min(260.0);
     let caption = Rect::from_min_max(
         egui::pos2(center - half, picture.top()),
-        egui::pos2(center + half, picture.top() + 27.0),
+        egui::pos2(center + half, picture.top() + 44.0),
     ).intersect(screen.shrink(EDGE));
     let owns = |pos| caption.contains(pos) && !dock.contains(pos);
     let (hover, pressed) = ctx.input(|i| (
@@ -305,7 +305,10 @@ fn visible_caption_owns_drag_in_a_letterboxed_view() {
     let dock = Rect::from_min_size(egui::pos2(430.0, 40.0), egui::vec2(44.0, 44.0));
     for (pos, expected) in [
         (egui::pos2(385.0, 55.0), true),
+        (egui::pos2(385.0, 77.0), true),
+        (egui::pos2(385.0, 85.0), false),
         (egui::pos2(440.0, 55.0), false),
+        (egui::pos2(440.0, 77.0), false),
         (egui::pos2(690.0, 55.0), false),
         (egui::pos2(385.0, 120.0), false),
     ] {

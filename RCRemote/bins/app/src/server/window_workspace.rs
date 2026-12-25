@@ -70,7 +70,9 @@ fn stream(state: &Mutex<SessionState>, writer: &mut ConnWriter) -> std::io::Resu
         let picture_kbps = (kbps / requested.len().max(1) as u32).max(1);
         captures.retain(|id, _| requested.contains_key(id));
         for (id, root) in requested {
-            if !normal_desktop() || (root.minimized() && captures.contains_key(&id)) {
+            if !normal_desktop()
+                || ((root.minimized() || root.temporarily_hidden()) && captures.contains_key(&id))
+            {
                 let should_notify = captures.get_mut(&id).is_some_and(|capture| {
                     if capture.paused {
                         return false;
@@ -150,7 +152,8 @@ fn stream(state: &Mutex<SessionState>, writer: &mut ConnWriter) -> std::io::Resu
                 size,
             };
             if previous != Some(surface) {
-                rcremote::info!("workspace_window_surface id={id} epoch={epoch} width={} height={}", size.0, size.1);
+                rcremote::info!("workspace_window_surface id={id} epoch={epoch} width={} height={} owned_dialog={}",
+                    size.0, size.1, pixels.window != root);
                 remove_surface(&mut locked, id);
                 locked.windows.extra_surfaces.insert(id, surface);
             }

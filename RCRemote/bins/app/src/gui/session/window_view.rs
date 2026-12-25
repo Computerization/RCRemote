@@ -43,6 +43,7 @@ pub(super) struct ResizeSync {
     settle: Option<(egui::Vec2, f64)>,
     pending: Option<ResizeIntent>,
     picture_scale: Option<f32>,
+    next_update: f64,
     suspended: bool,
 }
 
@@ -54,6 +55,10 @@ struct ResizeIntent {
 }
 
 impl ResizeSync {
+    const ATTEMPTS: u8 = 4;
+    const UPDATE_INTERVAL: f64 = 0.10;
+    const RETRY_INTERVAL: f64 = 0.40;
+
     pub(super) fn fit(&mut self, ctx: &Context, next: egui::Vec2) {
         self.settle = Some((next, ctx.input(|input| input.time) + 0.25));
         self.pending = None;
@@ -97,32 +102,43 @@ impl ResizeSync {
             self.pending = Some(ResizeIntent {
                 size: [picture.x.round().max(1.0) as u32, picture.y.round().max(1.0) as u32],
                 scale: self.pending.as_ref().and_then(|pending| pending.scale).or(self.picture_scale),
-                send_at: time + 0.10,
-                remaining: 3,
+                send_at: time.max(self.next_update),
+                remaining: Self::ATTEMPTS,
             });
         }
         let pending = self.pending.as_mut()?;
-        // Windows can round a DPI-virtualized application's visible bounds.
-        if remote.is_some_and(|[width, height]| {
-            width.abs_diff(pending.size[0]) <= 1 && height.abs_diff(pending.size[1]) <= 1
-        }) {
-            self.pending = None;
-            return None;
-        }
         if time < pending.send_at {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(pending.send_at - time));
             return None;
         }
-        if pending.remaining == 0 {
+        let remote = remote?;
+        // A frame at the starting size may still be in flight during a reversal.
+        // Send the new intent before using a matching picture as confirmation.
+        if pending.remaining < Self::ATTEMPTS
+            && remote[0].abs_diff(pending.size[0]) <= 1
+            && remote[1].abs_diff(pending.size[1]) <= 1
+        {
             self.pending = None;
             return None;
         }
-        // A request tagged with the preceding epoch may reach the host after
-        // it changes size. Keep the final intent until a matching frame arrives.
-        remote?;
+        if pending.remaining == 0 {
+            rcremote::info!("window_resize_unconfirmed requested={}x{} actual={}x{}",
+                pending.size[0], pending.size[1], remote[0], remote[1]);
+            // A fixed-size window or an app's minimum size can reject the request.
+            // Bring the viewport back to the measured picture size where it fits.
+            let monitor = ctx.input(|input| input.viewport().monitor_size).unwrap_or(inner);
+            let border = egui::Vec2::splat(2.0 * chrome::BORDER);
+            let picture = egui::vec2(remote[0] as f32, remote[1] as f32) / scale;
+            let fit = (monitor - border).max(egui::Vec2::splat(1.0));
+            let factor = (fit.x / picture.x).min(fit.y / picture.y).min(1.0);
+            self.fit(ctx, picture * factor + border);
+            return None;
+        }
+        // Coalesce rapid movement without delaying every update until release.
         pending.remaining -= 1;
-        pending.send_at = time + 0.35;
-        ctx.request_repaint_after(std::time::Duration::from_secs_f64(0.35));
+        self.next_update = time + Self::UPDATE_INTERVAL;
+        pending.send_at = time + Self::RETRY_INTERVAL;
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(Self::RETRY_INTERVAL));
         Some(pending.size)
     }
 
@@ -180,9 +196,6 @@ impl WindowView {
     pub(super) fn surface(&mut self, request: u32, epoch: u32, title: String) -> bool {
         if self.request != request || request == 0 {
             return false;
-        }
-        if self.title != title {
-            self.resize.pending = None;
         }
         self.epoch = epoch;
         self.title_dirty |= self.title != title;
@@ -242,14 +255,16 @@ fn final_resize_survives_a_new_frame_epoch_and_uses_current_client_area() {
     let previous = Some([396, 296]);
     let target = Some([534, 296]);
     step(400.0, 0.0, previous, None);
-    step(520.0, 0.10, previous, None);
+    step(520.0, 0.10, previous, Some([516, 296]));
     step(538.0, 0.14, previous, None);
-    step(538.0, 0.26, previous, target);
-    step(538.0, 0.63, None, None);
+    step(538.0, 0.21, previous, target);
+    step(538.0, 0.64, None, None);
     step(538.0, 0.68, Some([516, 296]), target);
     let rounded = Some([535, 295]);
     step(538.0, 0.74, rounded, None);
     step(538.0, 1.20, rounded, None);
+    step(400.0, 1.30, previous, previous);
+    step(400.0, 1.72, previous, None);
 }
 
 impl Session {

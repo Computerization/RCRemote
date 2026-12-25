@@ -4,6 +4,12 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.5
+
+- **Move windows.** Drag from the lower half of the app title bar's center to move its local view. App menus, caption buttons, and the floating controls stay usable.
+- **Resize windows.** The controller sends the latest size while you drag and checks the resulting picture after you release. If the app constrains its size, the view adjusts its frame to the actual picture.
+- **Restore windows.** Additional views pause when the remote app temporarily hides and resume when it reappears. Untitled transient popups stay off the mirrored view while the main window remains interactive.
+
 ## v1.9.4
 
 - **Organization management.** Windows and macOS clients show an in-app console in the account menu and organization page for online administrators. After GitHub admin authorization, administrators can manage users, devices, relays, sessions, policies, and audit records inside RCRemote. The Linux client opens the console in a browser.
