@@ -4,7 +4,7 @@ use crate::{router, App};
 use rcremote::hub::{
     ConnectRequest, ConnectionMethod, HostOffer, Outgoing, Phase, Report, SyncReply, SyncRequest,
 };
-use reqwest::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
+use reqwest::header::{CACHE_CONTROL, CONTENT_TYPE};
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -113,7 +113,6 @@ impl TestHub {
             admin_github_users: Arc::new(
                 accounts_enabled.then_some(ACCOUNT_ADMIN_ID).into_iter().collect(),
             ),
-            admin_logins: Arc::default(),
             allow_any_github_user: false,
             diagnostics_reader: key_enabled.then(|| token_hash("cccccccccccccccccccccccccccccccc")),
             operations_reader: key_enabled.then(|| token_hash(OPERATIONS_KEY)),
@@ -132,16 +131,6 @@ impl TestHub {
             server,
             app,
         }
-    }
-
-    fn admin_token(&self, id: u64, now: Instant) -> Result<String, axum::http::StatusCode> {
-        let reply = super::login::finish(&self.app, crate::oauth::VerifiedIdentity {
-            github_id: id,
-            account: format!("fixture-{id}"),
-            display_name: String::new(),
-        }, now)?;
-        let rcremote::hub::LoginReply::Authorized { token, .. } = reply else { unreachable!() };
-        Ok(token)
     }
 
     fn request(&self, method: Method, path: &str, key: Option<&str>) -> RequestBuilder {
@@ -254,43 +243,15 @@ impl Drop for TestHub {
 }
 
 #[tokio::test]
-async fn public_console_assets_are_uncached_and_have_a_restrictive_csp() {
+async fn web_management_routes_are_removed() {
     let hub = TestHub::start(true).await;
-    for (path, mime) in [
-        ("console", "text/html"),
-        ("console/panel.css", "text/css"),
-        ("console/panel.js", "text/javascript"),
-        ("console/directory.js", "text/javascript"),
-        ("console/list-collapse.js", "text/javascript"),
-    ] {
-        let response = hub.request(Method::GET, path, None).send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "{path}");
-        let headers = response.headers();
-        let content_type = headers[CONTENT_TYPE].to_str().unwrap();
-        assert_eq!(content_type.split(';').next(), Some(mime), "{path}");
-        assert_eq!(headers[CACHE_CONTROL], "no-store", "{path}");
-        let csp = headers[CONTENT_SECURITY_POLICY].to_str().unwrap();
-        let directives: Vec<_> = csp.split(';').map(str::trim).collect();
-        for directive in [
-            "default-src 'none'",
-            "style-src 'self'",
-            "script-src 'self'",
-            "connect-src 'self'",
-            "frame-ancestors 'none'",
-            "base-uri 'none'",
-            "form-action 'none'",
-        ] {
-            assert!(
-                directives.contains(&directive),
-                "{path} missing {directive}"
-            );
-        }
-        let body = response.text().await.unwrap();
-        assert!(!body.trim().is_empty(), "{path}");
-        if path == "console" {
-            assert!(body.contains("panel.css"));
-            assert!(body.contains("panel.js"));
-        }
+    for path in ["console", "console/panel.js", "console/login.js", "console/directory.js"] {
+        let response = hub.request(Method::GET, path, Some(ADMIN_KEY)).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    for path in ["login", "login/poll", "logout"] {
+        let response = hub.request(Method::POST, path, Some(ADMIN_KEY)).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
     }
 }
 
@@ -324,7 +285,7 @@ async fn scoped_management_access_matrix() {
         (Some(DIAGNOSTICS_TOKEN), [false, false, true]),
         (Some(OPERATIONS_KEY), [false, false, false]),
         (Some(OTHER_KEY), [false, false, false]),
-        (Some(DEVICE_TOKEN), [false, false, false]),
+        (Some(DEVICE_TOKEN), [true, true, true]),
         (Some("rcr-ops-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), [false, false, false]),
         (Some("rcr-ops-cccccccccccccccccccccccccccccccc"), [false, false, false]),
         (Some("rcr-metrics-dddddddddddddddddddddddddddddddd"), [false, false, false]),
@@ -836,11 +797,8 @@ async fn github_admin_requires_a_live_session_and_cannot_grant_itself_privileges
         .unwrap()
         .unwrap();
 
-    let now = Instant::now();
-    let admin = hub.admin_token(ACCOUNT_ADMIN_ID, now).unwrap();
-    let owner = hub.admin_token(OWNER_ID, now).unwrap();
-    assert_eq!(hub.admin_token(VIP_ID, now), Err(StatusCode::FORBIDDEN));
-    assert!(!hub.registered(&admin));
+    let admin = device.as_str();
+    let owner = DEVICE_TOKEN;
     let overview = |token| hub.request(Method::GET, "overview", Some(token));
     let sync = |token| {
         let base = hub.base.strip_suffix("/admin").unwrap();
@@ -861,17 +819,12 @@ async fn github_admin_requires_a_live_session_and_cannot_grant_itself_privileges
         .send()
         .await
         .unwrap();
-    assert_eq!(forged_id.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(overview(&device).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(forged_id.status(), StatusCode::FORBIDDEN);
+    assert_eq!(overview(admin).send().await.unwrap().status(), StatusCode::OK);
     assert_eq!(overview(ADMIN_KEY).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(overview(DEVICE_TOKEN).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(overview(&owner).send().await.unwrap().status(), StatusCode::OK);
-    assert_eq!(
-        hub.request(Method::GET, "console/login.js", None).send().await.unwrap().status(),
-        StatusCode::OK,
-    );
+    assert_eq!(overview(owner).send().await.unwrap().status(), StatusCode::OK);
 
-    let users: Value = hub.request(Method::GET, "users", Some(&admin))
+    let users: Value = hub.request(Method::GET, "users", Some(admin))
         .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     let users = users["items"].as_array().unwrap();
     for (id, role, administrator) in [
@@ -892,51 +845,34 @@ async fn github_admin_requires_a_live_session_and_cannot_grant_itself_privileges
         (&admin_path, json!({"role": "vip"}), StatusCode::FORBIDDEN),
         (&admin_path, json!({"role": "owner"}), StatusCode::CONFLICT),
     ] {
-        let response = hub.request(Method::PATCH, path, Some(&admin)).json(&body).send().await.unwrap();
+        let response = hub.request(Method::PATCH, path, Some(admin)).json(&body).send().await.unwrap();
         assert_eq!(response.status(), expected, "{path}: {body}");
     }
-    let response = hub.request(Method::PATCH, "policy", Some(&admin))
+    let response = hub.request(Method::PATCH, "policy", Some(admin))
         .json(&json!({"admission_percent": 90})).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    let snapshot: Value = overview(&admin).send().await.unwrap().json().await.unwrap();
+    let snapshot: Value = overview(admin).send().await.unwrap().json().await.unwrap();
     assert_eq!(snapshot["owner_github_user"], json!(OWNER_ID.to_string()));
     assert_eq!(snapshot["audit"][0]["actor"], json!(format!("github:{ACCOUNT_ADMIN_ID}")));
 
     let patch_status = |status| {
-        hub.request(Method::PATCH, &admin_path, Some(&owner))
+        hub.request(Method::PATCH, &admin_path, Some(owner))
             .json(&json!({"status": status}))
     };
     assert_eq!(patch_status("suspended").send().await.unwrap().status(), StatusCode::NO_CONTENT);
-    assert_eq!(overview(&admin).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(overview(admin).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
     assert_eq!(sync(&device).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(hub.admin_token(ACCOUNT_ADMIN_ID, now), Err(StatusCode::FORBIDDEN));
     assert_eq!(patch_status("active").send().await.unwrap().status(), StatusCode::NO_CONTENT);
-    assert_eq!(overview(&admin).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(overview(admin).send().await.unwrap().status(), StatusCode::OK);
 
-    let admin = hub.admin_token(ACCOUNT_ADMIN_ID, Instant::now()).unwrap();
-    let expired = hub.admin_token(OWNER_ID, Instant::now() - Duration::from_secs(1801)).unwrap();
-    assert_eq!(overview(&expired).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(overview(&admin).send().await.unwrap().status(), StatusCode::OK);
-    assert_eq!(sync(&admin).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
-    let response = hub.request(Method::POST, "logout", Some(&admin)).send().await.unwrap();
+    let mut changed = hub.app.clone();
+    changed.admin_github_users = Arc::default();
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::AUTHORIZATION, format!("Bearer {admin}").parse().unwrap());
+    assert_eq!(crate::require_admin(&changed, &headers), Err(StatusCode::FORBIDDEN));
+    let base = hub.base.strip_suffix("/admin").unwrap();
+    let response = hub.http.post(format!("{base}/logout")).bearer_auth(admin).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    assert_eq!(overview(&admin).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(overview(&owner).send().await.unwrap().status(), StatusCode::OK);
-}
-
-#[tokio::test]
-async fn admin_login_requires_join_code_and_admin_only_login_does_not_enroll_a_device() {
-    let hub = TestHub::start(true).await;
-    let denied = hub.request(Method::POST, "login", None).send().await.unwrap();
-    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-    let poll = hub.request(Method::POST, "login/poll", None)
-        .json(&json!({"id":"unknown"})).send().await.unwrap();
-    assert_eq!(poll.headers()[CACHE_CONTROL], "no-store");
-    assert!(matches!(poll.json().await.unwrap(), rcremote::hub::LoginReply::Expired));
-
-    let admin = hub.admin_token(ACCOUNT_ADMIN_ID, Instant::now()).unwrap();
-    let listed = hub.overview().await;
-    assert_eq!(listed["devices"].as_array().unwrap().len(), 2);
-    let overview = hub.request(Method::GET, "overview", Some(&admin)).send().await.unwrap();
-    assert_eq!(overview.status(), StatusCode::OK);
+    assert_eq!(overview(admin).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(overview(owner).send().await.unwrap().status(), StatusCode::OK);
 }

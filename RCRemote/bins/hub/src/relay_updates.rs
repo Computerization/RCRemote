@@ -66,12 +66,9 @@ pub async fn list(
     State(app): State<App>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<RelayUpdate>>, StatusCode> {
-    require_admin(&app, &headers)?;
-    app.directory
-        .lock()
-        .unwrap()
-        .store
-        .relay_updates()
+    let directory = app.directory.lock().unwrap();
+    crate::require_admin_locked(&app, &headers, &directory)?;
+    directory.store.relay_updates()
         .map(Json)
         .map_err(database_error)
 }

@@ -1,6 +1,6 @@
 use crate::directory::AccountPatchError;
 use crate::store::accounts::{AccountRole, AccountStatus, DeviceStatus, PageFilter};
-use crate::{admin_audit_actor, database_error, require_admin, require_admin_locked, App};
+use crate::{admin_audit_actor, database_error, require_admin_locked, App};
 use axum::extract::{
     rejection::{JsonRejection, QueryRejection},
     Path, Query, State,
@@ -68,17 +68,15 @@ pub(super) async fn devices(
     headers: HeaderMap,
     query: Result<Query<ListQuery<DeviceStatus>>, QueryRejection>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    require_admin(&app, &headers)?;
+    let directory = app.directory.lock().unwrap();
+    require_admin_locked(&app, &headers, &directory)?;
     let Query(query) = query.map_err(|error| error.status())?;
     if query.presence.is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
     let filters = query.page_filter()?;
     let github_id = query.github_id.as_deref().map(github_id).transpose()?;
-    let page = app
-        .directory
-        .lock()
-        .unwrap()
+    let page = directory
         .admin_device_page(&filters, github_id, query.status, Instant::now())
         .map_err(database_error)?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(page)))
@@ -143,8 +141,5 @@ pub(super) async fn patch_user(
             AccountPatchError::Owner => StatusCode::CONFLICT,
             AccountPatchError::Database(error) => database_error(error),
         })?;
-    if matches!(patch.status, Some(AccountStatus::Suspended)) {
-        app.admin_logins.revoke_account(id as u64);
-    }
     Ok(StatusCode::NO_CONTENT)
 }

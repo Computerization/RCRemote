@@ -254,7 +254,6 @@ async fn update_routes_check_node_key_admin_key_and_opt_in() {
         github_client_id: config.github_client_id,
         github_users: Arc::new(config.github_users),
         admin_github_users: Arc::default(),
-        admin_logins: Arc::default(),
         allow_any_github_user: false,
         diagnostics_reader: None,
         operations_reader: None,

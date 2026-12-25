@@ -12,7 +12,6 @@ pub mod theme;
 mod toast;
 pub mod view;
 
-#[cfg(any(windows, target_os = "macos"))]
 mod admin_panel;
 mod diagnostic_settings;
 #[cfg(windows)]

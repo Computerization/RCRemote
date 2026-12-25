@@ -38,7 +38,6 @@ impl Window {
             account_from: Page::Home,
             organization: Agent::isolated(),
             organization_page: organization::Page::default(),
-            #[cfg(any(windows, target_os = "macos"))]
             admin_panel: None,
             organization_from: Page::Home,
             relay_from: Page::Home,
@@ -116,7 +115,7 @@ fn management_entry_tracks_the_organization_administrator_in_both_styles() {
                     ..Default::default()
                 }, |ctx| window.app.frame(ctx, style));
                 let can_open = output.shapes.iter().any(|shape| match &shape.shape {
-                    egui::Shape::Text(text) => text.galley.text() == "Open Management Console",
+                    egui::Shape::Text(text) => text.galley.text() == "Organization Management",
                     _ => false,
                 });
                 assert_eq!(can_open, administrator, "{style:?}");

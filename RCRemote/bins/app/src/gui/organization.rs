@@ -175,7 +175,7 @@ impl Page {
                 if button(ui, label, menu_width, !state.signed_in, true) {
                     action = Some(Action::Join);
                 }
-                if management_console_origin(state).is_some()
+                if management_origin(state).is_some()
                     && button(ui, tr!("组织管理", "Organization Management"), menu_width, false, true)
                 {
                     action = Some(Action::Manage);
@@ -307,8 +307,8 @@ impl Page {
                     ));
                 }
                 ui.separator();
-                if management_console_origin(&agent.state).is_some() {
-                    if button(ui, tr!("打开管理面板", "Open Management Console"), 190.0, false, true) {
+                if management_origin(&agent.state).is_some() {
+                    if button(ui, tr!("组织管理", "Organization Management"), 190.0, false, true) {
                         action = Some(Action::Manage);
                     }
                 }
@@ -446,7 +446,7 @@ impl Page {
     }
 }
 
-pub(super) fn management_console_origin(state: &State) -> Option<String> {
+pub(super) fn management_origin(state: &State) -> Option<String> {
     (state.signed_in && state.online && state.administrator)
         .then(|| rcremote::hub::service_url(&state.settings.url).ok())
         .flatten()
@@ -976,7 +976,7 @@ mod tests {
                     state.signed_in = signed_in;
                     state.online = online;
                     state.administrator = administrator;
-                    assert_eq!(management_console_origin(&state).is_some(),
+                    assert_eq!(management_origin(&state).is_some(),
                         signed_in && online && administrator);
                 }
             }

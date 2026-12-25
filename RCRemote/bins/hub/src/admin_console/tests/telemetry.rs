@@ -99,7 +99,7 @@ async fn usage_requires_admin_opt_in_and_a_matching_active_offer() {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
     let initial: Value = write()
         .json(&json!({"enabled":true}))

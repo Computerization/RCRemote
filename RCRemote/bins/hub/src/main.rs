@@ -71,7 +71,6 @@ struct App {
     github_client_id: String,
     github_users: Arc<HashSet<u64>>,
     admin_github_users: Arc<HashSet<u64>>,
-    admin_logins: Arc<admin_console::AdminLogins>,
     allow_any_github_user: bool,
     admin_hash: Option<[u8; 32]>,
     diagnostics_reader: Option<[u8; 32]>,
@@ -291,7 +290,6 @@ async fn main() -> Result<(), String> {
         github_users: Arc::new(config.github_users),
         allow_any_github_user: config.allow_any_github_user,
         admin_github_users: Arc::new(config.admin_github_users),
-        admin_logins: Arc::default(),
         admin_hash,
         diagnostics_reader: reader.as_deref().map(store::token_hash),
         operations_reader: operations_reader.as_deref().map(store::token_hash),
@@ -526,12 +524,12 @@ async fn relay_status(
     State(app): State<App>,
     headers: HeaderMap,
 ) -> Result<([(header::HeaderName, &'static str); 1], Json<serde_json::Value>), StatusCode> {
-    let operations = match management_reader(&app, &headers)? {
+    let directory = app.directory.lock().unwrap();
+    let operations = match management_reader(&app, &headers, &directory)? {
         ManagementReader::Admin => false,
         ManagementReader::Operations => true,
         ManagementReader::Diagnostics => return Err(StatusCode::UNAUTHORIZED),
     };
-    let directory = app.directory.lock().unwrap();
     let relays = if operations {
         serde_json::json!(directory.relay_health())
     } else {
@@ -549,14 +547,14 @@ enum ManagementReader {
     Diagnostics,
 }
 
-fn management_reader(app: &App, headers: &HeaderMap) -> Result<ManagementReader, StatusCode> {
+fn management_reader(app: &App, headers: &HeaderMap, directory: &Directory) -> Result<ManagementReader, StatusCode> {
     let token = bearer_value(headers).unwrap_or_default();
     let (role, key, expected) = if let Some(key) = token.strip_prefix("rcr-ops-") {
         (ManagementReader::Operations, key, app.operations_reader)
     } else if let Some(key) = token.strip_prefix("rcr-metrics-") {
         (ManagementReader::Diagnostics, key, app.diagnostics_reader)
     } else {
-        require_admin(app, headers)?;
+        require_admin_locked(app, headers, directory)?;
         return Ok(ManagementReader::Admin);
     };
     let expected = expected.ok_or(StatusCode::UNAUTHORIZED)?;
@@ -578,18 +576,14 @@ fn require_admin_locked(
     if !app.admin_enabled(directory) {
         return Err(StatusCode::NOT_FOUND);
     }
-    let token = bearer_value(headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    if relay::valid_secret(token)
-        && app.admin_hash.is_some_and(|expected| rcremote::crypto::ct_eq(&expected, &store::token_hash(token)))
-    {
+    let hash = store::token_hash(bearer(headers)?);
+    if app.admin_hash.is_some_and(|expected| rcremote::crypto::ct_eq(&expected, &hash)) {
         return Ok(None);
     }
-    let account = app.admin_logins.account(token, Instant::now()).ok_or(StatusCode::UNAUTHORIZED)?;
+    let account = directory.store.user(&hash).map_err(database_error)?
+        .ok_or(StatusCode::UNAUTHORIZED)?.account;
     if !app.admits(account) || !app.is_administrator(directory, account) {
         return Err(StatusCode::FORBIDDEN);
-    }
-    if !directory.store.admin_account_active(account).map_err(database_error)? {
-        return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(Some(account))
 }

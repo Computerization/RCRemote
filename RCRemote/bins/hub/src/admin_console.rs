@@ -1,5 +1,5 @@
 use crate::directory::{PolicyPatch, PolicyPatchError, RelayPatch, RelayPatchError};
-use crate::{admin_audit_actor, database_error, require_admin, require_admin_locked, App};
+use crate::{admin_audit_actor, database_error, require_admin_locked, App};
 use axum::extract::{
     rejection::{JsonRejection, QueryRejection},
     Path, Query, State,
@@ -12,22 +12,11 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
 mod accounts;
-mod login;
-pub(crate) use login::AdminLogins;
 #[cfg(test)]
 mod tests;
 
 pub(crate) fn routes() -> Router<App> {
     Router::new()
-        .route("/login", post(login::begin))
-        .route("/login/poll", post(login::poll))
-        .route("/logout", post(login::logout))
-        .route("/console", get(index))
-        .route("/console/panel.css", get(styles))
-        .route("/console/panel.js", get(script))
-        .route("/console/login.js", get(login_script))
-        .route("/console/directory.js", get(directory_script))
-        .route("/console/list-collapse.js", get(list_collapse_script))
         .route("/overview", get(overview))
         .route("/devices", get(accounts::devices))
         .route("/devices/{device}", delete(revoke_device))
@@ -39,52 +28,6 @@ pub(crate) fn routes() -> Router<App> {
         .route("/relays/{node}/removal/prepare", post(crate::relay_removals::prepare))
         .route("/relays/{node}/removal", post(crate::relay_removals::queue))
         .route("/policy", patch(patch_policy))
-}
-
-async fn index(State(app): State<App>) -> impl IntoResponse {
-    asset(&app, "text/html", include_str!("../ui/index.html"))
-}
-
-async fn styles(State(app): State<App>) -> impl IntoResponse {
-    asset(&app, "text/css", include_str!("../ui/panel.css"))
-}
-
-async fn script(State(app): State<App>) -> impl IntoResponse {
-    asset(&app, "text/javascript", include_str!("../ui/panel.js"))
-}
-
-async fn login_script(State(app): State<App>) -> impl IntoResponse {
-    asset(&app, "text/javascript", include_str!("../ui/login.js"))
-}
-
-async fn directory_script(State(app): State<App>) -> impl IntoResponse {
-    asset(&app, "text/javascript", include_str!("../ui/directory.js"))
-}
-
-async fn list_collapse_script(State(app): State<App>) -> impl IntoResponse {
-    asset(&app, "text/javascript", include_str!("../ui/list-collapse.js"))
-}
-
-fn asset(app: &App, mime: &str, content: &'static str) -> axum::response::Response {
-    if !app.admin_enabled(&app.directory.lock().unwrap()) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    (
-        [
-            (header::CONTENT_TYPE, format!("{mime}; charset=utf-8")),
-            (header::CACHE_CONTROL, "no-store".into()),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
-            (header::REFERRER_POLICY, "no-referrer".into()),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; \
-                 frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
-                    .into(),
-            ),
-        ],
-        content,
-    )
-        .into_response()
 }
 
 #[derive(Serialize)]
@@ -113,9 +56,9 @@ async fn overview(
     headers: HeaderMap,
     query: Result<Query<OverviewQuery>, QueryRejection>,
 ) -> Result<impl IntoResponse, StatusCode> {
-    require_admin(&app, &headers)?;
-    let Query(query) = query.map_err(|error| error.status())?;
     let directory = app.directory.lock().unwrap();
+    require_admin_locked(&app, &headers, &directory)?;
+    let Query(query) = query.map_err(|error| error.status())?;
     let now = Instant::now();
     let snapshot = Overview {
         version: rcremote::VERSION_STR,

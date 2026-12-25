@@ -1,38 +1,111 @@
-use crate::{account::VERIFY_URL, tr};
-use eframe::egui::{self, Context};
-use reqwest::Url;
-use std::cell::Cell;
-use std::rc::Rc;
-use std::time::{Duration, Instant};
-use wry::{dpi, NewWindowResponse, PermissionResponse, WebView, WebViewBuilder};
+mod api;
+mod dialogs;
+mod views;
 
-const CONSOLE_PATH: &str = "/api/v1/admin/console";
-const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
+use crate::{hub, tr};
+use api::{Api, Data, Failure, Receipt, Versions};
+use dialogs::Editor;
+use eframe::egui::{self, Context};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Overview,
+    Users,
+    Devices,
+    Sessions,
+    Relays,
+    Policy,
+    Diagnostics,
+}
+
+impl Tab {
+    const ALL: [Self; 7] = [
+        Self::Overview,
+        Self::Users,
+        Self::Devices,
+        Self::Sessions,
+        Self::Relays,
+        Self::Policy,
+        Self::Diagnostics,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Overview => tr!("概览", "Overview"),
+            Self::Users => tr!("成员", "Members"),
+            Self::Devices => tr!("设备", "Devices"),
+            Self::Sessions => tr!("会话", "Sessions"),
+            Self::Relays => tr!("中继", "Relays"),
+            Self::Policy => tr!("策略", "Policy"),
+            Self::Diagnostics => tr!("诊断", "Diagnostics"),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Query {
+    search: String,
+    github_id: Option<String>,
+    page: u64,
+    directory: DirectoryFilters,
+    hours: u32,
+    before: Option<i64>,
+}
+
+impl Default for Query {
+    fn default() -> Self {
+        Self {
+            search: String::new(),
+            github_id: None,
+            page: 1,
+            directory: DirectoryFilters::default(),
+            hours: 24,
+            before: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct DirectoryFilters {
+    status: Option<&'static str>,
+    role: Option<&'static str>,
+    presence: Option<&'static str>,
+}
+
+enum Reply {
+    Data(Data),
+    Save(Receipt),
+    Versions(Versions),
+}
 
 pub(super) struct Panel {
     origin: String,
     account: u64,
-    join_code: Option<String>,
-    view: Option<View>,
-    error: Option<&'static str>,
-}
-
-struct View {
-    browser: WebView,
-    ready: Rc<Cell<bool>>,
-    back_requested: Rc<Cell<bool>>,
-    deadline: Instant,
-    bounds: wry::Rect,
-    visible: bool,
+    tab: Tab,
+    query: Query,
+    search: String,
+    data: Option<Data>,
+    reload: bool,
+    pending: Option<Receiver<Result<Reply, Failure>>>,
+    editor: Option<Editor>,
+    success: Option<&'static str>,
+    error: Option<String>,
 }
 
 impl Panel {
-    pub(super) fn new(join_code: Option<String>, origin: String, account: u64) -> Self {
+    pub(super) fn new(origin: String, account: u64) -> Self {
         Self {
             origin,
             account,
-            join_code,
-            view: None,
+            tab: Tab::Overview,
+            query: Query::default(),
+            search: String::new(),
+            data: None,
+            reload: true,
+            pending: None,
+            editor: None,
+            success: None,
             error: None,
         }
     }
@@ -41,246 +114,339 @@ impl Panel {
         origin == Some(self.origin.as_str()) && account == self.account
     }
 
-    pub(super) fn hide(&mut self) {
-        if let Some(view) = &mut self.view {
-            if view.visible {
-                if view.browser.set_visible(false).is_err() {
-                    self.view = None;
+    fn start(
+        &mut self,
+        ctx: &Context,
+        organization: &hub::Agent,
+        request: impl FnOnce(Api) -> Result<Reply, Failure> + Send + 'static,
+    ) {
+        self.error = None;
+        if let Some(editor) = &mut self.editor {
+            editor.error = None;
+        }
+        let Some(token) = organization.admin_token(&self.origin, self.account) else {
+            self.error = Some(
+                tr!(
+                    "当前组织登录已失效。",
+                    "Your organization sign-in is no longer available."
+                )
+                .into(),
+            );
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let origin = self.origin.clone();
+        let ctx = ctx.clone();
+        self.pending = Some(rx);
+        std::thread::spawn(move || {
+            let result = Api::new(&origin, token).and_then(request);
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll(&mut self) {
+        let Some(pending) = &self.pending else { return };
+        let result = match pending.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(Failure(
+                tr!(
+                    "管理请求意外结束。请刷新。",
+                    "The request stopped unexpectedly. Refresh to check."
+                )
+                .into(),
+            )),
+        };
+        self.pending = None;
+        match result {
+            Ok(Reply::Data(data)) => self.data = Some(data),
+            Ok(Reply::Save(Receipt::Saved)) => {
+                self.success = self.editor.take().map(|editor| editor.success);
+                self.reload = true;
+                self.data = None;
+            }
+            Ok(Reply::Save(Receipt::Removal(code))) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.finish_removal(code);
+                }
+            }
+            Ok(Reply::Versions(versions)) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.show_versions(versions);
+                }
+            }
+            Err(Failure(message)) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.error = Some(message);
                 } else {
-                    view.visible = false;
+                    self.error = Some(message);
                 }
             }
         }
     }
 
-    pub(super) fn draw(&mut self, ctx: &Context, frame: &eframe::Frame) -> bool {
-        if self
-            .view
-            .as_ref()
-            .is_some_and(|view| view.back_requested.get())
-        {
-            ctx.request_repaint();
-            return false;
-        }
-        let stay = egui::TopBottomPanel::top("organization-management-toolbar")
-            .frame(
-                egui::Frame::NONE
-                    .fill(ctx.style().visuals.panel_fill)
-                    .inner_margin(egui::Margin::symmetric(14, 6)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let back = ui
-                        .add(
-                            egui::Button::new(tr!("返回", "Back")).min_size(egui::vec2(72.0, 44.0)),
-                        )
-                        .clicked();
-                    ui.heading(tr!("组织管理", "Organization Management"));
-                    let host = self
-                        .origin
-                        .split_once("://")
-                        .map_or(self.origin.as_str(), |(_, host)| host);
-                    ui.add(egui::Label::new(host).truncate())
-                        .on_hover_text(&self.origin);
-                    !back
-                })
-                .inner
-            })
-            .inner;
-        if !stay || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-            ctx.request_repaint();
-            return false;
+    pub(super) fn draw(&mut self, ctx: &Context, organization: &hub::Agent) -> bool {
+        self.poll();
+        if self.reload {
+            self.reload = false;
+            let (tab, query) = (self.tab, self.query.clone());
+            self.start(ctx, organization, move |api| {
+                api.load(tab, query).map(Reply::Data)
+            });
         }
 
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(ctx.style().visuals.panel_fill))
-            .show(ctx, |ui| {
-                let area = ui.available_rect_before_wrap();
-                self.show_browser(ctx, frame, area);
-                if let Some(error) = self.error {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(32.0);
-                        ui.label(error);
-                        if ui.button(tr!("重试", "Retry")).clicked() {
-                            self.error = None;
-                            ctx.request_repaint();
+        let busy = self.pending.is_some();
+        let can_navigate = self.editor.is_none();
+        let compact = ctx.screen_rect().width() < 660.0;
+        let mut back = false;
+        egui::TopBottomPanel::top("organization-management-header").show(ctx, |ui| {
+            ui.add_enabled_ui(can_navigate, |ui| {
+                ui.horizontal(|ui| {
+                    back = ui.button(tr!("‹ 返回", "‹ Back")).clicked();
+                    ui.heading(tr!("组织管理", "Organization Management"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(tr!("刷新", "Refresh")))
+                            .clicked()
+                        {
+                            self.success = None;
+                            self.reload = true;
+                        }
+                        if !compact {
+                            ui.add(egui::Label::new(&organization.state.account).truncate())
+                                .on_hover_text(&self.origin);
                         }
                     });
-                } else if self.view.as_ref().is_none_or(|view| !view.visible) {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(32.0);
-                        ui.spinner();
-                        ui.label(tr!("正在打开组织管理", "Opening organization management"));
+                });
+            });
+            if compact {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| self.navigation(ui, busy));
+            }
+        });
+
+        if back || (can_navigate && ctx.input(|input| input.key_pressed(egui::Key::Escape))) {
+            return false;
+        }
+        if !compact {
+            egui::SidePanel::left("organization-management-navigation")
+                .exact_width(132.0)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.add_space(8.0);
+                    self.navigation(ui, busy);
+                });
+        }
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading(self.tab.label());
+            if let Some(success) = self.success {
+                ui.label(success);
+            }
+            if let Some(error) = &self.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            if busy && self.editor.is_none() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(tr!("正在读取组织数据", "Loading organization data"));
+                });
+            }
+            ui.add_enabled_ui(!busy && can_navigate && !self.reload, |ui| {
+                self.filters(ui);
+                egui::ScrollArea::vertical()
+                    .id_salt(("management", self.tab.label(), self.query.page))
+                    .show(ui, |ui| {
+                        if let Some(data) = &self.data {
+                            let response =
+                                views::show(ui, self.tab, data, self.account, &self.query);
+                            if response.editor.is_some() {
+                                self.editor = response.editor;
+                            }
+                            if let Some(page) = response.page {
+                                self.query.page = page;
+                                self.data = None;
+                                self.reload = true;
+                            }
+                            if let Some(before) = response.before {
+                                self.query.before = before;
+                                self.data = None;
+                                self.reload = true;
+                            }
+                            if let Some(search) = response.search {
+                                self.search = search.clone();
+                                self.query = Query {
+                                    github_id: Some(search),
+                                    ..Query::default()
+                                };
+                                self.tab = Tab::Devices;
+                                self.data = None;
+                                self.reload = true;
+                            }
+                        }
+                    });
+            });
+        });
+
+        if let Some(editor) = &mut self.editor {
+            match editor.draw(ctx, busy) {
+                dialogs::Event::Stay => {}
+                dialogs::Event::Close => self.editor = None,
+                dialogs::Event::Submit(command) => {
+                    self.success = None;
+                    self.start(ctx, organization, move |api| {
+                        api.submit(command).map(Reply::Save)
                     });
                 }
-            });
+                dialogs::Event::Versions => {
+                    self.start(ctx, organization, |api| {
+                        api.get(&["relay-versions"], &[]).map(Reply::Versions)
+                    });
+                }
+            }
+        }
+        if self.reload {
+            ctx.request_repaint();
+        }
         true
     }
 
-    fn show_browser(&mut self, ctx: &Context, frame: &eframe::Frame, area: egui::Rect) {
-        if self.error.is_some() || area.width() < 1.0 || area.height() < 1.0 {
-            self.hide();
+    fn navigation(&mut self, ui: &mut egui::Ui, busy: bool) {
+        ui.add_enabled_ui(!busy && self.editor.is_none(), |ui| {
+            for tab in Tab::ALL {
+                if ui.selectable_label(self.tab == tab, tab.label()).clicked() && self.tab != tab {
+                    self.tab = tab;
+                    self.query = Query::default();
+                    self.search.clear();
+                    self.data = None;
+                    self.success = None;
+                    self.reload = true;
+                }
+            }
+        });
+    }
+
+    fn filters(&mut self, ui: &mut egui::Ui) {
+        let tab = self.tab;
+        if !matches!(tab, Tab::Users | Tab::Devices | Tab::Diagnostics) {
             return;
         }
-        let bounds = view_bounds(ctx, area);
-        if self.view.is_none() {
-            match self.create_browser(ctx, frame, bounds) {
-                Ok(view) => self.view = Some(view),
-                Err(error) => {
-                    rcremote::warn2!("[admin] could not initialize the management view: {error}");
-                    self.error = Some(tr!(
-                        "无法启动内置管理面板。",
-                        "Could not start the built-in management panel."
-                    ));
-                }
-            }
-        }
-        let Some(view) = &mut self.view else { return };
-        if !view.ready.get() {
-            if Instant::now() >= view.deadline {
-                self.view = None;
-                self.error = Some(tr!("无法打开管理面板。请检查组织服务连接后重试。", "Could not open the management panel. Check the organization connection and retry."));
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(150));
-            }
-            return;
-        }
-        let result = (|| -> wry::Result<()> {
-            if view.bounds != bounds {
-                view.browser.set_bounds(bounds)?;
-                view.bounds = bounds;
-            }
-            if !view.visible {
-                view.browser.set_visible(true)?;
-                view.visible = true;
-                let _ = view.browser.focus();
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            rcremote::warn2!("[admin] could not display the management view: {error}");
-            self.view = None;
-            self.error = Some(tr!(
-                "无法显示组织管理面板。",
-                "Could not display the management panel."
-            ));
-        }
-    }
 
-    fn create_browser(
-        &self,
-        ctx: &Context,
-        frame: &eframe::Frame,
-        bounds: wry::Rect,
-    ) -> wry::Result<View> {
-        let ready = Rc::new(Cell::new(false));
-        let loaded = ready.clone();
-        let back_requested = Rc::new(Cell::new(false));
-        let back = back_requested.clone();
-        let repaint = ctx.clone();
-        let oauth = ctx.clone();
-        let origin = self.origin.clone();
-        let ipc_origin = self.origin.clone();
-        let mut storage = wry::WebContext::new(Some(
-            crate::paths::data_root().join("organization-management"),
-        ));
-        let builder = WebViewBuilder::new_with_web_context(&mut storage)
-            .with_url(format!("{}{CONSOLE_PATH}", self.origin))
-            .with_bounds(bounds)
-            .with_visible(false)
-            .with_focused(false)
-            .with_incognito(true)
-            .with_general_autofill_enabled(false)
-            .with_autoplay(false)
-            .with_devtools(false)
-            .with_permission_handler(|_| PermissionResponse::Deny)
-            .with_download_started_handler(|_, _| false)
-            .with_initialization_script(initialization_script(
-                &self.origin,
-                self.join_code.as_deref(),
-            ))
-            .with_navigation_handler(move |url| is_console_url(&url, &origin))
-            .with_new_window_req_handler(move |url, _| {
-                if url == VERIFY_URL {
-                    oauth.open_url(egui::OpenUrl::new_tab(VERIFY_URL));
-                    oauth.request_repaint();
+        ui.horizontal_wrapped(|ui| {
+            let hint = match tab {
+                Tab::Users => tr!("GitHub 用户名或 ID", "GitHub username or ID"),
+                Tab::Devices => tr!("设备名、账号或 ID", "Device, account, or ID"),
+                _ => tr!(
+                    "设备名或 ID（留空查看汇总）",
+                    "Device name or ID (blank for summary)"
+                ),
+            };
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .char_limit(if tab == Tab::Diagnostics { 128 } else { 256 })
+                    .hint_text(hint)
+                    .desired_width(235.0),
+            );
+            if ui.button(tr!("搜索", "Search")).clicked()
+                || (field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+            {
+                self.query.search = self.search.trim().to_owned();
+                self.query.github_id = None;
+                self.query.page = 1;
+                self.query.before = None;
+                self.data = None;
+                self.reload = true;
+            }
+
+            if matches!(tab, Tab::Users | Tab::Devices) {
+                let before = self.query.directory;
+                let filters = &mut self.query.directory;
+                let online = [
+                    ("online", tr!("在线", "Online")),
+                    ("offline", tr!("离线", "Offline")),
+                ];
+                if tab == Tab::Users {
+                    directory_filter(
+                        ui,
+                        "status",
+                        tr!("全部访问状态", "All access statuses"),
+                        &mut filters.status,
+                        &[
+                            ("active", tr!("正常", "Active")),
+                            ("suspended", tr!("已停用", "Suspended")),
+                        ],
+                    );
+                    directory_filter(
+                        ui,
+                        "presence",
+                        tr!("在线与离线", "Online and offline"),
+                        &mut filters.presence,
+                        &online,
+                    );
+                } else {
+                    directory_filter(
+                        ui,
+                        "status",
+                        tr!("全部状态", "All statuses"),
+                        &mut filters.status,
+                        &[online[0], online[1], ("expired", tr!("已过期", "Expired"))],
+                    );
                 }
-                NewWindowResponse::Deny
-            })
-            .with_ipc_handler(move |message| {
-                if is_console_url(&message.uri().to_string(), &ipc_origin) {
-                    // These signals only affect the local panel's visibility.
-                    match message.body().as_str() {
-                        "ready" => loaded.set(true),
-                        "back" => back.set(true),
-                        _ => return,
-                    }
-                    repaint.request_repaint();
+                directory_filter(
+                    ui,
+                    "role",
+                    tr!("全部角色", "All roles"),
+                    &mut filters.role,
+                    &[
+                        ("member", tr!("普通成员", "Member")),
+                        ("vip", "VIP"),
+                        ("owner", tr!("所有者", "Owner")),
+                    ],
+                );
+                if *filters != before {
+                    self.query.page = 1;
+                    self.data = None;
+                    self.reload = true;
                 }
-            });
-        #[cfg(windows)]
-        let builder = {
-            use wry::WebViewBuilderExtWindows;
-            builder
-                .with_additional_browser_args("")
-                .with_browser_accelerator_keys(false)
-        };
-        let browser = builder.build_as_child(frame)?;
-        Ok(View {
-            browser,
-            ready,
-            back_requested,
-            deadline: Instant::now() + LOAD_TIMEOUT,
-            bounds,
-            visible: false,
-        })
+            } else if self.query.search.is_empty() {
+                let before = self.query.hours;
+                egui::ComboBox::from_id_salt("diagnostics-hours")
+                    .selected_text(format!("{} h", before))
+                    .show_ui(ui, |ui| {
+                        for hours in [1, 6, 24, 72, 168] {
+                            ui.selectable_value(&mut self.query.hours, hours, format!("{hours} h"));
+                        }
+                    });
+                if self.query.hours != before {
+                    self.data = None;
+                    self.reload = true;
+                }
+            }
+        });
+        ui.add_space(8.0);
     }
 }
 
-fn view_bounds(ctx: &Context, area: egui::Rect) -> wry::Rect {
-    let scale = ctx.pixels_per_point();
-    let left = (area.left() * scale).round() as i32;
-    let top = (area.top() * scale).round() as i32;
-    let right = (area.right() * scale).round() as i32;
-    let bottom = (area.bottom() * scale).round() as i32;
-    wry::Rect {
-        position: dpi::PhysicalPosition::new(left, top).into(),
-        size: dpi::PhysicalSize::new((right - left).max(1), (bottom - top).max(1)).into(),
-    }
-}
-
-fn is_console_url(candidate: &str, origin: &str) -> bool {
-    Url::parse(candidate).is_ok_and(|url| {
-        url.origin().ascii_serialization() == origin
-            && url.path() == CONSOLE_PATH
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-    })
-}
-
-fn initialization_script(origin: &str, join_code: Option<&str>) -> String {
-    let origin = serde_json::json!(origin);
-    let join_code = serde_json::json!(join_code);
-    format!(
-        r#"(() => {{
-        if (window.top !== window || location.origin !== {origin} || location.pathname !== "{CONSOLE_PATH}" || location.search) return;
-        document.addEventListener("DOMContentLoaded", () => {{
-            const input = document.getElementById("join-code");
-            if (!input || !document.getElementById("github-login-form")) return;
-            document.documentElement.dataset.rcrDesktop = "true";
-            const code = {join_code};
-            if (code && !input.value) input.defaultValue = code;
-            document.addEventListener("keydown", (event) => {{
-                if (!event.repeat && event.altKey && event.key === "ArrowLeft" && !document.querySelector("dialog[open]")) {{
-                    event.preventDefault();
-                    window.ipc.postMessage("back");
-                }}
-            }});
-            window.ipc.postMessage("ready");
-        }}, {{ once: true }});
-    }})();"#
-    )
+fn directory_filter(
+    ui: &mut egui::Ui,
+    id: &str,
+    all: &str,
+    selected: &mut Option<&'static str>,
+    choices: &[(&'static str, &str)],
+) {
+    let label = choices
+        .iter()
+        .find(|(value, _)| *selected == Some(*value))
+        .map_or(all, |(_, label)| *label);
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(label)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(selected, None, all);
+            for &(value, label) in choices {
+                ui.selectable_value(selected, Some(value), label);
+            }
+        });
 }
 
 #[cfg(test)]
@@ -288,35 +454,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn confines_the_panel_to_the_configured_console_document() {
+    fn management_results_are_bound_to_one_organization_and_account() {
         let origin = "https://hub.example.test";
-        let page = format!("{origin}{CONSOLE_PATH}");
-        assert!(is_console_url(&page, origin));
-        assert!(is_console_url(&format!("{page}#devices"), origin));
-        for candidate in [
-            format!("{page}?redirect=1"),
-            format!("{page}/"),
-            format!("http://hub.example.test{CONSOLE_PATH}"),
-            format!("https://hub.example.test:444{CONSOLE_PATH}"),
-            format!("https://hub.example.test.evil.test{CONSOLE_PATH}"),
-            format!("https://someone@hub.example.test{CONSOLE_PATH}"),
-            VERIFY_URL.to_string(),
-        ] {
-            assert!(!is_console_url(&candidate, origin));
-        }
-        assert!(is_console_url(
-            "http://127.0.0.1:9800/api/v1/admin/console",
-            "http://127.0.0.1:9800"
-        ));
-    }
-
-    #[test]
-    fn the_panel_belongs_to_one_organizational_identity() {
-        let origin = "https://hub.example.test";
-        let panel = Panel::new(None, origin.into(), 9);
+        let panel = Panel::new(origin.into(), 9);
         assert!(panel.matches(Some(origin), 9));
         assert!(!panel.matches(None, 9));
         assert!(!panel.matches(Some(origin), 10));
-        assert!(!panel.matches(Some("https://hub2.example.test"), 9));
+        assert!(!panel.matches(Some("https://other.example.test"), 9));
+    }
+
+    #[test]
+    fn relay_policy_editor_stays_open_over_the_page_at_both_window_sizes() {
+        for width in [560.0, 980.0] {
+            let origin = "http://127.0.0.1:9800";
+            let mut panel = Panel::new(origin.into(), 9);
+            let overview: api::Overview = serde_json::from_value(serde_json::json!({
+                "version": "1.9.5",
+                "totals": {"users":{"online":1,"total":2}, "devices":{"online":1,"total":2}},
+                "sessions": [], "relays": [], "audit": [],
+                "admission_percent": 95, "headroom_percent": 20,
+                "member_max_kbps": 30_000, "vip_max_kbps": 100_000,
+                "presets_kbps": [30_000, 20_000, 10_000],
+                "vip_github_users": [], "owner_github_user": "9"
+            }))
+            .unwrap();
+            panel.editor = Some(Editor::policy(&overview.policy));
+            panel.tab = Tab::Policy;
+            panel.data = Some(Data::Overview(overview, Vec::new()));
+            panel.reload = false;
+            let agent = hub::Agent::isolated();
+            let ctx = Context::default();
+            for _ in 0..3 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 400.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| assert!(panel.draw(ctx, &agent)),
+                );
+                assert!(panel.editor.is_some());
+            }
+        }
     }
 }

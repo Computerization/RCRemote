@@ -4,6 +4,11 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.6
+
+- **Organization management.** Administrators on Windows, macOS, and Linux can manage members, devices, sessions, relays, policies, and diagnostics using their current organization sign-in. The new Hub removes the web console. Update both the client and the Hub to use the native management page.
+- **Windows AV1 self-test.** The probe follows the encoder's input stride and buffer requirements. It grows the output buffer and retries when the media transform needs more space.
+
 ## v1.9.5
 
 - **Move windows.** Drag from the lower half of the app title bar's center to move its local view. App menus, caption buttons, and the floating controls stay usable.

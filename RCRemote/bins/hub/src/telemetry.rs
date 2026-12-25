@@ -86,13 +86,13 @@ pub async fn overview(
     headers: HeaderMap,
     period: Result<Query<Period>, QueryRejection>,
 ) -> Response {
-    management_reader(&app, &headers)?;
+    let directory = app.directory.lock().unwrap();
+    management_reader(&app, &headers, &directory)?;
     let Query(period) = period.map_err(|error| error.status())?;
     let hours = period.hours.unwrap_or(24);
     if !(1..=168).contains(&hours) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let directory = app.directory.lock().unwrap();
     directory
         .store
         .telemetry_overview_hours(hours)

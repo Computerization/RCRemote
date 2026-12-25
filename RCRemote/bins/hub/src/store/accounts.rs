@@ -190,18 +190,6 @@ impl Store {
         ).map(|changed| changed != 0)
     }
 
-    pub(crate) fn register_admin_account(&self, account: u64, login: &str) -> rusqlite::Result<bool> {
-        Self::register_account(&self.0, account, login)
-    }
-
-    pub(crate) fn admin_account_active(&self, account: u64) -> rusqlite::Result<bool> {
-        self.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM accounts WHERE account=? AND suspended=0)",
-            [account],
-            |row| row.get(0),
-        )
-    }
-
     pub(super) fn initialize_accounts(db: &mut Connection) -> rusqlite::Result<()> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(

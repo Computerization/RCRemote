@@ -25,8 +25,8 @@ impl Controller {
                 ));
             }
         });
-        if organization::management_console_origin(state).is_some()
-            && button(ui, tr!("打开管理面板", "Open Management Console"), true, false).clicked()
+        if organization::management_origin(state).is_some()
+            && button(ui, tr!("组织管理", "Organization Management"), true, false).clicked()
         {
             self.organization_action(ui.ctx(), organization::Action::Manage);
         }

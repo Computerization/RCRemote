@@ -831,7 +831,6 @@ async fn device_endpoints_enforce_credential_scope_and_validate_rotation() {
         github_client_id: "test".into(),
         github_users: Arc::new([42].into_iter().collect()),
         admin_github_users: Arc::default(),
-        admin_logins: Arc::default(),
         allow_any_github_user: false,
         diagnostics_reader: None,
         operations_reader: None,

@@ -8,6 +8,7 @@
 #include <mftransform.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <new>
@@ -84,6 +85,7 @@ constexpr UINT32 probe_width = 320;
 constexpr UINT32 probe_height = 256;
 constexpr UINT32 probe_fps = 30;
 constexpr unsigned probe_frames = 12;
+constexpr DWORD probe_buffer_limit = 4 * 1024 * 1024;
 using Samples = std::vector<ComPtr<IMFSample>>;
 using Clock = std::chrono::steady_clock;
 
@@ -110,21 +112,32 @@ HRESULT make_sample(DWORD size, DWORD alignment, IMFSample** out) {
     return S_OK;
 }
 
-HRESULT make_frames(Samples& samples) {
-    constexpr DWORD luma = probe_width * probe_height;
-    constexpr DWORD bytes = luma * 3 / 2;
+HRESULT make_frames(IMFTransform* encoder, DWORD input_id, Samples& samples) {
+    MFT_INPUT_STREAM_INFO info{};
+    HRESULT hr = encoder->GetInputStreamInfo(input_id, &info);
+    if (FAILED(hr)) return hr;
+    ComPtr<IMFMediaType> type;
+    if (FAILED(hr = encoder->GetInputCurrentType(input_id, &type))) return hr;
+    const DWORD pitch = MFGetAttributeUINT32(type.Get(), MF_MT_DEFAULT_STRIDE, probe_width);
+    if (pitch < probe_width || pitch > probe_buffer_limit / (probe_height * 3 / 2)
+        || info.cbSize > probe_buffer_limit) {
+        return MF_E_INVALIDMEDIATYPE;
+    }
+    const DWORD luma = pitch * probe_height;
+    const DWORD bytes = (std::max)(luma * 3 / 2, info.cbSize);
+    const DWORD alignment = info.cbAlignment ? info.cbAlignment - 1 : 0;
     for (unsigned i = 0; i < probe_frames; ++i) {
         ComPtr<IMFSample> sample;
-        HRESULT hr = make_sample(bytes, 0, &sample);
+        hr = make_sample(bytes, alignment, &sample);
         if (FAILED(hr)) return hr;
         ComPtr<IMFMediaBuffer> buffer;
         if (FAILED(hr = sample->GetBufferByIndex(0, &buffer))) return hr;
         BYTE* dst = nullptr;
         if (FAILED(hr = buffer->Lock(&dst, nullptr, nullptr))) return hr;
         for (UINT32 y = 0; y < probe_height; ++y) {
-            BYTE* row = dst + y * probe_width;
+            BYTE* row = dst + y * pitch;
             std::memset(row, 40, probe_width / 2);
-            std::memset(row + probe_width / 2, 200, probe_width / 2);
+            std::memset(row + probe_width / 2, 200, pitch - probe_width / 2);
             if (y >= 16 + i * 8 && y < 24 + i * 8) std::memset(row + 32, 110, 96);
         }
         std::memset(dst + luma, 128, bytes - luma);
@@ -157,6 +170,7 @@ struct Pipeline {
     DWORD input_id = 0;
     DWORD output_id = 0;
     ComPtr<IMFMediaEventGenerator> events;
+    DWORD output_buffer_floor = 0;
 
     HRESULT initialize() {
         ComPtr<IMFAttributes> attrs;
@@ -190,28 +204,41 @@ struct Pipeline {
         MFT_OUTPUT_STREAM_INFO info{};
         HRESULT hr = mft->GetOutputStreamInfo(output_id, &info);
         if (FAILED(hr)) return hr;
-        ComPtr<IMFSample> sample;
-        if (!(info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))) {
-            const DWORD alignment = info.cbAlignment ? info.cbAlignment - 1 : 0;
-            if (FAILED(hr = make_sample(info.cbSize, alignment, &sample))) return hr;
+        const bool provides_samples = (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
+        const bool can_provide_samples = (info.dwFlags & MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES) != 0;
+        const DWORD alignment = info.cbAlignment ? info.cbAlignment - 1 : 0;
+        DWORD size = (std::max)(info.cbSize, output_buffer_floor);
+        for (;;) {
+            ComPtr<IMFSample> sample;
+            if (!provides_samples && (!can_provide_samples || output_buffer_floor)) {
+                if (FAILED(hr = make_sample((std::max)(size, 1ul), alignment, &sample))) return hr;
+            }
+            MFT_OUTPUT_DATA_BUFFER data{};
+            data.dwStreamID = output_id;
+            data.pSample = sample.Get();
+            DWORD status = 0;
+            hr = mft->ProcessOutput(0, 1, &data, &status);
+            if (data.pEvents) data.pEvents->Release();
+            if (data.pSample != sample.Get()) sample.Attach(data.pSample);
+            // Some hardware transforms report a minimum smaller than their actual
+            // output, particularly before the first AV1 access unit is produced.
+            if (hr == MF_E_BUFFERTOOSMALL && !provides_samples && size < probe_buffer_limit) {
+                size = (std::min)(probe_buffer_limit, (std::max)(size * 2, 64ul * 1024));
+                output_buffer_floor = size;
+                continue;
+            }
+            if (hr == MF_E_TRANSFORM_STREAM_CHANGE && decoding) {
+                output_buffer_floor = 0;
+                hr = select_nv12();
+                return FAILED(hr) ? hr : S_FALSE;
+            }
+            if (FAILED(hr)) return hr;
+            if (sample && (data.dwStatus & MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE) != MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE) {
+                if (output.size() >= probe_frames * 4) return MF_E_INVALID_STREAM_DATA;
+                output.push_back(std::move(sample));
+            }
+            return S_OK;
         }
-        MFT_OUTPUT_DATA_BUFFER data{};
-        data.dwStreamID = output_id;
-        data.pSample = sample.Get();
-        DWORD status = 0;
-        hr = mft->ProcessOutput(0, 1, &data, &status);
-        if (data.pEvents) data.pEvents->Release();
-        if (data.pSample != sample.Get()) sample.Attach(data.pSample);
-        if (hr == MF_E_TRANSFORM_STREAM_CHANGE && decoding) {
-            hr = select_nv12();
-            return FAILED(hr) ? hr : S_FALSE;
-        }
-        if (FAILED(hr)) return hr;
-        if (sample && (data.dwStatus & MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE) != MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE) {
-            if (output.size() >= probe_frames * 4) return MF_E_INVALID_STREAM_DATA;
-            output.push_back(std::move(sample));
-        }
-        return S_OK;
     }
 
     HRESULT run(const Samples& input, Samples& output, bool decoding) {
@@ -359,7 +386,7 @@ HRESULT round_trip(IMFActivate* activation, const GUID& subtype, DWORD& decoder_
     if (FAILED(hr = pipeline.mft->SetInputType(pipeline.input_id, raw.Get(), 0))) return hr;
 
     Samples input, encoded;
-    if (FAILED(hr = make_frames(input))) return hr;
+    if (FAILED(hr = make_frames(pipeline.mft, pipeline.input_id, input))) return hr;
     if (FAILED(hr = pipeline.run(input, encoded, false))) return hr;
     Samples packets;
     if (FAILED(hr = packetize(encoded, packets))) return hr;
