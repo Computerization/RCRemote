@@ -65,13 +65,11 @@ Windows、macOS 和 Linux 客户端会在账号菜单和组织服务页为在线
 
 节点和策略编辑保存为 SQLite 中的覆盖项，Hub 重启后继续生效。新增节点的地址、独立密钥、OAuth 和代理配置从 `hub.json` 与部署环境设置。
 
-### 删除节点并清空记录
+### 下线托管中继
 
-在节点卡片底部选择「移除节点」，连续确认两次。Hub 随即停止向节点分配新会话。正在运行的托管和独立会话结束后，中继通知本机卸载服务清理。节点回报清理完成后，Hub 清除该节点的运行记录及更新记录，并从分配目录中移除它。
+在组织管理中暂停节点接入，等待在用房间结束，再从 CORE 执行 `rcu --host edge stop relay` 和 `rcu --host edge remove relay`。从 `hub.json` 移除该节点并在维护窗口用 CORE 重启组织服务。CORE 移除实例后会保留数据目录和 `relay.key`。按组织策略处理密钥与备份。
 
-节点须使用新版独立中继，并在启动时配置 `--decommission-hook`、`--update-hub` 和 `--node-id`。钩子由部署者安装，接收一个固定格式的任务 ID。Linux systemd 可使用 [随仓库提供的卸载辅助脚本](../relay/deploy/linux/README.md)。部署在共享服务器上的多个节点应使用独立目录与独立服务。
-
-Hub 保存旧节点凭据的指纹，防止重启后从 `hub.json` 恢复已移除的节点。删除完成后，可在一次配置维护中从 `hub.json` 移除静态条目，再删除对应的 Hub 侧密钥文件。复用相同节点 ID 时，请配置新密钥。
+旧版 systemd 实例可使用 [节点清理辅助脚本](../relay/deploy/linux/README.md)。迁移前，让现有会话结束并核对独立实例的目录。
 
 ## 出口地区识别
 
@@ -124,30 +122,15 @@ reverse_proxy 127.0.0.1:9800 {
 
 ## 托管中继更新
 
-在 Hub 配置中为节点设置 `allow_updates: true`。启动支持托管更新的 `rcrrelay` 时，在现有参数中加入 `--update-hub https://remote.example.org --node-id shanghai-1`。节点以自己的托管密钥作为 Bearer 凭据，向 `POST /api/v1/relay/update/{node}` 上报版本和平台。排队前需收到该节点的首次更新轮询。
-
-托管更新从 v1.8.2 起支持 Windows x64 和 Linux x64、ARM64、ARMv7 独立中继。先手动升级旧版组织服务和中继。每个节点使用自己的可执行文件，运行账户需要能在该目录写入新版和备份。同机部署可使用环回 HTTP 地址，例如 `http://127.0.0.1:9800`。其他部署使用 HTTPS。
-
-在组织服务本机使用同一份配置和 SQLite 数据库执行以下命令。将 `X.Y.Z` 替换为高于节点已安装版本的正式版本号。
+RCRemote v1.9.8 起，用中央 RCU CORE 维护组织服务和中继的程序版本。先在组织管理中暂停该中继接入并等待在线房间结束，再从 CORE 刷新目标节点的目录、升级和校验。
 
 ```sh
-rcrhub --config hub.json --relay-update shanghai-1 X.Y.Z
-rcrhub --config hub.json --relay-updates
-rcrhub --config hub.json --cancel-relay-update shanghai-1
+rcu --host edge refresh
+rcu --host edge upgrade relay
+rcu --host edge verify relay
 ```
 
-也可通过 HTTPS 调用管理 API，使用通过管理登录获得的短期令牌或恢复密钥作为 Bearer 凭据。
-
-| 请求 | 用途 |
-| --- | --- |
-| `GET /api/v1/admin/relay-versions` | 读取 GitHub 正式版本目录，包含托管更新所需的发行包和校验清单。 |
-| `POST /api/v1/admin/relay-updates/{node}` | 以 `application/json` 提交 `{"version":"X.Y.Z"}`，返回排队记录。 |
-| `GET /api/v1/admin/relay-updates` | 列出各节点最近一次更新及最后上报的已安装版本。 |
-| `DELETE /api/v1/admin/relay-updates/{node}` | 取消尚在排队或等待空闲的更新，成功时返回 HTTP 204。 |
-
-排队时 Hub 读取 RCRemote 正式发布中的 `rcrrelay-sha256.txt`，按节点上报的平台选取文件的 SHA-256 和大小。该清单随正式发布由 CI 生成。更新指令只包含任务 ID、目标版本、SHA-256 和文件大小。中继自行从 RCRemote 官方发布下载并校验对应文件。[RCRemote Releases](https://github.com/Computerization/RCRemote/releases)
-
-每个节点保留最近一次更新，Hub 重启后继续处理队列。中继等待托管入口和同一进程内的独立入口空闲后安装，等待期间仍可获得组织分配。替换时会留下旧版可执行文件作为备份。节点上报目标版本或更高版本时，Hub 将更新标为 `completed`。`failed` 状态可查看节点上报的原因并重新排队。取消会停止后续轮询下发，已经开始安装的更新可能仍会完成。
+保留实例的 `relay.key`。核对组织管理显示节点在线后恢复接入。旧版由 Hub 下发的中继自更新和卸载钩子用于迁移前的 systemd 实例。迁移完成后由 CORE 启停和移除。
 
 ## 带宽与画质策略
 
