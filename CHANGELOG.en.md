@@ -4,6 +4,11 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.9
+
+- **My Devices.** Devices on the same GitHub account stay in the list and appear dimmed when offline. Update the Hub and clients, then enable primary-display previews in the Windows host's device profile. The preview fills the right half of the card.
+- **Organization service.** The device list shows an error when the organization service fails to respond and hides the connection status when the service is reachable.
+
 ## v1.9.8
 
 - The dedicated organization Hub and relay start through RCU CORE 0.2.0 or later. Deploy them to the CORE host or an enrolled node.

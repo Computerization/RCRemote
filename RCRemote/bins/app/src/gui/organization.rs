@@ -291,9 +291,7 @@ impl Page {
             }
             ui.add_space(12.0);
             title(ui, "ORGANIZATION", tr!("组织服务", "Organization"));
-            if !agent.state.status.is_empty() {
-                status(ui, &agent.state.status, !agent.state.online);
-            }
+            profile_status(ui, &agent.state);
             if agent.state.signed_in {
                 self.code.clear();
                 ui.label(text(account_name(&agent.state), 20, true));
@@ -403,6 +401,7 @@ impl Page {
                 }
                 #[cfg(windows)]
                 if draft.can_host {
+                    ui.checkbox(&mut draft.share_desktop_preview, desktop_preview_setting());
                     ui.checkbox(
                         &mut draft.allow_cross_account,
                         tr!(
@@ -452,12 +451,23 @@ pub(super) fn management_origin(state: &State) -> Option<String> {
         .flatten()
 }
 
-pub(super) fn connection_status(online: bool) -> &'static str {
-    if online {
-        tr!("组织服务在线", "Organization online")
-    } else {
-        tr!("正在重新连接组织服务", "Reconnecting to the organization")
+pub(super) fn service_error(ui: &mut Ui, state: &State) {
+    if state.connection_failed {
+        status(ui, crate::hub::service_unresponsive(), true);
     }
+}
+
+pub(super) fn profile_status(ui: &mut Ui, state: &State) {
+    if state.connection_failed {
+        service_error(ui, state);
+    } else if !matches!(state.status.as_str(), "" | "已接入组织服务" | "Connected to the organization service") {
+        status(ui, &state.status, !state.online);
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn desktop_preview_setting() -> &'static str {
+    tr!("向同一 GitHub 账号的组织设备共享桌面预览", "Share desktop previews with organization devices on the same GitHub account")
 }
 
 /// Account and organization events are queued as strings. Translate known
@@ -498,7 +508,7 @@ pub(super) fn localize_status(message: &str) -> Cow<'_, str> {
         "远程会话数已达到上限" => "The remote session limit has been reached.",
         "更换组织服务前请先退出当前账号" | "切换组织服务前请先退出当前账号" => "Sign out before switching organizations.",
         "请输入管理员提供的组织接入码" => "Enter the join code provided by your organization administrator.",
-        "无法连接组织服务，请核对组织接入码" => "Could not reach the organization service. Check the join code.",
+        "组织服务连接未响应" => "Organization service is not responding",
         "组织接入码已失效或不匹配，请向管理员获取新码" => "The organization join code is invalid. Ask your administrator for a new one.",
         "组织服务返回了无效的 GitHub 登录地址" => "The organization service returned an invalid GitHub sign-in URL.",
         "等待 GitHub 授权" => "Waiting for GitHub authorization",
@@ -577,11 +587,15 @@ pub struct ListedDevice<'a> {
     pub name: &'a str,
     pub device: Option<&'a Device>,
     pub waiting_for_login: bool,
+    pub offline: bool,
     pub session: DeviceSession,
 }
 
 impl ListedDevice<'_> {
     pub fn availability(&self, online: bool) -> (&'static str, bool) {
+        if self.offline {
+            return (tr!("设备离线", "Device offline"), false);
+        }
         match self.device {
             None if self.waiting_for_login && online => (tr!("系统在线，等待 Windows 登录", "System online, waiting for Windows sign-in"), false),
             None => (tr!("等待设备同步", "Waiting for device sync"), false),
@@ -622,7 +636,7 @@ pub fn dashboard(
     );
     column(ui, left, "organization-devices", |ui| {
         dashboard_title(ui, "MY DEVICES", tr!("我的设备", "My Devices"));
-        status(ui, connection_status(state.online), !state.online);
+        service_error(ui, state);
         if devices.is_empty() && state.online {
             ui.label(text(
                 tr!("使用同一 GitHub 账号接入的其他设备会显示在这里。", "Other devices signed in with the same GitHub account appear here."),
@@ -793,6 +807,7 @@ mod tests {
         let row = ListedDevice {
             id: &device.id, name: &device.name, device: Some(&device), session: DeviceSession::Idle,
             waiting_for_login: false,
+            offline: false,
         };
         let screen = theme::rc(0, 0, 560, 400);
         let snapshot = Snapshot::default();
@@ -945,6 +960,7 @@ mod tests {
                 region: String::new(),
                 can_host: false,
                 allow_cross_account: false,
+                share_desktop_preview: false,
             },
             #[cfg(target_os = "macos")]
             mac_host_available: false,
@@ -958,11 +974,14 @@ mod tests {
             service_version: String::new(),
             local_device_id: None,
             online: false,
+            connection_failed: false,
             busy: false,
             connecting: false,
             challenge: None,
             legacy_login: false,
             devices: Vec::new(),
+            offline_devices: Vec::new(),
+            desktop_previews: Default::default(),
             boot_devices: Vec::new(),
             controlled_devices: vec![], update_devices: vec![], update_status: Default::default(),
             relay_presets: None,

@@ -169,6 +169,21 @@ impl Store {
         records.collect()
     }
 
+    pub(crate) fn seen_account_devices(
+        &self,
+        account: u64,
+        except: &str,
+    ) -> rusqlite::Result<Vec<rcremote::hub::OfflineDevice>> {
+        let mut statement = self.0.prepare_cached(
+            "SELECT d.id, d.name FROM devices d JOIN device_activity activity ON activity.id=d.id
+             WHERE d.account=? AND d.id<>? AND d.expires_at>? ORDER BY d.name, d.id",
+        )?;
+        let devices = statement.query_map(params![account, except, unix_time()], |row| {
+            Ok(rcremote::hub::OfflineDevice { id: row.get(0)?, name: row.get(1)? })
+        })?;
+        devices.collect()
+    }
+
     pub(crate) fn boot_device(&self, id: &str) -> rusqlite::Result<Option<Identity>> {
         self.0
             .prepare_cached(

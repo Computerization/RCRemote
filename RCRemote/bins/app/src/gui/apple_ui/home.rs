@@ -2,23 +2,6 @@ use super::*;
 use crate::gui::state::{PublicStatus, SettingsPlatform};
 use organization::Action as Org;
 
-fn device_service_status(ui: &mut Ui, state: &crate::hub::State) {
-    let connection = organization::connection_status(state.online);
-    let status = organization::localize_status(&state.status);
-    if ui.ctx().screen_rect().width() < SIDEBAR_BREAKPOINT {
-        match state.status.as_str() {
-            "" | "已接入组织服务" | "组织服务在线" => notice(ui, connection),
-            "正在连接组织服务" | "组织服务暂不可达，正在重试" => {
-                notice(ui, if state.online { connection } else { &status });
-            }
-            _ => notice(ui, &format!("{connection} · {status}")),
-        }
-    } else {
-        notice(ui, connection);
-        notice(ui, &status);
-    }
-}
-
 impl Controller {
     pub(super) fn apple_devices(&mut self, ui: &mut Ui) {
         if !self.organization.state.signed_in {
@@ -29,7 +12,7 @@ impl Controller {
             return;
         }
         let state = &self.organization.state;
-        device_service_status(ui, state);
+        organization::service_error(ui, state);
         if let Some(action) = Self::device_list(ui, state, &self.sessions) {
             self.organization_action(ui.ctx(), action);
         }
@@ -40,12 +23,14 @@ impl Controller {
         state: &crate::hub::State,
         sessions: &std::collections::BTreeMap<Target, crate::gui::session::Session>,
     ) -> Option<Org> {
-        let devices = super::super::listed_devices(&state.devices, &state.boot_devices, sessions);
+        let devices = super::super::listed_devices(
+            &state.devices, &state.boot_devices, &state.offline_devices, sessions,
+        );
         let mut open = None;
         group(ui, tr!("设备列表", "Devices"), |ui| {
             if devices.is_empty() {
                 ui.label(if state.online {
-                    tr!("暂无其他在线设备", "No other devices online")
+                    tr!("暂无其他设备", "No other devices")
                 } else {
                     tr!("等待组织服务同步设备", "Waiting for the organization to sync devices")
                 });
@@ -342,7 +327,9 @@ mod tests {
             std::collections::BTreeMap::from([(Target::Organization("desk".into()), session)]);
         let hub = crate::hub::Agent::isolated();
         assert!(hub.state.devices.is_empty());
-        let rows = super::super::super::listed_devices(&hub.state.devices, &hub.state.boot_devices, &sessions);
+        let rows = super::super::super::listed_devices(
+            &hub.state.devices, &hub.state.boot_devices, &hub.state.offline_devices, &sessions,
+        );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].session, organization::DeviceSession::Recovering);
 
@@ -422,6 +409,7 @@ mod tests {
                 ] {
                     let row = ListedDevice {
                         waiting_for_login: false,
+                        offline: false,
                         id: name,
                         name,
                         device: None,

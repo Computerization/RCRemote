@@ -106,6 +106,7 @@ enum Target {
 fn listed_devices<'a>(
     directory: &'a [rcremote::hub::Device],
     boot_devices: &'a [rcremote::hub::BootDevice],
+    offline_devices: &'a [rcremote::hub::OfflineDevice],
     sessions: &'a BTreeMap<Target, Session>,
 ) -> Vec<organization::ListedDevice<'a>> {
     use organization::{DeviceSession, ListedDevice};
@@ -114,6 +115,7 @@ fn listed_devices<'a>(
         name: &device.name,
         device: Some(device),
         waiting_for_login: false,
+        offline: false,
         session: DeviceSession::from_session(sessions.get(&Target::Organization(device.id.clone()))),
     }).collect();
     rows.extend(boot_devices.iter()
@@ -123,8 +125,17 @@ fn listed_devices<'a>(
             name: &boot.name,
             device: None,
             waiting_for_login: true,
+            offline: false,
             session: DeviceSession::from_session(sessions.get(&Target::Organization(boot.id.clone()))),
         }));
+    rows.extend(offline_devices.iter().map(|device| ListedDevice {
+        id: &device.id,
+        name: &device.name,
+        device: None,
+        waiting_for_login: false,
+        offline: true,
+        session: DeviceSession::from_session(sessions.get(&Target::Organization(device.id.clone()))),
+    }));
     // A directory refresh can briefly remove a device while its window is still open.
     for (target, session) in sessions {
         let Target::Organization(id) = target else { continue };
@@ -132,10 +143,12 @@ fn listed_devices<'a>(
             rows.push(ListedDevice {
                 id, name: session.title(), device: None,
                 waiting_for_login: false,
+                offline: false,
                 session: DeviceSession::from_session(Some(session)),
             });
         }
     }
+    rows.sort_by(|first, second| first.name.cmp(second.name).then_with(|| first.id.cmp(second.id)));
     rows
 }
 
@@ -1147,6 +1160,7 @@ impl Controller {
                             &listed_devices(
                                 &self.organization.state.devices,
                                 &self.organization.state.boot_devices,
+                                &self.organization.state.offline_devices,
                                 &self.sessions,
                             ),
                         );

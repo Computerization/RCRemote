@@ -2,6 +2,9 @@ use crate::account::{PersonalSession, TicketError};
 use crate::tr;
 #[cfg(any(windows, target_os = "macos"))]
 mod host;
+mod device_cards;
+#[cfg(test)]
+pub(crate) use device_cards::Preview as TestDevicePreview;
 pub(crate) mod profile;
 pub(crate) mod punch;
 #[cfg(test)]
@@ -48,6 +51,10 @@ const ROUTE_TIMEOUT: Duration = Duration::from_secs(48);
 const PROBE_INTERVAL: Duration = Duration::from_secs(25);
 pub(crate) const RELAY_SAMPLE_MAX_AGE: Duration = PROBE_INTERVAL.saturating_mul(2);
 
+pub(crate) fn service_unresponsive() -> &'static str {
+    tr!("组织服务连接未响应", "Organization service is not responding")
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct Settings {
     pub url: String,
@@ -55,6 +62,7 @@ pub(crate) struct Settings {
     pub region: String,
     pub can_host: bool,
     pub allow_cross_account: bool,
+    pub share_desktop_preview: bool,
 }
 
 impl From<&Profile> for Settings {
@@ -65,6 +73,7 @@ impl From<&Profile> for Settings {
             region: profile.region.clone(),
             can_host: profile.can_host,
             allow_cross_account: profile.allow_cross_account,
+            share_desktop_preview: profile.share_desktop_preview,
         }
     }
 }
@@ -85,11 +94,14 @@ pub(crate) struct State {
     pub service_version: String,
     pub local_device_id: Option<String>,
     pub online: bool,
+    pub connection_failed: bool,
     pub busy: bool,
     pub connecting: bool,
     pub challenge: Option<LoginChallenge>,
     pub legacy_login: bool,
     pub devices: Vec<Device>,
+    pub offline_devices: Vec<rcremote::hub::OfflineDevice>,
+    pub desktop_previews: BTreeMap<String, Arc<device_cards::Preview>>,
     pub boot_devices: Vec<BootDevice>,
     pub controlled_devices: Vec<String>,
     pub update_devices: Vec<String>,
@@ -115,11 +127,14 @@ impl State {
             service_version: String::new(),
             local_device_id: None,
             online: false,
+            connection_failed: false,
             busy: false,
             connecting: false,
             challenge: None,
             legacy_login: false,
             devices: Vec::new(),
+            offline_devices: Vec::new(),
+            desktop_previews: BTreeMap::new(),
             boot_devices: Vec::new(),
             controlled_devices: Vec::new(),
             update_devices: Vec::new(),
@@ -309,6 +324,7 @@ impl Agent {
             }
             Err(_) => {
                 state.status = tr!("无法初始化组织服务的 HTTPS 客户端", "Could not initialize the HTTPS client").into();
+                state.connection_failed = true;
                 None
             }
         };
@@ -658,6 +674,7 @@ struct Worker {
     login_at: Option<(Instant, Instant)>,
     next_sync: Instant,
     last_sync: Option<Instant>,
+    device_cards: device_cards::Sync,
     codec_diagnostics_supported: bool,
     video_log_fields_supported: bool,
     sent_codec_diagnostics: Vec<rcremote::hub::CodecDiagnostic>,
@@ -698,6 +715,7 @@ impl Worker {
             login_at: None,
             next_sync: Instant::now(),
             last_sync: None,
+            device_cards: Default::default(),
             codec_diagnostics_supported: false,
             video_log_fields_supported: false,
             sent_codec_diagnostics: Vec::new(),
@@ -1055,6 +1073,7 @@ impl Worker {
             region: settings.region.trim().chars().take(32).collect(),
             can_host: host,
             allow_cross_account: cfg!(windows) && host && settings.allow_cross_account,
+            share_desktop_preview: cfg!(windows) && host && settings.share_desktop_preview,
             ..self.profile.clone()
         };
         self.local_profile.save(&profile)
@@ -1131,7 +1150,7 @@ impl Worker {
         }
         let response = request
             .send()
-            .map_err(|_| tr!("无法连接组织服务，请核对组织接入码", "Could not reach the organization service. Check the join code."))?;
+            .map_err(|_| service_unresponsive())?;
         if response.status() == reqwest::StatusCode::FORBIDDEN {
             return Err(tr!("组织接入码已失效或不匹配，请向管理员获取新码", "The organization code is invalid or expired. Request a new code from your administrator.").into());
         }
@@ -1171,7 +1190,7 @@ impl Worker {
         if let Some(key) = &join_secret {
             request = request.header(rcremote::hub::JOIN_HEADER, key);
         }
-        let response = request.send().map_err(|_| tr!("无法连接组织服务，请稍后重试。", "Could not reach the organization. Try again shortly."))?;
+        let response = request.send().map_err(|_| service_unresponsive())?;
         match response.status() {
             reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED => {
                 self.state.legacy_login = true;
@@ -1271,6 +1290,7 @@ impl Worker {
         self.profile.token = None;
         self.profile.can_host = false;
         self.profile.allow_cross_account = false;
+        self.profile.share_desktop_preview = false;
         self.profile.account.clear();
         self.profile.display_name.clear();
         self.profile.github_id = 0;
@@ -1288,12 +1308,16 @@ impl Worker {
         self.state.service_version.clear();
         self.state.administrator = false;
         self.state.devices.clear();
+        self.state.offline_devices.clear();
+        self.state.desktop_previews.clear();
+        self.device_cards = Default::default();
         self.state.boot_devices.clear();
         self.state.clear_device_update_state();
         self.update_targets.clear();
         self.update_reports.clear();
         self.seen_update_requests.clear();
         self.state.online = false;
+        self.state.connection_failed = false;
         self.state.local_device_id = None;
         self.state.relay_presets = None;
         self.state.multi_session = false;
@@ -1373,6 +1397,7 @@ impl Worker {
             })
             .collect();
         SyncRequest {
+            device_cards: None,
             usage: Vec::new(),
             codec_diagnostics: Vec::new(),
             diagnostic_logs: None,
@@ -1470,6 +1495,9 @@ impl Worker {
         if !request.usage.is_empty() && serde_json::to_vec(&request).map_or(true, |v| v.len() > 16 * 1024) {
             request.usage.clear();
         }
+        if !self.local_profile.is_machine() {
+            self.device_cards.prepare(&mut request, &self.state, self.profile.share_desktop_preview);
+        }
         let response = self
             .request("/sync")
             .timeout(Duration::from_secs(4))
@@ -1513,13 +1541,13 @@ impl Worker {
         let Some(mut reply) = reply else {
             self.state.administrator = false;
             self.state.online = false;
+            self.state.connection_failed = true;
             self.state.local_device_id = None;
-            self.state.devices.clear();
-            self.state.boot_devices.clear();
+            self.state.desktop_previews.clear();
             self.state.clear_device_update_state();
             let _ = self.output.send(Update::RelayNodes(None));
             let _ = self.output.send(Update::EgressLocation(None));
-            self.state.status = tr!("组织服务暂不可达，正在重试", "Organization service unreachable. Retrying…").into();
+            self.state.status = service_unresponsive().into();
             if self.last_sync.is_none_or(|last| last.elapsed() >= LEASE) {
                 self.set_offers(Vec::new());
                 self.cancels.extend(
@@ -1537,6 +1565,7 @@ impl Worker {
         }
         self.last_sync = Some(Instant::now());
         self.state.online = true;
+        self.state.connection_failed = false;
         self.apply_device_update_reply(&request, &mut reply);
         if self.profile.account != reply.account
             || self.profile.github_id != reply.github_id && reply.github_id != 0
@@ -1568,6 +1597,7 @@ impl Worker {
         self.state.administrator = reply.administrator;
         self.state.devices = reply.devices;
         self.state.boot_devices = reply.boot_devices;
+        self.device_cards.receive(request.device_cards.as_ref(), reply.device_cards, &mut self.state);
         self.state.relay_presets = reply.relay_presets;
         let _ = self.output.send(Update::EgressLocation(reply.egress_location));
         self.reports.drain(..request.reports.len());

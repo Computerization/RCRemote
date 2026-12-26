@@ -166,6 +166,63 @@ fn enroll_host(directory: &mut Directory, account: u64, direct: bool) -> (String
 }
 
 #[test]
+fn device_cards_keep_offline_registrations_and_only_share_previews_with_the_owner() {
+    let mut directory = directory(Vec::new(), vec![AccessRule {
+        controller: 43, host_owner: 42, controller_device: None, host_device: None,
+    }]);
+    let (host_token, host_id) = enroll_host(&mut directory, 42, false);
+    let owner = token(&mut directory, 42);
+    let guest = token(&mut directory, 43);
+    let request_cards = || SyncRequest {
+        device_cards: Some(DeviceCardRequest::default()),
+        ..Default::default()
+    };
+    let jpeg = rcremote::hub::encode_desktop_preview(&[0xff, 0xd8, 0xff, 0xd9]).unwrap();
+    let mut host_request = host(false, Vec::new());
+    host_request.allow_cross_account = true;
+    host_request.device_cards = Some(DeviceCardRequest {
+        preview: Some(DesktopPreviewReport::Image(jpeg)),
+        ..Default::default()
+    });
+    sync(&mut directory, &host_token, host_request);
+    let cards = sync(&mut directory, &owner, request_cards()).device_cards.unwrap();
+    let revision = cards.previews[&host_id].revision.clone();
+    assert!(cards.offline_devices.is_empty());
+    let guest = sync(&mut directory, &guest, request_cards());
+    assert!(guest.devices.iter().any(|device| device.id == host_id));
+    assert!(guest.device_cards.unwrap().preview_devices.is_empty());
+
+    let known = SyncRequest {
+        device_cards: Some(DeviceCardRequest {
+            known_previews: [(host_id.clone(), revision)].into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let cards = sync(&mut directory, &owner, known).device_cards.unwrap();
+    assert_eq!(cards.preview_devices, [host_id.clone()]);
+    assert!(cards.previews.is_empty());
+
+    let mut clear = host(false, Vec::new());
+    clear.device_cards = Some(DeviceCardRequest {
+        preview: Some(DesktopPreviewReport::Clear),
+        ..Default::default()
+    });
+    sync(&mut directory, &host_token, clear);
+    assert!(sync(&mut directory, &owner, request_cards()).device_cards.unwrap().preview_devices.is_empty());
+    directory.tick(Instant::now() + OFFLINE_AFTER);
+    let offline = sync(&mut directory, &owner, request_cards());
+    assert!(offline.devices.is_empty());
+    assert_eq!(offline.device_cards.unwrap().offline_devices[0].id, host_id);
+
+    let legacy = sync(&mut directory, &owner, SyncRequest::default());
+    assert!(legacy.device_cards.is_none());
+    assert!(legacy.devices.is_empty());
+    assert!(directory.store.revoke(&host_id, "test").unwrap());
+    assert!(sync(&mut directory, &owner, request_cards()).device_cards.unwrap().offline_devices.is_empty());
+}
+
+#[test]
 fn rotating_token_removes_both_directions_and_old_notices_without_touching_other_devices() {
     let mut dir = directory(Vec::new(), Vec::new());
     let (a, a_id) = enroll_host(&mut dir, 42, true);

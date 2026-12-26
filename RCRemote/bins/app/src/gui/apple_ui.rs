@@ -19,7 +19,7 @@ mod tests {
     include!("apple_ui/tests.rs");
 
     #[test]
-    fn compact_devices_shows_one_service_status_and_first_device_above_tabs() {
+    fn compact_devices_shows_only_service_failures_and_first_device_above_tabs() {
         for width in [560.0, SIDEBAR_BREAKPOINT - 1.0] {
             let mut w = Window::new(width, 400.0);
             let state = &mut w.app.organization.state;
@@ -38,22 +38,25 @@ mod tests {
                 egui::Shape::Text(t) => Some((t, s.clip_rect)),
                 _ => None,
             }).collect();
-            assert_eq!(text.iter().filter(|(t, _)| t.galley.text() == "组织服务在线").count(), 1);
+            assert!(!text.iter().any(|(t, _)| t.galley.text() == "组织服务在线"));
             assert!(!text.iter().any(|(t, _)| t.galley.text() == "已接入组织服务"));
-            let (detail, clip) = text.iter().find(|(t, _)| t.galley.text() == "在线 · @qa-member · v1.8.1").unwrap();
+            let (detail, clip) = text.iter().find(|(t, _)| t.galley.text().contains("v1.8.1"))
+                .expect("the version remains visible in the narrower device information area");
             assert!(clip.contains_rect(detail.visual_bounding_rect()));
             let tabs = node(&out, "本机").bounds().unwrap();
             assert!(detail.visual_bounding_rect().bottom() < tabs.y0 as f32);
 
             // A stale successful sign-in must not mask loss of the connection.
             w.app.organization.state.online = false;
+            w.app.organization.state.connection_failed = true;
             let offline = w.frame(vec![]);
-            assert!(offline.shapes.iter().any(|s| matches!(&s.shape,
-                egui::Shape::Text(t) if t.galley.text() == "正在重新连接组织服务")));
-            w.app.organization.state.status = "设备连接超时".into();
-            let failed = w.frame(vec![]);
-            assert!(failed.shapes.iter().any(|s| matches!(&s.shape,
-                egui::Shape::Text(t) if t.galley.text() == "正在重新连接组织服务 · 设备连接超时")));
+            assert_eq!(offline.shapes.iter().filter(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text() == "组织服务连接未响应")).count(), 1);
+            w.app.organization.state.online = true;
+            w.app.organization.state.connection_failed = false;
+            let recovered = w.frame(vec![]);
+            assert!(!recovered.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text() == "组织服务连接未响应")));
         }
     }
 }

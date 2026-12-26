@@ -2,9 +2,10 @@ use crate::boot_presence::Registrations;
 use crate::relay_probes::{self, ProbeHistory, ProbeState, ProbeStatus, ProbeTime};
 use crate::store::{token_hash, unix_time, Identity, Store, TokenRotation};
 use rcremote::hub::{
-    switch_slot, BootDevice, ConnectRequest, ConnectionMethod, Device, Dial, HostOffer, Outgoing,
-    Path, Phase, RelayLoad, RelayNode, Report, SyncReply, SyncRequest, MAX_OUTGOING_SESSIONS,
-    MAX_SYNC_REPORTS,
+    decode_desktop_preview, switch_slot, BootDevice, ConnectRequest, ConnectionMethod,
+    DesktopPreview, DesktopPreviewReport, Device, DeviceCardRequest, DeviceCards, Dial, HostOffer,
+    Outgoing, Path, Phase, RelayLoad, RelayNode, Report, SyncReply, SyncRequest,
+    MAX_OUTGOING_SESSIONS, MAX_SYNC_REPORTS,
 };
 use rcremote::quic::relay::ManagedProbe;
 use rcremote::relay::{random_secret, reserve_room, ManagedHealth};
@@ -38,6 +39,7 @@ use relay_removals::RelayRemovals;
 mod tests;
 
 const OFFLINE_AFTER: Duration = Duration::from_secs(16);
+const DESKTOP_PREVIEW_TTL: Duration = Duration::from_secs(25);
 const BOOT_OFFLINE_AFTER: Duration = Duration::from_secs(65);
 const ACTIVITY_SAVE_INTERVAL_SECONDS: u64 = 15;
 const OFFER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -95,6 +97,7 @@ struct Session {
     accepts_updates: bool,
     requested_update: Option<String>,
     device: Device,
+    preview: Option<(DesktopPreview, Instant)>,
     updated: Instant,
     seen_at: u64,
     saved_seen_at: u64,
@@ -618,6 +621,26 @@ impl Directory {
             }
         };
         let can_host = request.can_host && request.protocol == rcremote::quic::VERSION;
+        let mut preview = self.sessions.get_mut(&id)
+            .filter(|session| now.saturating_duration_since(session.updated) < OFFLINE_AFTER)
+            .and_then(|session| session.preview.take());
+        let report = request.device_cards.as_ref().and_then(|cards| cards.preview.as_ref());
+        if !can_host || !self.same_account || request.device_cards.is_none() {
+            preview = None;
+        } else {
+            match report {
+                Some(DesktopPreviewReport::Clear) => preview = None,
+                Some(DesktopPreviewReport::Image(jpeg)) if decode_desktop_preview(jpeg).is_some() => {
+                    if let Some((_, updated)) = preview.as_mut().filter(|(old, _)| old.jpeg == *jpeg) {
+                        *updated = now;
+                    } else {
+                        preview = Some((DesktopPreview { revision: random_secret(), jpeg: jpeg.clone() }, now));
+                    }
+                }
+                Some(DesktopPreviewReport::Image(_)) => preview = None,
+                None => {}
+            }
+        }
         // Remove requests whose owner or target went offline before refreshing this lease.
         self.prune_device_updates(now);
         let requested_update = request
@@ -651,6 +674,7 @@ impl Directory {
                         .collect(),
                     protocol: request.protocol,
                 },
+                preview,
                 updated: now,
                 seen_at,
                 saved_seen_at,
@@ -814,6 +838,10 @@ impl Directory {
                 .or_else(|| rotation_notices.into_iter().next().map(|_| rotated_outgoing()))
         };
         let boot_devices = self.boot_devices(&id, user.account, now);
+        let device_cards = request.device_cards
+            .as_ref()
+            .map(|request| self.device_cards(from, &devices, &boot_devices, request, now))
+            .transpose()?;
         let (relays, relay_loads) = self
             .nodes
             .iter()
@@ -827,6 +855,7 @@ impl Directory {
             })
             .unzip();
         Ok(Some(SyncReply {
+            device_cards,
             local_device_id: can_host.then_some(id),
             administrator: false,
             controlled_devices,
@@ -858,6 +887,38 @@ impl Directory {
             ),
             egress_location: None,
         }))
+    }
+
+    fn device_cards(
+        &self,
+        from: &Session,
+        online: &[Device],
+        boot: &[BootDevice],
+        request: &DeviceCardRequest,
+        now: Instant,
+    ) -> rusqlite::Result<DeviceCards> {
+        if !self.same_account {
+            return Ok(DeviceCards::default());
+        }
+        let mut offline_devices = self.store.seen_account_devices(from.owner, &from.device.id)?;
+        offline_devices.retain(|device| {
+            !self.sessions.contains_key(&device.id) && !boot.iter().any(|lease| lease.id == device.id)
+        });
+        let mut cards = DeviceCards { offline_devices, ..Default::default() };
+        for device in online {
+            let session = &self.sessions[&device.id];
+            if session.owner != from.owner {
+                continue;
+            }
+            let Some((preview, _)) = session.preview.as_ref().filter(|(_, at)| {
+                now.saturating_duration_since(*at) < DESKTOP_PREVIEW_TTL
+            }) else { continue };
+            cards.preview_devices.push(device.id.clone());
+            if cards.previews.len() < 3 && request.known_previews.get(&device.id) != Some(&preview.revision) {
+                cards.previews.insert(device.id.clone(), preview.clone());
+            }
+        }
+        Ok(cards)
     }
 
     fn confirm_direct(

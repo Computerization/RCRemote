@@ -199,6 +199,56 @@ pub struct BootDevice {
     pub name: String,
 }
 
+pub const MAX_DESKTOP_PREVIEW_BYTES: usize = 6 * 1024;
+pub const MAX_DESKTOP_PREVIEW_EDGE: u32 = 384;
+
+pub fn encode_desktop_preview(jpeg: &[u8]) -> Option<String> {
+    (!jpeg.is_empty() && jpeg.len() <= MAX_DESKTOP_PREVIEW_BYTES)
+        .then(|| URL_SAFE_NO_PAD.encode(jpeg))
+}
+
+pub fn decode_desktop_preview(encoded: &str) -> Option<Vec<u8>> {
+    if encoded.len() > MAX_DESKTOP_PREVIEW_BYTES * 4 / 3 {
+        return None;
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    (bytes.starts_with(&[0xff, 0xd8]) && bytes.ends_with(&[0xff, 0xd9])).then_some(bytes)
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct DeviceCardRequest {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub known_previews: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<DesktopPreviewReport>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopPreviewReport {
+    Image(String),
+    Clear,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct DeviceCards {
+    pub offline_devices: Vec<OfflineDevice>,
+    pub preview_devices: Vec<String>,
+    pub previews: BTreeMap<String, DesktopPreview>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct OfflineDevice {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DesktopPreview {
+    pub revision: String,
+    pub jpeg: String,
+}
+
 /// The offer is checked in memory and never stored in diagnostics.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -346,6 +396,8 @@ pub struct DeviceUpdateReport {
 
 #[derive(Default, Deserialize, Serialize)]
 pub struct SyncRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_cards: Option<DeviceCardRequest>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub controlled: bool,
     /// An explicit request for this device to check the official stable release.
@@ -439,6 +491,8 @@ pub struct ConnectRequest {
 
 #[derive(Deserialize, Serialize)]
 pub struct SyncReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_cards: Option<DeviceCards>,
     /// Public directory device ID for this hosting-capable session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_device_id: Option<String>,

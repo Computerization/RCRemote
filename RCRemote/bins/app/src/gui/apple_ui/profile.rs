@@ -11,7 +11,7 @@ impl Controller {
     pub(super) fn apple_profile(&mut self, ui: &mut Ui) {
         let state = &self.organization.state;
         group(ui, tr!("当前组织", "Current Organization"), |ui| {
-            notice(ui, &organization::localize_status(&state.status));
+            organization::profile_status(ui, state);
             ui.label(format!("@{}", state.account));
             if !state.display_name.is_empty() {
                 ui.label(&state.display_name);
@@ -73,6 +73,11 @@ impl Controller {
             }
             #[cfg(windows)]
             if draft.edited.can_host {
+                let preview = ui.add_enabled(enabled, egui::Checkbox::new(
+                    &mut draft.edited.share_desktop_preview,
+                    organization::desktop_preview_setting(),
+                ));
+                widgets::feedback(ui, &preview);
                 let r = ui.add_enabled(
                     enabled,
                     egui::Checkbox::new(
