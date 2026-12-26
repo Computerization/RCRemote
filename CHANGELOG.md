@@ -4,6 +4,11 @@
 
 以下说明按发布时的功能和限制编写。当前版本请参阅[使用说明](RCRemote/README.md)。
 
+## v1.9.8
+
+- 专用组织服务和中继由 RCU CORE 统一部署与启停。启动时验证一次性本机许可。
+- Dedicated organization servers and relays use a one-time RCU launch grant.
+
 ## v1.9.7
 
 - **Windows 后台更新**　安全桌面服务可使用已登记用户的 Windows 代理核验 GitHub 发布清单。暂存的安装包通过 SHA-256 验证后直接用于安装，避免重复下载。若旧版客户端无法完成此次后台升级，请使用官方安装包原地更新。

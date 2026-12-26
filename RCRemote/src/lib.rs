@@ -24,6 +24,8 @@ pub mod net;
 pub mod peer;
 pub mod proto;
 pub mod rate;
+#[cfg(any(feature = "hub", feature = "udp-relay"))]
+pub mod rcu;
 pub mod session;
 pub mod relay;
 #[cfg(feature = "hub")]

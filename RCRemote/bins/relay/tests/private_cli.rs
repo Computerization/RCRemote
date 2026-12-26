@@ -2,7 +2,8 @@ use rcremote::quic::relay::{connect, inspect, VERSION};
 use rcremote::relay::{random_secret, valid_secret};
 use rcremote::relay::{RelayInspection, WaitingHost};
 use rcremote::transport::{ConnectAttempt, Transport};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::channel;
@@ -50,8 +51,34 @@ fn spawn_node(
     } else {
         Command::new(binary)
     };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let ticket = "a".repeat(64);
+    let expected_ticket = ticket.clone();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "POST /rcu-launch HTTP/1.1\r\n");
+        let mut authorized = false;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+            authorized |= line.trim_end() == format!("Authorization: Bearer {expected_ticket}");
+        }
+        assert!(authorized);
+        stream
+            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
     let mut node = Node(
         cmd.args(args)
+            .env("RCU_LAUNCH_ADDRESS", address.to_string())
+            .env("RCU_LAUNCH_TICKET", ticket)
             .current_dir(directory)
             .stdout(Stdio::piped())
             .spawn()

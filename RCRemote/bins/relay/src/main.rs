@@ -1,4 +1,4 @@
-//! Standalone RCRemote relay for headless hosts.
+//! RCRemote relay for headless RCU hosts.
 
 use rcremote::relay::{self, random_secret, valid_secret};
 use rcremote::udp_relay::Service;
@@ -104,6 +104,8 @@ fn main() -> Result<(), String> {
             _ => return Err(format!("未知选项 {arg}，用 --help 查看用法")),
         }
     }
+
+    rcremote::rcu::require_managed_launch()?;
 
     let update_options = match (update_hub, node_id) {
         (None, None) => None,

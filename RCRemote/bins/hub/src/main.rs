@@ -110,16 +110,19 @@ async fn main() -> Result<(), String> {
         }
         _ => return Err(format!("用法：{USAGE}")),
     };
+    let command = (args.next(), args.next(), args.next());
+    if args.next().is_some() {
+        return Err(format!("用法：{USAGE}"));
+    }
+    if command.0.is_none() {
+        rcremote::rcu::require_managed_launch()?;
+    }
     let path = Path::new(&path);
     let bytes = std::fs::read(path).map_err(|error| format!("无法读取服务端配置 / {error}"))?;
     let config: Config =
         serde_json::from_slice(&bytes).map_err(|error| format!("服务端配置格式无效 / {error}"))?;
     let identity = identity::Settings::new(config.identity.as_ref())?;
     let root = path.parent().unwrap_or_else(|| Path::new("."));
-    let command = (args.next(), args.next(), args.next());
-    if args.next().is_some() {
-        return Err(format!("用法：{USAGE}"));
-    }
     let join_key = config.join_key_file.as_ref()
         .map(|path| read_key(&root.join(path))).transpose()?;
     let admin_key = config.admin_key_file.as_ref()

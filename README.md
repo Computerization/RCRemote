@@ -30,7 +30,7 @@ Linux x64 解压后在支持 OpenGL 的桌面环境运行 `./rcr-client`。Apple
 
 ## 用 RCU 统一部署
 
-[RCU CORE](https://github.com/RulerCor/RCU/blob/main/docs/deployment.md) 可以管理桌面客户端 `rcremote`、组织服务 `rcremote-hub` 和独立中继 `rcremote-relay`。同一份多主机方案可以在 CORE 所在机器或已登记的普通 RCU 节点上安装并启动服务器角色。RCRemote 仍可按下文直接安装。通过 RCU 获取桌面版时，先在目标平台运行以下命令。
+[RCU CORE](https://github.com/RulerCor/RCU/blob/main/docs/deployment.md) 可以管理桌面客户端 `rcremote`、组织服务 `rcremote-hub` 和独立中继 `rcremote-relay`。同一份多主机方案可以在 CORE 所在机器或已登记的普通 RCU 节点上安装并启动服务器角色。从 RCRemote v1.9.8 起，专用组织服务和中继必须由 RCU v0.2.0 或更新版本启动。桌面客户端也可以用 RCU 准备安装包。
 
 ```sh
 rcu up
@@ -60,11 +60,12 @@ Windows x64 在管理台选择「运行安装包」，或执行 `rcu setup rcrem
 
 ## 中继与组织服务
 
-| 组件 | 下载 | 配置 |
+| 组件 | RCU 模块 | 平台 |
 | --- | --- | --- |
-| Windows 独立中继 | [Windows x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcrrelay-windows-x64.exe) | [兼容旧版 Windows](RCRemote/README.md#windows-独立中继) |
-| Linux 独立中继 | [x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcrrelay-linux-x64) · [ARM64](https://github.com/Computerization/RCRemote/releases/latest/download/rcrrelay-linux-arm64) · [ARMv7（32 位）](https://github.com/Computerization/RCRemote/releases/latest/download/rcrrelay-linux-armv7) | [Linux 与树莓派](RCRemote/README.md#linux-与树莓派中继) |
-| 组织服务 Hub | [Linux x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcrhub-linux-x64) · [Windows x64](https://github.com/Computerization/RCRemote/releases/latest/download/rcrhub-windows-x64.exe) | [部署指南](RCRemote/bins/hub/README.md) |
+| 远程桌面中继 | `rcremote-relay` | Windows x64、Linux x64 / ARM64 / ARMv7 |
+| 组织服务 | `rcremote-hub` | Windows x64、Linux x64 |
+
+RCU 会读取发行清单并获取目标平台的模块。组织配置、数据库、设备登记和中继密钥沿用现有实例。
 
 Windows 在「设置 → 中继」中选择「中继接入」或「运行中继」。重新打开应用会恢复已启用的节点和接入状态，沿用原连接码。直连不限码率，组织中继按节点负载和带宽分配额度，码率档位由组织提供。
 

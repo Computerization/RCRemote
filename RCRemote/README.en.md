@@ -120,39 +120,18 @@ Check reachability from a different network. Both endpoints initiate connections
 
 ## Standalone Windows relay
 
-If the desktop app reports a missing `SetProcessDpiAwarenessContext` entry point on older Windows or Windows Server, download the [standalone Windows x64 relay](https://github.com/Computerization/RCRemote/releases/latest/download/rcrrelay-windows-x64.exe). It runs on the command line and works with graphical controllers and hosts.
-
-Open PowerShell in the download directory. Replace `relay.example.net:9100` with the server’s public IP or DNS name and port.
-
-```powershell
-.\rcrrelay-windows-x64.exe --port 9100 --public-address relay.example.net:9100
-```
-
-Allow inbound UDP 9100 in the cloud security group and Windows Firewall. Paste the entire `RCR-NODE …` line into **Settings → Relay → Relay Access** on the host. Select **Join Relay** and give the connection code to the controller. Keep `rcrrelay.key` in the working directory to reuse the invitation after restart.
+Deploy `rcremote-relay` through RCU CORE to an enrolled Windows x64 node. Omit `--host` when deploying to the CORE machine. [RCU deployment guide](https://github.com/RulerCor/RCU/blob/main/docs/deployment.en.md)
 
 ## Linux and Raspberry Pi relays
 
-Raspberry Pi 3B+ supports both 32-bit and 64-bit Raspberry Pi OS. Run `getconf LONG_BIT` to check your OS, then download the matching relay from [GitHub Releases](https://github.com/Computerization/RCRemote/releases/latest).
+Install RCU on Linux x64, ARM64 or ARMv7. Run these commands from CORE.
 
-| System | Download |
-| --- | --- |
-| 32-bit Raspberry Pi OS (ARMv7 or later) | `rcrrelay-linux-armv7` |
-| 64-bit Raspberry Pi OS or another ARM64 Linux | `rcrrelay-linux-arm64` |
-| x86-64 Linux | `rcrrelay-linux-x64` |
+```sh
+rcu --host edge install rcremote-relay --as relay host=relay.example.net port=9100
+rcu --host edge start relay
+```
 
-Use the following steps for a 32-bit Raspberry Pi with a UDP tunnel.
-
-1. Point the UDP tunnel on the Pi at `127.0.0.1:9100`. Note the public hostname and port assigned by the tunnel provider.
-2. Run these commands in the download directory. Replace `relay.example.net:31000` with the tunnel endpoint, or use your public address and port if connecting directly or through router forwarding.
-
-   ```sh
-   chmod +x rcrrelay-linux-armv7
-   ./rcrrelay-linux-armv7 --port 9100 --public-address relay.example.net:31000
-   ```
-
-3. On the Windows host, paste the entire `RCR-NODE …` line into **Settings → Relay → Relay Access**, select **Join Relay**, and give the resulting connection code to the controller.
-
-The relay creates `rcrrelay.key` in the working directory by default. Use `--key-file` to set a different path. Keep the file and public endpoint to reuse the invitation after a restart. Share invitations only with authorized hosts.
+Allow UDP 9100 in the firewall. To migrate, stop the previous service, save the existing key as `relay.key` in the instance directory and keep the public endpoint.
 
 ## Temporary command-line relay
 

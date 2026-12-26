@@ -16,25 +16,12 @@ RCU CORE 管理版本、运行状态和部署方案。RCRemote 的组织 Hub 负
 
 ## 部署组织服务
 
-1. 在 GitHub 创建自己的 OAuth App，开启 **Device Flow**，记录 Client ID。服务端请求设备授权码，并读取 GitHub 数字用户 ID 和用户名。每个组织共用一个 OAuth App。[GitHub OAuth 应用设置](https://github.com/settings/developers)
-2. 下载服务器平台对应的 `rcrhub` 和 `rcrrelay`，也可从源码运行 `cargo build --release --locked -p rcrhub -p rcrrelay`。复制示例为 `hub.json`，替换域名、OAuth Client ID 和 GitHub 数字用户 ID。创建数据库父目录和密钥目录，为 `admin_key_file` 和 `join_key_file` 分别生成 32 位十六进制随机密钥，例如执行两次 `openssl rand -hex 16` 并分别保存。限制这些目录的读写权限。[发行包](https://github.com/Computerization/RCRemote/releases/latest) · [示例配置](hub.example.json)
-3. 在各机房启动托管中继。首次启动会生成该节点的密钥文件。通过管理通道把同一份密钥复制到组织服务对应的 `key_file`。开放中继 UDP 端口，保持节点与组织服务的时钟同步。
-
-   ```sh
-   rcrrelay --managed --port 9100 --public-address shanghai-relay.example.org:9100 \
-     --max-rooms 12 --key-file shanghai-1.key
-   ```
-
-4. 在组织服务同机配置 HTTPS 反向代理。证书须受客户端系统信任，直接填 IP 时证书需包含该 IP。以下是 Caddy 配置示例。
-
-   ```caddyfile
-   remote.example.org {
-       reverse_proxy 127.0.0.1:9800
-   }
-   ```
-
-5. 执行 `rcrhub --config hub.json --check` 校验配置，再执行 `rcrhub --config hub.json` 启动。用 systemd 或 Windows 服务管理工具托管进程。访问 HTTPS 地址的 `GET /api/v1/health`，返回 `ok` 时代理已连到组织服务。
-6. 执行 `rcrhub --config hub.json --join-code https://remote.example.org` 生成一串接入码，发给组织成员。成员在客户端右上角打开「接入组织服务」并粘贴接入码。登录后在首页选择在线设备。使用设备连接码的个人用户可以保持匿名。
+1. 创建 GitHub OAuth App，开启 Device Flow，记录 Client ID 和管理员数字 ID。[GitHub OAuth 应用设置](https://github.com/settings/developers)
+2. 执行 `rcu install rcremote-hub --as org mode=native`。在实例目录准备 `hub.json`、数据库和密钥目录，为 `admin_key_file`、`join_key_file` 分别生成 32 位十六进制随机密钥。[示例配置](hub.example.json)
+3. 在已注册的节点安装托管中继，例如 `rcu --host edge install rcremote-relay --as relay managed=managed host=relay.example.org port=9100 rooms=12`，再执行 `rcu --host edge start relay`。放行相应 UDP 端口并保持时钟同步。通过管理通道将实例的 `relay.key` 复制到组织服务配置中的 `key_file`。
+4. 在组织服务同机配置受客户端信任的 HTTPS 反代，将站点转发到 `127.0.0.1:9800`。
+5. 用 `rcu start org` 启动，通过 HTTPS 检查 `GET /api/v1/health` 返回 `ok`。`rcrhub --config hub.json --check` 可离线校验原生配置。
+6. 执行 `rcrhub --config hub.json --join-code https://remote.example.org` 生成接入码。成员在客户端「接入组织服务」中粘贴接入码。
 
 ### 复用 GitHub 登录
 
@@ -65,16 +52,7 @@ Hub 可以同时作为身份签发方和组织服务。以下配置以同机部�
 
 ### 在托管节点上同时开放独立中继
 
-为独立入口分配另一个公网 UDP 端口和密钥文件，并放行该端口。
-
-```sh
-rcrrelay --managed --port 9100 --public-address relay.example.org:9100 \
-  --key-file managed.key --max-rooms 12 \
-  --personal-port 9101 --personal-address relay.example.org:9101 \
-  --personal-key-file personal.key
-```
-
-组织服务使用 `managed.key`。独立入口启动时输出 `RCR-NODE:…`，将它交给需要登记到独立入口的 Windows 被控端。两个入口分别限制房间数。组织调度只统计托管端口的用量，部署在同一条网络上时，请为独立入口预留带宽。可用 `--quiet-invite` 避免将接入码写入服务日志。
+在同一 RCU 节点创建第二个 `rcremote-relay` 实例，指定 `managed=personal` 和另一个公网 UDP 端口。两个实例各有自己的 `relay.key` 和房间上限。组织调度只统计托管实例。
 
 ## 客户端组织管理
 

@@ -4,6 +4,10 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.8
+
+- The dedicated organization Hub and relay start through RCU CORE 0.2.0 or later. Deploy them to the CORE host or an enrolled node.
+
 ## v1.9.7
 
 - **Windows background updates.** The secure desktop service can use the enrolled user's Windows proxy to verify the GitHub release manifest. It reuses the staged installer after checking its SHA-256, avoiding a second download. If an older client cannot complete this background update, run the official installer in place.

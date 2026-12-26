@@ -120,39 +120,18 @@ Windows 图形版重新打开时自动恢复已启用的中继节点和接入状
 
 ## Windows 独立中继
 
-旧版 Windows 或 Windows Server 运行图形版时，如果提示找不到 `SetProcessDpiAwarenessContext`，可以下载 [Windows x64 独立中继](https://github.com/Computerization/RCRemote/releases/latest/download/rcrrelay-windows-x64.exe)。独立版在命令行中运行，可与主控、被控端的图形界面配合使用。
-
-在下载目录打开 PowerShell，将 `relay.example.net:9100` 换成云服务器的公网 IP 或域名及端口。
-
-```powershell
-.\rcrrelay-windows-x64.exe --port 9100 --public-address relay.example.net:9100
-```
-
-在云安全组和 Windows 防火墙放行入站 UDP 9100。把终端输出的整行 `RCR-NODE …` 粘贴到被控端的「设置 → 中继 → 中继接入」，再点「接入中继」，再把生成的连接码交给主控端。保留当前目录的 `rcrrelay.key`，重启后可以沿用节点接入信息。
+通过 RCU CORE 将 `rcremote-relay` 部署到已注册的 Windows x64 节点。部署在 CORE 本机时可省略 `--host`。[RCU 部署手册](https://github.com/RulerCor/RCU/blob/main/docs/deployment.md)
 
 ## Linux 与树莓派中继
 
-树莓派 3B+ 可以使用 32 位或 64 位 Raspberry Pi OS。运行 `getconf LONG_BIT` 看系统位数，然后从 [GitHub Releases](https://github.com/Computerization/RCRemote/releases/latest) 下载对应的中继。
+在 Linux x64、ARM64 或 ARMv7 节点安装 RCU。从 CORE 执行以下命令。
 
-| 系统 | 下载文件 |
-| --- | --- |
-| 树莓派 32 位系统（ARMv7 及以上） | `rcrrelay-linux-armv7` |
-| 树莓派 64 位系统或其他 ARM64 Linux | `rcrrelay-linux-arm64` |
-| x86-64 Linux | `rcrrelay-linux-x64` |
+```sh
+rcu --host edge install rcremote-relay --as relay host=relay.example.net port=9100
+rcu --host edge start relay
+```
 
-以下步骤适用于通过 UDP 隧道接入的 32 位树莓派。
-
-1. 在树莓派上把 UDP 隧道指向 `127.0.0.1:9100`。记下穿透服务分配的域名和公网端口。
-2. 在下载目录运行下面的命令，把 `relay.example.net:31000` 换成实际入口。若通过公网 IP 或路由器转发接入，填相应的公网地址和端口。
-
-   ```sh
-   chmod +x rcrrelay-linux-armv7
-   ./rcrrelay-linux-armv7 --port 9100 --public-address relay.example.net:31000
-   ```
-
-3. 把终端输出的整行 `RCR-NODE …` 粘贴到 Windows 被控端的「设置 → 中继 → 中继接入」，再点「接入中继」，再把生成的连接码交给主控端。
-
-程序默认在当前目录生成 `rcrrelay.key`，也可用 `--key-file` 指定路径。保留该文件并使用同一公网入口，重启后可以继续使用原来的节点接入信息。请仅把接入信息发给你授权的被控端。
+在防火墙放行 UDP 9100。迁移时先停止原服务，将原密钥保存为实例目录中的 `relay.key`，保留对外地址。
 
 ## 命令行临时中继
 
