@@ -78,12 +78,12 @@ impl Controller {
             });
             let code = self.fields[FIELD_CODE].trim();
             if code.starts_with(rcremote::hub::JOIN_PREFIX) {
-                notice(ui, tr!("组织接入码", "Organization Join Code"));
+                ui.label(tr!("组织接入码", "Organization Join Code"));
             } else if rcremote::relay::is_invitation(code) {
-                notice(ui, tr!("中继接入码", "Relay Join Code"));
+                ui.label(tr!("中继接入码", "Relay Join Code"));
             }
             for line in &self.snapshot.preview {
-                notice(ui, line);
+                ui.label(line);
             }
         });
     }
@@ -294,9 +294,8 @@ impl Controller {
                     self.apple_button(ui, tr!("接入中继", "Join Relay"), Action::RegistrationToggle, true, true);
                 }
                 notice(ui, &self.snapshot.relay_registration_status);
-                notice(ui, &self.snapshot.relay_registration_notice);
                 if let Some(line) = &self.snapshot.relay_node_line {
-                    notice(ui, line);
+                    ui.label(line);
                 }
             });
         }

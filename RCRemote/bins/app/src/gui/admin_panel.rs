@@ -242,16 +242,13 @@ impl Panel {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading(self.tab.label());
             if let Some(success) = self.success {
-                ui.label(success);
+                super::toast::notice(ctx, success);
             }
             if let Some(error) = &self.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
+                super::toast::notice(ctx, error);
             }
             if busy && self.editor.is_none() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(tr!("正在读取组织数据", "Loading organization data"));
-                });
+                super::toast::notice(ctx, tr!("正在读取组织数据", "Loading organization data"));
             }
             ui.add_enabled_ui(!busy && can_navigate && !self.reload, |ui| {
                 self.filters(ui);

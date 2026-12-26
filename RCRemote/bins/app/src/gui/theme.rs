@@ -666,41 +666,6 @@ impl Canvas {
         self.fill(rc(left + third * 2, y, left + width, y + height), STRIP_C);
     }
 
-    /// Segmented progress bar for work whose end is not known. A short run of
-    /// lit segments travels left to right and stops when the work is done.
-    pub fn segment_bar(&self, rect: RECT, phase: f32, lit: u32, unlit: u32) {
-        if theme_style() == ThemeStyle::Apple {
-            let track = rect.rect().translate(self.offset);
-            let radius = track.height() * 0.5;
-            self.painter.rect_filled(track, radius, color_of(unlit));
-            let phase = if apple::reduced_motion() { 0.5 } else {
-                (1.0 - (phase * std::f32::consts::TAU).cos()) * 0.5
-            };
-            let width = track.width() / 3.0;
-            let start = track.min + Vec2::new((track.width() - width) * phase, 0.0);
-            let bar = Rect::from_min_size(start, egui::vec2(width, track.height()));
-            self.painter.rect_filled(bar, radius, color_of(lit));
-            return;
-        }
-        const SEGMENTS: i32 = 24;
-        let width = rect.width();
-        if width < SEGMENTS * 2 || rect.bottom <= rect.top {
-            return;
-        }
-        let gap = (width / SEGMENTS / 4).max(1);
-        let cell = (width - gap * (SEGMENTS - 1)) / SEGMENTS;
-        let head = (phase.clamp(0.0, 1.0) * (SEGMENTS + 4) as f32) as i32;
-        for index in 0..SEGMENTS {
-            let x = rect.left + index * (cell + gap);
-            let color = if index >= head - 4 && index < head {
-                lit
-            } else {
-                unlit
-            };
-            self.fill(rc(x, rect.top, x + cell, rect.bottom), color);
-        }
-    }
-
     /// Small downward caret for buttons that open a menu.
     pub fn caret(&self, x: i32, y: i32, size: i32, color: u32) {
         self.polygon(

@@ -306,7 +306,10 @@ impl Session {
     pub(super) fn system_prompt_notice(&mut self, ui: &mut Ui) {
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() * 0.38).max(0.0));
-            ui.label(tr!("远端 Windows 正在等待系统操作", "Remote Windows is waiting for system input"));
+            crate::gui::toast::notice(
+                ui.ctx(),
+                tr!("远端 Windows 正在等待系统操作", "Remote Windows is waiting for system input"),
+            );
             if ui.button(tr!("查看系统提示", "Show system prompt")).clicked() {
                 self.system_prompt.dismissed = false;
                 self.system_prompt.shown = false;
@@ -330,16 +333,16 @@ impl Session {
         }
         egui::CentralPanel::default().show(ctx, |ui| {
             let Some(label) = self.secure_desktop else {
-                ui.centered_and_justified(|ui| {
-                    ui.label(tr!("等待被控端提供安全桌面画面", "Waiting for the host to share its secure desktop"));
-                });
+                crate::gui::toast::notice(
+                    ctx,
+                    tr!("等待被控端提供安全桌面画面", "Waiting for the host to share its secure desktop"),
+                );
                 return;
             };
-            ui.label(system_prompt_text(label));
-            ui.add_space(6.0);
+            crate::gui::toast::notice(ctx, system_prompt_text(label));
             ui.allocate_ui_with_layout(ui.available_size(), egui::Layout::top_down(egui::Align::Min), |ui| {
                 if !self.desktop_available {
-                    super::desktop_wait::indicator(ui, tr!("正在获取系统提示画面", "Opening the system prompt…"));
+                    crate::gui::toast::notice(ctx, tr!("正在获取系统提示画面", "Opening the system prompt…"));
                     return;
                 }
                 let Some(response) = self.paint_remote_picture(ui, 0.0) else { return };
@@ -501,10 +504,7 @@ impl Session {
                     self.choose_window(id);
                 }
             } else {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(tr!("正在获取窗口", "Getting windows…"));
-                });
+                crate::gui::toast::notice(ui.ctx(), tr!("正在获取窗口", "Getting windows…"));
             }
         }
     }
@@ -513,18 +513,16 @@ impl Session {
         if !self.window_view.pending() {
             return false;
         }
-        ui.centered_and_justified(|ui| {
-            let label = if self.window_view.failed {
-                tr!("远端窗口已关闭或无法采集。请从控制中心重新选择。", "The remote window closed or could not be captured. Pick another window in Controls.")
-            } else if self.window_view.wants_window && !self.desktop_available {
-                tr!("正在等待窗口画面。若远端需要系统确认，可切回远程桌面。", "Waiting for the window. Switch to Remote desktop if Windows needs confirmation.")
-            } else if self.window_view.wants_window {
-                tr!("正在打开远端窗口", "Opening remote window…")
-            } else {
-                tr!("正在切回远程桌面", "Returning to the remote desktop…")
-            };
-            ui.label(RichText::new(label).color(egui::Color32::WHITE));
-        });
+        let label = if self.window_view.failed {
+            tr!("远端窗口已关闭或无法采集。请从控制中心重新选择。", "The remote window closed or could not be captured. Pick another window in Controls.")
+        } else if self.window_view.wants_window && !self.desktop_available {
+            tr!("正在等待窗口画面。若远端需要系统确认，可切回远程桌面。", "Waiting for the window. Switch to Remote desktop if Windows needs confirmation.")
+        } else if self.window_view.wants_window {
+            tr!("正在打开远端窗口", "Opening remote window…")
+        } else {
+            tr!("正在切回远程桌面", "Returning to the remote desktop…")
+        };
+        crate::gui::toast::notice(ui.ctx(), label);
         true
     }
 

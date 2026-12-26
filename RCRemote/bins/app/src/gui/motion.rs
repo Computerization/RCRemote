@@ -6,12 +6,10 @@ use std::time::{Duration, Instant};
 const SCENE_MS: u64 = 640;
 const HOVER_MS: u64 = 105;
 const PRESS_MS: u64 = 120;
-const STATUS_MS: u64 = 320;
 
 pub struct Motion {
     enabled: bool,
     scene: Instant,
-    status: Option<Instant>,
     /// Which block the pointer is on: its action and, for a control with
     /// several parts, which part.
     hover: Option<((Action, u8), Instant)>,
@@ -22,7 +20,6 @@ pub struct Motion {
 pub struct MotionFrame {
     pub animated: bool,
     pub scene_ms: u64,
-    pub status_ms: u64,
     hover: Option<((Action, u8), u64)>,
     press: Option<((Action, u8), u64)>,
 }
@@ -32,7 +29,6 @@ impl Motion {
         Self {
             enabled,
             scene: Instant::now(),
-            status: None,
             hover: None,
             press: None,
         }
@@ -44,10 +40,6 @@ impl Motion {
         self.press = None;
     }
 
-    pub fn status(&mut self) {
-        self.status = Some(Instant::now());
-    }
-
     pub fn hover(&mut self, target: Option<(Action, u8)>) {
         self.hover = target.map(|target| (target, Instant::now()));
     }
@@ -56,13 +48,9 @@ impl Motion {
         self.press = Some(((action, group), Instant::now()));
     }
 
-    pub fn active(&self, connecting: bool) -> bool {
+    pub fn active(&self) -> bool {
         self.enabled
-            && (connecting
-                || self.scene.elapsed() < Duration::from_millis(SCENE_MS)
-                || self
-                    .status
-                    .is_some_and(|at| at.elapsed() < Duration::from_millis(STATUS_MS))
+            && (self.scene.elapsed() < Duration::from_millis(SCENE_MS)
                 || self
                     .hover
                     .is_some_and(|(_, at)| at.elapsed() < Duration::from_millis(HOVER_MS))
@@ -77,7 +65,6 @@ impl Motion {
             return MotionFrame {
                 animated: false,
                 scene_ms: SCENE_MS,
-                status_ms: STATUS_MS,
                 hover: None,
                 press: None,
             };
@@ -85,7 +72,6 @@ impl Motion {
         MotionFrame {
             animated: true,
             scene_ms: elapsed(self.scene),
-            status_ms: self.status.map_or(STATUS_MS, elapsed),
             hover: self.hover.map(|(target, at)| (target, elapsed(at))),
             press: self.press.map(|(action, at)| (action, elapsed(at))),
         }
@@ -128,7 +114,7 @@ mod tests {
         assert_eq!(progress(238, 38, 200), 1.0);
         let mut motion = Motion::new(false);
         motion.press(Action::Connect, 0);
-        assert!(!motion.active(true));
+        assert!(!motion.active());
         assert!(motion.sample().press_band(Action::Connect, 0).is_none());
     }
 

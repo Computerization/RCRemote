@@ -9,7 +9,7 @@
 //! split sections instead of cards; every figure on screen is a real value.
 //! Explanations are hidden behind a disclosure, never set in small grey text.
 
-use super::layout::{scale, Action, Button, Kind, Layout, Page, SettingRow, BUTTON_H, FIELD_H};
+use super::layout::{scale, Action, Button, Kind, Layout, Page, SettingRow};
 use super::motion::{progress, MotionFrame};
 use super::state::{Snapshot, HOST_KIND_LISTEN};
 use super::theme::*;
@@ -144,8 +144,7 @@ fn draw_bar(
     }
 }
 
-/// Home: two panels of equal height, then a message strip when there is
-/// something to say.
+/// Home: two panels of equal height.
 fn draw_home(
     dc: &Canvas,
     layout: &Layout,
@@ -158,7 +157,6 @@ fn draw_home(
     let p = |n| scale(n, layout.dpi);
     let t = motion.scene_ms;
     let [guest, host] = layout.panels;
-    let connecting = state.connecting;
 
     for panel in [guest, host] {
         dc.surface(grow(panel, -4), pal.panel, pal.rule, 16);
@@ -200,17 +198,6 @@ fn draw_home(
             draw_button(dc, b, hover, focus, motion, layout, pal);
         }
     }
-    if connecting {
-        // Work whose end is not known: a run of lit segments travels the bar.
-        let bar = rc(
-            layout.input.left,
-            layout.input.bottom + p(8),
-            layout.input.right,
-            layout.input.bottom + p(12),
-        );
-        let phase = (motion.status_ms % 1400) as f32 / 1400.0;
-        dc.segment_bar(bar, phase, pal.accent, pal.chip);
-    }
     let connect_bottom = layout.buttons.iter().find(|b| matches!(b.action, Action::Connect | Action::CancelConnect))
         .map_or(guest.top, |b| b.rect.bottom);
     for (index, text) in state.preview.iter().enumerate() {
@@ -238,15 +225,6 @@ fn draw_home(
             Align::Left,
         );
 
-        if let Some(status) = &state.controller {
-            draw_status_line(
-                dc,
-                rc(x, host.top + p(90), end, host.top + p(114)),
-                &format!("{} · {status}", tr!("正在被控制", "Under remote control")),
-                pal,
-                p(14),
-            );
-        }
         dc.type_line(
             rc(x, host.top + p(46), end, host.top + p(88)),
             tr!("本机远程访问", "Remote Access"),
@@ -333,38 +311,6 @@ fn draw_home(
         if b.rect.left >= host.left && b.rect.top > host.top {
             draw_button(dc, b, hover, focus, motion, layout, pal);
         }
-    }
-
-    if let PublicStatus::Unavailable(reason) = &state.public_status {
-        // The explanation takes the whole width under both panels, where it
-        // cannot cover a route row or a button.
-        let panel = rc(
-            layout.panels[0].left,
-            layout.panels[1].bottom + p(10),
-            layout.panels[1].right,
-            layout.panels[1].bottom + p(10 + 58),
-        );
-        dc.fill(panel, pal.panel);
-        dc.frame(panel, pal.ink);
-        dc.fill(
-            rc(panel.left, panel.top, panel.left + p(6), panel.bottom),
-            pal.accent,
-        );
-        dc.type_block(
-            rc(
-                panel.left + p(18),
-                panel.top + p(8),
-                panel.right - p(14),
-                panel.bottom - p(8),
-            ),
-            &tr!(
-                format!("路由器没有自动开放端口：{reason}。可在路由器里把公网 UDP 端口转发到本机监听端口，或改用中继。"),
-                format!("Could not open a port automatically: {reason}. Forward a public UDP port to this device's listening port or use a relay."),
-            ),
-            pal.ink,
-            p(14),
-            Face::Body,
-        );
     }
 
 }
@@ -730,44 +676,9 @@ fn draw_relay(
         draw_input(dc, input, pal, layout.dpi);
     }
 
-    let status = if node_page {
-        state.relay_node_status.clone()
-    } else if state.relay_registration.is_some() {
-        state.relay_registration_status.clone()
-    } else {
-        String::new()
-    };
-    if !status.is_empty() {
-        let y = if layout.style == ThemeStyle::Apple {
-            layout.relay_note.top
-        } else { layout
-            .relay_inputs
-            .iter()
-            .flatten()
-            .map(|r| r.bottom)
-            .max()
-            .unwrap_or(top + p(122))
-            + p(FIELD_H + 18 + BUTTON_H + 20) };
-        let strip = rc(left, y, right, y + p(40));
-        dc.reveal(strip, progress(motion.status_ms, 0, 280), p(16), |dc| {
-            dc.fill(strip, pal.ink);
-            dc.fill(
-                rc(strip.left, strip.top, strip.left + p(6), strip.bottom),
-                pal.accent,
-            );
-            dc.type_line(
-                rc(strip.left + p(18), strip.top, strip.right - p(12), strip.bottom),
-                &status,
-                on_ink(pal),
-                p(15),
-                Face::Bold,
-                Align::Left,
-            );
-        });
-    }
     if !node_page {
         if let Some(text) = &state.relay_node_line {
-            let y = layout.relay_note.top + if status.is_empty() { 0 } else if layout.style == ThemeStyle::Apple { p(48) } else { p(90) };
+            let y = layout.relay_note.top;
             draw_status_line(dc, rc(left, y, right, y + p(34)), text, pal, p(15));
         }
     } else if state.relay_node_running {
@@ -777,7 +688,7 @@ fn draw_relay(
             format!("本机中继 v{version} / 协议 {protocol}"),
             format!("Local relay v{version} / protocol {protocol}"),
         );
-        let y = layout.relay_note.top + if layout.style == ThemeStyle::Apple { p(48) } else { p(90) };
+        let y = layout.relay_note.top;
         draw_status_line(dc, rc(left, y, right, y + p(34)), &text, pal, p(15));
     }
 

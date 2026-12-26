@@ -4,6 +4,11 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.10
+
+- **My Devices**　The Windows wallpaper fills the right half of each device card inside its border. Offline devices stay in place and are dimmed. Wallpaper sharing requires the updated organization service and is limited to devices on the same GitHub account.
+- **Notifications**　Connection progress, organization outages, and relay feedback appear above the interface without moving controls or intercepting clicks.
+
 ## v1.9.9
 
 - **My Devices.** Devices on the same GitHub account stay in the list and appear dimmed when offline. Update the Hub and clients, then enable primary-display previews in the Windows host's device profile. The preview fills the right half of the card.

@@ -220,7 +220,7 @@ pub struct DeviceCardRequest {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub known_previews: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preview: Option<DesktopPreviewReport>,
+    pub wallpaper: Option<DesktopPreviewReport>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -235,6 +235,8 @@ pub struct DeviceCards {
     pub offline_devices: Vec<OfflineDevice>,
     pub preview_devices: Vec<String>,
     pub previews: BTreeMap<String, DesktopPreview>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_wallpaper: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -247,6 +249,8 @@ pub struct OfflineDevice {
 pub struct DesktopPreview {
     pub revision: String,
     pub jpeg: String,
+    #[serde(default)]
+    pub wallpaper: bool,
 }
 
 /// The offer is checked in memory and never stored in diagnostics.

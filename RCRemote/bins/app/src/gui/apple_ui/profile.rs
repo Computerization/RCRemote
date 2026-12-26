@@ -73,11 +73,6 @@ impl Controller {
             }
             #[cfg(windows)]
             if draft.edited.can_host {
-                let preview = ui.add_enabled(enabled, egui::Checkbox::new(
-                    &mut draft.edited.share_desktop_preview,
-                    organization::desktop_preview_setting(),
-                ));
-                widgets::feedback(ui, &preview);
                 let r = ui.add_enabled(
                     enabled,
                     egui::Checkbox::new(

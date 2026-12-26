@@ -358,13 +358,13 @@ impl Session {
                         }
                     }
                 } else {
+                    crate::gui::toast::notice(ctx, if window.paused {
+                        tr!("远端窗口已暂停", "Remote window paused")
+                    } else {
+                        tr!("正在打开远端窗口", "Opening remote window…")
+                    });
                     ui.vertical_centered(|ui| {
                         ui.add_space((ui.available_height() * 0.38).max(0.0));
-                        ui.label(if window.paused {
-                            tr!("远端窗口已暂停", "Remote window paused")
-                        } else {
-                            tr!("正在打开远端窗口", "Opening remote window…")
-                        });
                         if window.paused && self.desktop_available && self.secure_desktop.is_none()
                         {
                             if let Some(handle) = &self.handle {

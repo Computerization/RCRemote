@@ -62,7 +62,6 @@ pub(crate) struct Settings {
     pub region: String,
     pub can_host: bool,
     pub allow_cross_account: bool,
-    pub share_desktop_preview: bool,
 }
 
 impl From<&Profile> for Settings {
@@ -73,7 +72,6 @@ impl From<&Profile> for Settings {
             region: profile.region.clone(),
             can_host: profile.can_host,
             allow_cross_account: profile.allow_cross_account,
-            share_desktop_preview: profile.share_desktop_preview,
         }
     }
 }
@@ -1073,7 +1071,6 @@ impl Worker {
             region: settings.region.trim().chars().take(32).collect(),
             can_host: host,
             allow_cross_account: cfg!(windows) && host && settings.allow_cross_account,
-            share_desktop_preview: cfg!(windows) && host && settings.share_desktop_preview,
             ..self.profile.clone()
         };
         self.local_profile.save(&profile)
@@ -1290,7 +1287,6 @@ impl Worker {
         self.profile.token = None;
         self.profile.can_host = false;
         self.profile.allow_cross_account = false;
-        self.profile.share_desktop_preview = false;
         self.profile.account.clear();
         self.profile.display_name.clear();
         self.profile.github_id = 0;
@@ -1496,7 +1492,7 @@ impl Worker {
             request.usage.clear();
         }
         if !self.local_profile.is_machine() {
-            self.device_cards.prepare(&mut request, &self.state, self.profile.share_desktop_preview);
+            self.device_cards.prepare(&mut request, &self.state);
         }
         let response = self
             .request("/sync")
@@ -1543,7 +1539,6 @@ impl Worker {
             self.state.online = false;
             self.state.connection_failed = true;
             self.state.local_device_id = None;
-            self.state.desktop_previews.clear();
             self.state.clear_device_update_state();
             let _ = self.output.send(Update::RelayNodes(None));
             let _ = self.output.send(Update::EgressLocation(None));

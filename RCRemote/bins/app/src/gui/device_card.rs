@@ -56,28 +56,13 @@ impl UpdateConfirmation {
     }
 }
 
-pub(in crate::gui) fn control_banner(ui: &mut Ui, snapshot: &Snapshot) {
-    let Some(peer) = &snapshot.controller else {
-        return;
-    };
-    let p = theme::palette();
-    let ink = theme::color(p.on_accent);
-    egui::Frame::NONE
-        .corner_radius(12)
-        .inner_margin(12)
-        .fill(theme::color(p.accent))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
-                ui.painter()
-                    .circle_stroke(r.center(), 7.0, egui::Stroke::new(1.5_f32, ink));
-                ui.painter().circle_filled(r.center(), 3.5, ink);
-                ui.label(text(tr!("正在被控制", "Under remote control"), 17, true).color(ink));
-            });
-            ui.add(egui::Label::new(text(peer, 14, false).color(ink)).truncate())
-                .on_hover_text(peer);
-        });
+pub(in crate::gui) fn control_banner(ui: &Ui, snapshot: &Snapshot) {
+    if let Some(peer) = &snapshot.controller {
+        crate::gui::toast::notice(
+            ui.ctx(),
+            &format!("{} · {peer}", tr!("正在被控制", "Under remote control")),
+        );
+    }
 }
 
 pub(in crate::gui) fn device_button(
@@ -203,7 +188,7 @@ pub(in crate::gui) fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, s: &State)
                 };
                 ui.add(label).on_hover_text(detail);
                 if let Some(status) = row.session.status().filter(|_| row.session != DeviceSession::Connected) {
-                    ui.label(text(status, 14, true).color(ink));
+                    crate::gui::toast::notice(ui.ctx(), &format!("{} · {status}", row.name));
                 }
                 ui.horizontal_wrapped(|ui| {
                     if row.waiting_for_login && row.session == DeviceSession::Idle && !controlled {
@@ -240,11 +225,11 @@ pub(in crate::gui) fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, s: &State)
         bounds.max,
     );
     let corners = egui::CornerRadius { nw: 0, ne: radius - 1, sw: 0, se: radius - 1 };
-    let preview = s.desktop_previews.get(row.id).filter(|_| available);
+    let preview = s.desktop_previews.get(row.id).filter(|_| available || dimmed);
     let painter = ui.painter().with_clip_rect(preview_rect);
     if let Some(preview) = preview {
         let texture = preview.texture.get_or_init(|| {
-            ui.ctx().load_texture("device desktop", preview.image.clone(), egui::TextureOptions::LINEAR)
+            ui.ctx().load_texture("device wallpaper", preview.image.clone(), egui::TextureOptions::LINEAR)
         });
         let source_aspect = texture.aspect_ratio();
         let target_aspect = preview_rect.aspect_ratio();
@@ -253,17 +238,19 @@ pub(in crate::gui) fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, s: &State)
             (source_aspect / target_aspect).min(1.0),
         );
         let uv = egui::Rect::from_center_size(egui::pos2(0.5, 0.5), uv_size);
-        painter.add(egui::epaint::RectShape::filled(preview_rect, corners, Color32::WHITE)
-            .with_texture(texture.id(), uv));
-    } else {
-        painter.rect_filled(preview_rect, corners, theme::color(p.paper));
-        if available && preview_rect.width() >= 108.0 {
-            painter.text(
-                preview_rect.center(), egui::Align2::CENTER_CENTER,
-                tr!("暂无桌面预览", "No desktop preview"), Face::Body.id(13),
-                theme::color(p.ink).lerp_to_gamma(theme::color(p.paper), 0.35),
+        painter.add(
+            egui::epaint::RectShape::filled(preview_rect, corners, Color32::WHITE)
+                .with_texture(texture.id(), uv),
+        );
+        if dimmed {
+            painter.rect_filled(
+                preview_rect,
+                corners,
+                theme::color(p.paper).gamma_multiply(0.78),
             );
         }
+    } else {
+        painter.rect_filled(preview_rect, corners, theme::color(p.paper));
     }
     action
 }
@@ -321,8 +308,11 @@ mod tests {
         assert!(offline.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.text() == "设备离线"
         )));
-        assert!(!offline.shapes.iter().any(|shape| matches!(&shape.shape,
+        let image_index = offline.shapes.iter().position(|shape| matches!(&shape.shape,
             egui::Shape::Rect(rect) if rect.brush.is_some()
+        )).expect("the last received wallpaper should stay on the offline card");
+        assert!(offline.shapes[image_index + 1..].iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Rect(rect) if rect.fill == theme::color(theme::palette().paper).gamma_multiply(0.78)
         )));
     }
 

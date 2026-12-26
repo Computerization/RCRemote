@@ -13,6 +13,9 @@ pub(crate) struct Preview {
 
 impl Preview {
     fn decode(preview: DesktopPreview) -> Option<Self> {
+        if !preview.wallpaper {
+            return None;
+        }
         let bytes = decode_desktop_preview(&preview.jpeg)?;
         let mut reader =
             image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
@@ -38,7 +41,7 @@ pub(super) struct Sync {
 }
 
 impl Sync {
-    pub(super) fn prepare(&mut self, request: &mut SyncRequest, state: &State, share: bool) {
+    pub(super) fn prepare(&mut self, request: &mut SyncRequest, state: &State) {
         let cards = DeviceCardRequest {
             known_previews: state
                 .desktop_previews
@@ -46,14 +49,13 @@ impl Sync {
                 .take(96)
                 .map(|(id, preview)| (id.clone(), preview.revision.clone()))
                 .collect(),
-            preview: {
+            wallpaper: {
                 #[cfg(windows)]
                 {
-                    self.publisher.report(request.can_host && share)
+                    self.publisher.report(request.can_host)
                 }
                 #[cfg(not(windows))]
                 {
-                    let _ = share;
                     None
                 }
             },
@@ -65,7 +67,7 @@ impl Sync {
                 cards.known_previews.clear();
             }
             if serde_json::to_vec(request).map_or(true, |body| body.len() > 16 * 1024) {
-                request.device_cards.as_mut().unwrap().preview = None;
+                request.device_cards.as_mut().unwrap().wallpaper = None;
             }
         }
     }
@@ -78,16 +80,18 @@ impl Sync {
     ) {
         #[cfg(windows)]
         self.publisher.acknowledge(
-            reply.is_some(),
-            request.is_some_and(|r| r.preview.is_some()),
+            reply.as_ref().is_some_and(|cards| cards.supports_wallpaper),
+            request.is_some_and(|r| r.wallpaper.is_some()),
         );
         #[cfg(not(windows))]
         let _ = request;
         let cards = reply.unwrap_or_default();
         state.offline_devices = cards.offline_devices;
-        state
-            .desktop_previews
-            .retain(|id, _| cards.preview_devices.contains(id));
+        state.desktop_previews.retain(|id, _| {
+            cards.supports_wallpaper
+                && (cards.preview_devices.contains(id)
+                    || state.offline_devices.iter().any(|device| device.id == *id))
+        });
         for (id, preview) in cards.previews {
             if cards.preview_devices.contains(&id) {
                 if let Some(preview) = Preview::decode(preview) {
@@ -100,49 +104,51 @@ impl Sync {
 
 #[cfg(windows)]
 mod publisher {
-    use crate::capture::{enumerate_monitor_infos, is_input_desktop, GdiCapturer};
     use rcremote::hub::{encode_desktop_preview, DesktopPreviewReport, MAX_DESKTOP_PREVIEW_EDGE};
     use std::sync::mpsc::{self, Receiver, TryRecvError};
     use std::time::{Duration, Instant};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
 
     const INTERVAL: Duration = Duration::from_secs(12);
 
     #[derive(Default)]
     pub(super) struct Publisher {
         supported: bool,
-        next_capture: Option<Instant>,
-        capture: Option<Receiver<DesktopPreviewReport>>,
+        next_read: Option<Instant>,
+        reading: Option<Receiver<DesktopPreviewReport>>,
         pending: Option<(DesktopPreviewReport, Instant)>,
     }
 
     impl Publisher {
         pub(super) fn report(&mut self, enabled: bool) -> Option<DesktopPreviewReport> {
             if !self.supported {
-                return Some(DesktopPreviewReport::Clear);
+                return None;
             }
-            if !enabled || !is_input_desktop().unwrap_or(false) {
-                self.capture = None;
+            if !enabled {
+                self.reading = None;
                 self.pending = None;
-                self.next_capture = None;
+                self.next_read = None;
                 return Some(DesktopPreviewReport::Clear);
             }
             let now = Instant::now();
-            if let Some(receiver) = &self.capture {
+            if let Some(receiver) = &self.reading {
                 match receiver.try_recv() {
                     Ok(report) => {
-                        self.capture = None;
+                        self.reading = None;
                         self.pending = Some((report, now));
                     }
-                    Err(TryRecvError::Disconnected) => self.capture = None,
+                    Err(TryRecvError::Disconnected) => self.reading = None,
                     Err(TryRecvError::Empty) => {}
                 }
             }
-            if self.capture.is_none() && self.next_capture.is_none_or(|at| now >= at) {
-                self.next_capture = Some(now + INTERVAL);
+            if self.reading.is_none() && self.next_read.is_none_or(|at| now >= at) {
+                self.next_read = Some(now + INTERVAL);
                 let (tx, rx) = mpsc::channel();
-                self.capture = Some(rx);
+                self.reading = Some(rx);
                 std::thread::spawn(move || {
-                    let report = desktop_jpeg()
+                    let report = wallpaper_jpeg()
                         .map_or(DesktopPreviewReport::Clear, DesktopPreviewReport::Image);
                     let _ = tx.send(report);
                 });
@@ -161,28 +167,38 @@ mod publisher {
         }
     }
 
-    fn desktop_jpeg() -> Option<String> {
-        if !is_input_desktop().ok()? {
+    fn wallpaper_jpeg() -> Option<String> {
+        use std::os::windows::ffi::OsStringExt;
+
+        let mut path = [0u16; 260];
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETDESKWALLPAPER,
+                path.len() as u32,
+                Some(path.as_mut_ptr().cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        }
+        .ok()?;
+        let end = path.iter().position(|&unit| unit == 0)?;
+        if end == 0 {
             return None;
         }
-        let index = enumerate_monitor_infos()
-            .iter()
-            .position(|monitor| monitor.primary)?;
-        let mut capture = GdiCapturer::new(index).ok()?;
-        let (width, height) = (capture.width as u32, capture.height as u32);
-        let stride = capture.stride;
-        let pixels = capture.grab().ok()?;
-        if !is_input_desktop().ok()? {
-            return None;
-        }
-        let scale = width.max(height).max(MAX_DESKTOP_PREVIEW_EDGE);
-        let small_width = (width * MAX_DESKTOP_PREVIEW_EDGE / scale).max(1);
-        let small_height = (height * MAX_DESKTOP_PREVIEW_EDGE / scale).max(1);
-        let rgb = image::RgbImage::from_fn(small_width, small_height, |x, y| {
-            let offset = (y * height / small_height) as usize * stride
-                + (x * width / small_width) as usize * 4;
-            image::Rgb([pixels[offset + 2], pixels[offset + 1], pixels[offset]])
-        });
+        let path = std::ffi::OsString::from_wide(&path[..end]);
+        let mut reader = image::ImageReader::open(path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(16_384);
+        limits.max_image_height = Some(16_384);
+        limits.max_alloc = Some(128 * 1024 * 1024);
+        reader.limits(limits);
+        let rgb = reader
+            .decode()
+            .ok()?
+            .thumbnail(MAX_DESKTOP_PREVIEW_EDGE, MAX_DESKTOP_PREVIEW_EDGE)
+            .into_rgb8();
         for quality in [55, 35] {
             let mut jpeg = Vec::new();
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality)
@@ -198,5 +214,32 @@ mod publisher {
             .encode_image(&reduced)
             .ok()?;
         encode_desktop_preview(&jpeg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_only_decodes_wallpaper_from_the_hub() {
+        let image = image::RgbImage::from_pixel(8, 4, image::Rgb([45, 97, 177]));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&image)
+            .unwrap();
+        let jpeg = rcremote::hub::encode_desktop_preview(&jpeg).unwrap();
+        let desktop: DesktopPreview = serde_json::from_value(serde_json::json!({
+            "revision": "sample",
+            "jpeg": jpeg,
+        }))
+        .unwrap();
+        assert!(Preview::decode(desktop.clone()).is_none());
+        let wallpaper = Preview::decode(DesktopPreview {
+            wallpaper: true,
+            ..desktop
+        })
+        .unwrap();
+        assert_eq!(wallpaper.image.size, [8, 4]);
     }
 }

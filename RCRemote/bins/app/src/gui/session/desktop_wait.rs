@@ -1,8 +1,7 @@
 //! A visible, cancellable wait for an ordinary same-account desktop.
 //! A boot heartbeat alone never grants access or starts a network connection.
-use super::{theme, Session};
+use super::Session;
 use crate::{hub::State, tr};
-use eframe::egui::{self, Color32, Ui};
 use std::time::{Duration, Instant};
 
 const WAIT_LIMIT: Duration = Duration::from_secs(300);
@@ -93,51 +92,6 @@ impl Session {
         }
         Ok(false)
     }
-}
-
-pub(super) fn indicator(ui: &mut Ui, label: &str) {
-    let pal = theme::palette();
-    let center = ui.max_rect().center();
-    let painter = ui.painter();
-    let ink = theme::color(pal.bar_ink);
-    // A small display glyph, never a simulated Windows credential prompt.
-    let screen =
-        egui::Rect::from_center_size(center - egui::vec2(0.0, 21.0), egui::vec2(40.0, 26.0));
-    painter.rect_stroke(screen, 3, (2.0, ink), egui::StrokeKind::Inside);
-    painter.hline(
-        center.x - 8.0..=center.x + 8.0,
-        screen.bottom() + 5.0,
-        (2.0, ink),
-    );
-    let animated = ui.style().animation_time > 0.0 && !theme::reduced_motion();
-    let step = if animated {
-        ui.ctx().request_repaint_after(Duration::from_millis(240));
-        (ui.input(|i| i.time) * 4.0) as usize % 3
-    } else {
-        1
-    };
-    for i in 0..3 {
-        let color = if i == step {
-            theme::color(pal.accent)
-        } else {
-            theme::color(pal.bar_ink2)
-        };
-        painter.rect_filled(
-            egui::Rect::from_center_size(
-                screen.center() + egui::vec2((i as f32 - 1.0) * 8.0, 0.0),
-                egui::Vec2::splat(4.0),
-            ),
-            0,
-            color,
-        );
-    }
-    painter.text(
-        center + egui::vec2(0.0, 22.0),
-        egui::Align2::CENTER_CENTER,
-        label,
-        theme::Face::Bold.id(17),
-        Color32::WHITE,
-    );
 }
 
 #[cfg(test)]

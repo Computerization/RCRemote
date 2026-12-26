@@ -41,6 +41,7 @@ impl Toast {
     }
 
     fn draw_at(&mut self, ctx: &egui::Context, now: Instant) {
+        let (messages, bottom) = draw_notices(ctx);
         let Some(active) = &self.active else { return };
         let elapsed = now.saturating_duration_since(active.started);
         let animated = ctx.style().animation_time > 0.0;
@@ -57,41 +58,83 @@ impl Toast {
             // Wake once to start the exit even when the rest of the UI is idle.
             ctx.request_repaint_after(EXIT_AT - elapsed);
         }
-
-        let screen = ctx.screen_rect();
-        let margin = (screen.width() * 0.04).clamp(4.0, 20.0);
-        let horizontal_padding = 16.0;
-        let vertical_padding = 11.0;
-        let wrap_width = (screen.width() - 2.0 * margin).min(460.0) - 2.0 * horizontal_padding;
-        let text_height = screen.height() - 2.0 * (margin + vertical_padding);
-        let font = FontId::proportional(16.0);
-        let row_height = ctx.fonts(|fonts| fonts.row_height(&font));
-        if wrap_width <= 0.0 || text_height < row_height {
-            return;
+        if !messages.contains(&active.message) {
+            paint_notice(ctx, &active.message, bottom + offset, opacity);
         }
+    }
+}
 
-        let mut painter = ctx
-            .layer_painter(LayerId::new(Order::Foreground, Id::new("rcr.toast")))
-            .with_clip_rect(screen);
-        painter.set_opacity(opacity);
-        let palette = theme::palette();
-        let ink = theme::color(palette.ink);
-        let mut text = egui::text::LayoutJob::simple(
-            active.message.clone(),
-            font,
-            egui::Color32::PLACEHOLDER,
-            wrap_width,
+fn notice_id(ctx: &egui::Context) -> Id {
+    Id::new(("rcr.foreground-notices", ctx.viewport_id()))
+}
+
+pub(super) fn notice(ctx: &egui::Context, message: &str) {
+    if message.is_empty() {
+        return;
+    }
+    let id = notice_id(ctx);
+    ctx.data_mut(|data| {
+        let messages = data.get_temp_mut_or_default::<Vec<String>>(id);
+        if !messages.iter().any(|item| item == message) {
+            messages.push(message.to_owned());
+        }
+    });
+}
+
+pub(super) fn draw_notices(ctx: &egui::Context) -> (Vec<String>, f32) {
+    let id = notice_id(ctx);
+    let messages = ctx
+        .data_mut(|data| data.remove_temp::<Vec<String>>(id))
+        .unwrap_or_default();
+    let screen = ctx.screen_rect();
+    let mut top = screen.top() + (screen.width() * 0.04).clamp(4.0, 20.0);
+    for message in &messages {
+        top = paint_notice(ctx, message, top, 1.0) + 6.0;
+    }
+    (messages, top)
+}
+
+fn paint_notice(ctx: &egui::Context, message: &str, top: f32, opacity: f32) -> f32 {
+    let screen = ctx.screen_rect();
+    let margin = (screen.width() * 0.04).clamp(4.0, 20.0);
+    let horizontal_padding = 16.0;
+    let vertical_padding = 11.0;
+    let wrap_width = (screen.width() - 2.0 * margin).min(460.0) - 2.0 * horizontal_padding;
+    let text_height = screen.bottom() - top - margin - 2.0 * vertical_padding;
+    let font = FontId::proportional(16.0);
+    let row_height = ctx.fonts(|fonts| fonts.row_height(&font));
+    if wrap_width <= 0.0 || text_height < row_height {
+        return top;
+    }
+
+    let mut painter = ctx
+        .layer_painter(LayerId::new(Order::Foreground, Id::new("rcr.toast")))
+        .with_clip_rect(screen);
+    painter.set_opacity(opacity);
+    let palette = theme::palette();
+    let ink = theme::color(palette.ink);
+    let mut text = egui::text::LayoutJob::simple(
+        message.to_owned(),
+        font,
+        egui::Color32::PLACEHOLDER,
+        wrap_width,
+    );
+    text.wrap.max_rows = (text_height / row_height) as usize;
+    let galley = painter.layout_job(text);
+    let padding = egui::vec2(horizontal_padding, vertical_padding);
+    let size = galley.size() + 2.0 * padding;
+    let origin = egui::pos2(screen.center().x - size.x / 2.0, top);
+    let panel = Rect::from_min_size(origin, size);
+    let cut = 10.0;
+    if theme::theme_style() == theme::ThemeStyle::Apple {
+        painter.rect_filled(panel, 12, theme::color(palette.panel));
+        painter.rect_stroke(
+            panel,
+            12,
+            Stroke::new(1.0_f32, theme::color(palette.rule)),
+            egui::StrokeKind::Inside,
         );
-        text.wrap.max_rows = (text_height / row_height) as usize;
-        let galley = painter.layout_job(text);
-        let padding = egui::vec2(horizontal_padding, vertical_padding);
-        let size = galley.size() + 2.0 * padding;
-        let origin = egui::pos2(
-            screen.center().x - size.x / 2.0,
-            screen.top() + margin + offset,
-        );
-        let panel = Rect::from_min_size(origin, size);
-        let cut = 10.0;
+    } else {
         painter.add(Shape::convex_polygon(
             vec![
                 panel.left_top(),
@@ -103,8 +146,9 @@ impl Toast {
             theme::color(palette.panel),
             Stroke::new(1.0_f32, ink),
         ));
-        painter.galley(origin + padding, galley, ink);
     }
+    painter.galley(origin + padding, galley, ink);
+    panel.bottom()
 }
 
 fn animation(elapsed: Duration, animated: bool) -> Option<(f32, f32)> {
@@ -184,6 +228,56 @@ mod tests {
         assert!(output.shapes.iter().any(|shape| {
             matches!(&shape.shape, egui::Shape::Text(text) if text.galley.rows.len() > 2)
         }));
+    }
+
+    #[test]
+    fn foreground_notice_leaves_underlying_widget_geometry_and_input_intact() {
+        use egui::{Event, Modifiers, PointerButton, Pos2};
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 180.0));
+        let pointer = egui::pos2(160.0, 28.0);
+        let draw = |show_notice, events| {
+            let mut response = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if show_notice {
+                            notice(ctx, "Connecting to device");
+                        }
+                        response = Some(ui.put(
+                            Rect::from_center_size(pointer, egui::vec2(140.0, 32.0)),
+                            egui::Button::new("Cancel connection"),
+                        ));
+                    });
+                    draw_notices(ctx);
+                },
+            );
+            (output, response.unwrap())
+        };
+        let (_, baseline) = draw(false, vec![]);
+        let (output, shown) = draw(true, vec![]);
+        assert_eq!(shown.rect, baseline.rect);
+        let last = output.shapes.last().unwrap();
+        assert!(
+            matches!(&last.shape, Shape::Text(text) if text.galley.text() == "Connecting to device")
+        );
+
+        let event = |pressed| Event::PointerButton {
+            pos: pointer,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        draw(true, vec![Event::PointerMoved(pointer), event(true)]);
+        let (_, release) = draw(true, vec![event(false)]);
+        assert_eq!(release.rect, baseline.rect);
+        assert!(release.clicked());
     }
 
     #[test]

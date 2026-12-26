@@ -624,7 +624,7 @@ impl Directory {
         let mut preview = self.sessions.get_mut(&id)
             .filter(|session| now.saturating_duration_since(session.updated) < OFFLINE_AFTER)
             .and_then(|session| session.preview.take());
-        let report = request.device_cards.as_ref().and_then(|cards| cards.preview.as_ref());
+        let report = request.device_cards.as_ref().and_then(|cards| cards.wallpaper.as_ref());
         if !can_host || !self.same_account || request.device_cards.is_none() {
             preview = None;
         } else {
@@ -634,7 +634,9 @@ impl Directory {
                     if let Some((_, updated)) = preview.as_mut().filter(|(old, _)| old.jpeg == *jpeg) {
                         *updated = now;
                     } else {
-                        preview = Some((DesktopPreview { revision: random_secret(), jpeg: jpeg.clone() }, now));
+                        preview = Some((DesktopPreview {
+                            revision: random_secret(), jpeg: jpeg.clone(), wallpaper: true,
+                        }, now));
                     }
                 }
                 Some(DesktopPreviewReport::Image(_)) => preview = None,
@@ -904,7 +906,7 @@ impl Directory {
         offline_devices.retain(|device| {
             !self.sessions.contains_key(&device.id) && !boot.iter().any(|lease| lease.id == device.id)
         });
-        let mut cards = DeviceCards { offline_devices, ..Default::default() };
+        let mut cards = DeviceCards { offline_devices, supports_wallpaper: true, ..Default::default() };
         for device in online {
             let session = &self.sessions[&device.id];
             if session.owner != from.owner {

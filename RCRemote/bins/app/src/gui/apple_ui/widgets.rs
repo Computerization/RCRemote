@@ -20,16 +20,7 @@ pub(super) fn card(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
 }
 
 pub(super) fn notice(ui: &mut Ui, message: &str) {
-    if message.is_empty() {
-        return;
-    }
-    Frame::NONE
-        .fill(ui.visuals().faint_bg_color)
-        .inner_margin(8)
-        .corner_radius(8)
-        .show(ui, |ui| {
-            ui.label(RichText::new(message).strong());
-        });
+    crate::gui::toast::notice(ui.ctx(), message);
 }
 
 pub(super) fn button(ui: &mut Ui, label: &str, enabled: bool, primary: bool) -> egui::Response {

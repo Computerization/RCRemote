@@ -208,7 +208,7 @@ impl Page {
             ui.add_space(12.0);
             title(ui, "GITHUB", tr!("GitHub 登录", "GitHub Sign-In"));
             if !account.status.is_empty() {
-                status(ui, &account.status, !account.busy());
+                status(ui, &account.status);
             }
             if let Some(code) = account.code.as_deref() {
                 if device_code(ui, code) {
@@ -320,7 +320,7 @@ impl Page {
                     agent.cancel_login();
                 }
             } else if self.pending_account_join {
-                status(ui, &account.status, false);
+                status(ui, &account.status);
                 if let Some(code) = account.code.as_deref() {
                     if device_code(ui, code) {
                         self.cancel_account_join(account);
@@ -337,7 +337,7 @@ impl Page {
                 let field = paste_field(ui, "join-code", &mut self.code, tr!("粘贴组织接入码", "Paste the organization join code"), width, !agent.state.busy);
                 let ready = !agent.state.busy && (!self.code.is_empty() || !agent.state.settings.url.is_empty());
                 if !account.status.is_empty() && !account.busy() {
-                    status(ui, &account.status, true);
+                    status(ui, &account.status);
                 }
                 if button(ui, tr!("接入组织服务", "Join Organization"), 190.0, true, ready)
                     || ready && submitted(ui, &field)
@@ -401,7 +401,6 @@ impl Page {
                 }
                 #[cfg(windows)]
                 if draft.can_host {
-                    ui.checkbox(&mut draft.share_desktop_preview, desktop_preview_setting());
                     ui.checkbox(
                         &mut draft.allow_cross_account,
                         tr!(
@@ -453,7 +452,7 @@ pub(super) fn management_origin(state: &State) -> Option<String> {
 
 pub(super) fn service_error(ui: &mut Ui, state: &State) {
     if state.connection_failed {
-        status(ui, crate::hub::service_unresponsive(), true);
+        status(ui, crate::hub::service_unresponsive());
     }
 }
 
@@ -461,13 +460,8 @@ pub(super) fn profile_status(ui: &mut Ui, state: &State) {
     if state.connection_failed {
         service_error(ui, state);
     } else if !matches!(state.status.as_str(), "" | "已接入组织服务" | "Connected to the organization service") {
-        status(ui, &state.status, !state.online);
+        status(ui, &state.status);
     }
-}
-
-#[cfg(windows)]
-pub(super) fn desktop_preview_setting() -> &'static str {
-    tr!("向同一 GitHub 账号的组织设备共享桌面预览", "Share desktop previews with organization devices on the same GitHub account")
 }
 
 /// Account and organization events are queued as strings. Translate known
@@ -699,7 +693,7 @@ pub fn dashboard(
         }
         if let Some(label) = input_type {
             ui.label(text(label, 15, true));
-        } else if !snapshot.connecting {
+        } else {
             for line in &snapshot.preview {
                 ui.label(text(line, 15, true));
             }
@@ -960,7 +954,6 @@ mod tests {
                 region: String::new(),
                 can_host: false,
                 allow_cross_account: false,
-                share_desktop_preview: false,
             },
             #[cfg(target_os = "macos")]
             mac_host_available: false,
@@ -1143,26 +1136,8 @@ fn help(ui: &mut Ui, message: &str) {
     }
 }
 
-fn status(ui: &mut Ui, message: &str, highlighted: bool) {
-    let pal = theme::palette();
-    let progress = if apple() { 1.0 } else { ui
-        .ctx()
-        .animate_bool_with_time(ui.id().with(("status", message)), true, 0.18) };
-    let message = localize_status(message);
-    egui::Frame::NONE
-        .corner_radius(if apple() { 8 } else { 0 })
-        .fill(
-            theme::color(if highlighted { pal.accent } else { pal.chip })
-                .gamma_multiply(0.55 + progress * 0.45),
-        )
-        .inner_margin(8)
-        .show(ui, |ui| {
-            ui.label(text(message, 16, true).color(theme::color(if highlighted {
-                pal.on_accent
-            } else {
-                pal.ink
-            })));
-        });
+fn status(ui: &Ui, message: &str) {
+    super::toast::notice(ui.ctx(), &localize_status(message));
 }
 
 fn code_field(

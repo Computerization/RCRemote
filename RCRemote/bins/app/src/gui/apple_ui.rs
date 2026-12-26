@@ -50,6 +50,14 @@ mod tests {
             w.app.organization.state.online = false;
             w.app.organization.state.connection_failed = true;
             let offline = w.frame(vec![]);
+            assert_eq!(node(&out, "本机").bounds(), node(&offline, "本机").bounds());
+            let device_origin = |output: &egui::FullOutput| {
+                output.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with("上海设计教室") => Some(t.pos),
+                    _ => None,
+                }).unwrap()
+            };
+            assert_eq!(device_origin(&out), device_origin(&offline));
             assert_eq!(offline.shapes.iter().filter(|s| matches!(&s.shape,
                 egui::Shape::Text(t) if t.galley.text() == "组织服务连接未响应")).count(), 1);
             w.app.organization.state.online = true;

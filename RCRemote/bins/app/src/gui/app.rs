@@ -320,7 +320,6 @@ impl Controller {
         self.refresh();
         if connection::build_endpoints(&address).is_ok_and(|routes| self.is_local_target(&routes)) {
             self.status = tr!("这是本机的连接码，请输入另一台设备的连接码。", "This is your connection code. Enter another device's code.").into();
-            self.motion.status();
             return;
         }
         let key = session::code_key(&address, &token);
@@ -341,7 +340,6 @@ impl Controller {
         }
         self.sessions.insert(target, window);
         self.status = tr!("正在连接", "Connecting…").into();
-        self.motion.status();
     }
 
     fn new_session(&mut self, title: String) -> Session {
@@ -461,7 +459,6 @@ impl Controller {
                         } else {
                             self.status.clear();
                             self.toast.push(&organization::localize_status(&message));
-                            self.motion.status();
                         }
                     }
                 }
@@ -636,7 +633,6 @@ impl Controller {
         let organization = &mut self.organization;
         let backend = self.backend.as_mut();
         let status = &mut self.status;
-        let motion = &mut self.motion;
         self.sessions.retain(|target, window| {
             let managed = if let Target::Organization(id) = target { Some(id.as_str()) } else { None };
             let mut session = window.lock();
@@ -709,7 +705,6 @@ impl Controller {
                         ctx.request_repaint_after(std::time::Duration::from_millis(250));
                     } else {
                         *status = message;
-                        motion.status();
                         return false;
                     }
                 }
@@ -747,7 +742,6 @@ impl Controller {
                 window.show(ctx, managed.is_some());
             } else if managed.is_none() && !session.status().is_empty() && status != session.status() {
                 *status = session.status().into();
-                motion.status();
             }
             true
         });
@@ -780,7 +774,6 @@ impl Controller {
     fn run_choice(&mut self, ctx: &Context, action: Action, group: u8, at: Option<(i32, i32)>) {
         use Action::*;
         self.motion.press(action, group);
-        self.motion.status();
 
         // Navigation belongs to the shared controller, so every platform has
         // the same pages.
@@ -1009,6 +1002,7 @@ impl Controller {
                     self.admin_panel = None;
                     ctx.request_repaint();
                 }
+                self.toast.draw(ctx);
                 return;
             }
         }
@@ -1018,15 +1012,36 @@ impl Controller {
             ctx.input_mut(|i| i.events.clear());
         }
         self.update_code_preview();
-        let message = if self.page == Page::RelayHost && !self.snapshot.relay_registration_notice.is_empty() {
+        let message = if self.snapshot.connecting {
+            super::toast::notice(ctx, &organization::localize_status(&self.snapshot.status));
+            ""
+        } else if self.page == Page::RelayHost && !self.snapshot.relay_registration_notice.is_empty() {
             &self.snapshot.relay_registration_notice
-        } else { &self.snapshot.status };
+        } else {
+            &self.snapshot.status
+        };
         self.toast.observe(&organization::localize_status(message));
         if style == theme::ThemeStyle::Apple {
             self.local_options_pressed = false;
             self.apple_frame(ctx, close_modal);
             self.toast.draw(ctx);
             return;
+        }
+        match self.page {
+            Page::RelayNode => super::toast::notice(ctx, &self.snapshot.relay_node_status),
+            Page::RelayHost => super::toast::notice(ctx, &self.snapshot.relay_registration_status),
+            Page::Home if !self.snapshot.organization_home => {
+                if let Some(peer) = &self.snapshot.controller {
+                    super::toast::notice(
+                        ctx,
+                        &format!("{} · {peer}", tr!("正在被控制", "Under remote control")),
+                    );
+                }
+                if let super::state::PublicStatus::Unavailable(reason) = &self.snapshot.public_status {
+                    super::toast::notice(ctx, reason);
+                }
+            }
+            _ => {}
         }
         let (width, height) = Self::surface(ctx);
         let mut layout = Layout::for_style(theme::rc(0, 0, width, height), 96, &self.snapshot, style);
@@ -1240,7 +1255,7 @@ impl Controller {
         if self.preview.pending() {
             ctx.request_repaint_after(POLL_INTERVAL);
         }
-        if self.motion.active(snapshot.connecting) {
+        if self.motion.active() {
             ctx.request_repaint();
         }
         self.toast.draw(ctx);

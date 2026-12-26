@@ -180,12 +180,24 @@ fn device_cards_keep_offline_registrations_and_only_share_previews_with_the_owne
     let jpeg = rcremote::hub::encode_desktop_preview(&[0xff, 0xd8, 0xff, 0xd9]).unwrap();
     let mut host_request = host(false, Vec::new());
     host_request.allow_cross_account = true;
+    host_request.device_cards = Some(serde_json::from_value(serde_json::json!({
+        "preview": {"image": jpeg}
+    })).unwrap());
+    assert!(host_request.device_cards.as_ref().unwrap().wallpaper.is_none());
+    sync(&mut directory, &host_token, host_request);
+    let mut host_request = host(false, Vec::new());
+    host_request.allow_cross_account = true;
+    let cards = sync(&mut directory, &owner, request_cards()).device_cards.unwrap();
+    assert!(cards.supports_wallpaper);
+    assert!(cards.preview_devices.is_empty());
+
     host_request.device_cards = Some(DeviceCardRequest {
-        preview: Some(DesktopPreviewReport::Image(jpeg)),
+        wallpaper: Some(DesktopPreviewReport::Image(jpeg)),
         ..Default::default()
     });
     sync(&mut directory, &host_token, host_request);
     let cards = sync(&mut directory, &owner, request_cards()).device_cards.unwrap();
+    assert!(cards.previews[&host_id].wallpaper);
     let revision = cards.previews[&host_id].revision.clone();
     assert!(cards.offline_devices.is_empty());
     let guest = sync(&mut directory, &guest, request_cards());
@@ -205,7 +217,7 @@ fn device_cards_keep_offline_registrations_and_only_share_previews_with_the_owne
 
     let mut clear = host(false, Vec::new());
     clear.device_cards = Some(DeviceCardRequest {
-        preview: Some(DesktopPreviewReport::Clear),
+        wallpaper: Some(DesktopPreviewReport::Clear),
         ..Default::default()
     });
     sync(&mut directory, &host_token, clear);

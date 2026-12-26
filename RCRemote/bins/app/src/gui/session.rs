@@ -542,6 +542,7 @@ impl SessionWindow {
                     ctx.show_viewport_deferred(child, builder, move |ctx, class| {
                         if let Some(state) = state.upgrade().filter(|_| class != egui::ViewportClass::Embedded) {
                             state.lock().unwrap().draw_app_window(ctx, request);
+                            super::toast::draw_notices(ctx);
                         }
                     });
                 }
@@ -549,9 +550,12 @@ impl SessionWindow {
         });
         if let Some((prompt_id, builder)) = prompt {
             let state = Arc::downgrade(&self.state);
-            ctx.show_viewport_deferred(prompt_id, builder, move |ctx, _| {
+            ctx.show_viewport_deferred(prompt_id, builder, move |ctx, class| {
                 if let Some(state) = state.upgrade() {
                     state.lock().unwrap().draw_system_prompt(ctx);
+                    if class != egui::ViewportClass::Embedded {
+                        super::toast::draw_notices(ctx);
+                    }
                 }
             });
         }
@@ -2015,16 +2019,8 @@ impl Session {
             .filter(|(at, _)| at.elapsed() < Duration::from_secs(8))
             .map(|(_, text)| text.as_str())
             .or(download_progress.as_deref()).unwrap_or(&self.status);
-        if !status.is_empty() {
-            egui::Area::new(egui::Id::new("session-status"))
-                .interactable(false)
-                .anchor(egui::Align2::LEFT_BOTTOM, [12.0, -12.0])
-                .show(ctx, |ui| {
-                    egui::Frame::NONE.fill(Color32::from_black_alpha(218)).corner_radius(10).inner_margin(10).show(ui, |ui| {
-                        ui.label(RichText::new(status).color(Color32::WHITE));
-                    });
-                });
-        }
+        super::toast::notice(ctx, status);
+        super::toast::draw_notices(ctx);
         let dropped = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
         if !dropped.is_empty() && !self.waiting_for_desktop() {
             self.send_local_files(dropped.into_iter().filter_map(|file| file.path).collect());
@@ -2041,11 +2037,11 @@ impl Session {
             return;
         }
         if self.waiting_for_desktop() {
-            desktop_wait::indicator(ui, tr!("正在等待 Windows 登录", "Waiting for Windows sign-in"));
+            super::toast::notice(ui.ctx(), tr!("正在等待 Windows 登录", "Waiting for Windows sign-in"));
             return;
         }
         if !self.desktop_available {
-            desktop_wait::indicator(ui, if self.uac_pause_hint {
+            super::toast::notice(ui.ctx(), if self.uac_pause_hint {
                 tr!("等待系统确认", "Waiting for system confirmation")
             } else {
                 tr!("等待桌面恢复", "Waiting for desktop")
@@ -2055,24 +2051,10 @@ impl Session {
         let gutter = if self.window_view.scoped() { chrome::BORDER } else { 0.0 };
         let Some(response) = self.paint_remote_picture(ui, gutter) else { return };
         let area = response.rect;
-        let available = ui.max_rect().shrink(gutter);
         // Winlogon desktops arrive through the host's SYSTEM bridge. Say what is on
         // screen so a lock screen or consent prompt is not mistaken for a freeze.
         if let Some(label) = self.secure_desktop {
-            let text = window_view::system_prompt_text(label);
-            let width = ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::proportional(14.0), Color32::WHITE).size().x + 24.0;
-            let banner = egui::Rect::from_min_size(
-                area.center_top() - egui::vec2(width / 2.0, 32.0),
-                egui::vec2(width, 24.0),
-            );
-            ui.painter().rect_filled(banner, 4.0, Color32::from_black_alpha(200));
-            ui.painter().text(
-                banner.center(),
-                egui::Align2::CENTER_CENTER,
-                text,
-                egui::FontId::proportional(14.0),
-                Color32::WHITE,
-            );
+            super::toast::notice(ui.ctx(), window_view::system_prompt_text(label));
         }
         if self.handle.is_some() {
             let size = if self.screen_size.contains(&0) { self.size } else { self.screen_size };
@@ -2088,12 +2070,7 @@ impl Session {
             }
             if !self.view_only && self.input.awaiting_rearm() {
                 let text = tr!("单击画面以启用远程输入。", "Click the picture to re-enable remote input.");
-                let banner = egui::Rect::from_min_max(
-                    available.min + egui::vec2(8.0, 8.0),
-                    egui::pos2(available.right() - 8.0, available.top() + 50.0),
-                ).intersect(available);
-                ui.painter().rect_filled(banner, 4.0, Color32::from_black_alpha(220));
-                ui.put(banner, egui::Label::new(RichText::new(text).color(Color32::WHITE)).wrap());
+                super::toast::notice(ui.ctx(), text);
             }
         }
     }
@@ -2103,9 +2080,10 @@ impl Session {
         if self.texture.handle.is_none() && !has_gpu {
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             self.gpu_video.paint(ui, ui.max_rect(), false);
-            ui.centered_and_justified(|ui| {
-                ui.label(RichText::new(tr!("正在等待画面", "Waiting for the remote screen…")).color(Color32::WHITE));
-            });
+            super::toast::notice(
+                ui.ctx(),
+                tr!("正在等待画面", "Waiting for the remote screen…"),
+            );
             return None;
         }
         let available = ui.max_rect().shrink(gutter);
@@ -2218,9 +2196,7 @@ impl Session {
         if let Some(reason) = self.switch_unavailable {
             ui.label(reason);
         }
-        if !self.switch_result.is_empty() {
-            ui.label(&self.switch_result);
-        }
+        super::toast::notice(ui.ctx(), &self.switch_result);
         if self.relay_menu_open {
             if row(ui, tr!("返回连接方式", "Back to connection methods"), tr!("查看自动、直连和中继连接方式。", "View automatic, direct, and relay connection methods."), false, true) {
                 self.relay_menu_open = false;
@@ -2272,10 +2248,7 @@ impl Session {
 
     fn handover_controls(&mut self, ui: &mut Ui) {
         let Some(h) = &self.handover else { return };
-        ui.horizontal_wrapped(|ui| {
-            ui.spinner();
-            ui.label(&h.progress);
-        });
+        super::toast::notice(ui.ctx(), &h.progress);
         let action = if h.refresh_reservation { tr!("取消申请", "Cancel request") } else { tr!("取消切换", "Cancel route change") };
         if row(ui, action, tr!("保留当前连接并释放候选线路。", "Keep the current connection and release the candidate route."), false, true) {
             self.cancel_requested = true;
@@ -4145,6 +4118,7 @@ pub(super) mod tests {
         let draw = |s: &mut Session, time, events| {
             frame(&ctx, time, events, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| s.route_controls(ui));
+                super::super::toast::draw_notices(ctx);
             })
         };
         let click = |s: &mut Session, time, pos| {
