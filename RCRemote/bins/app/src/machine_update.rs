@@ -3,6 +3,7 @@
 
 use crate::secure_bridge::SecurityDescriptor;
 use crate::secure_desktop::{self, wide, Config, Pipe};
+use crate::updater::MachineUpdateSource;
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
@@ -11,7 +12,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::Security::{ImpersonateLoggedOnUser, RevertToSelf};
+use windows::Win32::System::RemoteDesktop::WTSQueryUserToken;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 
 const WORKER: &str = "rcr-maintenance.exe";
@@ -110,7 +113,8 @@ fn worker() -> Result<(), String> {
         .ok_or("Could not create update result security descriptor")?;
     let success = result_event(&token, "ok", &descriptor)?;
     let done = result_event(&token, "done", &descriptor)?;
-    let result = install(&root, &stage, &image, &current, &token, &version);
+    let result = enrolled_source(&sid, &token)
+        .and_then(|source| install(&root, &stage, &image, &current, &token, &version, source));
     if result.is_ok() {
         unsafe { SetEvent(success.0) }.map_err(|error| error.to_string())?;
     }
@@ -118,6 +122,31 @@ fn worker() -> Result<(), String> {
     // Keep the result handles available while the unelevated updater consumes the vote.
     std::thread::sleep(Duration::from_secs(8));
     result
+}
+
+fn enrolled_source(sid: &str, transaction: &str) -> Result<MachineUpdateSource, String> {
+    let mut token = HANDLE::default();
+    unsafe { WTSQueryUserToken(secure_desktop::current_session_id(), &mut token) }
+        .map_err(|error| format!("Could not open the enrolled user's session: {error}"))?;
+    let token = Pipe(token);
+    if secure_desktop::token_user_sid(token.0).as_deref() != Some(sid) {
+        return Err("Update session does not belong to the enrolled user".into());
+    }
+
+    struct Impersonation;
+    impl Drop for Impersonation {
+        fn drop(&mut self) {
+            if unsafe { RevertToSelf() }.is_err() {
+                std::process::abort();
+            }
+        }
+    }
+
+    unsafe { ImpersonateLoggedOnUser(token.0) }
+        .map_err(|error| format!("Could not read the enrolled user's update settings: {error}"))?;
+    let _impersonation = Impersonation;
+    let profile = crate::paths::windows_profile_for(token.0);
+    Ok(crate::updater::machine_update_source(profile.as_deref(), transaction))
 }
 
 fn result_event(token: &str, name: &str, security: &SecurityDescriptor) -> Result<Pipe, String> {
@@ -131,7 +160,15 @@ fn result_event(token: &str, name: &str, security: &SecurityDescriptor) -> Resul
     Ok(event)
 }
 
-fn install(root: &Path, stage: &Path, image: &Path, current: &Path, token: &str, version: &str) -> Result<(), String> {
+fn install(
+    root: &Path,
+    stage: &Path,
+    image: &Path,
+    current: &Path,
+    token: &str,
+    version: &str,
+    source: MachineUpdateSource,
+) -> Result<(), String> {
     let _running = OpenOptions::new().write(true).create(true).truncate(false).share_mode(0)
         .open(root.join("update.lock")).map_err(|error| format!("Could not lock machine updater: {error}"))?;
     let digest = |path: &Path| -> Result<String, String> {
@@ -143,7 +180,7 @@ fn install(root: &Path, stage: &Path, image: &Path, current: &Path, token: &str,
     }
     let setup = stage.join(SETUP);
     let result = (|| {
-        crate::updater::download_for_machine_service(version, &setup)?;
+        crate::updater::download_for_machine_service(version, &setup, source)?;
         let directory = current.parent().ok_or("Missing installation directory")?;
         let log = root.join("update-setup.log");
         let status = Command::new(&setup)

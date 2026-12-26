@@ -4,6 +4,11 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.7
+
+- **Windows background updates.** The secure desktop service can use the enrolled user's Windows proxy to verify the GitHub release manifest. It reuses the staged installer after checking its SHA-256, avoiding a second download. If an older client cannot complete this background update, run the official installer in place.
+- **Organization management.** The native management page shares the organization sync HTTPS connection pool. This reduces failures when opening management while the organization is online.
+
 ## v1.9.6
 
 - **Organization management.** Administrators on Windows, macOS, and Linux can manage members, devices, sessions, relays, policies, and diagnostics using their current organization sign-in. The new Hub removes the web console. Update both the client and the Hub to use the native management page.

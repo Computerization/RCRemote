@@ -17,16 +17,7 @@ pub(super) struct Api {
 pub(super) struct Failure(pub(super) String);
 
 impl Api {
-    pub(super) fn new(origin: &str, token: String) -> Result<Self, Failure> {
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|_| {
-                Failure(tr!("无法初始化连接。", "Could not initialize the connection.").into())
-            })?;
+    pub(super) fn new(client: Client, origin: &str, token: String) -> Result<Self, Failure> {
         let base = Url::parse(&format!("{origin}{}/admin/", rcremote::hub::API))
             .map_err(|_| Failure(tr!("组织地址无效。", "Invalid organization address.").into()))?;
         Ok(Self {
@@ -55,6 +46,7 @@ impl Api {
         let mut request = self
             .client
             .request(method, self.url(path))
+            .timeout(Duration::from_secs(20))
             .bearer_auth(&self.token);
         if !query.is_empty() {
             request = request.query(query);
@@ -192,6 +184,63 @@ fn decode<T: DeserializeOwned>(response: reqwest::blocking::Response) -> Result<
             .into(),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn management_reuses_the_organization_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            drop(listener);
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut stream = BufReader::new(stream);
+            for expected in [
+                "POST /api/v1/sync HTTP/1.1",
+                "GET /api/v1/admin/overview?compact=true HTTP/1.1",
+            ] {
+                let mut line = String::new();
+                stream.read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), expected);
+                let mut authorized = false;
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    authorized |= line.trim_end() == "authorization: Bearer test-device";
+                }
+                assert!(authorized);
+                stream.get_mut().write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+                ).unwrap();
+            }
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        client
+            .post(format!("{origin}/api/v1/sync"))
+            .bearer_auth("test-device")
+            .send()
+            .unwrap()
+            .bytes()
+            .unwrap();
+        let api = Api::new(client.clone(), &origin, "test-device".into())
+            .map_err(|failure| failure.0)
+            .unwrap();
+        let reply: Value = api
+            .get(&["overview"], &[("compact", "true")])
+            .map_err(|failure| failure.0)
+            .unwrap();
+        assert_eq!(reply, serde_json::json!({}));
+        server.join().unwrap();
+    }
 }
 
 pub(super) struct Command {

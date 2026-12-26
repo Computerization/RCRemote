@@ -1,7 +1,8 @@
 //! Windows x64 machine Setup updates from the project's GitHub Releases.
 
 use sha2::{Digest, Sha256};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -33,6 +34,11 @@ pub struct Update {
     pub version: String,
     setup: Vec<u8>,
     checksums: Checksums,
+}
+
+pub(crate) struct MachineUpdateSource {
+    setup: Option<Vec<u8>>,
+    proxy: Option<String>,
 }
 
 #[derive(Debug)]
@@ -164,17 +170,89 @@ fn download_release(
     })
 }
 
-pub(crate) fn download_for_machine_service(version: &str, path: &Path) -> Result<(), String> {
-    let release = discover_release_for(rcremote::VERSION_STR, false, |url, limit| {
-        github_release::fetch_asset(url, None, MANIFEST, limit, download_request)
-    })?.filter(|release| release.version == version).ok_or("Requested update is not the latest release")?;
-    let update = download_release(release, |url, limit| {
-        github_release::fetch_asset(url, Some(version), ASSET, limit, download_request)
+/// Read the desktop's package and proxy settings in the enrolled user's security context.
+pub(crate) fn machine_update_source(profile: Option<&Path>, token: &str) -> MachineUpdateSource {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let setup = profile.and_then(|profile| {
+        let path = profile
+            .join("updates")
+            .join(format!(".rcr-update-{token}"))
+            .join(ASSET);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)
+            .ok()?;
+        let info = file.metadata().ok()?;
+        if !info.is_file()
+            || info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+            || info.len() > ASSET_LIMIT as u64
+        {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(info.len() as usize);
+        file.take(ASSET_LIMIT as u64 + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() <= ASSET_LIMIT).then_some(bytes)
+    });
+    MachineUpdateSource {
+        setup,
+        proxy: windows_proxy::account_curl_config(),
+    }
+}
+
+pub(crate) fn download_for_machine_service(
+    version: &str,
+    path: &Path,
+    source: MachineUpdateSource,
+) -> Result<(), String> {
+    let latest_release = |proxy: Option<&str>| {
+        discover_release_for(rcremote::VERSION_STR, false, |url, limit| {
+            github_release::fetch_asset(url, None, MANIFEST, limit, |url, max_bytes, accept| {
+                download_request_with_proxy(url, max_bytes, accept, proxy)
+            })
+        })
+    };
+    let system_proxy = windows_proxy::curl_config();
+    let preferred_proxy = source.proxy.as_deref().or(system_proxy.as_deref());
+    let (release, proxy) = match latest_release(preferred_proxy) {
+        Err(user_error) if preferred_proxy != system_proxy.as_deref() => (
+            latest_release(system_proxy.as_deref())
+                .map_err(|system_error| format!("{user_error}. SYSTEM connection: {system_error}")),
+            system_proxy.as_deref(),
+        ),
+        result => (result, preferred_proxy),
+    };
+    let release = release
+        .map_err(|error| format!("Could not verify the official update manifest: {error}"))?
+        .filter(|release| release.version == version)
+        .ok_or("Requested update is not the latest release")?;
+    let setup = machine_setup(release, source.setup, |url, limit| {
+        github_release::fetch_asset(url, Some(version), ASSET, limit, |url, max_bytes, accept| {
+            download_request_with_proxy(url, max_bytes, accept, proxy)
+        })
     })?;
     use std::fs::OpenOptions;
     OpenOptions::new().write(true).create_new(true).open(path)
-        .and_then(|mut target| target.write_all(&update.setup).and_then(|_| target.sync_all()))
+        .and_then(|mut target| target.write_all(&setup).and_then(|_| target.sync_all()))
         .map_err(|error| error.to_string())
+}
+
+fn machine_setup(
+    release: Release,
+    staged: Option<Vec<u8>>,
+    fetch: impl FnOnce(&str, usize) -> Result<Option<Vec<u8>>, String>,
+) -> Result<Vec<u8>, String> {
+    if let Some(bytes) =
+        staged.filter(|bytes| verify_executable(bytes, &release.checksums.setup).is_ok())
+    {
+        return Ok(bytes);
+    }
+    download_release(release, fetch)
+        .map(|update| update.setup)
+        .map_err(|error| format!("Could not download or verify the official Setup: {error}"))
 }
 
 fn version_tuple(version: &str) -> Option<[u32; 3]> {
@@ -231,11 +309,20 @@ fn download_request(
     accept: Option<&str>,
 ) -> Result<Option<Vec<u8>>, String> {
     let config = windows_proxy::curl_config();
-    let mut output = run_curl(url, max_bytes, accept, config.as_deref(), false)?;
+    download_request_with_proxy(url, max_bytes, accept, config.as_deref())
+}
+
+fn download_request_with_proxy(
+    url: &str,
+    max_bytes: usize,
+    accept: Option<&str>,
+    config: Option<&str>,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut output = run_curl(url, max_bytes, accept, config, false)?;
     if let Some(code @ (28 | 35 | 55 | 56 | 92)) = output.status.code() {
         rcremote::info!("[update] curl_http1_retry code={code}");
         drop(output);
-        output = run_curl(url, max_bytes, accept, config.as_deref(), true)?;
+        output = run_curl(url, max_bytes, accept, config, true)?;
     }
     let mut bytes = output.stdout;
     if !output.status.success() {
@@ -441,6 +528,40 @@ mod tests {
         assert!(
             download_release(selected, |_, _| Ok(Some(b"MZ different file".to_vec()))).is_err()
         );
+    }
+
+    #[test]
+    fn machine_setup_reuses_only_the_package_verified_by_the_official_manifest() {
+        let setup = TEST_SETUP.as_bytes();
+        let release = || Release {
+            version: "v1.10.0".into(),
+            checksums: Checksums {
+                setup: checksum(TEST_SETUP),
+                installed: checksum("MZ installed executable"),
+            },
+        };
+        assert_eq!(
+            machine_setup(release(), Some(setup.to_vec()), |_, _| {
+                panic!("an already verified package must not be downloaded again")
+            })
+            .unwrap(),
+            setup,
+        );
+        for staged in [None, Some(b"MZ wrong Setup".to_vec())] {
+            assert_eq!(
+                machine_setup(release(), staged, |url, limit| {
+                    assert_eq!(url, format!("{RELEASES}/download/v1.10.0/{ASSET}"));
+                    assert_eq!(limit, ASSET_LIMIT);
+                    Ok(Some(setup.to_vec()))
+                })
+                .unwrap(),
+                setup,
+            );
+        }
+        assert!(machine_setup(release(), Some(b"MZ wrong Setup".to_vec()), |_, _| {
+            Ok(Some(b"MZ wrong fallback".to_vec()))
+        })
+        .is_err());
     }
 
     #[test]

@@ -233,6 +233,7 @@ pub(crate) struct Agent {
     commands: Sender<Command>,
     updates: Receiver<Update>,
     local_profile: Arc<LocalProfile>,
+    http: Option<Client>,
     awaiting_logout: bool,
     #[cfg(target_os = "macos")]
     mac_host: PlatformHost,
@@ -288,7 +289,7 @@ impl Agent {
         local_profile.publish_existing();
         let sender = tx.clone();
         // All requests to the configured Hub, including pre-authentication, use this client.
-        match Client::builder()
+        let http = match Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
@@ -296,22 +297,28 @@ impl Agent {
             .build()
         {
             Ok(http) => {
+                let worker_http = http.clone();
                 let local_profile = local_profile.clone();
                 #[cfg(windows)]
                 let hosting = hosting.clone();
                 std::thread::spawn(move || {
                     let state = State::new(&profile, status);
-                    Worker::new(http, profile, state, out, hosting, sender, local_profile).run(rx);
+                    Worker::new(worker_http, profile, state, out, hosting, sender, local_profile).run(rx);
                 });
+                Some(http)
             }
-            Err(_) => state.status = tr!("无法初始化组织服务的 HTTPS 客户端", "Could not initialize the HTTPS client").into(),
-        }
+            Err(_) => {
+                state.status = tr!("无法初始化组织服务的 HTTPS 客户端", "Could not initialize the HTTPS client").into();
+                None
+            }
+        };
         Self {
             supports_route_switch: false,
             relay_nodes: None,
             egress_location: None,
             commands: tx,
             updates,
+            http,
             #[cfg(target_os = "macos")]
             mac_host,
             state,
@@ -333,6 +340,7 @@ impl Agent {
             egress_location: None,
             commands: mpsc::channel().0,
             updates: mpsc::channel().1,
+            http: None,
             local_profile: Arc::new(LocalProfile::new(
                 std::env::temp_dir().join(format!("rcr-isolated-{}", rcremote::crypto::gen_token())),
             )),
@@ -415,7 +423,7 @@ impl Agent {
         self.send(Command::CancelLogin);
     }
 
-    pub(crate) fn admin_token(&self, origin: &str, account: u64) -> Option<String> {
+    pub(crate) fn admin_access(&self, origin: &str, account: u64) -> Option<(Client, String)> {
         if !self.state.signed_in || !self.state.online || !self.state.administrator || account != self.state.github_id {
             return None;
         }
@@ -423,7 +431,7 @@ impl Agent {
         if profile.github_id != account || profile.url != origin {
             return None;
         }
-        profile.token
+        Some((self.http.as_ref()?.clone(), profile.token?))
     }
 
     pub fn logout(&mut self) -> Result<(), String> {

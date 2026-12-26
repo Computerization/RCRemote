@@ -124,7 +124,7 @@ impl Panel {
         if let Some(editor) = &mut self.editor {
             editor.error = None;
         }
-        let Some(token) = organization.admin_token(&self.origin, self.account) else {
+        let Some((http, token)) = organization.admin_access(&self.origin, self.account) else {
             self.error = Some(
                 tr!(
                     "当前组织登录已失效。",
@@ -139,7 +139,7 @@ impl Panel {
         let ctx = ctx.clone();
         self.pending = Some(rx);
         std::thread::spawn(move || {
-            let result = Api::new(&origin, token).and_then(request);
+            let result = Api::new(http, &origin, token).and_then(request);
             let _ = tx.send(result);
             ctx.request_repaint();
         });

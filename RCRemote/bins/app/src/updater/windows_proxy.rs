@@ -8,6 +8,10 @@ pub(super) fn curl_config() -> Option<String> {
     curl_config_with(|name| std::env::var_os(name), read_manual_proxy)
 }
 
+pub(super) fn account_curl_config() -> Option<String> {
+    format_proxy_config(&read_manual_proxy()?)
+}
+
 fn curl_config_with(
     env: impl Fn(&str) -> Option<OsString>,
     read_manual: impl FnOnce() -> Option<String>,
@@ -21,8 +25,14 @@ fn curl_config_with(
     {
         return None;
     }
-    let servers = read_manual()?;
-    let proxy = select_https_proxy(&servers)?;
+    format_proxy_config(&read_manual()?)
+}
+
+fn format_proxy_config(servers: &str) -> Option<String> {
+    let proxy = select_https_proxy(servers)?;
+    if proxy.chars().any(char::is_control) {
+        return None;
+    }
     let escaped = proxy.replace('\\', "\\\\").replace('"', "\\\"");
     Some(format!("proxy = \"{escaped}\"\n"))
 }

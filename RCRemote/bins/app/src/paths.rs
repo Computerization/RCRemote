@@ -36,11 +36,18 @@ fn portable_root() -> PathBuf {
 
 #[cfg(windows)]
 fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
-    use windows::Win32::Foundation::HANDLE;
+    known_folder_for(id, windows::Win32::Foundation::HANDLE::default())
+}
+
+#[cfg(windows)]
+fn known_folder_for(
+    id: &windows::core::GUID,
+    token: windows::Win32::Foundation::HANDLE,
+) -> Option<PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
-    let folder = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, HANDLE::default()).ok()? };
+    let folder = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, token).ok()? };
     let path = unsafe { folder.to_string().ok().map(PathBuf::from) };
     unsafe { CoTaskMemFree(Some(folder.0.cast())) };
     path
@@ -79,6 +86,12 @@ fn local_app_data() -> PathBuf {
 #[cfg(windows)]
 pub(crate) fn windows_profile() -> PathBuf {
     local_app_data().join("RCRemote")
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_profile_for(token: windows::Win32::Foundation::HANDLE) -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::FOLDERID_LocalAppData;
+    known_folder_for(&FOLDERID_LocalAppData, token).map(|path| path.join("RCRemote"))
 }
 
 #[cfg(windows)]
