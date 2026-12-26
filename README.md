@@ -30,7 +30,7 @@ Linux x64 解压后在支持 OpenGL 的桌面环境运行 `./rcr-client`。Apple
 
 ## 用 RCU 统一部署
 
-[RCU CORE](https://github.com/RulerCor/RCU/blob/main/docs/deployment.md) 可以管理桌面客户端 `rcremote`、组织服务 `rcremote-hub` 和独立中继 `rcremote-relay`。RCRemote 仍可按下文直接安装。通过 RCU 获取桌面版时，先在目标平台运行以下命令。
+[RCU CORE](https://github.com/RulerCor/RCU/blob/main/docs/deployment.md) 可以管理桌面客户端 `rcremote`、组织服务 `rcremote-hub` 和独立中继 `rcremote-relay`。同一份多主机方案可以在 CORE 所在机器或已登记的普通 RCU 节点上安装并启动服务器角色。RCRemote 仍可按下文直接安装。通过 RCU 获取桌面版时，先在目标平台运行以下命令。
 
 ```sh
 rcu up

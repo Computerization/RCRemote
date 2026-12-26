@@ -30,7 +30,7 @@ On Linux x64, extract the archive and run `./rcr-client` on a desktop with OpenG
 
 ## Deploy with RCU
 
-[RCU CORE](https://github.com/RulerCor/RCU/blob/main/docs/deployment.en.md) manages the `rcremote` desktop client, `rcremote-hub` organization service and `rcremote-relay` standalone relay. Standalone installation remains available below. To get the desktop client through RCU, run these commands on the target platform.
+[RCU CORE](https://github.com/RulerCor/RCU/blob/main/docs/deployment.en.md) manages the `rcremote` desktop client, `rcremote-hub` organization service and `rcremote-relay` standalone relay. One multi-host plan can install and start the server roles on the CORE host and enrolled RCU nodes. Standalone installation remains available below. To get the desktop client through RCU, run these commands on the target platform.
 
 ```sh
 rcu up
