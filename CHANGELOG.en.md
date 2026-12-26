@@ -4,6 +4,10 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.11
+
+- Join from **Organization** with the same RCU organization code as RCFRP. Complete the usual GitHub sign-in and organization authorization.
+
 ## v1.9.10
 
 - **My Devices**　The Windows wallpaper fills the right half of each device card inside its border. Offline devices stay in place and are dimmed. Wallpaper sharing requires the updated organization service and is limited to devices on the same GitHub account.

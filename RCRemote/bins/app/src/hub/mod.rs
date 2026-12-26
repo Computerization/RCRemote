@@ -37,6 +37,7 @@ use rcremote::hub::{
 };
 use reqwest::blocking::{Client, RequestBuilder};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Read;
 use std::net::SocketAddrV4;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -150,10 +151,15 @@ impl State {
     }
 }
 
+enum OrganizationJoin {
+    Native(String, Option<String>),
+    Rcu(String, String),
+}
+
 enum Command {
     DirectChecked(String),
     Apply(Settings),
-    Login(Option<(String, Option<String>)>, Option<(PersonalSession, u64)>),
+    Login(Option<OrganizationJoin>, Option<(PersonalSession, u64)>),
     CancelLogin,
     Logout(Profile),
     RequestUpdate(String),
@@ -419,7 +425,14 @@ impl Agent {
         let code = if code.trim().is_empty() {
             None
         } else {
-            match rcremote::hub::parse_join_code(code) {
+            let parsed = if code.trim_start().starts_with(rcremote::hub::RCU_ORGANIZATION_PREFIX) {
+                rcremote::hub::parse_rcu_organization_code(code)
+                    .map(|(origin, token)| OrganizationJoin::Rcu(origin, token))
+            } else {
+                rcremote::hub::parse_join_code(code)
+                    .map(|(origin, key)| OrganizationJoin::Native(origin, key))
+            };
+            match parsed {
                 Ok(code) => Some(code),
                 Err(error) => {
                     self.state.status = error;
@@ -1124,7 +1137,7 @@ impl Worker {
 
     fn begin_login(
         &mut self,
-        code: Option<(String, Option<String>)>,
+        code: Option<OrganizationJoin>,
         personal: Option<(PersonalSession, u64)>,
     ) -> Result<(), String> {
         if self.login_at.is_some() {
@@ -1133,8 +1146,11 @@ impl Worker {
         if self.profile.token.is_some() {
             return Err(tr!("更换组织服务前请先退出当前账号", "Sign out before switching organization services").into());
         }
-        let (url, join_secret) =
-            code.unwrap_or_else(|| (self.profile.url.clone(), self.profile.join_secret.clone()));
+        let (url, join_secret) = match code {
+            Some(OrganizationJoin::Native(origin, key)) => (origin, key),
+            Some(OrganizationJoin::Rcu(origin, token)) => self.resolve_organization(&origin, &token)?,
+            None => (self.profile.url.clone(), self.profile.join_secret.clone()),
+        };
         if url.is_empty() {
             return Err(tr!("请输入管理员提供的组织接入码", "Enter your administrator's organization code").into());
         }
@@ -1165,6 +1181,31 @@ impl Worker {
         self.profile.url = url;
         self.profile.join_secret = join_secret;
         Ok(())
+    }
+
+    fn resolve_organization(&self, origin: &str, token: &str) -> Result<(String, Option<String>), String> {
+        let invalid = || tr!("RCU 返回的 RCRemote 组织邀请无效", "RCU returned an invalid RCRemote invitation").to_owned();
+        let response = self.http.post(format!("{origin}/rcu/organization/v1/rcremote"))
+            .bearer_auth(token)
+            .send()
+            .map_err(|_| tr!("无法连接 RCU 组织服务", "Could not reach RCU organization service"))?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(tr!("RCU 组织码已失效，请向管理员获取当前组织码", "The RCU organization code is invalid. Ask your administrator for the current code.").into());
+        }
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(tr!("RCU 暂未提供 RCRemote 接入信息", "RCU has no RCRemote invitation available").into());
+        }
+        let mut body = Vec::new();
+        response.take(1025).read_to_end(&mut body).map_err(|_| invalid())?;
+        if body.len() > 1024 {
+            return Err(invalid());
+        }
+        let code: String = serde_json::from_slice(&body).map_err(|_| invalid())?;
+        let (url, key) = rcremote::hub::parse_join_code(&code).map_err(|_| invalid())?;
+        if !url.starts_with("https://") {
+            return Err(invalid());
+        }
+        Ok((url, key))
     }
 
     fn join_with_account(

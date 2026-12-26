@@ -331,7 +331,7 @@ impl Page {
             } else {
                 ui.horizontal(|ui| {
                     ui.label(text(tr!("组织接入码", "Organization Join Code"), 16, true));
-                    help(ui, tr!("接入码由组织管理员提供。GitHub 登录后，同一账号的设备会自动出现在首页。", "Get a join code from your organization administrator. Devices signed in with the same GitHub account appear on the home page."));
+                    help(ui, tr!("可使用管理员发给你的 RCU 组织码或 RCRemote 接入码。GitHub 登录后，同一账号的设备会自动出现在首页。", "Use the shared RCU or RCRemote join code from your administrator. Devices signed in with the same GitHub account appear on the home page."));
                 });
                 let width = ui.available_width().min(520.0);
                 let field = paste_field(ui, "join-code", &mut self.code, tr!("粘贴组织接入码", "Paste the organization join code"), width, !agent.state.busy);
@@ -347,6 +347,7 @@ impl Page {
                         Some(agent.state.settings.url.clone())
                     } else {
                         rcremote::hub::parse_join_code(&self.code).ok().map(|(origin, _)| origin)
+                            .or_else(|| rcremote::hub::parse_rcu_organization_code(&self.code).ok().map(|(origin, _)| origin))
                     };
                     if session.is_none() && account.can_renew()
                         && origin.is_some_and(|origin| origin.starts_with("https://"))

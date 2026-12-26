@@ -68,7 +68,7 @@ On Windows x64 select **Launch Setup** or run `rcu setup rcremote` and approve t
 
 On Windows, open **Settings → Relay** and select **Relay Access** or **Run Relay**. RCRemote restores enabled nodes and registrations on launch and reuses their codes. Direct sessions have no bitrate cap. Organizations set bitrate presets and allocate relay bandwidth based on node load and capacity.
 
-Enter an organization code from the top-right menu and authorize access. **Organization** then replaces **Standalone Relay** under **Copy Code**. Organization device codes identify online devices your account can already access. They grant no new permissions. Copying these codes requires Hub and client v1.8.56 or later.
+Enter a shared RCU organization code or a native RCRemote join code in **Organization**, then authorize access. **Organization** then replaces **Standalone Relay** under **Copy Code**. Organization device codes identify online devices your account can already access. They grant no new permissions. Copying device codes requires Hub and client v1.8.56 or later. [Publish a shared RCU organization code](https://github.com/RulerCor/RCU/blob/main/docs/deployment.en.md#publish-a-shared-organization-code)
 
 **Network compatibility** — Since v1.6.2, LAN, public direct, and relay sessions all use UDP + QUIC. Upgrade older TCP controllers, hosts, and relays together. Keep your relay key and address and allow UDP on the advertised port in your cloud firewall, router, or tunnel. Once a peer replies over UDP, RCRemote can show its version and assess compatibility using the protocol and encryption settings.
 

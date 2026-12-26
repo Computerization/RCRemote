@@ -11,6 +11,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 pub const API: &str = "/api/v1";
 pub const JOIN_PREFIX: &str = "RCR-ORG-";
+pub const RCU_ORGANIZATION_PREFIX: &str = "RCU-ORG1-";
 pub const JOIN_HEADER: &str = "x-rcr-join";
 pub const DIRECT_MARKER: [u8; 4] = [0xe7, b'R', b'C', b'D'];
 pub const MAX_OUTGOING_SESSIONS: usize = 8;
@@ -80,6 +81,27 @@ pub fn parse_join_code(input: &str) -> Result<(String, Option<String>), String> 
     ))
 }
 
+/// Parse the shared RCU code. The token is only sent to the encoded HTTPS
+/// directory. The native RCRemote invitation still controls Hub admission.
+pub fn parse_rcu_organization_code(input: &str) -> Result<(String, String), String> {
+    let invalid = || "请粘贴完整的 RCU 组织码".to_owned();
+    if input.len() > 1024 {
+        return Err(invalid());
+    }
+    let compact: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    let encoded = compact.strip_prefix(RCU_ORGANIZATION_PREFIX).ok_or_else(invalid)?;
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?;
+    let value = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    let (origin, token) = value.split_once('|').ok_or_else(invalid)?;
+    if !origin.starts_with("https://")
+        || token.len() != 64
+        || !token.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(invalid());
+    }
+    Ok((service_url(origin).map_err(|_| invalid())?, token.to_owned()))
+}
+
 #[cfg(test)]
 mod join_tests {
     use super::*;
@@ -97,6 +119,22 @@ mod join_tests {
         assert!(join_code("http://remote.example.org", None).is_err());
         assert!(join_code("https://remote.example.org/user", None).is_err());
         assert!(parse_join_code("RCR-ORG-invalid").is_err());
+    }
+
+    #[test]
+    fn shared_rcu_code_requires_an_https_origin_and_token() {
+        let token = "a".repeat(64);
+        let encode = |origin: &str, key: &str| {
+            format!("{RCU_ORGANIZATION_PREFIX}{}", URL_SAFE_NO_PAD.encode(format!("{origin}|{key}")))
+        };
+        let origin = "https://rcu.example.org:8443";
+        assert_eq!(
+            parse_rcu_organization_code(&encode(origin, &token)).unwrap(),
+            (origin.to_owned(), token.clone())
+        );
+        assert!(parse_rcu_organization_code(&encode("http://127.0.0.1:8080", &token)).is_err());
+        assert!(parse_rcu_organization_code(&encode("https://rcu.example.org/docs", &token)).is_err());
+        assert!(parse_rcu_organization_code(&encode(origin, "weak")).is_err());
     }
 }
 
