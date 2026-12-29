@@ -68,6 +68,7 @@ struct Listening {
     hwnd: usize,
     held: u8,
     system: usize,
+    local_text: bool,
 }
 
 thread_local! {
@@ -113,7 +114,7 @@ unsafe extern "system" fn before_dispatch(code: i32, removed: WPARAM, payload: L
                     msg.lParam = LPARAM((SYSTEM_SCAN << 16) | (0xc0000000_u32 as i32 as isize) | 1);
                 }
             } else if active.hook != 0 && active.hwnd == msg.hwnd.0 as usize {
-                rewrite_key(msg, &mut active.held);
+                rewrite_key(msg, &mut active.held, active.local_text);
                 slot.set(active);
             }
         });
@@ -121,7 +122,7 @@ unsafe extern "system" fn before_dispatch(code: i32, removed: WPARAM, payload: L
     CallNextHookEx(None, code, removed, payload)
 }
 
-unsafe fn rewrite_key(msg: &mut MSG, held: &mut u8) {
+unsafe fn rewrite_key(msg: &mut MSG, held: &mut u8, local_text: bool) {
     let pressed = match msg.message {
         WM_KEYDOWN | WM_SYSKEYDOWN => true,
         WM_KEYUP | WM_SYSKEYUP => false,
@@ -132,7 +133,8 @@ unsafe fn rewrite_key(msg: &mut MSG, held: &mut u8) {
         // egui keeps only the latest modifier snapshot in a frame. Preserve
         // each transition so taps such as Shift to toggle Pinyin reach the host.
         VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_MENU
-        | VK_LMENU | VK_RMENU => MODIFIER_SCAN,
+        | VK_LMENU | VK_RMENU if !local_text => MODIFIER_SCAN,
+        VK_CAPITAL if local_text => return,
         VK_CAPITAL => CAPS_LOCK_SCAN,
         _ => {
             // egui-winit consumes these key presses as clipboard commands.
@@ -164,8 +166,8 @@ unsafe fn rewrite_key(msg: &mut MSG, held: &mut u8) {
 }
 
 impl CanvasWindow {
-    pub(super) fn watch(&mut self) {
-        self.watch_window(unsafe { GetFocus() });
+    pub(super) fn watch(&mut self, local_text: bool) {
+        self.watch_window(unsafe { GetFocus() }, local_text);
     }
 
     pub(super) fn take_strokes(&self, events: &[Event]) -> VecDeque<Stroke> {
@@ -183,10 +185,12 @@ impl CanvasWindow {
         })
     }
 
-    fn watch_window(&mut self, hwnd: HWND) {
+    fn watch_window(&mut self, hwnd: HWND, local_text: bool) {
         CANVAS.with(|slot| unsafe {
-            let active = slot.get();
+            let mut active = slot.get();
             if self.hook != 0 && active.hook == self.hook && active.hwnd == hwnd.0 as usize {
+                active.local_text = local_text;
+                slot.set(active);
                 return;
             }
             if hwnd.0.is_null() {
@@ -210,6 +214,7 @@ impl CanvasWindow {
                     hwnd: hwnd.0 as usize,
                     held: 0,
                     system: self.system,
+                    local_text,
                 });
             }
         });
@@ -269,7 +274,7 @@ fn native_modifier_and_clipboard_keys_are_only_marked_for_the_watched_window() {
         let hwnd = create();
         let local_editor = create();
         let mut window = CanvasWindow::default();
-        window.watch_window(hwnd);
+        window.watch_window(hwnd, false);
 
         let mut saved = [0; 256];
         GetKeyboardState(&mut saved).unwrap();
@@ -344,6 +349,13 @@ fn native_modifier_and_clipboard_keys_are_only_marked_for_the_watched_window() {
         assert_eq!(strokes.len(), 1);
         assert_eq!(strokes[0].vk, stroke.vk);
         assert!(strokes[0].down && strokes[0].modifiers.alt);
+        window.watch_window(hwnd, true);
+        let ime_shift = event(hwnd, WM_KEYDOWN, VK_SHIFT, 0x2a);
+        let ime_shift_up = event(hwnd, WM_KEYUP, VK_SHIFT, 0x2a);
+        let ime_caps = event(hwnd, WM_KEYDOWN, VK_CAPITAL, 0x3a);
+        state[VK_CONTROL.0 as usize] = 0x80;
+        SetKeyboardState(&state).unwrap();
+        let ime_paste = event(hwnd, WM_KEYDOWN, VK_V, 0x2f);
         window.clear();
         let local_shift = event(hwnd, WM_KEYDOWN, VK_SHIFT, 0x2a);
         SetKeyboardState(&saved).unwrap();
@@ -359,6 +371,10 @@ fn native_modifier_and_clipboard_keys_are_only_marked_for_the_watched_window() {
         assert_eq!(shift_up, shift_down);
         assert_eq!(local_shift, (VK_SHIFT, 0x2a));
         assert_eq!(f24, (VK_F24, 0x76));
+        assert_eq!(ime_shift, (VK_SHIFT, 0x2a));
+        assert_eq!(ime_shift_up, ime_shift);
+        assert_eq!(ime_caps, (VK_CAPITAL, 0x3a));
+        assert_eq!(ime_paste, (VK_F24, 0x2f));
         assert!(decode(Key::F24, Some(Key::F24)).is_none());
     }
 }

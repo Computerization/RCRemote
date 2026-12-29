@@ -4967,6 +4967,117 @@ pub(super) mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn window_caption_and_local_ime_keep_press_and_composition_off_the_wire() {
+        use egui::{ImeEvent, Key, Modifiers};
+        use rcremote::proto::{MsgType, Reader};
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Input {
+            Mouse(MsgType),
+            Key(u16, bool),
+            Text(String),
+        }
+
+        let (mut session, mut peer, _relay) = live_relay_session();
+        let ctx = Context::default();
+        ctx.set_embed_viewports(false);
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 640.0));
+        session.window_view.test_select(1);
+        assert!(session.window_view.surface(1, 41, "Codex".into()));
+        session.screen_size = [900, 640];
+        let picture = synthetic_frame(900, 640, 0, 41, 58);
+        session.present(&ctx, &picture);
+
+        let draw = |session: &mut Session, events| {
+            ctx.run(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    session.window_picture_ready(ctx, &picture);
+                    session.picture(ui, CanvasInput::Enabled, Rect::NOTHING, false);
+                });
+            })
+        };
+        let mut wire = |session: &Session| {
+            session.handle.as_ref().unwrap().select_monitor(u8::MAX);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut input = Vec::new();
+            while let Some(packet) = peer.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap() {
+                match MsgType::from_u16(packet.msg_type).unwrap() {
+                    MsgType::SelectMonitor if packet.payload == [u8::MAX] => return input,
+                    MsgType::WindowInput => {
+                        let mut reader = Reader::new(&packet.payload);
+                        let kind = MsgType::from_u16(reader.u16().unwrap()).unwrap();
+                        let _sequence = reader.u32().unwrap();
+                        match kind {
+                            MsgType::KeyEvent if reader.u8().unwrap() == 0 => {
+                                input.push(Input::Key(reader.u16().unwrap(), reader.u8().unwrap() != 0));
+                            }
+                            MsgType::KeyEvent => {
+                                let bytes = reader.u32().unwrap();
+                                let units: Vec<_> = (0..bytes / 2).map(|_| reader.u16().unwrap()).collect();
+                                input.push(Input::Text(String::from_utf16(&units).unwrap()));
+                            }
+                            MsgType::MouseMove | MsgType::MouseButton => input.push(Input::Mouse(kind)),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            panic!("input marker did not reach the loopback peer");
+        };
+
+        let output = draw(&mut session, vec![]);
+        let texture = session.texture.handle.as_ref().unwrap().id();
+        let area = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Mesh(mesh) if mesh.texture_id == texture => Some(mesh.calc_bounds()),
+            _ => None,
+        }).unwrap();
+        let seam = egui::pos2(area.center().x, area.top() + 52.0);
+        let body = area.center();
+        let drag = draw(&mut session, vec![Event::PointerMoved(seam), pointer(seam, true)]);
+        assert!(drag.viewport_output[&ViewportId::ROOT].commands.contains(&egui::ViewportCommand::StartDrag));
+        draw(&mut session, vec![Event::PointerMoved(body)]);
+        draw(&mut session, vec![pointer(body, false)]);
+        assert!(wire(&session).is_empty());
+
+        draw(&mut session, vec![pointer(body, true), pointer(body, false)]);
+        assert!(wire(&session).contains(&Input::Mouse(MsgType::MouseButton)));
+
+        let key = |key, pressed, modifiers| Event::Key {
+            key, pressed, modifiers, physical_key: Some(key), repeat: false,
+        };
+        let plain = |k, pressed| key(k, pressed, Modifiers::NONE);
+        // A key arriving a UI frame before IME starts must never leak to the host.
+        draw(&mut session, vec![plain(Key::D, true)]);
+        assert!(wire(&session).is_empty());
+        draw(&mut session, vec![
+            Event::Ime(ImeEvent::Enabled),
+            Event::Ime(ImeEvent::Preedit("da".into())),
+            plain(Key::ArrowDown, true), plain(Key::ArrowDown, false),
+            plain(Key::D, false), plain(Key::Space, true),
+            Event::Ime(ImeEvent::Commit("打字".into())),
+            plain(Key::Space, false), Event::Ime(ImeEvent::Disabled),
+        ]);
+        assert_eq!(wire(&session), [Input::Text("打字".into())]);
+
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        draw(&mut session, vec![
+            plain(Key::A, true), Event::Text("a".into()),
+            plain(Key::A, true), Event::Text("a".into()), plain(Key::A, false),
+            plain(Key::Backspace, true), plain(Key::Backspace, false),
+            key(Key::A, true, ctrl), key(Key::A, false, ctrl),
+            plain(Key::D, true), Event::Text("d".into()), plain(Key::D, false),
+        ]);
+        assert_eq!(wire(&session), [
+            Input::Text("a".into()), Input::Text("a".into()),
+            Input::Key(0x08, true), Input::Key(0x08, false),
+            Input::Key(0x11, true), Input::Key(0x41, true), Input::Key(0x41, false), Input::Key(0x11, false),
+            Input::Text("d".into()),
+        ]);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn presentation_controls_disable_modes_without_hardware_video() {
         let ctx = Context::default();
         theme::load_fonts(&ctx);

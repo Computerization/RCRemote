@@ -3,14 +3,28 @@ use eframe::egui::{Event, Key};
 #[derive(Default)]
 pub(super) struct InputPass {
     suppress_text: bool,
+    local_text: bool,
 }
 
 impl InputPass {
+    pub(super) fn new(local_text: bool) -> Self {
+        Self { local_text, ..Self::default() }
+    }
+
     pub(super) fn accepts(&mut self, event: &Event, next: Option<&Event>) -> bool {
         let suppress_text = std::mem::take(&mut self.suppress_text);
         match (event, next) {
             (Event::Ime(_), _) => false,
-            (Event::Text(_), _) => !cfg!(windows) && !suppress_text,
+            (Event::Text(_), _) => (self.local_text || !cfg!(windows)) && !suppress_text,
+            (Event::Key { key, physical_key, modifiers, pressed: true, .. }, _) if self.local_text => {
+                // Windowed Windows sessions use the controller's layout and IME.
+                // A printable key reaches the host only as committed text, except
+                // when it is used in a shortcut handled by the remote window.
+                let shortcut = modifiers.ctrl || modifiers.command || modifiers.mac_cmd
+                    || (modifiers.alt && !matches!(next, Some(Event::Text(_))));
+                self.suppress_text = shortcut && matches!(next, Some(Event::Text(_)));
+                shortcut || !virtual_key(physical_key.unwrap_or(*key)).is_some_and(is_printable_key)
+            }
             (
                 Event::Key {
                     key,

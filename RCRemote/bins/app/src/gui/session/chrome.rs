@@ -240,35 +240,54 @@ pub(super) fn window_border(ctx: &Context, id: egui::Id) {
 /// menus and caption buttons at either end available to the remote canvas.
 pub(super) fn caption_drag(ui: &egui::Ui, picture: Rect, dock: Rect) -> bool {
     let ctx = ui.ctx();
+    let drag_id = ui.id().with("caption-drag");
     if ctx.embed_viewports() || ctx.input(|i| i.viewport().fullscreen == Some(true)) {
+        ctx.data_mut(|data| data.remove::<bool>(drag_id));
         return false;
     }
     let screen = ctx.screen_rect();
     let center = picture.center().x;
     let half = (picture.width() * 0.22).min(260.0);
+    let seam_half = (picture.width() * 0.30).min(410.0);
+    let caption_bottom = picture.top() + 44.0;
     let caption = Rect::from_min_max(
         egui::pos2(center - half, picture.top()),
-        egui::pos2(center + half, picture.top() + 44.0),
+        egui::pos2(center + half, caption_bottom),
     ).intersect(screen.shrink(EDGE));
-    let owns = |pos| caption.contains(pos) && !dock.contains(pos);
-    let (hover, pressed) = ctx.input(|i| (
+    // The trailing edge of a custom title bar can sit lower than its buttons.
+    // Keep this seam outside the menus and the system buttons at either end.
+    let seam = Rect::from_min_max(
+        egui::pos2(center - seam_half, caption_bottom - 3.0),
+        egui::pos2(center + seam_half, caption_bottom + 14.0),
+    ).intersect(screen.shrink(EDGE));
+    let owns = |pos| (caption.contains(pos) || seam.contains(pos)) && !dock.contains(pos);
+    let (hover, press, down) = ctx.input(|i| (
         i.pointer.hover_pos().is_some_and(owns),
-        i.events.iter().any(|event| matches!(event, egui::Event::PointerButton {
-            pos, button: egui::PointerButton::Primary, pressed: true, ..
-        } if owns(*pos))),
+        i.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed: true, ..
+            } => Some(owns(*pos)),
+            _ => None,
+        }),
+        i.focused && i.pointer.primary_down(),
     ));
-    if pressed {
+    let moving = ctx.data_mut(|data| {
+        let moving = press.unwrap_or_else(|| data.get_temp(drag_id).unwrap_or(false));
+        data.insert_temp(drag_id, moving && down);
+        moving
+    });
+    if press == Some(true) {
         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
-    if hover {
-        ctx.set_cursor_icon(if pressed { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+    if hover || moving {
+        ctx.set_cursor_icon(if moving { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
         let grip = egui::pos2(center, caption.top() + 2.0);
         ui.painter().line_segment(
             [grip - egui::vec2(11.0, 0.0), grip + egui::vec2(11.0, 0.0)],
             Stroke::new(2.0_f32, WINDOW_COLOR),
         );
     }
-    pressed
+    moving
 }
 
 #[cfg(test)]
@@ -301,9 +320,13 @@ fn visible_caption_owns_drag_in_a_letterboxed_view() {
     for (pos, expected) in [
         (egui::pos2(385.0, 55.0), true),
         (egui::pos2(385.0, 77.0), true),
-        (egui::pos2(385.0, 85.0), false),
+        (egui::pos2(385.0, 85.0), true),
+        (egui::pos2(560.0, 92.0), true),
+        (egui::pos2(610.0, 92.0), false),
+        (egui::pos2(385.0, 99.0), false),
         (egui::pos2(440.0, 55.0), false),
         (egui::pos2(440.0, 77.0), false),
+        (egui::pos2(440.0, 83.0), false),
         (egui::pos2(690.0, 55.0), false),
         (egui::pos2(385.0, 120.0), false),
     ] {

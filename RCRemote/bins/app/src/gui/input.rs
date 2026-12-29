@@ -106,6 +106,7 @@ impl RemoteInput {
         window_mode: bool,
     ) -> bool {
         let ctx = ui.ctx();
+        let local_text = cfg!(windows) && window_mode;
         if self.coordinate_space_changed(ctx) {
             self.suspend(Some(handle));
         }
@@ -190,7 +191,7 @@ impl RemoteInput {
             // Pair native payloads with their events before any focus filtering.
             let kept = events.iter().filter(|event| windows::is_system_marker(event)).count();
             strokes.drain(..strokes.len().saturating_sub(kept));
-            self.window.watch();
+            self.window.watch(local_text);
         }
         handle.set_clipboard_active(true);
         let cursor_pos = ui.input(|i| i.pointer.hover_pos())
@@ -223,7 +224,7 @@ impl RemoteInput {
                 },
             );
         });
-        let mut input = keyboard::InputPass::default();
+        let mut input = keyboard::InputPass::new(local_text);
         let mut discard_repeat_text = false;
         #[cfg(windows)]
         let routed_shortcut = !strokes.is_empty();
@@ -244,11 +245,12 @@ impl RemoteInput {
                     pos,
                     button,
                     pressed,
-                    ..
+                    modifiers,
                 } => {
                     self.cursor = Some(pos);
                     let button = button as u8;
                     if pressed && on_canvas(pos) && self.buttons.insert(button) {
+                        if local_text { self.modifiers(handle, modifiers, true); }
                         self.ime_anchor = Some(egui::pos2((pos.x - area.left()) / area.width(), (pos.y - area.top()) / area.height()));
                         send_position(handle, pos, area, size);
                         handle.send_mouse_button(button, true);
@@ -287,7 +289,7 @@ impl RemoteInput {
                     let is_native = native.is_some();
                     #[cfg(not(windows))]
                     let is_native = false;
-                    if repeat && pressed && !is_native {
+                    if repeat && pressed && !is_native && (forward || !local_text) {
                         let tracked = keyboard::virtual_key(physical_key.unwrap_or(key))
                             .is_some_and(|vk| self.keys.contains(&vk));
                         if !tracked {
@@ -298,17 +300,17 @@ impl RemoteInput {
                     #[cfg(windows)]
                     let (key, physical_key, repeat) = match native {
                         Some(windows::NativeKey::Modifiers) => {
-                            self.modifiers(handle, modifiers);
+                            self.modifiers(handle, modifiers, !local_text);
                             continue;
                         }
                         Some(windows::NativeKey::CapsLock) => {
-                            self.key(handle, 0x14, pressed, true);
+                            if !local_text { self.key(handle, 0x14, pressed, true); }
                             continue;
                         }
                         Some(windows::NativeKey::System) => {
                             if let Some(stroke) = strokes.pop_front() {
                                 if stroke.down {
-                                    self.modifiers(handle, stroke.modifiers);
+                                    self.modifiers(handle, stroke.modifiers, true);
                                 }
                                 self.key(handle, stroke.vk, stroke.down, true);
                             }
@@ -320,7 +322,7 @@ impl RemoteInput {
                     if self.paste.key_event(key, pressed, modifiers) {
                         if forward {
                             if key == Key::Insert {
-                                self.modifiers(handle, modifiers);
+                                self.modifiers(handle, modifiers, true);
                                 handle.flush_clipboard_for_paste();
                                 handle.send_key(0x2D, true);
                                 handle.send_key(0x2D, false);
@@ -332,7 +334,7 @@ impl RemoteInput {
                     }
                     if let Some(vk) = keyboard::virtual_key(physical_key.unwrap_or(key)) {
                         if pressed && forward {
-                            self.modifiers(handle, modifiers);
+                            self.modifiers(handle, modifiers, true);
                             if paste::is_shortcut(key, modifiers) {
                                 handle.flush_clipboard_for_paste();
                             }
@@ -349,13 +351,15 @@ impl RemoteInput {
                         self.shortcut(handle, b'V');
                     }
                 }
-                Event::Text(ref text) if forward && self.preedit.is_empty() => send_text(handle, text),
+                Event::Text(ref text) if forward && self.preedit.is_empty() => {
+                    self.text(handle, text, local_text);
+                }
                 Event::Ime(egui::ImeEvent::Preedit(ref text)) if window_mode => {
                     self.preedit.clone_from(text);
                 }
                 Event::Ime(egui::ImeEvent::Commit(ref text)) if window_mode => {
                     self.preedit.clear();
-                    send_text(handle, text);
+                    self.text(handle, text, local_text);
                 }
                 Event::Ime(egui::ImeEvent::Disabled) => self.preedit.clear(),
                 _ => {}
@@ -386,7 +390,7 @@ impl RemoteInput {
         }
         #[cfg(windows)]
         let modifiers = if routed_shortcut { windows::physical_modifiers() } else { modifiers };
-        self.modifiers(handle, modifiers);
+        self.modifiers(handle, modifiers, !local_text);
         true
     }
 
@@ -401,13 +405,13 @@ impl RemoteInput {
         }
     }
 
-    fn modifiers(&mut self, handle: &ClientHandle, modifiers: Modifiers) {
+    fn modifiers(&mut self, handle: &ClientHandle, modifiers: Modifiers, send_press: bool) {
         for (key, down) in [
             (0x10, modifiers.shift),
             (0x11, modifiers.ctrl || modifiers.command),
             (0x12, modifiers.alt),
         ] {
-            if down && self.keys.insert(key) {
+            if down && send_press && self.keys.insert(key) {
                 handle.send_key(key, true);
             } else if !down && self.keys.remove(&key) {
                 handle.send_key(key, false);
@@ -427,6 +431,17 @@ impl RemoteInput {
         handle.send_key(u16::from(key), false);
         if !ctrl_down {
             handle.send_key(0x11, false);
+        }
+    }
+
+    fn text(&mut self, handle: &ClientHandle, text: &str, local_text: bool) {
+        if local_text {
+            // A shortcut can finish in the same pass as the next text event.
+            // Clear remote modifiers before injecting committed Unicode.
+            self.modifiers(handle, Modifiers::NONE, false);
+        }
+        for units in text.encode_utf16().collect::<Vec<_>>().chunks(1024) {
+            handle.send_text(units);
         }
     }
 }
@@ -502,12 +517,6 @@ fn remote_position(pos: Pos2, area: Rect, [w, h]: [u32; 2]) -> [i32; 2] {
         (x * w.saturating_sub(1) as f32).round() as i32,
         (y * h.saturating_sub(1) as f32).round() as i32,
     ]
-}
-
-fn send_text(handle: &ClientHandle, text: &str) {
-    for units in text.encode_utf16().collect::<Vec<_>>().chunks(1024) {
-        handle.send_text(units);
-    }
 }
 
 #[cfg(test)]

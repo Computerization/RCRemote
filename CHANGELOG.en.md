@@ -4,6 +4,11 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.16
+
+- **Window drag.** Dragging the center seam below a custom title bar moves the local window. The press, movement, and release stay on the controller.
+- **Windowed typing on Windows controllers.** Text follows the controller's keyboard layout and IME. Only committed text is sent to the remote window. Backspace, arrow keys, shortcuts, and clipboard actions remain available.
+
 ## v1.9.15
 
 - **Control Center.** The floating button is larger and has a bright ring with a dark outline. Video modes such as motion interpolation and upscaling are disabled when unavailable in the current session. Hover over a disabled mode to see why.
