@@ -21,17 +21,21 @@ permissions:
 jobs:
   macos-host:
     runs-on: ${{ inputs.runner || 'macos-15' }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       MACOSX_DEPLOYMENT_TARGET: '12.0'
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Verify synthetic Mac desktop and controller interoperability
-        run: >-
-          cargo test --locked -p rcr --lib -- macos_host macos_share_button video_decode::vt video_mode:: video_codec_menu h264_fallback_and_manual --test-threads=1 --show-output
       - name: Verify Apple Silicon release linkage
         run: |
           rustup target add aarch64-apple-darwin
           cargo build --release --locked -p rcr-client --target aarch64-apple-darwin
+          lipo target/aarch64-apple-darwin/release/rcr-client -verify_arch arm64
+      - name: Verify synthetic Mac desktop and controller interoperability
+        run: |
+          raw_4k=macos_host::tests::mac_host_sends_raw_4k_frames_and_updates_over_existing_quic
+          native_target="$(rustc -vV | sed -n 's/^host: //p')"
+          cargo test --locked -p rcr --lib -- macos_host macos_share_button video_decode::vt video_mode:: video_codec_menu h264_fallback_and_manual --skip "$raw_4k" --test-threads=1 --show-output
+          cargo test --locked --release --target "$native_target" -p rcr --lib "$raw_4k" -- --exact
