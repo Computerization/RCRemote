@@ -2112,7 +2112,7 @@ impl Session {
         }
     }
 
-    fn paint_remote_picture(&mut self, ui: &mut Ui, gutter: f32, unobstructed: bool) -> Option<egui::Response> {
+    fn paint_remote_picture(&mut self, ui: &mut Ui, gutter: f32, _unobstructed: bool) -> Option<egui::Response> {
         let has_gpu = self.has_gpu_picture();
         if self.texture.handle.is_none() && !has_gpu {
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -2143,7 +2143,7 @@ impl Session {
             );
         }
         #[cfg(any(windows, target_os = "linux"))]
-        self.gpu_video.paint(ui, area, unobstructed);
+        self.gpu_video.paint(ui, area, _unobstructed);
         #[cfg(target_os = "macos")]
         self.gpu_video.paint(ui, area, !scoped);
         Some(response)
