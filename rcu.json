@@ -2,7 +2,7 @@
   "apiVersion": "rcu/v1",
   "product": "RCRemote",
   "repository": "Computerization/RCRemote",
-  "version": "v1.9.11",
+  "version": "v1.9.14",
   "roles": [
     {
       "id": "rcremote",
@@ -14,21 +14,21 @@
       "packages": {
         "windows-amd64": {
           "file": "rcr-windows-x64-machine-setup.exe",
-          "size": 7286943,
-          "sha256": "b8423767c69a99a1fb0a2dc2ad57b84f5243a9e17238c4285409c5d4717609e3",
+          "size": 7299390,
+          "sha256": "de782c3fcc0b9ff57cf899d5221afdece6d08fe074c5f403d67a863f2388e8fd",
           "entry": "rcr-windows-x64-machine-setup.exe",
           "setup": true
         },
         "linux-amd64": {
           "file": "rcr-client-linux-x64.tar.gz",
-          "size": 9456830,
-          "sha256": "5e0cc4319a041af4d4c3cb7c582e661cf3c7b329a9a03e01725407951dcc0789",
+          "size": 9457124,
+          "sha256": "f13137c9bf520eedbbdf75b34d079ab002d492887fea05203f96a007a767eca4",
           "entry": "rcr-client-linux-x64/rcr-client"
         },
         "darwin-arm64": {
           "file": "rcr-client-macos-arm64.zip",
-          "size": 8054940,
-          "sha256": "cd9f843cc51a36e21df38f8ad49340cf470ad800b236f08994ad9643524a13b7",
+          "size": 8055274,
+          "sha256": "5ad53e317010d4a4ceb00b705bd7230dbbe82504d2025fe974d7e627eccacdbf",
           "entry": "RCRemote.app/Contents/MacOS/RCRemote"
         }
       }
@@ -85,13 +85,13 @@
         "windows-amd64": {
           "file": "rcrhub-windows-x64.exe",
           "size": 6069248,
-          "sha256": "5fe7a6a5690f3ade895812354b8a4af42f12abc19a4ab74cbbeac42682d1e1b7",
+          "sha256": "8de2c1fee6ada3bf599d92c244184316bafc58aa31b702512ddbd64cd8654f85",
           "entry": "rcrhub-windows-x64.exe"
         },
         "linux-amd64": {
           "file": "rcrhub-linux-x64",
-          "size": 12448952,
-          "sha256": "61863ce5b84868f05cf36d746fca4af6de867728ee2cb250207c1529a4a7ad0f",
+          "size": 12448928,
+          "sha256": "0e39d74f36a7933b20bec3f501e601664edab64401b398b8d579ffe62797d823",
           "entry": "rcrhub-linux-x64"
         }
       }
@@ -142,25 +142,25 @@
         "windows-amd64": {
           "file": "rcrrelay-windows-x64.exe",
           "size": 2738176,
-          "sha256": "a72fa83233e50b162ebce1c610a91eec887de32ddd7d0297cf10b991928a8319",
+          "sha256": "fdee5c82d343c91c93fdfb74c56fc7973ac129012a8b287c6396da79ecc25044",
           "entry": "rcrrelay-windows-x64.exe"
         },
         "linux-amd64": {
           "file": "rcrrelay-linux-x64",
-          "size": 7104024,
-          "sha256": "a5a3608d42c9b79bac8858d0d5386c5a51fdf3eaa5663ad4e7867714b3f51fcd",
+          "size": 7104000,
+          "sha256": "f6a6830a0ebe5c4745341f13bf841af3d4f03bb0c8089eb3d02db0b0a9a30ead",
           "entry": "rcrrelay-linux-x64"
         },
         "linux-arm64": {
           "file": "rcrrelay-linux-arm64",
-          "size": 6924624,
-          "sha256": "4627ba25e83fe8abc88eb6778143e1ab9e82cf496babff88029e8496861620c5",
+          "size": 6924648,
+          "sha256": "4104f0063ede736fb402bc633d3942a9f1e235d3d5d73757c027dee655239267",
           "entry": "rcrrelay-linux-arm64"
         },
         "linux-arm": {
           "file": "rcrrelay-linux-armv7",
           "size": 7512920,
-          "sha256": "4d438254ccd5618cb60c57298fdd1b144511077da4d01fd950c4975089868e10",
+          "sha256": "9a33d9bb7b020a24bd7990e4d5eef1b5eaa1d0d7e68e85487d6a081a9c26dc96",
           "entry": "rcrrelay-linux-armv7"
         }
       }
