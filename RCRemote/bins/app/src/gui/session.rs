@@ -460,6 +460,8 @@ pub struct Session {
     actual_codec: &'static str,
     clipboard: bool,
     view_only: bool,
+    #[cfg(windows)]
+    synchronized_video: bool,
     lock_after_disconnect: bool,
     #[cfg(windows)]
     audio: bool,
@@ -652,6 +654,8 @@ impl Session {
             actual_codec: "desktop",
             clipboard: true,
             view_only: false,
+            #[cfg(windows)]
+            synchronized_video: false,
             lock_after_disconnect: false,
             #[cfg(windows)]
             audio: false,
@@ -2380,17 +2384,15 @@ impl Session {
         if let Some(display) = self.modes.as_ref().filter(|m| !m.modes.is_empty()) {
             for &mode in &display.modes {
                 let current = self.screen_size == [u32::from(mode.0), u32::from(mode.1)];
-                let hint = if current {
-                    tr!("这是远端屏幕正在使用的分辨率。", "This is the current remote display resolution.")
-                } else if self.view_only {
+                let hint = if self.view_only {
                     tr!("退出「仅观看」后可以更改远端屏幕的分辨率。", "Turn off view only to change the remote resolution.")
+                } else if current {
+                    tr!("再次选择可让 Windows 尝试匹配当前目标帧率。", "Select again to let Windows try to match the target frame rate.")
                 } else {
                     tr!("切换远程画面分辨率。Windows 同步更改本机显示设置，Mac 仅更改共享画面。", "Change the remote resolution. Windows also changes the local display; Mac changes only the stream.")
                 };
                 if row(ui, &format!("{} × {}", mode.0, mode.1), hint, current, !self.view_only) {
-                    if !current {
-                        handle.set_display_mode(display.monitor, mode);
-                    }
+                    handle.set_display_mode(display.monitor, mode);
                     if let Some(saved) = &mut self.remembered {
                         saved.select_resolution(display.monitor, mode);
                     }
@@ -2746,10 +2748,23 @@ impl Session {
         if row(ui, tr!("仅观看", "View only"), tr!("只查看远端画面，同时停用远程键鼠、剪贴板同步和文件传输。", "View the screen with remote input, clipboard sync, and file transfers disabled."), self.view_only, true)
         {
             self.view_only = !self.view_only;
+            #[cfg(windows)]
+            self.gpu_video.synchronize(self.view_only && self.synchronized_video);
             handle.set_clipboard_sync(self.clipboard && !self.view_only);
             if self.view_only {
                 handle.cancel_files();
             }
+        }
+        #[cfg(windows)]
+        if self.view_only && row(
+            ui,
+            tr!("同步显示刷新", "Sync to display refresh"),
+            tr!("仅观看时，将 Windows 硬件解码画面按显示器刷新节奏提交，可能增加一个刷新周期的延迟。", "In view-only mode, synchronize Windows hardware-decoded video to the display. This can add up to one refresh interval of latency."),
+            self.synchronized_video,
+            true,
+        ) {
+            self.synchronized_video = !self.synchronized_video;
+            self.gpu_video.synchronize(self.synchronized_video);
         }
         if row(
             ui,

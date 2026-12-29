@@ -133,15 +133,32 @@ fn change(device: &[u16], mut mode: DEVMODEW, flags: CDS_TYPE) -> DISP_CHANGE {
 }
 
 #[cfg(windows)]
+fn mode_priority(mode: &DEVMODEW, preferred_hz: u32) -> (bool, bool, u32, std::cmp::Reverse<u32>) {
+    let hz = mode.dmDisplayFrequency;
+    let interlaced = unsafe { mode.Anonymous2.dmDisplayFlags } & DM_INTERLACED.0 != 0;
+    // Windows can report 59.94 Hz as 59 Hz. Keep that mode eligible for 60 FPS.
+    (interlaced, hz.saturating_add(1) < preferred_hz, hz.abs_diff(preferred_hz), std::cmp::Reverse(hz))
+}
+
+#[cfg(windows)]
+pub(crate) fn refresh_hz(monitor: usize) -> Option<u32> {
+    let monitors = crate::capture::enumerate_monitor_infos();
+    let info = monitors.get(monitor)?;
+    let mode = read_mode(&device_name(&info.name), ENUM_CURRENT_SETTINGS)?;
+    (mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency)
+}
+
+#[cfg(windows)]
 pub struct DisplayChange {
     device: Vec<u16>,
     original: Option<DEVMODEW>,
     pub target: Resolution,
+    pub refresh_hz: u32,
 }
 
 #[cfg(windows)]
 impl DisplayChange {
-    pub fn apply(monitor: u8, target: Resolution) -> Result<Option<Self>, String> {
+    pub fn apply(monitor: u8, target: Resolution, target_fps: u32) -> Result<Option<Self>, String> {
         if monitor == rcremote::proto::ALL_MONITORS {
             return Err("请先选择要调整的远端屏幕".into());
         }
@@ -151,24 +168,22 @@ impl DisplayChange {
             .ok_or("找不到要切换的远端显示器")?;
         let device = device_name(&info.name);
         let original = read_mode(&device, ENUM_CURRENT_SETTINGS).ok_or("无法读取远端显示模式")?;
-        if Resolution::of(&original) == Some(target) {
+        let same_size = Resolution::of(&original) == Some(target);
+        if same_size && original.dmDisplayFrequency.saturating_add(1) >= target_fps {
             return Ok(None);
         }
+        let preferred_hz = original.dmDisplayFrequency.max(target_fps);
         let mut modes: Vec<_> = candidates(&device, &original)
             .filter(|mode| Resolution::of(mode) == Some(target))
+            .filter(|mode| !same_size || mode.dmDisplayFrequency > original.dmDisplayFrequency)
             .collect();
-        modes.sort_by_key(|mode| {
-            let interlaced = unsafe { mode.Anonymous2.dmDisplayFlags } & DM_INTERLACED.0 != 0;
-            (
-                interlaced,
-                mode.dmDisplayFrequency
-                    .abs_diff(original.dmDisplayFrequency),
-            )
-        });
-        let mode = modes
+        modes.sort_by_key(|mode| mode_priority(mode, preferred_hz));
+        let Some(mode) = modes
             .into_iter()
             .find(|mode| change(&device, *mode, CDS_TEST) == DISP_CHANGE_SUCCESSFUL)
-            .ok_or("远端显示器不支持该分辨率")?;
+        else {
+            return if same_size { Ok(None) } else { Err("远端显示器不支持该分辨率".into()) };
+        };
         let result = change(&device, mode, CDS_TYPE(0));
         if result != DISP_CHANGE_SUCCESSFUL {
             return Err(format!("切换远端分辨率失败（Windows {}）", result.0));
@@ -177,6 +192,7 @@ impl DisplayChange {
             device,
             original: Some(original),
             target,
+            refresh_hz: mode.dmDisplayFrequency,
         }))
     }
 
@@ -192,15 +208,25 @@ impl DisplayChange {
         let Some(original) = self.original.take() else {
             return false;
         };
-        if read_mode(&self.device, ENUM_CURRENT_SETTINGS)
-            .as_ref()
-            .and_then(Resolution::of)
-            != Some(self.target)
-        {
+        if !read_mode(&self.device, ENUM_CURRENT_SETTINGS).is_some_and(|mode| {
+            Resolution::of(&mode) == Some(self.target)
+                && mode.dmDisplayFrequency == self.refresh_hz
+        }) {
             return false;
         }
         change(&self.device, original, CDS_TYPE(0)) == DISP_CHANGE_SUCCESSFUL
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn mode_priority_recovers_from_low_refresh_and_preserves_faster_displays() {
+    let mode = |hz| DEVMODEW { dmDisplayFrequency: hz, ..Default::default() };
+    assert!(mode_priority(&mode(60), 60) < mode_priority(&mode(17), 60));
+    assert!(mode_priority(&mode(59), 60) < mode_priority(&mode(30), 60));
+    assert!(mode_priority(&mode(60), 144) < mode_priority(&mode(30), 144));
+    assert!(mode_priority(&mode(144), 144) < mode_priority(&mode(60), 144));
+    assert!(mode_priority(&mode(60), 60) < mode_priority(&mode(144), 60));
 }
 
 #[cfg(windows)]

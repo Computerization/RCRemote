@@ -6,10 +6,12 @@
 #include <dxgi1_3.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <atomic>
+#include <array>
 #include <chrono>
 #include <climits>
-#include <condition_variable>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -41,6 +43,77 @@ bool describe(ID3D11Texture2D* texture, D3D11_TEXTURE2D_DESC& desc) {
 struct Frame {
     ComPtr<ID3D11Texture2D> texture;
     int x = 0, y = 0, width = 0, height = 0;
+};
+
+struct PresentStats {
+    uint64_t completed = 0;
+    uint64_t replaced = 0;
+    uint64_t gaps_over_50_ms = 0;
+    uint64_t gap_p95_us = 0;
+    uint64_t gap_p99_us = 0;
+    uint64_t gap_max_us = 0;
+};
+
+class Cadence {
+public:
+    void presented() {
+        const auto now = Clock::now();
+        ++stats_.completed;
+        if (previous_ != Clock::time_point{}) {
+            const auto gap = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(now - previous_).count());
+            ++buckets_[std::lower_bound(bounds_.begin(), bounds_.end(), gap) - bounds_.begin()];
+            stats_.gap_max_us = (std::max)(stats_.gap_max_us, gap);
+            if (gap > 50'000) ++stats_.gaps_over_50_ms;
+        }
+        previous_ = now;
+    }
+
+    void replaced() { ++stats_.replaced; }
+    void interrupt() { previous_ = {}; }
+
+    PresentStats take() {
+        auto result = std::exchange(stats_, {});
+        result.gap_p95_us = percentile(95, result.gap_max_us);
+        result.gap_p99_us = percentile(99, result.gap_max_us);
+        buckets_.fill(0);
+        return result;
+    }
+
+private:
+    uint64_t percentile(uint64_t percent, uint64_t max) const {
+        uint64_t count = 0;
+        for (uint64_t bucket : buckets_) count += bucket;
+        const auto rank = (count * percent + 99) / 100;
+        uint64_t seen = 0;
+        for (size_t i = 0; rank && i < bounds_.size(); ++i) {
+            seen += buckets_[i];
+            if (seen >= rank) return (std::min)(bounds_[i], max);
+        }
+        return max;
+    }
+
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::array<uint64_t, 14> bounds_{
+        4'000, 8'000, 12'000, 16'000, 17'000, 20'000, 25'000, 33'000,
+        40'000, 50'000, 66'000, 100'000, 250'000, 500'000
+    };
+    Clock::time_point previous_{};
+    PresentStats stats_{};
+    std::array<uint64_t, bounds_.size() + 1> buckets_{};
+};
+
+class Signal {
+public:
+    Signal() : event_(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {
+        if (!event_) check(HRESULT_FROM_WIN32(GetLastError()));
+    }
+    ~Signal() { CloseHandle(event_); }
+    void notify() const { SetEvent(event_); }
+    HANDLE get() const { return event_; }
+
+private:
+    HANDLE event_;
 };
 
 struct Apartment {
@@ -172,7 +245,7 @@ public:
 
     void replace_frame() { copied_ = false; }
 
-    bool present(const Frame& frame, const std::atomic<bool>& stopped) {
+    bool present(const Frame& frame, const std::atomic<bool>& stopped, bool synchronized) {
         if (!slot_ready_) {
             const DWORD ready = WaitForSingleObject(ready_, 0);
             if (ready == WAIT_TIMEOUT) return false;
@@ -185,12 +258,23 @@ public:
             copied_ = true;
         }
         if (stopped.load(std::memory_order_acquire)) return false;
-        const HRESULT result = swap_->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+        const HRESULT result = swap_->Present(synchronized ? 1 : 0, DXGI_PRESENT_DO_NOT_WAIT);
         if (result == DXGI_ERROR_WAS_STILL_DRAWING) return false;
         check(result);
         slot_ready_ = false;
         copied_ = false;
         return result == S_OK;
+    }
+
+    void wait_for_slot(HANDLE wake) {
+        if (slot_ready_) {
+            WaitForSingleObject(wake, 2);
+            return;
+        }
+        const HANDLE handles[]{wake, ready_};
+        const DWORD result = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+        if (result == WAIT_OBJECT_0 + 1) slot_ready_ = true;
+        else if (result != WAIT_OBJECT_0) check(HRESULT_FROM_WIN32(GetLastError()));
     }
 
     bool show(Overlay& overlay, const Frame& frame, const std::atomic<bool>& stopped,
@@ -232,7 +316,7 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopped_.exchange(true, std::memory_order_acq_rel) || finished()) return;
         }
-        wake_.notify_one();
+        wake_.notify();
         // Also detach independently of the swap-chain worker. If it is blocked
         // inside DXGI, the old topmost visual still needs to be taken down.
         try {
@@ -255,10 +339,11 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopped_.load(std::memory_order_acquire) || status() < 0) return false;
             discarded = std::exchange(pending_, std::move(frame));
+            if (discarded.texture) cadence_.replaced();
             visible_.store(true, std::memory_order_release);
             hidden_.store(false, std::memory_order_release);
         }
-        wake_.notify_one();
+        wake_.notify();
         return true;
     }
 
@@ -268,8 +353,18 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             visible_.store(false, std::memory_order_release);
             discarded = std::exchange(pending_, {});
+            cadence_.interrupt();
         }
-        wake_.notify_one();
+        wake_.notify();
+    }
+
+    void synchronize(bool enabled) noexcept {
+        synchronized_.store(enabled, std::memory_order_release);
+    }
+
+    PresentStats take_stats() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return cadence_.take();
     }
 
     bool hidden() const noexcept {
@@ -327,10 +422,13 @@ private:
                     lock.lock();
                     if (!visible()) hidden_.store(true, std::memory_order_release);
                 }
-                wake_.wait(lock, [&] { return stopped() || visible(); });
+                lock.unlock();
+                WaitForSingleObject(wake_.get(), INFINITE);
+                lock.lock();
                 continue;
             } else if (pending_.texture) {
                 auto next = std::exchange(pending_, {});
+                if (frame.texture) cadence_.replaced();
                 lock.unlock();
                 frame = std::move(next);
                 swap.configure(frame.texture.Get());
@@ -338,32 +436,40 @@ private:
             } else if (frame.texture) {
                 lock.unlock();
             } else {
-                wake_.wait(lock, [&] { return stopped() || !visible() || pending_.texture; });
+                lock.unlock();
+                WaitForSingleObject(wake_.get(), INFINITE);
+                lock.lock();
                 continue;
             }
-            const bool presented = !stopped() && visible() && swap.present(frame, stopped_) &&
+            const bool presented = !stopped() && visible() &&
+                                   swap.present(frame, stopped_, synchronized_.load(std::memory_order_acquire)) &&
                                    swap.show(overlay_, frame, stopped_, visible_);
-            if (presented) {
+            if (presented) frame = {};
+            lock.lock();
+            if (presented && visible()) {
                 // Count completed presents, including the first visual commit.
+                cadence_.presented();
                 const int previous = status();
                 status_.store(previous == INT_MAX ? 1 : previous + 1, std::memory_order_release);
-                frame = {};
             }
-            lock.lock();
-            if (!presented) {
-                wake_.wait_for(lock, 2ms, [&] { return stopped() || !visible() || pending_.texture; });
+            if (!presented && !stopped() && visible() && !pending_.texture) {
+                lock.unlock();
+                swap.wait_for_slot(wake_.get());
+                lock.lock();
             }
         }
     }
 
     Overlay overlay_;
     std::mutex mutex_;
-    std::condition_variable wake_;
+    Signal wake_;
+    Cadence cadence_;
     Frame pending_;
     std::atomic<bool> stopped_{false};
     std::atomic<bool> finished_{false};
     std::atomic<bool> visible_{false};
     std::atomic<bool> hidden_{true};
+    std::atomic<bool> synchronized_{false};
     std::atomic<int> status_{0};
 };
 using PlaneHandle = std::shared_ptr<Plane>;
@@ -408,6 +514,16 @@ extern "C" int rcr_plane_present(void* ctx, void* texture, int x, int y, int wid
 extern "C" int rcr_plane_status(void* ctx) noexcept {
     auto* plane = static_cast<PlaneHandle*>(ctx);
     return plane ? (*plane)->status() : -1;
+}
+
+extern "C" void rcr_plane_synchronize(void* ctx, int enabled) noexcept {
+    auto* plane = static_cast<PlaneHandle*>(ctx);
+    if (plane) (*plane)->synchronize(enabled != 0);
+}
+
+extern "C" void rcr_plane_take_stats(void* ctx, PresentStats* stats) noexcept {
+    auto* plane = static_cast<PlaneHandle*>(ctx);
+    if (plane && stats) *stats = (*plane)->take_stats();
 }
 
 extern "C" void rcr_plane_stop(void* ctx) noexcept {

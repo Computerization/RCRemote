@@ -4,6 +4,12 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.12
+
+- **Windows frame pacing.** The capture thread uses its own high-resolution timer. After a stall, video resumes at its configured interval to avoid sending frames too close together.
+- **Windows display modes.** Resolution changes favor refresh rates that meet the session frame-rate target. Reselecting the current resolution can also raise its refresh rate. The viewer updates its viewport once capture produces a frame at the requested size.
+- **Windows hardware presentation.** The viewer waits for a swap-chain slot and presents the latest available frame. **View only** offers **Sync to display refresh**. Local logs now include capture intervals, reuse counts, and presentation intervals.
+
 ## v1.9.11
 
 - Join from **Organization** with the same RCU organization code as RCFRP. Complete the usual GitHub sign-in and organization authorization.

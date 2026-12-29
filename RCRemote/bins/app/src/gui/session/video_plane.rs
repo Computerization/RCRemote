@@ -22,6 +22,8 @@ unsafe extern "C" {
         height: i32,
     ) -> i32;
     fn rcr_plane_status(ctx: *mut c_void) -> i32;
+    fn rcr_plane_synchronize(ctx: *mut c_void, enabled: i32);
+    fn rcr_plane_take_stats(ctx: *mut c_void, stats: *mut PresentStats);
     fn rcr_plane_stop(ctx: *mut c_void);
     fn rcr_plane_hide(ctx: *mut c_void);
     fn rcr_plane_hidden(ctx: *mut c_void) -> i32;
@@ -32,11 +34,38 @@ unsafe extern "C" {
 struct Worker {
     handle: NonNull<c_void>,
     device: ID3D11Device,
+    reported_at: Instant,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct PresentStats {
+    completed: u64,
+    replaced: u64,
+    gaps_over_50_ms: u64,
+    gap_p95_us: u64,
+    gap_p99_us: u64,
+    gap_max_us: u64,
 }
 // Public calls exchange COM references and signal the native worker. Calls
 // on the handle, including dropping it, are serialized by the plane mutex.
 unsafe impl Send for Worker {}
 impl Worker {
+    fn report(&mut self, video_session: u32, epoch: u32, frame_id: u32) {
+        let elapsed = self.reported_at.elapsed();
+        if elapsed < Duration::from_secs(2) {
+            return;
+        }
+        self.reported_at = Instant::now();
+        let mut stats = PresentStats::default();
+        unsafe { rcr_plane_take_stats(self.handle.as_ptr(), &mut stats) };
+        let PresentStats { completed, replaced, gaps_over_50_ms, gap_p95_us, gap_p99_us, gap_max_us } = stats;
+        if completed != 0 || replaced != 0 {
+            let fps = completed as f64 / elapsed.as_secs_f64();
+            rcremote::info!("video_present video_session=0x{video_session:08x} epoch={epoch} frame_id={frame_id} elapsed_ms={} fps={fps:.1} frames={completed} replaced={replaced} gaps_over_50_ms={gaps_over_50_ms} gap_p95_us={gap_p95_us} gap_p99_us={gap_p99_us} gap_max_us={gap_max_us}", elapsed.as_millis());
+        }
+    }
+
     fn status(&self) -> i32 {
         unsafe { rcr_plane_status(self.handle.as_ptr()) }
     }
@@ -125,6 +154,7 @@ pub(super) struct Plane {
     failed_device: Option<ID3D11Device>,
     cpu_fallback: bool,
     connected: bool,
+    synchronized: bool,
     latest: Option<Surface>,
 }
 
@@ -142,6 +172,13 @@ pub(super) enum Presentation {
 }
 
 impl Plane {
+    pub(super) fn synchronize(&mut self, enabled: bool) {
+        self.synchronized = enabled;
+        if let Some(worker) = &self.worker {
+            unsafe { rcr_plane_synchronize(worker.handle.as_ptr(), i32::from(enabled)) };
+        }
+    }
+
     pub(super) fn suspend(&mut self) {
         if let Some(worker) = self.worker.take() {
             worker.stop();
@@ -220,9 +257,11 @@ impl Plane {
         let weak = Arc::downgrade(slot);
         handle.set_video_sink(Some(Arc::new(move |frame: Option<&FrameInfo>| {
             let Some(slot) = weak.upgrade() else { return };
-            slot.lock()
-                .unwrap()
-                .receive(frame.and_then(|frame| frame.gpu_texture.as_ref()));
+            let mut slot = slot.lock().unwrap();
+            slot.receive(frame.and_then(|frame| frame.gpu_texture.as_ref()));
+            if let (Some(frame), Some(worker)) = (frame, &mut slot.worker) {
+                worker.report(frame.session as u32, frame.epoch, frame.frame_id);
+            }
         })));
     }
 
@@ -289,7 +328,8 @@ impl Plane {
                 return Presentation::Composited(texture);
             };
             self.failed_device = None;
-            self.worker = Some(Worker { handle, device });
+            unsafe { rcr_plane_synchronize(handle.as_ptr(), i32::from(self.synchronized)) };
+            self.worker = Some(Worker { handle, device, reported_at: Instant::now() });
         }
         if create || resume {
             self.awaiting_present = self
@@ -490,6 +530,7 @@ mod tests {
         assert!(worker.device == new_device);
         let count = worker.status();
 
+        plane.synchronize(true);
         plane.receive(Some(&resized));
         let new_rect = [5, 8, 640, 480];
         assert!(matches!(
@@ -498,6 +539,10 @@ mod tests {
         ));
         wait_for(|| plane.worker.as_ref().unwrap().status() > count);
         let handle = plane.worker.as_ref().unwrap().handle;
+        let mut stats = PresentStats::default();
+        unsafe { rcr_plane_take_stats(handle.as_ptr(), &mut stats) };
+        assert!(stats.completed >= 2);
+        plane.synchronize(false);
         for _ in 0..3 {
             wait_for(|| match plane.paint(window.raw(), new_rect, false, &old) {
                 Presentation::Composited(texture) => {

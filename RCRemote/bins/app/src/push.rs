@@ -20,6 +20,7 @@ mod silence;
 mod delta;
 mod h264;
 mod picture;
+mod timer;
 use delta::DeltaSlice;
 use picture::Picture;
 
@@ -67,6 +68,8 @@ pub struct PushCtx {
 struct StreamWindow {
     capture: Timing,
     captured_frames: Timing,
+    capture_gap: Timing,
+    cached_encode_ticks: u64,
     encode: Timing,
     queue: Timing,
     confirm: Timing,
@@ -157,8 +160,9 @@ impl StreamWindow {
             self.faults, frames, self.full, self.rate_waits, self.rate_debt_ticks, self.network_waits, self.stream_credit_waits, self.replaced,
             self.region_scans, self.capture, self.encode, self.queue, self.confirm
         );
-        rcremote::info!("[host:{:016x}] stream_p90_p99_ms capture={} encode={} enqueue={} confirm={} send_gap={} send_gap_avg_max={}",
-            ctx.session, self.captured_frames.tails(), self.encode.tails(), self.queue.tails(), self.confirm.tails(), self.send_gap.tails(), self.send_gap);
+        rcremote::info!("[host:{:016x}] stream_p90_p99_ms capture={} encode={} enqueue={} confirm={} send_gap={} send_gap_avg_max={} capture_gap={} cached_encode_ticks={}",
+            ctx.session, self.captured_frames.tails(), self.encode.tails(), self.queue.tails(), self.confirm.tails(), self.send_gap.tails(), self.send_gap,
+            self.capture_gap.tails(), self.cached_encode_ticks);
         rcremote::info!("[host:{:016x}] video_bytes window_ms={} keyframe={} delta={} headers={} split_delta_parts={}",
             ctx.session, elapsed.as_millis(), self.keyframe_bytes, self.bytes - self.keyframe_bytes, self.header_bytes, self.delta_slices);
     }
@@ -191,7 +195,7 @@ fn hardware_codec(hevc: bool, av1: bool) -> u8 {
     }
 }
 
-fn next_relay_video_tick(scheduled: Instant, started: Instant, interval: Duration) -> Instant {
+fn next_video_tick(scheduled: Instant, started: Instant, interval: Duration) -> Instant {
     let next = scheduled + interval;
     if next <= started + interval / 2 {
         // After a stall, resume at the configured cadence without a short catch-up tick.
@@ -207,21 +211,21 @@ fn expired_video_delta(begin: &FrameBegin, age: Duration, limit: Duration) -> bo
 
 #[cfg(test)]
 #[test]
-fn relay_h264_60fps_recovers_cadence_after_stall() {
+fn video_60fps_recovers_cadence_after_stall() {
     let scheduled = Instant::now();
     let interval = Duration::from_secs_f64(1.0 / 60.0);
     let late = scheduled + Duration::from_millis(2);
     assert_eq!(
-        next_relay_video_tick(scheduled, late, interval),
+        next_video_tick(scheduled, late, interval),
         scheduled + interval,
     );
 
     for delay in [interval / 2 + Duration::from_micros(1), interval * 4] {
         let stalled = scheduled + delay;
-        let resumed = next_relay_video_tick(scheduled, stalled, interval);
+        let resumed = next_video_tick(scheduled, stalled, interval);
         assert_eq!(resumed, stalled + interval);
         assert_eq!(
-            next_relay_video_tick(resumed, resumed, interval),
+            next_video_tick(resumed, resumed, interval),
             resumed + interval,
         );
     }
@@ -393,11 +397,13 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut display_change = None::<(DisplayChange, Instant)>;
     let mut limiter = RateLimiter::new(ctx.cfg.bitrate_kbps);
     let mut next_frame = Instant::now();
+    let timer = timer::FrameTimer::new();
     let mut first_frame = silence::FirstFrame::default();
     let mut silence = silence::Watch::default();
     let mut capture_at = Instant::now();
     let mut last_report = Instant::now();
     let mut last_sent: Option<Instant> = None;
+    let mut last_capture: Option<Instant> = None;
     let mut last_tick: Option<Instant> = None;
     let mut tick_times = TickTimes::default();
     let mut stalls = StallDetector::new(report_interval);
@@ -491,6 +497,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         window_secure = secure;
         let desktop_interrupted = cap.take_desktop_interruption();
         if desktop_interrupted || window_selection.is_some() {
+            last_capture = None;
             first_frame = silence::FirstFrame::default();
             previous = None;
             latest = None;
@@ -630,7 +637,8 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                     rcremote::info!("[host:{:016x}] desktop_resumed", ctx.session);
                     desktop_waiting = false;
                 }
-                if let Some((change, _)) = display_change.take() {
+                if let Some((change, started)) = display_change.take() {
+                    rcremote::info!("[host:{:016x}] display_mode_confirmed refresh_hz={} recovery_ms={}", ctx.session, change.refresh_hz, started.elapsed().as_millis());
                     change.confirm();
                 }
             } else if failed_frame == Some(id) || queued_at.elapsed() >= keyframe_deadline {
@@ -705,15 +713,19 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             if usize::from(index) != monitor || display_change.is_some() {
                 send_error(&ctx.writer, "请选择当前的单个远端屏幕，等待上一次切换完成")?;
             } else {
-                match DisplayChange::apply(index, resolution) {
+                let mode_started = Instant::now();
+                match DisplayChange::apply(index, resolution, target_fps) {
                     Ok(Some(change)) => {
                         rcremote::info!(
-                            "[host:{:016x}] display_mode monitor={index} size={}x{}",
+                            "[host:{:016x}] display_mode monitor={index} size={}x{} refresh_hz={} target_fps={target_fps} elapsed_ms={}",
                             ctx.session,
                             resolution.0,
-                            resolution.1
+                            resolution.1,
+                            change.refresh_hz,
+                            mode_started.elapsed().as_millis(),
                         );
-                        display_change = Some((change, Instant::now() + Duration::from_secs(6)));
+                        last_capture = None;
+                        display_change = Some((change, Instant::now()));
                         pending = None;
                         previous = None;
                         latest = None;
@@ -722,22 +734,18 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                         need_keyframe = true;
                         cap.display_changed();
                     }
-                    Ok(None) => {
-                        pending = None;
-                        previous = None;
-                        latest = None;
-                        cap.needs_keyframe = true;
-                    }
+                    Ok(None) => {}
                     Err(error) => send_error(&ctx.writer, &error)?,
                 }
             }
         }
         if display_change
             .as_ref()
-            .is_some_and(|(_, deadline)| Instant::now() >= *deadline)
+            .is_some_and(|(_, started)| started.elapsed() >= Duration::from_secs(6))
         {
-            let (change, _) = display_change.take().unwrap();
+            let (change, started) = display_change.take().unwrap();
             let restored = change.restore();
+            rcremote::warn2!("[host:{:016x}] display_mode_unconfirmed restored={restored} recovery_ms={}", ctx.session, started.elapsed().as_millis());
             pending = None;
             previous = None;
             latest = None;
@@ -771,6 +779,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             }
         }
         if paused {
+            last_capture = None;
             last_sent = None;
             last_tick = None;
             path_observer.reset();
@@ -779,14 +788,10 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             continue;
         }
 
-        std::thread::sleep(next_frame.saturating_duration_since(Instant::now()));
+        timer.sleep_until(next_frame);
         let start = Instant::now();
         let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
-        next_frame = if ctx.relayed && (hardware_video || is_full_chroma) {
-            next_relay_video_tick(next_frame, start, interval)
-        } else {
-            (next_frame + interval).max(start + interval / 2)
-        };
+        next_frame = next_video_tick(next_frame, start, interval);
         if start >= next_path_sample {
             path = path_observer.observe(start, &video.transport_stats());
             next_path_sample = start + path_sample_interval;
@@ -884,6 +889,16 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             if cap.desktop_unavailable() {
                 continue;
             }
+            let size = Resolution(cap.width as u16, cap.height as u16);
+            let grabbed = match grabbed {
+                Ok(Some(data)) if display_change.as_ref().is_some_and(|(change, _)| size != change.target) => {
+                    // DXGI may still return a frame from the previous mode.
+                    // Keep the old viewport until pixels match the new mode.
+                    if let Captured::Pixels(pixels) = data { cap.recycle(pixels); }
+                    continue;
+                }
+                grabbed => grabbed,
+            };
             // Announcing a new epoch invalidates the viewer's texture. Hold it
             // until capture has real pixels, even when DXGI reports idle forever.
             if cap.needs_keyframe && matches!(grabbed, Ok(None)) {
@@ -916,12 +931,13 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 rcremote::info!("video_epoch_sent video_session=0x{video_session:08x} codec={active_codec} request={codec_request} epoch={epoch} width={} height={}", cap.width, cap.height);
                 codec_epoch_pending = false;
                 rcremote::info!(
-                    "[host:{:016x}] screen backend={} monitor={} size={}x{}",
+                    "[host:{:016x}] screen backend={} monitor={} size={}x{} refresh_hz={}",
                     ctx.session,
                     cap.backend_name(),
                     cap.monitor_index,
                     cap.width,
-                    cap.height
+                    cap.height,
+                    crate::display::refresh_hz(cap.monitor_index).unwrap_or(0),
                 );
             }
             if codec_epoch_pending && epoch != 0 && !cap.needs_keyframe {
@@ -932,20 +948,16 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 codec_epoch_pending = false;
             }
 
-            let size = Resolution(cap.width as u16, cap.height as u16);
             let width = usize::from(size.0);
             let height = usize::from(size.1);
             let stride = cap.stride;
             let changed = match grabbed {
                 Ok(Some(data)) => {
-                    if display_change
-                        .as_ref()
-                        .is_some_and(|(change, _)| size != change.target)
-                    {
-                        if let Captured::Pixels(pixels) = data { cap.recycle(pixels); }
-                        continue;
-                    }
                     window.captured_frames.record(capture_time);
+                    let captured_at = Instant::now();
+                    if let Some(previous_capture) = last_capture.replace(captured_at) {
+                        window.capture_gap.record(captured_at.duration_since(previous_capture));
+                    }
                     // Keep one access unit while waiting for bandwidth. The next
                     // H.264 unit depends on it, even if a newer capture is ready.
                     if let Some(PendingFrame { frame, .. }) =
@@ -1024,6 +1036,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 };
                 window.region_scans += u64::from(damage.is_some() && !full);
                 let frame = if let Some(settings) = hardware_settings.filter(|_| hardware_video) {
+                    window.cached_encode_ticks += u64::from(!fresh_capture);
                     match hardware.prepare(picture, data, texture, settings, frame_id, cap.monitor_index as u8, full, fresh_capture, active_codec) {
                         Ok(frame) => {
                             if texture.is_some() && !gpu_reported {

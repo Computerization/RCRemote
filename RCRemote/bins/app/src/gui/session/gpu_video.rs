@@ -41,6 +41,10 @@ impl Default for GpuVideo {
 }
 
 impl GpuVideo {
+    pub(super) fn synchronize(&self, enabled: bool) {
+        self.plane.lock().unwrap().synchronize(enabled);
+    }
+
     pub(super) fn clear(&mut self) {
         if self.latest.take().is_some() {
             self.plane.lock().unwrap().suspend();
