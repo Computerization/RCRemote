@@ -4,7 +4,7 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
-## v1.9.13
+## v1.9.14
 
 - **Windows motion interpolation.** In **View only**, generate intermediate frames for steady low-frame-rate hardware video up to 1440p. Interpolation starts fresh after a long gap or screen change.
 - **Windows FSR 1 upscaling.** AMD FidelityFX Super Resolution 1 enlarges hardware-decoded video up to 4K. Both features are off by default and pause while session controls or notifications are visible.

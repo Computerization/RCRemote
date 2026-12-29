@@ -14,27 +14,29 @@ float4 fullscreen_vertex(uint vertex : SV_VertexID) : SV_Position {
 }
 
 static const float blockSize = 16;
-static const float2 probes[5] = {
-    float2(0, 0), float2(-5, -5), float2(-5, 5), float2(5, -5), float2(5, 5)
+static const int probeCount = 9;
+static const float2 probes[probeCount] = {
+    float2(0, 0), float2(-5, -5), float2(-5, 5), float2(5, -5), float2(5, 5),
+    float2(-5, 0), float2(5, 0), float2(0, -5), float2(0, 5)
 };
 
 float luma(float3 rgb) {
     return dot(rgb, float3(0.2126, 0.7152, 0.0722));
 }
 
-float motion_error(float2 center, float2 motion, float reference[5]) {
+float motion_error(float2 center, float2 motion, float reference[probeCount]) {
     float error = 0;
-    [unroll] for (int probe = 0; probe < 5; ++probe) {
+    [unroll] for (int probe = 0; probe < probeCount; ++probe) {
         float2 uv = (center + probes[probe] + motion) / sourceSize;
         error += abs(luma(secondFrame.SampleLevel(linearClamp, uv, 0).rgb) - reference[probe]);
     }
-    return error / 5;
+    return error / probeCount;
 }
 
 float4 estimate_motion(float4 pixel : SV_Position) : SV_Target {
     float2 center = min(pixel.xy * blockSize, sourceSize - 0.5);
-    float reference[5];
-    [unroll] for (int probe = 0; probe < 5; ++probe) {
+    float reference[probeCount];
+    [unroll] for (int probe = 0; probe < probeCount; ++probe) {
         reference[probe] = luma(firstFrame.SampleLevel(linearClamp, (center + probes[probe]) / sourceSize, 0).rgb);
     }
 
@@ -42,13 +44,31 @@ float4 estimate_motion(float4 pixel : SV_Position) : SV_Target {
     float initial = motion_error(center, best, reference);
     if (initial < 0.012) return float4(0, 0, 1, 0);
 
+    // Include six-pixel moves in the first search so a periodic texture cannot
+    // steer the refinement toward a farther repeat before testing that move.
     float bestScore = initial;
-    [unroll] for (int step = 12; step >= 3; step /= 2) {
+    float runnerUp = 1;
+    [loop] for (int y = -2; y <= 2; ++y) {
+        [loop] for (int x = -2; x <= 2; ++x) {
+            if (x == 0 && y == 0) continue;
+            float2 candidate = float2(x, y) * 6;
+            float score = motion_error(center, candidate, reference) + length(candidate) * 0.002;
+            if (score < bestScore) {
+                runnerUp = bestScore;
+                bestScore = score;
+                best = candidate;
+            } else {
+                runnerUp = min(runnerUp, score);
+            }
+        }
+    }
+
+    [unroll] for (int step = 3; step >= 1; step /= 2) {
         float2 base = best;
         [unroll] for (int y = -1; y <= 1; ++y) {
             [unroll] for (int x = -1; x <= 1; ++x) {
                 float2 candidate = base + float2(x, y) * step;
-                float score = motion_error(center, candidate, reference) + length(candidate) * 0.0015;
+                float score = motion_error(center, candidate, reference) + length(candidate) * 0.002;
                 if (score < bestScore) {
                     bestScore = score;
                     best = candidate;
@@ -56,7 +76,7 @@ float4 estimate_motion(float4 pixel : SV_Position) : SV_Target {
             }
         }
     }
-    float trusted = (bestScore < 0.085 && bestScore < initial * 0.76) ? 1 : 0;
+    float trusted = (bestScore < 0.065 && bestScore < initial * 0.68 && runnerUp - bestScore > 0.008) ? 1 : 0;
     return float4(best, trusted, 0);
 }
 

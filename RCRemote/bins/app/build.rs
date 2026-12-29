@@ -111,6 +111,7 @@ fn main() {
         .include(&out_dir)
         .files([
             "native/video_plane.cpp",
+            "native/video_effects_test.cpp",
             "native/mf_encoder.cpp",
             "native/mf_decoder.cpp",
             "native/mf_encoder_capabilities.cpp",

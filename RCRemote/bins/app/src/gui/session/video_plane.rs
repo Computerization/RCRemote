@@ -429,6 +429,24 @@ mod tests {
         PM_REMOVE, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
     };
 
+    #[test]
+    fn video_effects_readback_handles_repeated_texture_and_scene_cut() {
+        unsafe extern "C" {
+            fn rcr_video_effects_readback(
+                midpoint_mae: *mut f32,
+                latest_mae: *mut f32,
+                flat_error: *mut i32,
+                cut_errors: *mut i32,
+            ) -> i32;
+        }
+        let (mut midpoint, mut latest, mut flat_error, mut cut_errors) = (0.0, 0.0, 0, 0);
+        let status = unsafe { rcr_video_effects_readback(&mut midpoint, &mut latest, &mut flat_error, &mut cut_errors) };
+        assert_eq!(status, 0, "D3D11 shader readback failed: {status:#x}");
+        assert!(midpoint < latest / 2.0, "motion midpoint MAE {midpoint}, latest frame MAE {latest}");
+        assert!(flat_error <= 2, "FSR 1 changed a flat color by {flat_error} RGB levels");
+        assert_eq!(cut_errors, 0, "hard cut retained pixels of the previous scene");
+    }
+
     struct TestWindow(HWND);
 
     impl TestWindow {
