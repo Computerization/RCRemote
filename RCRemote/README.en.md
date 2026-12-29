@@ -26,6 +26,12 @@ Update the controller to v1.8.79 or later. If the toolbar still works, select Qu
 
 If clicks fail only in elevated windows, install machine Setup v1.8.84 or later on the host and check for “Ready · Elevated-window control” in Settings.
 
+## Windows interpolation and upscaling
+
+Open **Control Center → Input** in a session. In **View only**, enable **Motion interpolation** for steady low-frame-rate hardware video, such as 30 FPS. It supports sources up to 1440p and adds about half a source frame of delay. **FSR 1 upscaling** uses AMD FidelityFX Super Resolution 1 to enlarge a smaller hardware-decoded picture in the controller window, up to 4K. Both run on the Windows controller with the same session protocol and bandwidth.
+
+With a presentation option enabled, move the pointer to the Control Center button to reveal it, or press `Ctrl+Alt+Space` to open the controls. Opening the menu, showing the statistics panel, or displaying a notification returns the picture to standard presentation.
+
 ## Windows idle sleep and locking
 
 Starting in v1.8.78, the desktop app and headless host request that Windows keep the system and display awake to avoid idle sleep and the lock that can follow it. This works without a connection and while minimized to the tray. Quitting releases the request without editing the power plan. Staying awake increases power use. Press Win + L to lock the PC when stepping away. Manual sleep, closing the lid, enforced lock policies, separate screen savers and lock on disconnect can still put the PC to sleep or lock it.

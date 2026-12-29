@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-fn find_rc() -> Option<PathBuf> {
+fn find_sdk_tool(name: &str) -> Option<PathBuf> {
     let roots = [
         r"C:\Program Files (x86)\Windows Kits\10\bin",
         r"C:\Program Files\Windows Kits\10\bin",
@@ -14,7 +14,7 @@ fn find_rc() -> Option<PathBuf> {
         };
         let mut candidates: Vec<PathBuf> = ver_dirs
             .filter_map(|e| e.ok())
-            .map(|e| e.path().join("x64").join("rc.exe"))
+            .map(|e| e.path().join("x64").join(name))
             .filter(|p| p.exists())
             .collect();
         // 版本号大的排后面，pop 取最新 SDK
@@ -47,6 +47,33 @@ fn slash(p: &std::path::Path) -> String {
     p.display().to_string().replace('\\', "/")
 }
 
+fn build_video_effects(out: &std::path::Path) {
+    let compiler = find_sdk_tool("fxc.exe").expect("Windows SDK HLSL compiler (fxc.exe)");
+    let work = ascii_temp_dir().join(out.parent().unwrap().file_name().unwrap());
+    std::fs::create_dir_all(work.join("fsr1")).expect("create shader build directory");
+    for file in ["video_effects.hlsl", "fsr1/ffx_a.h", "fsr1/ffx_fsr1.h"] {
+        std::fs::copy(PathBuf::from("native").join(file), work.join(file))
+            .expect("stage Windows video shader");
+    }
+    for (entry, target) in [
+        ("fullscreen_vertex", "vs_5_0"),
+        ("estimate_motion", "ps_5_0"),
+        ("interpolate_frame", "ps_5_0"),
+        ("spatial_upscale", "ps_5_0"),
+        ("spatial_sharpen", "ps_5_0"),
+    ] {
+        let header = format!("{entry}.inc");
+        let status = Command::new(&compiler)
+            .current_dir(&work)
+            .args(["/nologo", "/WX", "/O3", "/T", target, "/E", entry, "/Fh", &header,
+                "/Vn", entry, "video_effects.hlsl"])
+            .status()
+            .expect("run Windows SDK HLSL compiler");
+        assert!(status.success(), "failed to compile video shader {entry}");
+        std::fs::copy(work.join(&header), out.join(header)).expect("copy compiled video shader");
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=RCR_GITHUB_CLIENT_ID");
     println!("cargo:rerun-if-env-changed=RCR_ACCOUNT_ISSUER");
@@ -74,11 +101,14 @@ fn main() {
         return;
     }
     println!("cargo:rerun-if-changed=native");
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    build_video_effects(&out_dir);
     cc::Build::new()
         .cpp(true)
         .std("c++17")
         .flag_if_supported("/utf-8")
         .flag_if_supported("/EHsc")
+        .include(&out_dir)
         .files([
             "native/video_plane.cpp",
             "native/mf_encoder.cpp",
@@ -106,12 +136,11 @@ fn main() {
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=build.rs");
 
-    let Some(rc) = find_rc() else {
+    let Some(rc) = find_sdk_tool("rc.exe") else {
         println!("cargo:warning=未找到 rc.exe，跳过图标资源（功能不受影响）");
         return;
     };
 
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let res = out_dir.join("app.res");
 
     let work = ascii_temp_dir();

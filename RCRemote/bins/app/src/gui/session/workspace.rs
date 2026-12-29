@@ -313,13 +313,14 @@ impl Session {
         if !fullscreen {
             chrome::window_border(ctx, window.viewport.0);
         }
-        let dock = chrome::dock(
+        let (dock, _) = chrome::dock(
             ctx,
             window.viewport.0,
             &mut window.dock,
             window.menu,
             true,
             window.texture.is_some(),
+            false,
         );
         if dock.clicked() {
             window.menu = !window.menu;

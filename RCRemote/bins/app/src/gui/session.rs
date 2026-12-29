@@ -462,6 +462,10 @@ pub struct Session {
     view_only: bool,
     #[cfg(windows)]
     synchronized_video: bool,
+    #[cfg(windows)]
+    interpolate_video: bool,
+    #[cfg(windows)]
+    upscale_video: bool,
     lock_after_disconnect: bool,
     #[cfg(windows)]
     audio: bool,
@@ -656,6 +660,10 @@ impl Session {
             view_only: false,
             #[cfg(windows)]
             synchronized_video: false,
+            #[cfg(windows)]
+            interpolate_video: false,
+            #[cfg(windows)]
+            upscale_video: false,
             lock_after_disconnect: false,
             #[cfg(windows)]
             audio: false,
@@ -1452,8 +1460,13 @@ impl Session {
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
             self.gpu_video = gpu_video::GpuVideo::default();
-                        #[cfg(any(target_os = "macos", target_os = "linux"))]
-                        { self.gpu_source = None; }
+            #[cfg(windows)]
+            {
+                self.gpu_video.synchronize(self.view_only && self.synchronized_video);
+                self.gpu_video.set_effects(self.view_only && self.interpolate_video, self.upscale_video);
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            { self.gpu_source = None; }
         }
         self.input = RemoteInput::default();
         self.presentation = PresentationStats::default();
@@ -1882,7 +1895,7 @@ impl Session {
             egui::Window::new(&self.title)
                 .id(self.id.0)
                 .open(&mut open)
-                .show(ctx, |ui| self.picture(ui, CanvasInput::Enabled, egui::Rect::NOTHING));
+                .show(ctx, |ui| self.picture(ui, CanvasInput::Enabled, egui::Rect::NOTHING, false));
             !open
         } else {
             if std::mem::take(&mut self.focus_requested) {
@@ -1950,7 +1963,13 @@ impl Session {
             chrome::window_border(ctx, self.id.0);
         }
         let ready = self.connected() && self.desktop_available && !self.window_view.pending();
-        let dock = chrome::dock(ctx, self.id.0, &mut self.dock_position, self.menu.is_some(), scoped, ready);
+        #[cfg(windows)]
+        let direct_video = !scoped && ready && self.has_gpu_picture() && self.gpu_video.can_present_directly()
+            && (self.upscale_video || (self.view_only && (self.synchronized_video || self.interpolate_video)))
+            && !self.overlay && self.secure_desktop.is_none();
+        #[cfg(not(windows))]
+        let direct_video = false;
+        let (dock, dock_visible) = chrome::dock(ctx, self.id.0, &mut self.dock_position, self.menu.is_some(), scoped, ready, direct_video);
         if dock.clicked() {
             toggled = true;
             self.menu = if self.menu.is_some() { None } else { Some(Section::Display) };
@@ -1965,9 +1984,18 @@ impl Session {
         };
         // egui hit-tests the panel from the previous pass. Let a press on
         // the exposed picture dismiss it before drawing it again.
+        let download_progress = self.handle.as_ref()
+            .filter(|_| self.menu != Some(Section::Files))
+            .and_then(ClientHandle::download_progress);
+        let control_notice = self.control_notice.as_ref()
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(8))
+            .map(|(_, text)| text.as_str());
+        let unobstructed = direct_video && !dock_visible && self.menu.is_none()
+            && self.status.is_empty() && control_notice.is_none() && download_progress.is_none()
+            && (self.view_only || !self.input.awaiting_rearm());
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::from_rgb(16, 17, 19)))
-            .show(ctx, |ui| self.picture(ui, input, dock.rect));
+            .show(ctx, |ui| self.picture(ui, input, dock.rect, unobstructed));
 
         if self.menu.is_some() {
             let width = (screen.width() - 24.0).clamp(1.0, 460.0);
@@ -2016,9 +2044,6 @@ impl Session {
                 self.status.clear();
             }
         }
-        let download_progress = self.handle.as_ref()
-            .filter(|_| self.menu != Some(Section::Files))
-            .and_then(ClientHandle::download_progress);
         let status = self.control_notice.as_ref()
             .filter(|(at, _)| at.elapsed() < Duration::from_secs(8))
             .map(|(_, text)| text.as_str())
@@ -2032,7 +2057,7 @@ impl Session {
         false
     }
 
-    fn picture(&mut self, ui: &mut Ui, input: CanvasInput, dock: egui::Rect) {
+    fn picture(&mut self, ui: &mut Ui, input: CanvasInput, dock: egui::Rect, unobstructed: bool) {
         if self.window_system_prompt_active() {
             self.system_prompt_notice(ui);
             return;
@@ -2053,7 +2078,7 @@ impl Session {
             return;
         }
         let gutter = if self.window_view.scoped() { chrome::BORDER } else { 0.0 };
-        let Some(response) = self.paint_remote_picture(ui, gutter) else { return };
+        let Some(response) = self.paint_remote_picture(ui, gutter, unobstructed) else { return };
         let area = response.rect;
         // Winlogon desktops arrive through the host's SYSTEM bridge. Say what is on
         // screen so a lock screen or consent prompt is not mistaken for a freeze.
@@ -2079,7 +2104,7 @@ impl Session {
         }
     }
 
-    fn paint_remote_picture(&mut self, ui: &mut Ui, gutter: f32) -> Option<egui::Response> {
+    fn paint_remote_picture(&mut self, ui: &mut Ui, gutter: f32, unobstructed: bool) -> Option<egui::Response> {
         let has_gpu = self.has_gpu_picture();
         if self.texture.handle.is_none() && !has_gpu {
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -2110,13 +2135,8 @@ impl Session {
                 Color32::WHITE,
             );
         }
-        #[cfg(windows)]
-        {
-            // The floating control must remain above the video.
-            self.gpu_video.paint(ui, area, false);
-        }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        self.gpu_video.paint(ui, area, false);
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        self.gpu_video.paint(ui, area, unobstructed);
         Some(response)
     }
 
@@ -2750,6 +2770,8 @@ impl Session {
             self.view_only = !self.view_only;
             #[cfg(windows)]
             self.gpu_video.synchronize(self.view_only && self.synchronized_video);
+            #[cfg(windows)]
+            self.gpu_video.set_effects(self.view_only && self.interpolate_video, self.upscale_video);
             handle.set_clipboard_sync(self.clipboard && !self.view_only);
             if self.view_only {
                 handle.cancel_files();
@@ -2765,6 +2787,28 @@ impl Session {
         ) {
             self.synchronized_video = !self.synchronized_video;
             self.gpu_video.synchronize(self.synchronized_video);
+        }
+        #[cfg(windows)]
+        if self.view_only && row(
+            ui,
+            tr!("运动补帧", "Motion interpolation"),
+            tr!("在稳定的低帧率 Windows 硬件视频中生成中间帧。支持最高 1440p 的源画面，观看时可能增加约半帧延迟。", "Generate intermediate frames for steady low-frame-rate Windows hardware video. Sources up to 1440p are supported, with about half a source frame of added delay."),
+            self.interpolate_video,
+            true,
+        ) {
+            self.interpolate_video = !self.interpolate_video;
+            self.gpu_video.set_effects(self.interpolate_video, self.upscale_video);
+        }
+        #[cfg(windows)]
+        if row(
+            ui,
+            tr!("FSR 1 超分", "FSR 1 upscaling"),
+            tr!("放大 Windows 硬件解码画面时使用 AMD FSR 1 空间超分。最大输出 4K。", "Use AMD FSR 1 spatial upscaling when enlarging Windows hardware-decoded video. Output up to 4K."),
+            self.upscale_video,
+            true,
+        ) {
+            self.upscale_video = !self.upscale_video;
+            self.gpu_video.set_effects(self.view_only && self.interpolate_video, self.upscale_video);
         }
         if row(
             ui,

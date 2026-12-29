@@ -49,6 +49,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "{#UpdaterExe}"; DestDir: "{app}"; DestName: "rcr-updater.exe"; Flags: ignoreversion
 Source: "{#AppExe}"; DestDir: "{app}"; DestName: "rcr.exe"; Flags: ignoreversion
+Source: "..\bins\app\native\fsr1\license.txt"; DestDir: "{app}\licenses"; DestName: "AMD-FidelityFX-FSR1.txt"; Flags: ignoreversion
 
 #ifndef LegacyFixture
 [Icons]
@@ -145,6 +146,7 @@ Name: "ffmpeg"; Description: "Install FFmpeg Essentials for full-chroma video (G
 Source: "{#BridgeScript}"; Flags: dontcopy
 Source: "{#AppExe}"; DestName: "rcr.exe"; Flags: dontcopy
 Source: "{#UpdaterExe}"; DestName: "rcr-updater.exe"; Flags: dontcopy
+Source: "..\bins\app\native\fsr1\license.txt"; DestDir: "{app}\licenses"; DestName: "AMD-FidelityFX-FSR1.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{commonprograms}\{#InstallName}"; Filename: "{app}\rcr.exe"; WorkingDir: "{app}"

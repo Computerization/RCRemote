@@ -20,9 +20,12 @@ unsafe extern "C" {
         y: i32,
         width: i32,
         height: i32,
+        new_frame: i32,
+        sequence: u32,
     ) -> i32;
     fn rcr_plane_status(ctx: *mut c_void) -> i32;
     fn rcr_plane_synchronize(ctx: *mut c_void, enabled: i32);
+    fn rcr_plane_effects(ctx: *mut c_void, interpolate: i32, upscale: i32);
     fn rcr_plane_take_stats(ctx: *mut c_void, stats: *mut PresentStats);
     fn rcr_plane_stop(ctx: *mut c_void);
     fn rcr_plane_hide(ctx: *mut c_void);
@@ -46,6 +49,9 @@ struct PresentStats {
     gap_p95_us: u64,
     gap_p99_us: u64,
     gap_max_us: u64,
+    interpolated: u64,
+    upscaled: u64,
+    effect_fallbacks: u64,
 }
 // Public calls exchange COM references and signal the native worker. Calls
 // on the handle, including dropping it, are serialized by the plane mutex.
@@ -59,10 +65,13 @@ impl Worker {
         self.reported_at = Instant::now();
         let mut stats = PresentStats::default();
         unsafe { rcr_plane_take_stats(self.handle.as_ptr(), &mut stats) };
-        let PresentStats { completed, replaced, gaps_over_50_ms, gap_p95_us, gap_p99_us, gap_max_us } = stats;
-        if completed != 0 || replaced != 0 {
+        let PresentStats {
+            completed, replaced, gaps_over_50_ms, gap_p95_us, gap_p99_us, gap_max_us,
+            interpolated, upscaled, effect_fallbacks,
+        } = stats;
+        if completed != 0 || replaced != 0 || effect_fallbacks != 0 {
             let fps = completed as f64 / elapsed.as_secs_f64();
-            rcremote::info!("video_present video_session=0x{video_session:08x} epoch={epoch} frame_id={frame_id} elapsed_ms={} fps={fps:.1} frames={completed} replaced={replaced} gaps_over_50_ms={gaps_over_50_ms} gap_p95_us={gap_p95_us} gap_p99_us={gap_p99_us} gap_max_us={gap_max_us}", elapsed.as_millis());
+            rcremote::info!("video_present video_session=0x{video_session:08x} epoch={epoch} frame_id={frame_id} elapsed_ms={} fps={fps:.1} frames={completed} replaced={replaced} gaps_over_50_ms={gaps_over_50_ms} gap_p95_us={gap_p95_us} gap_p99_us={gap_p99_us} gap_max_us={gap_max_us} interpolated={interpolated} upscaled={upscaled} effect_fallbacks={effect_fallbacks}", elapsed.as_millis());
         }
     }
 
@@ -155,6 +164,8 @@ pub(super) struct Plane {
     cpu_fallback: bool,
     connected: bool,
     synchronized: bool,
+    interpolate: bool,
+    upscale: bool,
     latest: Option<Surface>,
 }
 
@@ -172,6 +183,19 @@ pub(super) enum Presentation {
 }
 
 impl Plane {
+    pub(super) fn set_effects(&mut self, interpolate: bool, upscale: bool) {
+        self.interpolate = interpolate;
+        self.upscale = upscale;
+        if let Some(worker) = &self.worker {
+            unsafe { rcr_plane_effects(worker.handle.as_ptr(), i32::from(interpolate), i32::from(upscale)) };
+        }
+        if self.hidden_since.is_none() {
+            if let Some(texture) = self.latest.as_ref().map(|surface| surface.texture.clone()) {
+                self.send(&texture, None);
+            }
+        }
+    }
+
     pub(super) fn synchronize(&mut self, enabled: bool) {
         self.synchronized = enabled;
         if let Some(worker) = &self.worker {
@@ -204,25 +228,27 @@ impl Plane {
         rcremote::warn2!("[video] native presentation failed status={status}");
     }
 
-    fn send(&mut self, texture: &ID3D11Texture2D, new_frame: bool) {
+    fn send(&mut self, texture: &ID3D11Texture2D, sequence: Option<u32>) {
         let Some(worker) = &self.worker else { return };
         let status = worker.status();
         if status < 0 {
             self.fail(status);
-        } else if new_frame && self.progress.stalled(Instant::now(), status) {
+        } else if sequence.is_some() && self.progress.stalled(Instant::now(), status) {
             rcremote::warn2!("[video] native_present_stalled completed={status} switching_to_cpu");
             self.fail(-2);
         } else {
             let [x, y, w, h] = self.rect;
-            if unsafe { rcr_plane_present(worker.handle.as_ptr(), texture.as_raw(), x, y, w, h) }
-                != 1
-            {
+            let queued = unsafe {
+                rcr_plane_present(worker.handle.as_ptr(), texture.as_raw(), x, y, w, h,
+                                  i32::from(sequence.is_some()), sequence.unwrap_or_default())
+            };
+            if queued != 1 {
                 self.fail(worker.status().min(-1));
             }
         }
     }
 
-    fn receive(&mut self, texture: Option<&ID3D11Texture2D>) {
+    fn receive(&mut self, texture: Option<&ID3D11Texture2D>, sequence: u32) {
         if !self.connected || self.cpu_fallback {
             return;
         }
@@ -244,7 +270,7 @@ impl Plane {
             self.suspend();
         }
         if self.hidden_since.is_none() {
-            self.send(texture, true);
+            self.send(texture, Some(sequence));
         }
         self.latest = Some(Surface {
             texture: texture.clone(),
@@ -258,7 +284,7 @@ impl Plane {
         handle.set_video_sink(Some(Arc::new(move |frame: Option<&FrameInfo>| {
             let Some(slot) = weak.upgrade() else { return };
             let mut slot = slot.lock().unwrap();
-            slot.receive(frame.and_then(|frame| frame.gpu_texture.as_ref()));
+            slot.receive(frame.and_then(|frame| frame.gpu_texture.as_ref()), frame.map_or(0, |frame| frame.frame_id));
             if let (Some(frame), Some(worker)) = (frame, &mut slot.worker) {
                 worker.report(frame.session as u32, frame.epoch, frame.frame_id);
             }
@@ -329,6 +355,7 @@ impl Plane {
             };
             self.failed_device = None;
             unsafe { rcr_plane_synchronize(handle.as_ptr(), i32::from(self.synchronized)) };
+            unsafe { rcr_plane_effects(handle.as_ptr(), i32::from(self.interpolate), i32::from(self.upscale)) };
             self.worker = Some(Worker { handle, device, reported_at: Instant::now() });
         }
         if create || resume {
@@ -338,7 +365,7 @@ impl Plane {
                 .map(|worker| (Instant::now(), worker.status()));
         }
         if create || resized || resume {
-            self.send(&texture, false);
+            self.send(&texture, None);
         }
         if let Some(worker) = &self.worker {
             let status = worker.status();
@@ -393,8 +420,8 @@ mod tests {
     use windows::Win32::Foundation::{HMODULE, HWND};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, ID3D11Multithread, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
-        D3D11_TEXTURE2D_DESC,
+        D3D11CreateDevice, ID3D11Multithread, D3D11_BIND_SHADER_RESOURCE,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -456,6 +483,23 @@ mod tests {
     }
 
     fn texture(device: &ID3D11Device, size: u32) -> ID3D11Texture2D {
+        moving_texture(device, size, None)
+    }
+
+    fn moving_texture(device: &ID3D11Device, size: u32, offset: Option<u32>) -> ID3D11Texture2D {
+        let pixels = offset.map(|offset| {
+            (0..size * size).map(|index| {
+                let x = (index % size + size - offset) % size;
+                let y = index / size;
+                let level = (x * 3 + y * 5 + ((x / 12 + y / 8) % 2) * 120) % 256;
+                0xff00_0000 | level * 0x01_01_01
+            }).collect::<Vec<u32>>()
+        });
+        let source = pixels.as_ref().map(|pixels| D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr().cast(),
+            SysMemPitch: size * 4,
+            SysMemSlicePitch: 0,
+        });
         let mut texture = None;
         let desc = D3D11_TEXTURE2D_DESC {
             Width: size,
@@ -467,14 +511,58 @@ mod tests {
                 Count: 1,
                 Quality: 0,
             },
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
             ..Default::default()
         };
         unsafe {
             device
-                .CreateTexture2D(&desc, None, Some(&mut texture))
+                .CreateTexture2D(&desc, source.as_ref().map(|value| value as *const _), Some(&mut texture))
                 .unwrap()
         };
         texture.unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop with hardware DirectComposition and a 60 Hz output"]
+    fn presents_motion_midpoints_and_fsr_passes_then_clears_history_on_hide() {
+        let window = TestWindow::new();
+        let device = device();
+        let frames: Vec<_> = (0..18).map(|i| moving_texture(&device, 240, Some(i * 6))).collect();
+        let rect = [0, 0, 480, 480];
+        let mut plane = Plane { connected: true, ..Default::default() };
+        plane.set_effects(true, true);
+        plane.receive(Some(&frames[0]), 0);
+        wait_for(|| matches!(plane.paint(window.raw(), rect, true, &frames[0]), Presentation::Direct));
+        let handle = plane.worker.as_ref().unwrap().handle;
+        let start = Instant::now();
+        for (sequence, frame) in frames.iter().enumerate().skip(1) {
+            let deadline = start + Duration::from_micros(sequence as u64 * 33_333);
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            plane.receive(Some(frame), sequence as u32);
+        }
+        thread::sleep(Duration::from_millis(100));
+        let mut stats = PresentStats::default();
+        unsafe { rcr_plane_take_stats(handle.as_ptr(), &mut stats) };
+        println!("presented={} generated={} upscaled={} p95_us={} replaced={}",
+                 stats.completed, stats.interpolated, stats.upscaled, stats.gap_p95_us, stats.replaced);
+        assert_eq!(stats.effect_fallbacks, 0);
+        assert!(stats.interpolated >= 8);
+        assert_eq!(stats.completed, stats.upscaled);
+
+        wait_for(|| matches!(plane.paint(window.raw(), rect, false, &frames[0]), Presentation::Composited(_)));
+        plane.receive(Some(&frames[0]), 0);
+        wait_for(|| matches!(plane.paint(window.raw(), rect, true, &frames[0]), Presentation::Direct));
+        plane.receive(Some(&frames[1]), 1);
+        thread::sleep(Duration::from_millis(45));
+        unsafe { rcr_plane_take_stats(handle.as_ptr(), &mut stats) };
+        assert_eq!(stats.interpolated, 0);
+        assert!(stats.upscaled >= 1);
+
+        plane.set_effects(false, false);
+        thread::sleep(Duration::from_millis(60));
+        unsafe { rcr_plane_take_stats(handle.as_ptr(), &mut stats) };
+        assert!(stats.completed >= 1);
+        assert_eq!(stats.upscaled, 0);
     }
 
     fn wait_for(mut ready: impl FnMut() -> bool) {
@@ -510,14 +598,14 @@ mod tests {
             ..Default::default()
         };
 
-        plane.receive(Some(&old));
+        plane.receive(Some(&old), 1);
         wait_for(|| {
             matches!(
                 plane.paint(window.raw(), rect, true, &old),
                 Presentation::Direct
             )
         });
-        plane.receive(Some(&new));
+        plane.receive(Some(&new), 2);
         assert!(plane.worker.is_none());
         assert!(plane.retiring.is_some());
         wait_for(|| {
@@ -531,7 +619,7 @@ mod tests {
         let count = worker.status();
 
         plane.synchronize(true);
-        plane.receive(Some(&resized));
+        plane.receive(Some(&resized), 3);
         let new_rect = [5, 8, 640, 480];
         assert!(matches!(
             plane.paint(window.raw(), new_rect, true, &old),
@@ -561,7 +649,7 @@ mod tests {
             });
             assert_eq!(plane.worker.as_ref().unwrap().handle, handle);
         }
-        plane.receive(None);
+        plane.receive(None, 0);
         wait_for(|| {
             matches!(
                 plane.paint(window.raw(), rect, true, &old),
@@ -574,7 +662,7 @@ mod tests {
         ));
         assert!(plane.worker.is_none());
         plane.disconnect();
-        plane.receive(Some(&new));
+        plane.receive(Some(&new), 4);
         assert!(plane.latest.is_none());
     }
 
@@ -590,7 +678,7 @@ mod tests {
             connected: true,
             ..Default::default()
         };
-        plane.receive(Some(&first));
+        plane.receive(Some(&first), 1);
         wait_for(|| {
             matches!(
                 plane.paint(window.raw(), rect, true, &first),
@@ -605,7 +693,7 @@ mod tests {
         let hwnd = window.raw();
         thread::scope(|scope| {
             unsafe { threading.Enter() };
-            plane.receive(Some(&second));
+            plane.receive(Some(&second), 2);
             // Let the native worker attempt the copy while the context is held.
             thread::sleep(Duration::from_millis(50));
             let (tx, rx) = mpsc::channel();
@@ -614,7 +702,7 @@ mod tests {
                 let now = Instant::now();
                 plane.progress.last = Some((now, count));
                 plane.progress.stalled_since = Some(now - Duration::from_millis(1500));
-                plane.receive(Some(&second));
+                plane.receive(Some(&second), 3);
                 tx.send(matches!(
                     plane.paint(hwnd, rect, true, &first),
                     Presentation::Cpu

@@ -345,7 +345,7 @@ impl Session {
                     crate::gui::toast::notice(ctx, tr!("正在获取系统提示画面", "Opening the system prompt…"));
                     return;
                 }
-                let Some(response) = self.paint_remote_picture(ui, 0.0) else { return };
+                let Some(response) = self.paint_remote_picture(ui, 0.0, false) else { return };
                 let epoch = if self.window_view.scoped() { self.window_view.epoch } else { 0 };
                 let Some(handle) = self.handle.as_ref().filter(|_| !self.view_only) else { return };
                 if self.window_view.scoped() && epoch == 0 { return; }

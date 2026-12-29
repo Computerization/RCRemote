@@ -20,10 +20,13 @@
 namespace {
 using Microsoft::WRL::ComPtr;
 using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
 
 void check(HRESULT hr) {
     if (FAILED(hr)) throw hr;
 }
+
+#include "video_effects.h"
 
 bool own_window(HWND hwnd) {
     DWORD pid = 0;
@@ -43,6 +46,59 @@ bool describe(ID3D11Texture2D* texture, D3D11_TEXTURE2D_DESC& desc) {
 struct Frame {
     ComPtr<ID3D11Texture2D> texture;
     int x = 0, y = 0, width = 0, height = 0;
+    Clock::time_point arrived{};
+    uint32_t sequence = 0;
+};
+
+class Interpolation {
+public:
+    void reset() { *this = {}; }
+
+    void select(const Frame& frame, bool enabled) {
+        real_due = {};
+        midpoint = false;
+        gap_ = {};
+        if (!enabled) {
+            reset();
+            return;
+        }
+        if (!previous_.texture || frame.arrived == Clock::time_point{} ||
+            frame.sequence != previous_.sequence + 1 ||
+            previous_.width != frame.width || previous_.height != frame.height) return;
+        D3D11_TEXTURE2D_DESC previous{}, next{};
+        previous_.texture->GetDesc(&previous);
+        frame.texture->GetDesc(&next);
+        if (previous.Width != next.Width || previous.Height != next.Height) return;
+        gap_ = frame.arrived - previous_.arrived;
+        const auto jitter = (std::max)(gap_, last_gap_) - (std::min)(gap_, last_gap_);
+        midpoint = gap_ >= 24ms && gap_ <= 70ms && jitter <= gap_ / 3;
+    }
+
+    ID3D11Texture2D* previous() const { return midpoint ? previous_.texture.Get() : nullptr; }
+
+    void presented(const Frame& frame, bool enabled) {
+        if (midpoint) {
+            midpoint = false;
+            real_due = frame.arrived + gap_ / 2;
+        } else if (enabled && frame.arrived != Clock::time_point{}) {
+            previous_ = frame;
+            last_gap_ = gap_;
+        } else {
+            reset();
+        }
+    }
+
+    bool late(const Frame& frame, Clock::time_point now) const {
+        return midpoint && now - frame.arrived > gap_ / 2;
+    }
+
+    bool midpoint = false;
+    Clock::time_point real_due{};
+
+private:
+    Frame previous_;
+    Clock::duration last_gap_{};
+    Clock::duration gap_{};
 };
 
 struct PresentStats {
@@ -52,13 +108,18 @@ struct PresentStats {
     uint64_t gap_p95_us = 0;
     uint64_t gap_p99_us = 0;
     uint64_t gap_max_us = 0;
+    uint64_t interpolated = 0;
+    uint64_t upscaled = 0;
+    uint64_t effect_fallbacks = 0;
 };
 
 class Cadence {
 public:
-    void presented() {
+    void presented(bool interpolated, bool upscaled) {
         const auto now = Clock::now();
         ++stats_.completed;
+        stats_.interpolated += interpolated;
+        stats_.upscaled += upscaled;
         if (previous_ != Clock::time_point{}) {
             const auto gap = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(now - previous_).count());
@@ -70,6 +131,7 @@ public:
     }
 
     void replaced() { ++stats_.replaced; }
+    void effect_fallback() { ++stats_.effect_fallbacks; }
     void interrupt() { previous_ = {}; }
 
     PresentStats take() {
@@ -93,7 +155,6 @@ private:
         return max;
     }
 
-    using Clock = std::chrono::steady_clock;
     static constexpr std::array<uint64_t, 14> bounds_{
         4'000, 8'000, 12'000, 16'000, 17'000, 20'000, 25'000, 33'000,
         40'000, 50'000, 66'000, 100'000, 250'000, 500'000
@@ -114,6 +175,33 @@ public:
 
 private:
     HANDLE event_;
+};
+
+class PresentTimer {
+public:
+    ~PresentTimer() { if (timer_) CloseHandle(timer_); }
+
+    void wait(HANDLE wake, Clock::time_point due) {
+        const auto delay = due - Clock::now();
+        if (delay <= Clock::duration::zero()) return;
+        if (!created_) {
+            created_ = true;
+            timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                            SYNCHRONIZE | TIMER_MODIFY_STATE);
+        }
+        LARGE_INTEGER relative{};
+        relative.QuadPart = -std::chrono::ceil<std::chrono::duration<int64_t, std::ratio<1, 10000000>>>(delay).count();
+        if (timer_ && SetWaitableTimer(timer_, &relative, 0, nullptr, nullptr, FALSE)) {
+            const HANDLE handles[]{wake, timer_};
+            WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+        } else {
+            WaitForSingleObject(wake, static_cast<DWORD>(std::chrono::ceil<std::chrono::milliseconds>(delay).count()));
+        }
+    }
+
+private:
+    HANDLE timer_ = nullptr;
+    bool created_ = false;
 };
 
 struct Apartment {
@@ -195,26 +283,36 @@ class SwapChain {
 public:
     ~SwapChain() { clear(); }
 
-    void configure(ID3D11Texture2D* texture) {
+    void configure(const Frame& frame, bool want_upscale) {
+        auto* texture = frame.texture.Get();
         D3D11_TEXTURE2D_DESC desc{};
         if (!describe(texture, desc)) check(E_INVALIDARG);
         ComPtr<ID3D11Device> device;
         texture->GetDevice(&device);
         // A worker and its composition target are scoped to one decoder device.
         if (device_ && device.Get() != device_.Get()) check(E_INVALIDARG);
-        if (desc.Width == width_ && desc.Height == height_) return;
+        source_width_ = desc.Width;
+        source_height_ = desc.Height;
+        shader_source_ = (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0 &&
+                         device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_0;
+        upscale_ = want_upscale && !effects_disabled_ && shader_source_ &&
+                   frame.width <= 3840 && frame.height <= 2160 &&
+                   static_cast<UINT>(frame.width) > source_width_ &&
+                   static_cast<UINT>(frame.height) > source_height_;
+        const auto width = upscale_ ? static_cast<UINT>(frame.width) : source_width_;
+        const auto height = upscale_ ? static_cast<UINT>(frame.height) : source_height_;
+        if (swap_ && width == width_ && height == height_) return;
         if (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) {
             check(DXGI_ERROR_UNSUPPORTED);
         }
 
         clear();
         device_ = std::move(device);
-        width_ = desc.Width;
-        height_ = desc.Height;
+        width_ = width;
+        height_ = height;
         device_->GetImmediateContext(&context_);
-        ComPtr<ID3D11Multithread> threading;
-        check(context_.As(&threading));
-        threading->SetMultithreadProtected(TRUE);
+        check(context_.As(&threading_));
+        threading_->SetMultithreadProtected(TRUE);
 
         ComPtr<IDXGIDevice> dxgi;
         ComPtr<IDXGIAdapter> adapter;
@@ -245,7 +343,19 @@ public:
 
     void replace_frame() { copied_ = false; }
 
-    bool present(const Frame& frame, const std::atomic<bool>& stopped, bool synchronized) {
+    bool upscaled() const { return upscale_; }
+    bool can_interpolate() const {
+        return shader_source_ && !effects_disabled_ && source_width_ <= 2560 && source_height_ <= 1440;
+    }
+
+    void disable_effects() {
+        effects_disabled_ = true;
+        effects_ = {};
+        clear();
+    }
+
+    bool present(const Frame& frame, ID3D11Texture2D* midpoint_from,
+                 const std::atomic<bool>& stopped, bool synchronized) {
         if (!slot_ready_) {
             const DWORD ready = WaitForSingleObject(ready_, 0);
             if (ready == WAIT_TIMEOUT) return false;
@@ -254,7 +364,15 @@ public:
         }
 
         if (!copied_) {
-            context_->CopySubresourceRegion(back_buffer_.Get(), 0, 0, 0, 0, frame.texture.Get(), 0, nullptr);
+            if (upscale_ || midpoint_from) {
+                effects_.initialize(device_.Get());
+                if (!render_target_) check(device_->CreateRenderTargetView(back_buffer_.Get(), nullptr, &render_target_));
+                ContextLock lock(threading_.Get());
+                effects_.draw(device_.Get(), context_.Get(), render_target_.Get(), midpoint_from,
+                              frame.texture.Get(), source_width_, source_height_, width_, height_, upscale_);
+            } else {
+                context_->CopySubresourceRegion(back_buffer_.Get(), 0, 0, 0, 0, frame.texture.Get(), 0, nullptr);
+            }
             copied_ = true;
         }
         if (stopped.load(std::memory_order_acquire)) return false;
@@ -286,19 +404,29 @@ private:
     void clear() {
         slot_ready_ = false;
         copied_ = false;
+        render_target_.Reset();
         back_buffer_.Reset();
         if (ready_) CloseHandle(std::exchange(ready_, nullptr));
         swap_.Reset();
+        threading_.Reset();
         context_.Reset();
         device_.Reset();
+        effects_.release_intermediates();
     }
 
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
+    ComPtr<ID3D11Multithread> threading_;
     ComPtr<IDXGISwapChain1> swap_;
     ComPtr<ID3D11Texture2D> back_buffer_;
+    ComPtr<ID3D11RenderTargetView> render_target_;
+    VideoEffects effects_;
     HANDLE ready_ = nullptr;
     UINT width_ = 0, height_ = 0;
+    UINT source_width_ = 0, source_height_ = 0;
+    bool shader_source_ = false;
+    bool upscale_ = false;
+    bool effects_disabled_ = false;
     bool slot_ready_ = false;
     bool copied_ = false;
 };
@@ -354,12 +482,24 @@ public:
             visible_.store(false, std::memory_order_release);
             discarded = std::exchange(pending_, {});
             cadence_.interrupt();
+            ++effect_revision_;
         }
         wake_.notify();
     }
 
     void synchronize(bool enabled) noexcept {
         synchronized_.store(enabled, std::memory_order_release);
+    }
+
+    void effects(bool interpolate, bool upscale) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (interpolate == interpolate_ && upscale == upscale_) return;
+            interpolate_ = interpolate;
+            upscale_ = upscale;
+            ++effect_revision_;
+        }
+        wake_.notify();
     }
 
     PresentStats take_stats() {
@@ -411,9 +551,18 @@ private:
     void present_frames(SwapChain& swap) {
         const auto stopped = [this] { return stopped_.load(std::memory_order_acquire); };
         Frame frame;
+        PresentTimer timer;
+        Interpolation interpolation;
+        uint64_t revision = 0;
+        bool configured = false;
         std::unique_lock<std::mutex> lock(mutex_);
         const auto visible = [this] { return visible_.load(std::memory_order_acquire); };
         while (!stopped()) {
+            if (revision != effect_revision_) {
+                revision = effect_revision_;
+                interpolation.reset();
+                configured = false;
+            }
             if (!visible()) {
                 if (!hidden()) {
                     lock.unlock();
@@ -431,28 +580,63 @@ private:
                 if (frame.texture) cadence_.replaced();
                 lock.unlock();
                 frame = std::move(next);
-                swap.configure(frame.texture.Get());
-                swap.replace_frame();
+                lock.lock();
+                configured = false;
+                if (revision != effect_revision_ || !visible()) continue;
             } else if (frame.texture) {
-                lock.unlock();
+                if (interpolation.real_due > Clock::now()) {
+                    lock.unlock();
+                    timer.wait(wake_.get(), interpolation.real_due);
+                    lock.lock();
+                    continue;
+                }
             } else {
                 lock.unlock();
                 WaitForSingleObject(wake_.get(), INFINITE);
                 lock.lock();
                 continue;
             }
-            const bool presented = !stopped() && visible() &&
-                                   swap.present(frame, stopped_, synchronized_.load(std::memory_order_acquire)) &&
-                                   swap.show(overlay_, frame, stopped_, visible_);
-            if (presented) frame = {};
+            const bool interpolate = interpolate_;
+            const bool upscale = upscale_;
+            lock.unlock();
+            bool presented = false;
+            bool fallback = false;
+            try {
+                if (!configured) {
+                    swap.configure(frame, upscale);
+                    interpolation.select(frame, interpolate && swap.can_interpolate());
+                    swap.replace_frame();
+                    configured = true;
+                }
+                if (interpolation.late(frame, Clock::now())) {
+                    interpolation.midpoint = false;
+                    swap.replace_frame();
+                }
+                presented = !stopped() && visible() &&
+                            swap.present(frame, interpolation.previous(), stopped_,
+                                         interpolate || synchronized_.load(std::memory_order_acquire)) &&
+                            swap.show(overlay_, frame, stopped_, visible_);
+            } catch (HRESULT) {
+                if (!swap.upscaled() && !interpolation.midpoint) throw;
+                swap.disable_effects();
+                interpolation.reset();
+                configured = false;
+                fallback = true;
+            }
+            const bool synthesized = interpolation.midpoint;
+            if (presented) {
+                interpolation.presented(frame, interpolate && swap.can_interpolate());
+                if (!synthesized) frame = {};
+            }
             lock.lock();
+            if (fallback) cadence_.effect_fallback();
             if (presented && visible()) {
                 // Count completed presents, including the first visual commit.
-                cadence_.presented();
+                cadence_.presented(synthesized, swap.upscaled());
                 const int previous = status();
                 status_.store(previous == INT_MAX ? 1 : previous + 1, std::memory_order_release);
             }
-            if (!presented && !stopped() && visible() && !pending_.texture) {
+            if (!presented && !fallback && !stopped() && visible() && !pending_.texture) {
                 lock.unlock();
                 swap.wait_for_slot(wake_.get());
                 lock.lock();
@@ -465,6 +649,9 @@ private:
     Signal wake_;
     Cadence cadence_;
     Frame pending_;
+    bool interpolate_ = false;
+    bool upscale_ = false;
+    uint64_t effect_revision_ = 0;
     std::atomic<bool> stopped_{false};
     std::atomic<bool> finished_{false};
     std::atomic<bool> visible_{false};
@@ -492,7 +679,8 @@ extern "C" void* rcr_plane_new(void* hwnd) noexcept {
 // queued frame. The producer must finish issuing writes before submission
 // and leave the submitted resource immutable. Worker failures are reported
 // as 0 on the next call. Coordinates are in HWND client pixels.
-extern "C" int rcr_plane_present(void* ctx, void* texture, int x, int y, int width, int height) noexcept {
+extern "C" int rcr_plane_present(void* ctx, void* texture, int x, int y, int width, int height,
+                                 int new_frame, uint32_t sequence) noexcept {
     auto* plane = static_cast<PlaneHandle*>(ctx);
     auto* source = static_cast<ID3D11Texture2D*>(texture);
     D3D11_TEXTURE2D_DESC desc{};
@@ -504,6 +692,10 @@ extern "C" int rcr_plane_present(void* ctx, void* texture, int x, int y, int wid
         frame.y = y;
         frame.width = width;
         frame.height = height;
+        if (new_frame) {
+            frame.arrived = Clock::now();
+            frame.sequence = sequence;
+        }
         return (*plane)->submit(std::move(frame)) ? 1 : 0;
     } catch (...) {
         return 0;
@@ -519,6 +711,11 @@ extern "C" int rcr_plane_status(void* ctx) noexcept {
 extern "C" void rcr_plane_synchronize(void* ctx, int enabled) noexcept {
     auto* plane = static_cast<PlaneHandle*>(ctx);
     if (plane) (*plane)->synchronize(enabled != 0);
+}
+
+extern "C" void rcr_plane_effects(void* ctx, int interpolate, int upscale) noexcept {
+    auto* plane = static_cast<PlaneHandle*>(ctx);
+    if (plane) (*plane)->effects(interpolate != 0, upscale != 0);
 }
 
 extern "C" void rcr_plane_take_stats(void* ctx, PresentStats* stats) noexcept {

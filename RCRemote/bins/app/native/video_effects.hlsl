@@ -1,0 +1,106 @@
+Texture2D<float4> firstFrame : register(t0);
+Texture2D<float4> secondFrame : register(t1);
+Texture2D<float4> motionField : register(t2);
+SamplerState linearClamp : register(s0);
+
+cbuffer VideoSizes : register(b0) {
+    float2 sourceSize;
+    float2 outputSize;
+};
+
+float4 fullscreen_vertex(uint vertex : SV_VertexID) : SV_Position {
+    float2 corner = float2((vertex << 1) & 2, vertex & 2);
+    return float4(corner * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+
+static const float blockSize = 16;
+static const float2 probes[5] = {
+    float2(0, 0), float2(-5, -5), float2(-5, 5), float2(5, -5), float2(5, 5)
+};
+
+float luma(float3 rgb) {
+    return dot(rgb, float3(0.2126, 0.7152, 0.0722));
+}
+
+float motion_error(float2 center, float2 motion, float reference[5]) {
+    float error = 0;
+    [unroll] for (int probe = 0; probe < 5; ++probe) {
+        float2 uv = (center + probes[probe] + motion) / sourceSize;
+        error += abs(luma(secondFrame.SampleLevel(linearClamp, uv, 0).rgb) - reference[probe]);
+    }
+    return error / 5;
+}
+
+float4 estimate_motion(float4 pixel : SV_Position) : SV_Target {
+    float2 center = min(pixel.xy * blockSize, sourceSize - 0.5);
+    float reference[5];
+    [unroll] for (int probe = 0; probe < 5; ++probe) {
+        reference[probe] = luma(firstFrame.SampleLevel(linearClamp, (center + probes[probe]) / sourceSize, 0).rgb);
+    }
+
+    float2 best = 0;
+    float initial = motion_error(center, best, reference);
+    if (initial < 0.012) return float4(0, 0, 1, 0);
+
+    float bestScore = initial;
+    [unroll] for (int step = 12; step >= 3; step /= 2) {
+        float2 base = best;
+        [unroll] for (int y = -1; y <= 1; ++y) {
+            [unroll] for (int x = -1; x <= 1; ++x) {
+                float2 candidate = base + float2(x, y) * step;
+                float score = motion_error(center, candidate, reference) + length(candidate) * 0.0015;
+                if (score < bestScore) {
+                    bestScore = score;
+                    best = candidate;
+                }
+            }
+        }
+    }
+    float trusted = (bestScore < 0.085 && bestScore < initial * 0.76) ? 1 : 0;
+    return float4(best, trusted, 0);
+}
+
+float4 interpolate_frame(float4 pixel : SV_Position) : SV_Target {
+    float2 uv = pixel.xy / sourceSize;
+    float3 current = secondFrame.SampleLevel(linearClamp, uv, 0).rgb;
+    float3 motion = motionField.Load(int3(int2(pixel.xy / blockSize), 0)).xyz;
+    float2 offset = motion.xy / (2 * sourceSize);
+    float3 before = firstFrame.SampleLevel(linearClamp, uv - offset, 0).rgb;
+    float3 after = secondFrame.SampleLevel(linearClamp, uv + offset, 0).rgb;
+    float3 difference = abs(before - after);
+    // Favor the current picture at occlusions, discontinuities and scene cuts.
+    float weight = motion.z * (1 - smoothstep(0.05, 0.17, max(difference.r, max(difference.g, difference.b))));
+    return float4(lerp(current, (before + after) * 0.5, weight), 1);
+}
+
+#define A_GPU 1
+#define A_HLSL 1
+#define FSR_EASU_F 1
+#define FSR_RCAS_F 1
+#include "fsr1/ffx_a.h"
+#include "fsr1/ffx_fsr1.h"
+
+float4 FsrEasuRF(float2 uv) { return firstFrame.GatherRed(linearClamp, uv); }
+float4 FsrEasuGF(float2 uv) { return firstFrame.GatherGreen(linearClamp, uv); }
+float4 FsrEasuBF(float2 uv) { return firstFrame.GatherBlue(linearClamp, uv); }
+
+float4 spatial_upscale(float4 pixel : SV_Position) : SV_Target {
+    uint4 con0, con1, con2, con3;
+    FsrEasuCon(con0, con1, con2, con3, sourceSize.x, sourceSize.y, sourceSize.x, sourceSize.y, outputSize.x, outputSize.y);
+    float3 rgb;
+    FsrEasuF(rgb, uint2(pixel.xy), con0, con1, con2, con3);
+    return float4(rgb, 1);
+}
+
+float4 FsrRcasLoadF(int2 p) {
+    return firstFrame.Load(int3(clamp(p, 0, int2(outputSize) - 1), 0));
+}
+void FsrRcasInputF(inout float r, inout float g, inout float b) {}
+
+float4 spatial_sharpen(float4 pixel : SV_Position) : SV_Target {
+    uint4 con;
+    FsrRcasCon(con, 1.0);
+    float3 rgb;
+    FsrRcasF(rgb.r, rgb.g, rgb.b, uint2(pixel.xy), con);
+    return float4(rgb, 1);
+}

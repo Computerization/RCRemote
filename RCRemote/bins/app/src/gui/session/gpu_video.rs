@@ -41,6 +41,14 @@ impl Default for GpuVideo {
 }
 
 impl GpuVideo {
+    pub(super) fn can_present_directly(&self) -> bool {
+        self.direct && self.accepts_frames()
+    }
+
+    pub(super) fn set_effects(&self, interpolate: bool, upscale: bool) {
+        self.plane.lock().unwrap().set_effects(interpolate, upscale);
+    }
+
     pub(super) fn synchronize(&self, enabled: bool) {
         self.plane.lock().unwrap().synchronize(enabled);
     }

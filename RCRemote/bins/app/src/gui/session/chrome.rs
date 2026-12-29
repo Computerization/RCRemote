@@ -14,7 +14,8 @@ pub(super) fn dock(
     open: bool,
     window: bool,
     ready: bool,
-) -> egui::Response {
+    reveal_on_hover: bool,
+) -> (egui::Response, bool) {
     let screen = ctx.screen_rect();
     let clamp = |pos: Pos2| {
         let minimum = screen.min + egui::vec2(8.0, 8.0);
@@ -28,7 +29,7 @@ pub(super) fn dock(
         position.unwrap_or_else(|| screen.right_bottom() - egui::Vec2::splat(DOCK_SIZE + 12.0)),
     );
     let pal = theme::palette();
-    let response = egui::Area::new(id.with("session-dock"))
+    let (response, visible) = egui::Area::new(id.with("session-dock"))
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
         .fade_in(false)
@@ -42,6 +43,10 @@ pub(super) fn dock(
                     tr!("控制中心", "Controls"),
                 )
             });
+            let near_dock = ctx.input(|input| input.pointer.hover_pos().is_some_and(|point| rect.expand(12.0).contains(point)));
+            if reveal_on_hover && !open && !near_dock && !response.dragged() {
+                return (response, false);
+            }
             let painter = ui.painter();
             let center = rect.center();
             let fill = theme::color(if open { pal.accent } else { pal.bar });
@@ -100,17 +105,14 @@ pub(super) fn dock(
                     painter.circle_filled(shape.right_bottom(), 3.2, theme::color(pal.accent));
                 }
             }
-            response
+            (response, true)
         })
         .inner;
     if response.dragged() {
         *position = Some(clamp(pos + response.drag_delta()));
         ctx.request_repaint();
     }
-    hint(
-        response,
-        tr!("控制中心 · 拖动可移动", "Controls · drag to move"),
-    )
+    (hint(response, tr!("控制中心 · 拖动可移动", "Controls · drag to move")), visible)
 }
 
 pub(super) fn panel_bounds(screen: Rect, dock: Rect, width: f32) -> (Rect, egui::Align2) {
