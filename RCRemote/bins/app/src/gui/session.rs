@@ -2142,8 +2142,10 @@ impl Session {
                 Color32::WHITE,
             );
         }
-        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux"))]
         self.gpu_video.paint(ui, area, unobstructed);
+        #[cfg(target_os = "macos")]
+        self.gpu_video.paint(ui, area, !scoped);
         Some(response)
     }
 
@@ -2809,7 +2811,7 @@ impl Session {
         (1..=2560).contains(&width) && (1..=1440).contains(&height)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn upscale_fits(&self, ctx: &Context, area: egui::Rect) -> bool {
         let ppp = ctx.pixels_per_point();
         let screen = ctx.screen_rect().size() * ppp;
@@ -2865,7 +2867,28 @@ impl Session {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    fn presentation_controls(&mut self, ui: &mut Ui) {
+        let unavailable = tr!("当前主控平台尚未提供运动补帧。", "Motion interpolation is unavailable on this controller platform.");
+        row(ui, tr!("运动补帧", "Motion interpolation"), unavailable, false, false);
+
+        let native = self.gpu_video.spatial_available() && self.has_gpu_picture()
+            && !self.window_view.scoped();
+        let fits = self.upscale_fits(ui.ctx(), fitted_picture(ui.ctx().screen_rect(), self.size));
+        let hint = if !native {
+            tr!("需要支持 MetalFX 的 macOS 13 或更新系统，以及全桌面硬件解码。", "Requires MetalFX support on macOS 13 or later and full-desktop hardware decoding.")
+        } else if !fits {
+            tr!("当前窗口中的画面须大于源分辨率，且输出最高为 4K。", "Requires a picture larger than the source in this window, with output up to 4K.")
+        } else {
+            tr!("用 Apple MetalFX 空间超分放大硬件解码画面。", "Upscales hardware-decoded video with Apple MetalFX Spatial.")
+        };
+        let selected = self.gpu_video.upscale_enabled();
+        if row(ui, tr!("MetalFX 空间超分", "MetalFX Spatial upscaling"), hint, selected, native && fits) {
+            self.gpu_video.set_upscale(!selected);
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn presentation_controls(&self, ui: &mut Ui) {
         let hint = tr!("当前主控平台尚未提供此视频模式。", "This video mode is unavailable on the current controller platform.");
         row(ui, tr!("运动补帧", "Motion interpolation"), hint, false, false);

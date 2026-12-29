@@ -5,15 +5,19 @@ use eframe::{egui, egui_glow};
 use std::{
     ffi::c_void,
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc,
     },
 };
 
 const PROBE: u8 = u8::MAX;
+const DRAWN: u8 = 1;
+const SCALED: u8 = 2;
+const SCALE_REJECTED: u8 = 4;
 
 extern "C" {
     fn rcr_macos_video_present_probe() -> u8;
+    fn rcr_macos_video_spatial_available() -> bool;
     fn rcr_macos_video_present_draw(
         pixels: *mut c_void,
         format: u8,
@@ -21,12 +25,17 @@ extern "C" {
         y: i32,
         width: i32,
         height: i32,
-    ) -> bool;
+        upscale: bool,
+    ) -> u8;
 }
 
 pub(super) struct GpuVideo {
     state: Arc<AtomicU8>,
     pub(super) latest: Option<Arc<MacGpuFrame>>,
+    spatial: Arc<AtomicBool>,
+    spatial_failed: Arc<AtomicBool>,
+    reported_upscale: Arc<AtomicBool>,
+    upscale: bool,
 }
 
 impl Default for GpuVideo {
@@ -34,6 +43,10 @@ impl Default for GpuVideo {
         Self {
             state: Arc::new(AtomicU8::new(PROBE)),
             latest: None,
+            spatial: Arc::default(),
+            spatial_failed: Arc::default(),
+            reported_upscale: Arc::default(),
+            upscale: false,
         }
     }
 }
@@ -50,6 +63,19 @@ impl GpuVideo {
 
     pub(super) fn clear(&mut self) {
         self.latest = None;
+        self.spatial_failed.store(false, Ordering::Release);
+    }
+
+    pub(super) fn spatial_available(&self) -> bool {
+        self.spatial.load(Ordering::Acquire) && !self.spatial_failed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn upscale_enabled(&self) -> bool {
+        self.upscale
+    }
+
+    pub(super) fn set_upscale(&mut self, enabled: bool) {
+        self.upscale = enabled;
     }
 
     pub(super) fn sync_decoder(&self, handle: &ClientHandle) {
@@ -78,7 +104,7 @@ impl GpuVideo {
         self.latest.take()?.read_bgra()
     }
 
-    pub(super) fn paint(&self, ui: &egui::Ui, rect: egui::Rect, _unobstructed: bool) {
+    pub(super) fn paint(&self, ui: &egui::Ui, rect: egui::Rect, full_desktop: bool) {
         let formats = self.state.load(Ordering::Acquire);
         if !ui.is_rect_visible(rect)
             || (formats != PROBE
@@ -90,6 +116,10 @@ impl GpuVideo {
             return;
         }
         let state = self.state.clone();
+        let spatial = self.spatial.clone();
+        let spatial_failed = self.spatial_failed.clone();
+        let reported_upscale = self.reported_upscale.clone();
+        let upscale = full_desktop && self.upscale && self.spatial_available();
         let frame = self.latest.clone();
         let ctx = ui.ctx().clone();
         let viewport = ctx.viewport_id();
@@ -103,6 +133,7 @@ impl GpuVideo {
                 let formats = state.load(Ordering::Acquire);
                 if formats == PROBE {
                     let probed = unsafe { rcr_macos_video_present_probe() };
+                    spatial.store(probed != 0 && unsafe { rcr_macos_video_spatial_available() }, Ordering::Release);
                     state.store(probed, Ordering::Release);
                     ctx.request_repaint_of(viewport);
                     return;
@@ -114,7 +145,7 @@ impl GpuVideo {
                 else {
                     return;
                 };
-                let drawn = unsafe {
+                let result = unsafe {
                     rcr_macos_video_present_draw(
                         frame.as_raw(),
                         frame.surface_format(),
@@ -122,9 +153,18 @@ impl GpuVideo {
                         dst.from_bottom_px,
                         dst.width_px,
                         dst.height_px,
+                        upscale,
                     )
                 };
-                if !drawn {
+                if result & SCALED != 0 && !reported_upscale.swap(true, Ordering::Relaxed) {
+                    rcremote::info!("macos_video_spatial_enabled output={}x{}", dst.width_px, dst.height_px);
+                }
+                if result & SCALE_REJECTED != 0 {
+                    spatial_failed.store(true, Ordering::Release);
+                    rcremote::warn2!("macos_video_spatial_rejected using_standard_presentation");
+                    ctx.request_repaint_of(viewport);
+                }
+                if result & DRAWN == 0 {
                     // A Metal NV12 import can fail even when CGL can still
                     // draw BGRA. Drop only the path that failed this draw.
                     state.fetch_and(!frame.surface_format(), Ordering::AcqRel);

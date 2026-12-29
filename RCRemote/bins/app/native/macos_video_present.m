@@ -3,15 +3,18 @@
 #import <CoreVideo/CVPixelBufferIOSurface.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
 #import <OpenGL/CGLIOSurface.h>
 #import <OpenGL/OpenGL.h>
 #import <OpenGL/gl3.h>
 #import <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include "macos_video_present_color.h"
 
 enum { RcrBgra = 1, RcrNv12 = 2 };
+enum { RcrDrawn = 1, RcrScaled = 2, RcrScaleRejected = 4 };
 
 static CVPixelBufferRef new_surface(OSType format, size_t width, size_t height) {
     NSDictionary *attributes = @{
@@ -203,9 +206,23 @@ uint8_t rcr_macos_video_present_format(CVPixelBufferRef pixels) {
     return describe_nv12(pixels, &color) ? RcrNv12 : 0;
 }
 
+// Load MetalFX only on systems that have it. The desktop app also runs on macOS 12.
+static Class spatial_descriptor(void) {
+    static Class descriptor;
+    static dispatch_once_t once;
+    if (@available(macOS 13.0, *)) {
+        dispatch_once(&once, ^{
+            if (dlopen("/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_LAZY | RTLD_LOCAL))
+                descriptor = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
+        });
+    }
+    return descriptor;
+}
+
 @interface RcrMetalVideo : NSObject
-- (bool)blitNv12:(CVPixelBufferRef)pixels x:(GLint)x y:(GLint)y
-          width:(GLsizei)w height:(GLsizei)h probe:(bool)probe;
+- (bool)supportsSpatialScaling;
+- (uint8_t)draw:(CVPixelBufferRef)pixels nv12:(bool)nv12 x:(GLint)x y:(GLint)y
+          width:(GLsizei)w height:(GLsizei)h probe:(bool)probe upscale:(bool)upscale;
 @end
 
 @implementation RcrMetalVideo {
@@ -214,6 +231,10 @@ uint8_t rcr_macos_video_present_format(CVPixelBufferRef pixels) {
     CVMetalTextureCacheRef _cache;
     CVPixelBufferRef _scratch;
     CVMetalTextureRef _scratch_texture;
+    id _scaler;
+    id<MTLTexture> _scale_output;
+    CVPixelBufferRef _scale_surface;
+    CVMetalTextureRef _scale_surface_texture;
 }
 
 - (instancetype)init {
@@ -234,51 +255,127 @@ uint8_t rcr_macos_video_present_format(CVPixelBufferRef pixels) {
 - (void)dealloc {
     if (_scratch_texture) CFRelease(_scratch_texture);
     if (_scratch) CVPixelBufferRelease(_scratch);
+    if (_scale_surface_texture) CFRelease(_scale_surface_texture);
+    if (_scale_surface) CVPixelBufferRelease(_scale_surface);
     if (_cache) CFRelease(_cache);
 }
 
-- (bool)blitNv12:(CVPixelBufferRef)pixels x:(GLint)x y:(GLint)y
-          width:(GLsizei)w height:(GLsizei)h probe:(bool)probe {
-    RcrColor color;
-    if (!CVPixelBufferGetIOSurface(pixels) || !describe_nv12(pixels, &color))
-        return false;
-    const size_t width = CVPixelBufferGetWidth(pixels), height = CVPixelBufferGetHeight(pixels);
+- (bool)supportsSpatialScaling {
+    if (@available(macOS 13.0, *)) {
+        Class descriptor = spatial_descriptor();
+        return descriptor && [descriptor supportsDevice:_queue.device];
+    }
+    return false;
+}
 
-    // Protect the reusable output surface through both the Metal write and
-    // CGL read, even if separate viewport callbacks use this object.
-    @synchronized (self) {
-        if (!_scratch || CVPixelBufferGetWidth(_scratch) != width ||
-            CVPixelBufferGetHeight(_scratch) != height) {
-            if (_scratch_texture) {
-                CFRelease(_scratch_texture);
-                _scratch_texture = NULL;
-            }
-            if (_scratch) CVPixelBufferRelease(_scratch);
-            _scratch = new_surface(kCVPixelFormatType_32BGRA, width, height);
-            if (!_scratch) return false;
-        }
-        if (!_scratch_texture) {
-            NSDictionary *write = @{(__bridge NSString *)kCVMetalTextureUsage: @(MTLTextureUsageShaderWrite)};
-            if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _cache, _scratch,
-                    (__bridge CFDictionaryRef)write, MTLPixelFormatBGRA8Unorm, width, height, 0,
-                    &_scratch_texture) != kCVReturnSuccess)
+- (bool)encodeScale:(id<MTLCommandBuffer>)command input:(id<MTLTexture>)input
+                width:(NSUInteger)width height:(NSUInteger)height {
+    if (@available(macOS 13.0, *)) {
+        id<MTLFXSpatialScaler> scaler = _scaler;
+        if (!scaler || scaler.inputWidth != input.width || scaler.inputHeight != input.height ||
+            scaler.outputWidth != width || scaler.outputHeight != height) {
+            Class type = spatial_descriptor();
+            MTLFXSpatialScalerDescriptor *descriptor = [type new];
+            if (!descriptor) return false;
+            descriptor.inputWidth = input.width;
+            descriptor.inputHeight = input.height;
+            descriptor.outputWidth = width;
+            descriptor.outputHeight = height;
+            descriptor.colorTextureFormat = input.pixelFormat;
+            descriptor.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+            descriptor.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+            scaler = [descriptor newSpatialScalerWithDevice:_queue.device];
+            if (!scaler) return false;
+            MTLTextureDescriptor *output = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:
+                descriptor.outputTextureFormat width:width height:height mipmapped:NO];
+            output.storageMode = MTLStorageModePrivate;
+            output.usage = scaler.outputTextureUsage;
+            id<MTLTexture> scaled = [_queue.device newTextureWithDescriptor:output];
+            if (!scaled) return false;
+            CVPixelBufferRef surface = new_surface(kCVPixelFormatType_32BGRA, width, height);
+            if (!surface) return false;
+            CVMetalTextureRef destination = NULL;
+            if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _cache, surface, NULL,
+                    descriptor.outputTextureFormat, width, height, 0, &destination) != kCVReturnSuccess) {
+                CVPixelBufferRelease(surface);
                 return false;
+            }
+            if (_scale_surface_texture) CFRelease(_scale_surface_texture);
+            if (_scale_surface) CVPixelBufferRelease(_scale_surface);
+            _scale_surface_texture = destination;
+            _scale_surface = surface;
+            _scale_output = scaled;
+            _scaler = scaler;
         }
+        if ((input.usage & scaler.colorTextureUsage) != scaler.colorTextureUsage) return false;
+        id<MTLTexture> surface = CVMetalTextureGetTexture(_scale_surface_texture);
+        if (!surface) return false;
+        scaler.inputContentWidth = input.width;
+        scaler.inputContentHeight = input.height;
+        scaler.colorTexture = input;
+        scaler.outputTexture = _scale_output;
+        [scaler encodeToCommandBuffer:command];
+        id<MTLBlitCommandEncoder> copy = [command blitCommandEncoder];
+        scaler.colorTexture = nil;
+        if (!copy) return false;
+        [copy copyFromTexture:_scale_output sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                  sourceSize:MTLSizeMake(width, height, 1) toTexture:surface destinationSlice:0
+             destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [copy endEncoding];
+        return true;
+    }
+    return false;
+}
 
+- (bool)prepareScratch:(size_t)width height:(size_t)height {
+    if (!_scratch || CVPixelBufferGetWidth(_scratch) != width ||
+        CVPixelBufferGetHeight(_scratch) != height) {
+        if (_scratch_texture) {
+            CFRelease(_scratch_texture);
+            _scratch_texture = NULL;
+        }
+        if (_scratch) CVPixelBufferRelease(_scratch);
+        _scratch = new_surface(kCVPixelFormatType_32BGRA, width, height);
+        if (!_scratch) return false;
+    }
+    if (!_scratch_texture) {
+        NSDictionary *usage = @{(__bridge NSString *)kCVMetalTextureUsage:
+            @(MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead)};
+        if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _cache, _scratch,
+                (__bridge CFDictionaryRef)usage, MTLPixelFormatBGRA8Unorm, width, height, 0,
+                &_scratch_texture) != kCVReturnSuccess)
+            return false;
+    }
+    return true;
+}
+
+- (uint8_t)draw:(CVPixelBufferRef)pixels nv12:(bool)nv12 x:(GLint)x y:(GLint)y
+          width:(GLsizei)w height:(GLsizei)h probe:(bool)probe upscale:(bool)upscale {
+    RcrColor color;
+    if (!CVPixelBufferGetIOSurface(pixels) || (nv12 && !describe_nv12(pixels, &color))) return 0;
+    const size_t width = CVPixelBufferGetWidth(pixels), height = CVPixelBufferGetHeight(pixels);
+    upscale = upscale && w > 0 && h > 0 && (size_t)w > width && (size_t)h > height && w <= 3840 && h <= 2160;
+    // Keep the scratch and scaled surfaces leased across the Metal write and CGL read.
+    @synchronized (self) {
+        if (nv12 && ![self prepareScratch:width height:height]) return 0;
         CVMetalTextureRef y_tex = NULL, uv_tex = NULL;
-        bool imported =
+        CVMetalTextureRef source_tex = NULL;
+        NSDictionary *source_usage = nv12 ? nil : @{(__bridge NSString *)kCVMetalTextureUsage: @(MTLTextureUsageShaderRead)};
+        const bool imported = nv12 ?
             CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _cache, pixels, NULL,
                 MTLPixelFormatR8Unorm, width, height, 0, &y_tex) == kCVReturnSuccess &&
             CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _cache, pixels, NULL,
-                MTLPixelFormatRG8Unorm, width / 2, height / 2, 1, &uv_tex) == kCVReturnSuccess;
-        bool ok = false;
-        if (imported) {
+                MTLPixelFormatRG8Unorm, width / 2, height / 2, 1, &uv_tex) == kCVReturnSuccess :
+            CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, _cache, pixels, (__bridge CFDictionaryRef)source_usage,
+                MTLPixelFormatBGRA8Unorm, width, height, 0, &source_tex) == kCVReturnSuccess;
+        id<MTLCommandBuffer> command = imported ? [_queue commandBuffer] : nil;
+        id<MTLTexture> bgra = nil;
+        if (command && nv12) {
             id<MTLTexture> y_plane = CVMetalTextureGetTexture(y_tex);
             id<MTLTexture> uv_plane = CVMetalTextureGetTexture(uv_tex);
-            id<MTLTexture> bgra = CVMetalTextureGetTexture(_scratch_texture);
-            id<MTLCommandBuffer> command = [_queue commandBuffer];
-            id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-            if (y_plane && uv_plane && bgra && command && encoder) {
+            bgra = CVMetalTextureGetTexture(_scratch_texture);
+            id<MTLComputeCommandEncoder> encoder = y_plane && uv_plane && bgra ? [command computeCommandEncoder] : nil;
+            if (encoder) {
                 [encoder setComputePipelineState:_pipeline];
                 [encoder setTexture:y_plane atIndex:0];
                 [encoder setTexture:uv_plane atIndex:1];
@@ -287,16 +384,25 @@ uint8_t rcr_macos_video_present_format(CVPixelBufferRef pixels) {
                 [encoder dispatchThreadgroups:MTLSizeMake((width + 15) / 16, (height + 7) / 8, 1)
                         threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
                 [encoder endEncoding];
-                [command commit];
-                [command waitUntilCompleted];
-                if (command.status == MTLCommandBufferStatusCompleted)
-                    ok = blit(_scratch, x, y, w, h, probe);
+            } else command = nil;
+        } else if (command && source_tex) {
+            bgra = CVMetalTextureGetTexture(source_tex);
+        }
+        uint8_t result = 0;
+        const bool encoded = command && bgra && upscale && [self encodeScale:command input:bgra width:w height:h];
+        if (command && bgra) {
+            [command commit];
+            [command waitUntilCompleted];
+            if (command.status == MTLCommandBufferStatusCompleted) {
+                CVPixelBufferRef picture = encoded ? _scale_surface : nv12 ? _scratch : pixels;
+                if (blit(picture, x, y, w, h, probe)) result = RcrDrawn | (encoded ? RcrScaled : 0);
             }
         }
+        if (source_tex) CFRelease(source_tex);
         if (uv_tex) CFRelease(uv_tex);
         if (y_tex) CFRelease(y_tex);
         CVMetalTextureCacheFlush(_cache, 0);
-        return ok;
+        return result | (upscale && !(result & RcrScaled) ? RcrScaleRejected : 0);
     }
 }
 @end
@@ -324,7 +430,7 @@ uint8_t rcr_macos_video_present_probe(void) {
         for (size_t i = 0; i < sizeof(nv12_formats) / sizeof(nv12_formats[0]); ++i) {
             CVPixelBufferRef nv12 = new_surface(nv12_formats[i], 32, 32);
             if (!nv12) return RcrBgra;
-            const bool ok = [metal blitNv12:nv12 x:0 y:0 width:16 height:16 probe:true];
+            const bool ok = [metal draw:nv12 nv12:true x:0 y:0 width:16 height:16 probe:true upscale:false] & RcrDrawn;
             CVPixelBufferRelease(nv12);
             if (!ok) return RcrBgra;
         }
@@ -332,13 +438,24 @@ uint8_t rcr_macos_video_present_probe(void) {
     }
 }
 
-bool rcr_macos_video_present_draw(CVPixelBufferRef pixels, uint8_t format,
-                                  int32_t x, int32_t y, int32_t w, int32_t h) {
+bool rcr_macos_video_spatial_available(void) {
+    @autoreleasepool { return [metal_video() supportsSpatialScaling]; }
+}
+
+uint8_t rcr_macos_video_present_draw(CVPixelBufferRef pixels, uint8_t format,
+                                    int32_t x, int32_t y, int32_t w, int32_t h, bool upscale) {
     @autoreleasepool {
-        if (!pixels || w <= 0 || h <= 0 || !can_blit()) return false;
-        if (format == RcrBgra) return blit(pixels, x, y, w, h, false);
-        if (format == RcrNv12)
-            return [metal_video() blitNv12:pixels x:x y:y width:w height:h probe:false];
-        return false;
+        if (!pixels || w <= 0 || h <= 0 || !can_blit() || (format != RcrBgra && format != RcrNv12)) return 0;
+        const bool nv12 = format == RcrNv12;
+        const bool fits = (size_t)w > CVPixelBufferGetWidth(pixels) && (size_t)h > CVPixelBufferGetHeight(pixels)
+            && w <= 3840 && h <= 2160;
+        if (upscale && fits) {
+            const uint8_t scaled = [metal_video() draw:pixels nv12:nv12 x:x y:y width:w height:h probe:false upscale:true];
+            if (scaled & RcrDrawn) return scaled;
+        }
+        const bool drawn = nv12 ?
+            ([metal_video() draw:pixels nv12:true x:x y:y width:w height:h probe:false upscale:false] & RcrDrawn) :
+            blit(pixels, x, y, w, h, false);
+        return (drawn ? RcrDrawn : 0) | (upscale && fits ? RcrScaleRejected : 0);
     }
 }
