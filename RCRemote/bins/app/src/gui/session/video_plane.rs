@@ -183,6 +183,12 @@ pub(super) enum Presentation {
 }
 
 impl Plane {
+    pub(super) fn allows_direct(&self) -> bool {
+        !self.cpu_fallback && self.latest.as_ref().is_some_and(|surface| {
+            self.failed_device.as_ref() != Some(&surface.device)
+        })
+    }
+
     pub(super) fn set_effects(&mut self, interpolate: bool, upscale: bool) {
         self.interpolate = interpolate;
         self.upscale = upscale;

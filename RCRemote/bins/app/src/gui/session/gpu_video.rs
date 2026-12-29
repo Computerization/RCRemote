@@ -8,7 +8,8 @@ use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::Interface as _;
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 const PROBE: u8 = 0;
@@ -42,7 +43,16 @@ impl Default for GpuVideo {
 
 impl GpuVideo {
     pub(super) fn can_present_directly(&self) -> bool {
-        self.direct && self.accepts_frames()
+        self.direct && self.accepts_frames() && self.plane.lock().unwrap().allows_direct()
+    }
+
+    pub(super) fn effects_source(&self) -> bool {
+        self.latest.as_ref().is_some_and(|texture| unsafe {
+            let mut desc = Default::default();
+            texture.GetDesc(&mut desc);
+            desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0
+                && texture.GetDevice().is_ok_and(|device| device.GetFeatureLevel().0 >= D3D_FEATURE_LEVEL_11_0.0)
+        })
     }
 
     pub(super) fn set_effects(&self, interpolate: bool, upscale: bool) {

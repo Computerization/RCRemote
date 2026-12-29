@@ -4,6 +4,11 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.15
+
+- **Control Center.** The floating button is larger and has a bright ring with a dark outline. Video modes such as motion interpolation and upscaling are disabled when unavailable in the current session. Hover over a disabled mode to see why.
+- **Windows low-latency direct presentation.** The Input section can send full-desktop hardware-decoded video through a dedicated presentation thread. It is off by default. Opening Control Center or showing a notification returns to standard presentation.
+
 ## v1.9.14
 
 - **Windows motion interpolation.** In **View only**, generate intermediate frames for steady low-frame-rate hardware video up to 1440p. Interpolation starts fresh after a long gap or screen change.

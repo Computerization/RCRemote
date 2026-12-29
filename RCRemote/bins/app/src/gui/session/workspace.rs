@@ -320,7 +320,7 @@ impl Session {
             window.menu,
             true,
             window.texture.is_some(),
-            false,
+            None,
         );
         if dock.clicked() {
             window.menu = !window.menu;

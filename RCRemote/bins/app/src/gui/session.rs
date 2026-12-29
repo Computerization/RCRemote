@@ -465,6 +465,8 @@ pub struct Session {
     #[cfg(windows)]
     interpolate_video: bool,
     #[cfg(windows)]
+    low_latency_video: bool,
+    #[cfg(windows)]
     upscale_video: bool,
     lock_after_disconnect: bool,
     #[cfg(windows)]
@@ -662,6 +664,8 @@ impl Session {
             synchronized_video: false,
             #[cfg(windows)]
             interpolate_video: false,
+            #[cfg(windows)]
+            low_latency_video: false,
             #[cfg(windows)]
             upscale_video: false,
             lock_after_disconnect: false,
@@ -1964,12 +1968,15 @@ impl Session {
         }
         let ready = self.connected() && self.desktop_available && !self.window_view.pending();
         #[cfg(windows)]
-        let direct_video = !scoped && ready && self.has_gpu_picture() && self.gpu_video.can_present_directly()
-            && (self.upscale_video || (self.view_only && (self.synchronized_video || self.interpolate_video)))
-            && !self.overlay && self.secure_desktop.is_none();
+        let direct_picture = (ready && !self.overlay && self.can_present_directly())
+            .then(|| fitted_picture(screen, self.size))
+            .filter(|area| self.low_latency_video
+                || (self.upscale_video && self.upscale_fits(ctx, *area))
+                || (self.view_only && (self.synchronized_video
+                    || (self.interpolate_video && self.interpolation_fits()))));
         #[cfg(not(windows))]
-        let direct_video = false;
-        let (dock, dock_visible) = chrome::dock(ctx, self.id.0, &mut self.dock_position, self.menu.is_some(), scoped, ready, direct_video);
+        let direct_picture: Option<egui::Rect> = None;
+        let (dock, dock_visible) = chrome::dock(ctx, self.id.0, &mut self.dock_position, self.menu.is_some(), scoped, ready, direct_picture);
         if dock.clicked() {
             toggled = true;
             self.menu = if self.menu.is_some() { None } else { Some(Section::Display) };
@@ -1990,7 +1997,8 @@ impl Session {
         let control_notice = self.control_notice.as_ref()
             .filter(|(at, _)| at.elapsed() < Duration::from_secs(8))
             .map(|(_, text)| text.as_str());
-        let unobstructed = direct_video && !dock_visible && self.menu.is_none()
+        let unobstructed = direct_picture.is_some_and(|area| !dock_visible || !area.intersects(dock.rect))
+            && self.menu.is_none()
             && self.status.is_empty() && control_notice.is_none() && download_progress.is_none()
             && (self.view_only || !self.input.awaiting_rearm());
         egui::CentralPanel::default()
@@ -2118,13 +2126,12 @@ impl Session {
         let available = ui.max_rect().shrink(gutter);
         let scoped = self.window_view.scoped();
         let size = if scoped && !self.screen_size.contains(&0) { self.screen_size } else { self.size };
-        let [width, height] = size.map(|value| value.max(1) as f32);
         let area = if scoped {
             ui.set_clip_rect(ui.clip_rect().intersect(available));
+            let [width, height] = size.map(|value| value.max(1) as f32);
             self.window_picture_rect(available, egui::vec2(width, height))
         } else {
-            let scale = (available.width() / width).min(available.height() / height);
-            egui::Rect::from_center_size(available.center(), egui::vec2(width, height) * scale)
+            fitted_picture(available, size)
         };
         let response = ui.allocate_rect(area, egui::Sense::click_and_drag());
         if let Some(texture) = self.texture.handle.as_ref().filter(|_| !has_gpu) {
@@ -2777,39 +2784,7 @@ impl Session {
                 handle.cancel_files();
             }
         }
-        #[cfg(windows)]
-        if self.view_only && row(
-            ui,
-            tr!("同步显示刷新", "Sync to display refresh"),
-            tr!("仅观看时，将 Windows 硬件解码画面按显示器刷新节奏提交，可能增加一个刷新周期的延迟。", "In view-only mode, synchronize Windows hardware-decoded video to the display. This can add up to one refresh interval of latency."),
-            self.synchronized_video,
-            true,
-        ) {
-            self.synchronized_video = !self.synchronized_video;
-            self.gpu_video.synchronize(self.synchronized_video);
-        }
-        #[cfg(windows)]
-        if self.view_only && row(
-            ui,
-            tr!("运动补帧", "Motion interpolation"),
-            tr!("在稳定的低帧率 Windows 硬件视频中生成中间帧。支持最高 1440p 的源画面，观看时可能增加约半帧延迟。", "Generate intermediate frames for steady low-frame-rate Windows hardware video. Sources up to 1440p are supported, with about half a source frame of added delay."),
-            self.interpolate_video,
-            true,
-        ) {
-            self.interpolate_video = !self.interpolate_video;
-            self.gpu_video.set_effects(self.interpolate_video, self.upscale_video);
-        }
-        #[cfg(windows)]
-        if row(
-            ui,
-            tr!("FSR 1 超分", "FSR 1 upscaling"),
-            tr!("放大 Windows 硬件解码画面时使用 AMD FSR 1 空间超分。最大输出 4K。", "Use AMD FSR 1 spatial upscaling when enlarging Windows hardware-decoded video. Output up to 4K."),
-            self.upscale_video,
-            true,
-        ) {
-            self.upscale_video = !self.upscale_video;
-            self.gpu_video.set_effects(self.view_only && self.interpolate_video, self.upscale_video);
-        }
+        self.presentation_controls(ui);
         if row(
             ui,
             tr!("断开时锁定被控端", "Lock remote device on disconnect"),
@@ -2820,6 +2795,81 @@ impl Session {
             self.lock_after_disconnect = !self.lock_after_disconnect;
             self.tune();
         }
+    }
+
+    #[cfg(windows)]
+    fn can_present_directly(&self) -> bool {
+        !self.window_view.scoped() && self.secure_desktop.is_none()
+            && self.has_gpu_picture() && self.gpu_video.can_present_directly()
+    }
+
+    #[cfg(windows)]
+    fn interpolation_fits(&self) -> bool {
+        let [width, height] = self.size;
+        (1..=2560).contains(&width) && (1..=1440).contains(&height)
+    }
+
+    #[cfg(windows)]
+    fn upscale_fits(&self, ctx: &Context, area: egui::Rect) -> bool {
+        let ppp = ctx.pixels_per_point();
+        let screen = ctx.screen_rect().size() * ppp;
+        let output = egui::epaint::ViewportInPixels::from_points(&area, ppp, [screen.x.round() as u32, screen.y.round() as u32]);
+        let [width, height] = self.size;
+        width > 0 && height > 0 && output.width_px > width as i32 && output.height_px > height as i32
+            && output.width_px <= 3840 && output.height_px <= 2160
+    }
+
+    #[cfg(windows)]
+    fn presentation_controls(&mut self, ui: &mut Ui) {
+        let native = self.can_present_directly();
+        let shader = native && self.gpu_video.effects_source();
+        let native_required = tr!("需要全桌面硬件解码和 Windows 直接呈现。", "Requires full-desktop hardware decoding and Windows direct presentation.");
+        let shader_required = tr!("需要支持 D3D11 着色器的全桌面硬件视频。", "Requires full-desktop hardware video with D3D11 shader support.");
+        let view_required = tr!("先打开「仅观看」。", "Turn on View only first.");
+        let direct_hint = if native {
+            tr!("由 Windows 视频线程直接提交画面。可用 Ctrl+Alt+Space 打开控制中心。", "Presents video on a dedicated Windows thread. Press Ctrl+Alt+Space to open Controls.")
+        } else { native_required };
+        if row(ui, tr!("低延迟直接呈现", "Low-latency direct presentation"), direct_hint, self.low_latency_video, native) {
+            self.low_latency_video = !self.low_latency_video;
+        }
+
+        let sync_hint = if !native { native_required } else if !self.view_only { view_required } else {
+            tr!("按显示器刷新节奏提交画面，可能增加一个刷新周期的延迟。", "Synchronizes video to display refresh. It can add one refresh interval of delay.")
+        };
+        if row(ui, tr!("同步显示刷新", "Sync to display refresh"), sync_hint, self.synchronized_video, native && self.view_only) {
+            self.synchronized_video = !self.synchronized_video;
+            self.gpu_video.synchronize(self.synchronized_video);
+        }
+
+        let interpolation_fits = self.interpolation_fits();
+        let motion_hint = if !shader { shader_required } else if !self.view_only { view_required } else if !interpolation_fits {
+            tr!("源画面需为 2560×1440 或更小。", "Requires a source of 2560×1440 or smaller.")
+        } else {
+            tr!("为稳定的低帧率视频生成中间帧，约增加半个源帧的等待。", "Generates intermediate frames for steady low-frame-rate video with about half a source frame of added wait.")
+        };
+        if row(ui, tr!("运动补帧", "Motion interpolation"), motion_hint, self.interpolate_video,
+               shader && self.view_only && interpolation_fits) {
+            self.interpolate_video = !self.interpolate_video;
+            self.gpu_video.set_effects(self.interpolate_video, self.upscale_video);
+        }
+
+        let upscale_fits = self.upscale_fits(ui.ctx(), fitted_picture(ui.ctx().screen_rect(), self.size));
+        let upscale_hint = if !shader { shader_required } else if !upscale_fits {
+            tr!("当前窗口中的画面须大于源分辨率，且输出最高为 4K。", "Requires a picture larger than the source in this window, with output up to 4K.")
+        } else {
+            tr!("用 AMD FSR 1 放大硬件解码画面。", "Upscales hardware-decoded video with AMD FSR 1.")
+        };
+        if row(ui, tr!("FSR 1 超分", "FSR 1 upscaling"), upscale_hint, self.upscale_video, shader && upscale_fits) {
+            self.upscale_video = !self.upscale_video;
+            self.gpu_video.set_effects(self.view_only && self.interpolate_video, self.upscale_video);
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn presentation_controls(&self, ui: &mut Ui) {
+        let hint = tr!("当前主控平台尚未提供此视频模式。", "This video mode is unavailable on the current controller platform.");
+        row(ui, tr!("运动补帧", "Motion interpolation"), hint, false, false);
+        row(ui, tr!("视频超分", "Video upscaling"), hint, false, false);
     }
 
     fn file_controls(&mut self, ui: &mut Ui) {
@@ -3123,6 +3173,12 @@ fn button_with_detail(ui: &mut Ui, label: &str, detail: &str, message: &str, bar
         }
     }
     hint(response, message)
+}
+
+fn fitted_picture(available: egui::Rect, size: [u32; 2]) -> egui::Rect {
+    let [width, height] = size.map(|value| value.max(1) as f32);
+    let scale = (available.width() / width).min(available.height() / height);
+    egui::Rect::from_center_size(available.center(), egui::vec2(width, height) * scale)
 }
 
 fn row(ui: &mut Ui, label: &str, message: &str, selected: bool, enabled: bool) -> bool {
@@ -4907,6 +4963,32 @@ pub(super) mod tests {
             read_input(&session),
             [Move(200, 450), Button(true), Move(200, 450), Button(false)]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn presentation_controls_disable_modes_without_hardware_video() {
+        let ctx = Context::default();
+        theme::load_fonts(&ctx);
+        let mut session = Session::new(1, "test".into());
+        session.view_only = true;
+        session.size = [1280, 720];
+        let draw = |session: &mut Session, time, events| {
+            ctx.run(RawInput { time: Some(time), events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| session.presentation_controls(ui));
+            })
+        };
+        let output = draw(&mut session, 0.0, vec![]);
+        for (index, name) in ["低延迟直接呈现", "同步显示刷新", "运动补帧", "FSR 1 超分"].into_iter().enumerate() {
+            let position = visible_text(&output, name).unwrap().center();
+            let time = index as f64 + 1.0;
+            draw(&mut session, time, vec![Event::PointerMoved(position), pointer(position, true)]);
+            draw(&mut session, time + 0.01, vec![pointer(position, false)]);
+        }
+        let hover = draw(&mut session, 6.0, vec![]);
+        assert!(visible_text(&hover, "需要支持 D3D11 着色器的全桌面硬件视频。").is_some());
+        assert!(!session.low_latency_video && !session.synchronized_video);
+        assert!(!session.interpolate_video && !session.upscale_video);
     }
 
     #[test]

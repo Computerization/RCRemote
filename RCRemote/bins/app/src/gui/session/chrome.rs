@@ -2,7 +2,7 @@ use super::{button, hint, theme, Section, Session};
 use crate::tr;
 use eframe::egui::{self, Color32, Context, Pos2, Rect, Sense, Stroke};
 
-const DOCK_SIZE: f32 = 44.0;
+const DOCK_SIZE: f32 = 52.0;
 pub(super) const BORDER: f32 = 2.0;
 const EDGE: f32 = 6.0;
 const WINDOW_COLOR: Color32 = Color32::from_rgb(75, 217, 195);
@@ -14,7 +14,7 @@ pub(super) fn dock(
     open: bool,
     window: bool,
     ready: bool,
-    reveal_on_hover: bool,
+    direct_picture: Option<Rect>,
 ) -> (egui::Response, bool) {
     let screen = ctx.screen_rect();
     let clamp = |pos: Pos2| {
@@ -44,7 +44,9 @@ pub(super) fn dock(
                 )
             });
             let near_dock = ctx.input(|input| input.pointer.hover_pos().is_some_and(|point| rect.expand(12.0).contains(point)));
-            if reveal_on_hover && !open && !near_dock && !response.dragged() {
+            if direct_picture.is_some_and(|picture| picture.intersects(rect))
+                && !open && !near_dock && !response.dragged()
+            {
                 return (response, false);
             }
             let painter = ui.painter();
@@ -54,8 +56,8 @@ pub(super) fn dock(
             let stroke = Stroke::new(1.65_f32, ink);
             painter.circle_filled(
                 center + egui::vec2(0.0, 2.0),
-                22.0,
-                Color32::from_black_alpha(110),
+                24.0,
+                Color32::from_black_alpha(180),
             );
             painter.circle_filled(
                 center,
@@ -66,18 +68,9 @@ pub(super) fn dock(
                     fill
                 },
             );
-            painter.circle_stroke(
-                center,
-                21.0,
-                Stroke::new(
-                    1.0_f32,
-                    if window {
-                        WINDOW_COLOR
-                    } else {
-                        theme::color(pal.rule)
-                    },
-                ),
-            );
+            let ring = if window { WINDOW_COLOR } else { theme::color(pal.accent) };
+            painter.circle_stroke(center, 23.0, Stroke::new(5.0_f32, Color32::from_black_alpha(235)));
+            painter.circle_stroke(center, 23.0, Stroke::new(2.5_f32, ring));
             if open {
                 for direction in [-1.0, 1.0] {
                     painter.line_segment(
@@ -112,7 +105,7 @@ pub(super) fn dock(
         *position = Some(clamp(pos + response.drag_delta()));
         ctx.request_repaint();
     }
-    (hint(response, tr!("控制中心 · 拖动可移动", "Controls · drag to move")), visible)
+    (hint(response, tr!("控制中心 · Ctrl+Alt+Space · 可拖动", "Controls · Ctrl+Alt+Space · drag to move")), visible)
 }
 
 pub(super) fn panel_bounds(screen: Rect, dock: Rect, width: f32) -> (Rect, egui::Align2) {

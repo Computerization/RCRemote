@@ -30,6 +30,8 @@ If clicks fail only in elevated windows, install machine Setup v1.8.84 or later 
 
 Open **Control Center → Input** in a session. In **View only**, enable **Motion interpolation** for steady low-frame-rate hardware video, such as 30 FPS. It supports sources up to 1440p and adds about half a source frame of delay. **FSR 1 upscaling** uses AMD FidelityFX Super Resolution 1 to enlarge a smaller hardware-decoded picture in the controller window, up to 4K. Both run on the Windows controller with the same session protocol and bandwidth.
 
+For presentation alone, try **Low-latency direct presentation**, which sends full-desktop hardware-decoded video through a dedicated presentation thread. Move the pointer to the floating button or press `Ctrl+Alt+Space` to open Control Center. Unavailable modes are disabled. Hover over one to see why.
+
 With a presentation option enabled, move the pointer to the Control Center button to reveal it, or press `Ctrl+Alt+Space` to open the controls. Opening the menu, showing the statistics panel, or displaying a notification returns the picture to standard presentation.
 
 ## Windows idle sleep and locking
