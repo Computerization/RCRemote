@@ -701,3 +701,42 @@ fn local_device_id_is_optional_in_sync_replies() {
     assert_eq!(reply.local_device_id.as_deref(), Some(id));
     assert!(worker().0.state.local_device_id.is_none());
 }
+
+#[test]
+fn explicit_removal_clears_device_access_and_only_then_requests_account_signout() {
+    use std::io::{BufRead, BufReader, Write};
+    for forced in [false, true] {
+        let (mut worker, updates) = worker();
+        let path = std::env::temp_dir().join(format!("rcr-removed-{}", rcremote::crypto::gen_token()));
+        worker.local_profile = Arc::new(LocalProfile::new(path.clone()));
+        worker.http = Client::builder().no_proxy().build().unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        worker.profile.url = format!("http://{}", server.local_addr().unwrap());
+        worker.profile.github_id = 42;
+        worker.profile.token = Some("test".into());
+        worker.profile.can_host = true;
+        worker.local_profile.save(&worker.profile).unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut conn, _) = server.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(&conn);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let header = if forced { "X-RCR-Device-Removed: 1\r\n" } else { "" };
+            write!(conn, "HTTP/1.1 401 Unauthorized\r\n{header}Content-Length: 0\r\n\r\n").unwrap();
+        });
+        worker.sync();
+        peer.join().unwrap();
+        assert!(!worker.profile.can_host && worker.profile.token.is_none());
+        assert!(!worker.local_profile.has_token());
+        assert_eq!(updates.try_iter().any(|u| matches!(u, Update::Event(Event::DeviceRemoved(42)))), forced);
+        std::fs::remove_file(path).unwrap();
+    }
+}

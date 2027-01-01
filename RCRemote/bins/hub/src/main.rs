@@ -335,6 +335,8 @@ fn router_with_identity(app: App, identity: Router<App>) -> Router {
         .route("/device/boot-heartbeat", post(boot_presence::heartbeat))
         .route("/device/rotate-token", post(rotate_token))
         .route("/logout", post(logout))
+        .route("/device/details", post(device_details))
+        .route("/device/remove", post(remove_owned_device))
         .route("/admin/relays", get(relay_status))
         .route("/admin/telemetry", get(telemetry::overview).post(telemetry::change))
         .route("/admin/telemetry/codecs", get(telemetry::codecs))
@@ -460,8 +462,9 @@ async fn sync(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(mut request): Json<SyncRequest>,
-) -> Result<Json<SyncReply>, StatusCode> {
-    let token = bearer(&headers)?;
+) -> Result<Json<SyncReply>, axum::response::Response> {
+    use axum::response::IntoResponse;
+    let token = bearer(&headers).map_err(IntoResponse::into_response)?;
     let egress = app.geoip.as_ref().and_then(|geoip| geoip.locate(peer, &headers));
     if request.region.trim().is_empty() {
         if let Some(location) = &egress {
@@ -470,10 +473,15 @@ async fn sync(
     }
     let mut reply = {
         let mut directory = app.directory.lock().unwrap();
-        let mut reply = directory
+        let Some(mut reply) = directory
             .sync(token, request, Instant::now(), |account| app.admits(account))
-            .map_err(database_error)?
-            .ok_or(StatusCode::UNAUTHORIZED)?;
+            .map_err(|e| database_error(e).into_response())? else {
+                let mut denied = StatusCode::UNAUTHORIZED.into_response();
+                if directory.forced_signout(token).unwrap_or(false) {
+                    denied.headers_mut().insert("x-rcr-device-removed", header::HeaderValue::from_static("1"));
+                }
+                return Err(denied);
+            };
         // Sync sets github_id from the authenticated device in the store.
         reply.administrator = app.is_administrator(&directory, reply.github_id);
         reply
@@ -481,6 +489,22 @@ async fn sync(
     reply.supports_direct_candidates = location::observed_public_ipv4(peer, &headers, app.geoip.is_some()).is_some();
     reply.egress_location = egress;
     Ok(Json(reply))
+}
+
+async fn device_details(
+    State(app): State<App>, headers: HeaderMap, Json(device): Json<rcremote::hub::DeviceSelection>,
+) -> Result<Json<rcremote::hub::DeviceDetails>, StatusCode> {
+    app.directory.lock().unwrap()
+        .manage_device(bearer(&headers)?, &device, false, |account| app.admits(account), Instant::now())
+        .map_err(database_error)?.map(Json).ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn remove_owned_device(
+    State(app): State<App>, headers: HeaderMap, Json(device): Json<rcremote::hub::DeviceSelection>,
+) -> Result<StatusCode, StatusCode> {
+    app.directory.lock().unwrap()
+        .manage_device(bearer(&headers)?, &device, true, |account| app.admits(account), Instant::now())
+        .map_err(database_error)?.map(|_| StatusCode::NO_CONTENT).ok_or(StatusCode::CONFLICT)
 }
 
 async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<StatusCode, StatusCode> {

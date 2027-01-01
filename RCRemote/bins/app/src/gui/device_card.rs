@@ -252,6 +252,19 @@ pub(in crate::gui) fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, s: &State)
     } else {
         painter.rect_filled(preview_rect, corners, theme::color(p.paper));
     }
+    let owned = row.device.is_none_or(|d| d.account.eq_ignore_ascii_case(&s.account));
+    if owned && s.signed_in && s.github_id != 0 && s.local_device_id.as_deref() != Some(row.id) {
+        let width = (preview_rect.width() - 12.0).clamp(36.0, 96.0);
+        let rect = egui::Rect::from_min_size(
+            preview_rect.right_bottom() - egui::vec2(width + 6.0, 38.0), egui::vec2(width, 32.0));
+        let label = if width >= 78.0 { tr!("设备管理", "Manage") } else { tr!("管理", "Edit") };
+        let button = egui::Button::new(text(label, 14, true).color(theme::color(p.ink)))
+            .fill(panel).stroke(egui::Stroke::new(1.0_f32, theme::color(p.rule))).corner_radius(8);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            if !s.online { ui.disable(); }
+            if ui.put(rect, button).clicked() { action = Some(Action::ManageDevice(row.id.into())); }
+        });
+    }
     action
 }
 
@@ -266,6 +279,9 @@ mod tests {
         ctx.enable_accesskit();
         let mut agent = Agent::isolated();
         agent.state.online = true;
+        agent.state.signed_in = true;
+        agent.state.github_id = 42;
+        agent.state.account = "owner".into();
         agent.state.desktop_previews.insert("desk".into(), std::sync::Arc::new(
             crate::hub::TestDevicePreview {
                 revision: "fixture".into(),
@@ -302,6 +318,10 @@ mod tests {
         assert!((preview.rect.right() - (border.rect.right() - 0.5)).abs() <= 1.0);
         assert!(preview.corner_radius.ne > 0 && preview.corner_radius.nw == 0);
         let offline = draw(true);
+        for output in [&online, &offline] {
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.text() == "设备管理")));
+        }
         assert!(offline.platform_output.accesskit_update.as_ref().unwrap().nodes.iter().any(|(_, node)| {
             node.label() == Some("连接Desk") && node.is_disabled()
         }));

@@ -4,6 +4,12 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.19
+
+- **Device management.** Open Manage on an online or offline device card to check the device ID, last activity, system, CPU, GPU, memory and hosting capability. Windows also reports its display mode.
+- **Remove and sign out.** Confirm the specific registration to revoke its organization access. Updated clients sign out of the matching RCRemote account on their next sync. A presence change requires a fresh confirmation. The current device and other accounts are protected.
+- **Compatibility.** Management requires Hub v1.9.19 or later. Clients report a hardware summary to the organization service. Offline cards use the last stored configuration. Removed legacy clients lose organization access.
+
 ## v1.9.18
 
 - **Controls.** The menu adapts to window size and dock position, with compact rows and scrolling for small windows.

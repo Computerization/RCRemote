@@ -156,7 +156,13 @@ enum OrganizationJoin {
     Rcu(String, String),
 }
 
+pub(crate) type ManagementResult = Result<Option<rcremote::hub::DeviceDetails>, String>;
+
 enum Command {
+    ManageDevice {
+        owner: u64, origin: String, device: rcremote::hub::DeviceSelection,
+        remove: bool, reply: Sender<ManagementResult>,
+    },
     DirectChecked(String),
     Apply(Settings),
     Login(Option<OrganizationJoin>, Option<(PersonalSession, u64)>),
@@ -219,6 +225,7 @@ pub(crate) enum Event {
     Stop(String, String),
     RemoteUpdate(String),
     PersonalSessionExpired,
+    DeviceRemoved(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -478,6 +485,15 @@ impl Agent {
             self.local_profile.finish_leave();
         }
         Ok(())
+    }
+
+    pub(crate) fn manage_device(&self, id: String, online: bool, remove: bool) -> Receiver<ManagementResult> {
+        let (reply, receive) = mpsc::channel();
+        self.send(Command::ManageDevice {
+            owner: self.state.github_id, origin: self.state.settings.url.clone(),
+            device: rcremote::hub::DeviceSelection { id, online }, remove, reply,
+        });
+        receive
     }
 
     pub fn request_update(&self, target: String) {
@@ -807,6 +823,31 @@ impl Worker {
                 self.state.status = tr!("已取消登录", "Sign-in cancelled").into();
             }
             Command::Logout(profile) => self.logout(profile),
+            Command::ManageDevice { owner, origin, device, remove, reply } => {
+                let result = if self.profile.github_id != owner || self.profile.url != origin
+                    || self.profile.token.is_none() || self.local_profile.is_leaving() {
+                    Err(tr!("账号状态已变化，请重新打开设备管理。", "Account changed. Reopen device management.").into())
+                } else {
+                    let path = if remove { "/device/remove" } else { "/device/details" };
+                    match self.request(path).json(&device).send() {
+                        Ok(response) if remove && response.status() == reqwest::StatusCode::NO_CONTENT => {
+                            self.next_sync = Instant::now();
+                            Ok(None)
+                        }
+                        Ok(response) if !remove && response.status() == reqwest::StatusCode::OK => {
+                            response.json::<rcremote::hub::DeviceDetails>().ok().filter(|d| d.id == device.id)
+                                .map(Some).ok_or_else(|| tr!("设备信息无效", "Invalid device details").into())
+                        }
+                        Ok(response) if response.status() == reqwest::StatusCode::CONFLICT =>
+                            Err(tr!("设备状态已变化，请刷新后重新确认。", "Device state changed. Refresh and confirm again.").into()),
+                        Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND =>
+                            Err(tr!("设备不存在、无管理权限或组织服务需要升级。", "Device unavailable. Check ownership or upgrade the Hub.").into()),
+                        _ => Err(tr!("无法确认操作结果，请刷新设备列表。", "Could not confirm the result. Refresh the device list.").into()),
+                    }
+                };
+                let _ = reply.send(result);
+                crate::gui::wake();
+            }
             Command::RequestUpdate(target) => {
                 if self.profile.token.is_some() && !self.update_targets.contains(&target) {
                     self.update_targets.push_back(target);
@@ -1546,6 +1587,9 @@ impl Worker {
         }
         let reply = match response {
             Ok(response) if response.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                if response.headers().get("x-rcr-device-removed").is_some_and(|v| v == "1") {
+                    self.emit(Event::DeviceRemoved(self.profile.github_id));
+                }
                 self.state.status = self
                     .forget_login()
                     .err()

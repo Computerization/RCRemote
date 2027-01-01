@@ -130,6 +130,18 @@ impl Store {
             tx.commit()?;
         }
         Self::initialize_accounts(&mut db)?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS forced_signouts (
+                digest BLOB PRIMARY KEY, expires_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS device_inventory (
+                id TEXT PRIMARY KEY, version TEXT NOT NULL, protocol INTEGER NOT NULL,
+                can_host INTEGER NOT NULL, hardware TEXT
+             );
+             CREATE TRIGGER IF NOT EXISTS delete_device_inventory AFTER DELETE ON devices BEGIN
+                DELETE FROM device_inventory WHERE id=OLD.id;
+             END;"
+        )?;
         let store = Self(db);
         store.init_telemetry()?;
         Ok(store)
@@ -167,6 +179,35 @@ impl Store {
         )?;
         let records = statement.query_map([unix_time()], Self::identity)?;
         records.collect()
+    }
+
+    pub(crate) fn save_inventory(&self, id: &str, request: &rcremote::hub::SyncRequest, can_host: bool) -> rusqlite::Result<()> {
+        let hardware = request.device_cards.as_ref().and_then(|cards| cards.hardware.as_ref())
+            .filter(|h| [&h.platform, &h.cpu, &h.gpu, &h.display].iter().all(|s| s.len() <= 256 && !s.chars().any(char::is_control)))
+            .and_then(|h| serde_json::to_string(h).ok());
+        let version: String = request.version.chars().filter(|c| !c.is_control()).take(32).collect();
+        self.0.execute(
+            "INSERT INTO device_inventory VALUES(?,?,?,?,?)
+             ON CONFLICT(id) DO UPDATE SET version=excluded.version, protocol=excluded.protocol,
+             can_host=excluded.can_host, hardware=coalesce(excluded.hardware,device_inventory.hardware)",
+            params![id, version, request.protocol, can_host, hardware],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn owned_device(&self, account: u64, id: &str) -> rusqlite::Result<Option<rcremote::hub::DeviceDetails>> {
+        self.0.query_row(
+            "SELECT d.name,a.seen_at,i.version,i.protocol,i.can_host,i.hardware FROM devices d
+             LEFT JOIN device_activity a ON a.id=d.id LEFT JOIN device_inventory i ON i.id=d.id
+             WHERE d.account=? AND d.id=? AND d.expires_at>?",
+            params![account, id, unix_time()],
+            |row| Ok(rcremote::hub::DeviceDetails {
+                id: id.to_owned(), name: row.get(0)?, last_seen: row.get(1)?, online: false,
+                version: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                protocol: row.get(3)?, can_host: row.get(4)?,
+                hardware: row.get::<_, Option<String>>(5)?.and_then(|s| serde_json::from_str(&s).ok()),
+            }),
+        ).optional()
     }
 
     pub(crate) fn seen_account_devices(
@@ -322,6 +363,11 @@ impl Store {
         self.revoke_as(id, action, "")
     }
 
+    pub(crate) fn forced_signout(&self, digest: &[u8; 32]) -> rusqlite::Result<bool> {
+        self.0.query_row("SELECT EXISTS(SELECT 1 FROM forced_signouts WHERE digest=? AND expires_at>?)",
+            params![digest, unix_time()], |row| row.get(0))
+    }
+
     pub(crate) fn revoke_as(
         &mut self,
         id: &str,
@@ -329,6 +375,12 @@ impl Store {
         actor: &str,
     ) -> rusqlite::Result<bool> {
         let tx = self.0.transaction()?;
+        if action == "device_revoked" {
+            // Only explicit removal signs the matching local account out.
+            // Keep a non-authorizing receipt until the original grant expires.
+            tx.execute("DELETE FROM forced_signouts WHERE expires_at<=?", [unix_time()])?;
+            tx.execute("INSERT OR REPLACE INTO forced_signouts SELECT token_hash,expires_at FROM devices WHERE id=?", [id])?;
+        }
         let removed = tx.execute("DELETE FROM devices WHERE id=?", [id])? != 0;
         if removed {
             Self::record(&tx, action, actor, id, "")?;

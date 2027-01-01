@@ -33,6 +33,7 @@ pub enum Action {
     Cancel,
     OpenDevice(String),
     UpdateDevice(String),
+    ManageDevice(String),
     CopyHost,
     CopyStandalone,
     CopyOrganization,
@@ -754,6 +755,8 @@ fn dashboard_title(ui: &mut Ui, eyebrow: &str, heading: &str) {
 
 #[path = "device_card.rs"]
 pub(super) mod device_card;
+#[path = "device_management.rs"]
+pub(super) mod device_management;
 pub(super) use device_card::{control_banner, device_row, UpdateConfirmation};
 
 fn account_name(state: &State) -> &str {

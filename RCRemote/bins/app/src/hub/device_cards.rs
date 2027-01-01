@@ -1,3 +1,4 @@
+mod inventory;
 use super::State;
 use rcremote::hub::{
     decode_desktop_preview, DesktopPreview, DeviceCardRequest, DeviceCards, SyncRequest,
@@ -36,13 +37,33 @@ impl Preview {
 
 #[derive(Default)]
 pub(super) struct Sync {
+    inventory: Option<std::sync::mpsc::Receiver<rcremote::hub::DeviceHardware>>,
+    hardware: Option<rcremote::hub::DeviceHardware>,
+    collected_at: Option<std::time::Instant>,
     #[cfg(windows)]
     publisher: publisher::Publisher,
 }
 
 impl Sync {
     pub(super) fn prepare(&mut self, request: &mut SyncRequest, state: &State) {
+        if self.collected_at.is_none_or(|at| at.elapsed().as_secs() >= 1800) && self.inventory.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.inventory = Some(rx);
+            self.collected_at = Some(std::time::Instant::now());
+            std::thread::spawn(move || { let _ = tx.send(inventory::collect()); });
+        }
+        if let Some(rx) = &self.inventory {
+            match rx.try_recv() {
+                Ok(hardware) => {
+                    self.hardware = Some(hardware);
+                    self.inventory = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.inventory = None,
+                Err(_) => {}
+            }
+        }
         let cards = DeviceCardRequest {
+            hardware: self.hardware.clone(),
             known_previews: state
                 .desktop_previews
                 .iter()
@@ -64,6 +85,7 @@ impl Sync {
         // Directory extras must fit beside the control heartbeat.
         if serde_json::to_vec(request).map_or(true, |body| body.len() > 16 * 1024) {
             if let Some(cards) = request.device_cards.as_mut() {
+                cards.hardware = None;
                 cards.known_previews.clear();
             }
             if serde_json::to_vec(request).map_or(true, |body| body.len() > 16 * 1024) {

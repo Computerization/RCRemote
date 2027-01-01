@@ -496,6 +496,36 @@ impl Directory {
         devices
     }
 
+    pub(crate) fn forced_signout(&self, token: &str) -> rusqlite::Result<bool> {
+        self.store.forced_signout(&token_hash(token))
+    }
+
+    /// Both lookup and removal run under the directory lock. Never use a name,
+    /// cross-account control permission or the caller's claimed owner as proof.
+    pub(crate) fn manage_device(
+        &mut self, token: &str, selection: &rcremote::hub::DeviceSelection, remove: bool,
+        allow: impl FnOnce(u64) -> bool, now: Instant,
+    ) -> rusqlite::Result<Option<rcremote::hub::DeviceDetails>> {
+        let Some(user) = self.store.user(&token_hash(token))? else { return Ok(None) };
+        if !self.same_account || !allow(user.account) || user.id == selection.id {
+            return Ok(None);
+        }
+        let Some(mut details) = self.store.owned_device(user.account, &selection.id)? else { return Ok(None) };
+        details.online = self.sessions.contains_key(&selection.id) || self.boot_leases.contains_key(&selection.id);
+        if let Some(session) = self.sessions.get(&selection.id) {
+            details.version.clone_from(&session.device.version);
+            details.can_host = Some(session.device.can_host);
+            details.protocol = Some(session.device.protocol);
+        }
+        if remove {
+            if details.online != selection.online || !self.revoke_device(&selection.id, now, &format!("owner:{}", user.account))? {
+                return Ok(None);
+            }
+            self.rotation_notices.remove(&selection.id);
+        }
+        Ok(Some(details))
+    }
+
     pub fn logout(&mut self, token: &str) -> rusqlite::Result<()> {
         if let Some(user) = self.store.logout_identity(&token_hash(token))? {
             self.store.revoke(&user.id, "device_logged_out")?;
@@ -609,6 +639,7 @@ impl Directory {
             self.store.rename(&id, &name);
         }
         let seen_at = unix_time();
+        let can_host = request.can_host && request.protocol == rcremote::quic::VERSION;
         let saved_seen_at = match self.sessions.get(&id) {
             Some(session)
                 if seen_at.saturating_sub(session.saved_seen_at) < ACTIVITY_SAVE_INTERVAL_SECONDS =>
@@ -617,10 +648,14 @@ impl Directory {
             }
             _ => {
                 self.store.record_device_activity(&id, seen_at);
+                if self.same_account {
+                    if let Err(error) = self.store.save_inventory(&id, &request, can_host) {
+                        eprintln!("Device inventory unavailable: {error}");
+                    }
+                }
                 seen_at
             }
         };
-        let can_host = request.can_host && request.protocol == rcremote::quic::VERSION;
         let mut preview = self.sessions.get_mut(&id)
             .filter(|session| now.saturating_duration_since(session.updated) < OFFLINE_AFTER)
             .and_then(|session| session.preview.take());

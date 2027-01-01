@@ -148,7 +148,7 @@ fn listed_devices<'a>(
             });
         }
     }
-    rows.sort_by(|first, second| first.name.cmp(second.name).then_with(|| first.id.cmp(second.id)));
+    rows.sort_by(|first, second| first.name.cmp(second.name).then_with(|| first.offline.cmp(&second.offline)).then_with(|| first.id.cmp(second.id)));
     rows
 }
 
@@ -175,6 +175,7 @@ pub struct Controller {
     relay_from: Page,
     native_styles: theme::NativeStyles,
     pending_update: Option<organization::UpdateConfirmation>,
+    device_dialog: Option<organization::device_management::Dialog>,
     sessions: BTreeMap<Target, Session>,
     next_session: u64,
     preview: Preview,
@@ -209,6 +210,7 @@ impl Controller {
             relay_from: Page::Home,
             native_styles: theme::NativeStyles::default(),
             pending_update: None,
+            device_dialog: None,
             sessions: BTreeMap::new(),
             next_session: 0,
             preview: Preview::default(),
@@ -450,6 +452,14 @@ impl Controller {
                         window.lock().switch_failed(&switch, reason);
                     }
                 }
+                hub::Event::DeviceRemoved(owner) => {
+                    self.sessions.retain(|target, _| !matches!(target, Target::Organization(_)));
+                    self.device_dialog = None;
+                    if self.account.identity.as_ref().is_some_and(|identity| identity.id == owner) {
+                        if let Err(error) = self.account.logout() { self.toast.push(error); }
+                    }
+                    self.toast.push(tr!("此设备已被移除，请重新登录。", "Device removed. Sign in again."));
+                }
                 hub::Event::PersonalSessionExpired => self.account.invalidate_session(),
                 hub::Event::Stop(id, message) => {
                     if let Some(window) = self.sessions.get(&Target::Organization(id.clone())) {
@@ -529,6 +539,9 @@ impl Controller {
                     self.set_page(Page::Home);
                     self.status = self.account.logout().err().unwrap_or_default().into();
                 }
+            }
+            Org::ManageDevice(id) => {
+                self.device_dialog = Some(organization::device_management::Dialog::new(&self.organization, id));
             }
             Org::UpdateDevice(id) => {
                 self.pending_update = organization::UpdateConfirmation::new(&self.organization.state, id);
@@ -1009,7 +1022,19 @@ impl Controller {
                 self.pending_update = None;
             }
         }
-        let close_modal = close_modal || update_modal;
+        let device_modal = self.device_dialog.is_some();
+        if let Some(dialog) = &mut self.device_dialog {
+            if close_modal || update_modal || self.snapshot.update_prompt.is_some() {
+                self.device_dialog = None;
+            } else if let Some(removed) = dialog.show(ctx, &self.organization) {
+                if removed {
+                    self.sessions.remove(&Target::Organization(dialog.id.clone()));
+                    self.toast.push(tr!("设备已删除，组织登录授权已撤销。", "Device removed. Organization access revoked."));
+                }
+                self.device_dialog = None;
+            }
+        }
+        let close_modal = close_modal || update_modal || device_modal;
         if let Some(panel) = self.admin_panel.as_mut() {
             if !close_modal && self.snapshot.update_prompt.is_none() {
                 if !panel.draw(ctx, &self.organization) {

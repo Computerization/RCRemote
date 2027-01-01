@@ -255,6 +255,8 @@ pub fn decode_desktop_preview(encoded: &str) -> Option<Vec<u8>> {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct DeviceCardRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<DeviceHardware>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub known_previews: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -747,4 +749,33 @@ impl SessionKey {
             .map(|byte| format!("{byte:02x}"))
             .collect())
     }
+}
+
+/// Human-readable inventory reported by a device. Not an authorization source.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DeviceHardware {
+    pub platform: String,
+    pub cpu: String,
+    pub gpu: String,
+    pub memory_mib: u64,
+    pub display: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DeviceDetails {
+    pub id: String,
+    pub name: String,
+    pub last_seen: Option<u64>,
+    pub online: bool,
+    pub version: String,
+    pub protocol: Option<u16>,
+    pub can_host: Option<bool>,
+    pub hardware: Option<DeviceHardware>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceSelection {
+    pub id: String,
+    pub online: bool,
 }

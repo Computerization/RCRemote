@@ -3169,3 +3169,46 @@ fn device_update_offline_receipt_is_removed_on_logout_or_revocation() {
             .is_empty());
     }
 }
+
+#[test]
+fn device_management_is_owner_scoped_and_revokes_exact_registration() {
+    use rcremote::hub::{DeviceSelection, DeviceHardware};
+    let mut dir = directory(Vec::new(), Vec::new());
+    let (owner, own_id) = enroll_host(&mut dir, 42, true);
+    let (target, id) = enroll_host(&mut dir, 42, true);
+    let (other, other_id) = enroll_host(&mut dir, 42, true);
+    let guest = token(&mut dir, 17);
+    let now = Instant::now();
+    let mut selection = DeviceSelection { id: own_id, online: true };
+    assert!(dir.manage_device(&owner, &selection, true, |_| true, now).unwrap().is_none());
+    selection.id = id.clone();
+    for remove in [false, true] {
+        assert!(dir.manage_device(&guest, &selection, remove, |_| true, now).unwrap().is_none());
+        assert!(dir.manage_device(&owner, &selection, remove, |_| false, now).unwrap().is_none());
+    }
+    dir.sessions.remove(&id);
+    let mut req = host(true, Vec::new());
+    req.device_cards = Some(DeviceCardRequest {
+        hardware: Some(DeviceHardware { gpu: "Test GPU".into(), ..Default::default() }),
+        ..Default::default()
+    });
+    sync(&mut dir, &target, req);
+    let details = dir.manage_device(&owner, &selection, false, |_| true, now).unwrap().unwrap();
+    assert_eq!(details.hardware.unwrap().gpu, "Test GPU");
+    assert!(details.online);
+    selection.online = false;
+    assert!(dir.manage_device(&owner, &selection, true, |_| true, now).unwrap().is_none());
+    selection.online = true;
+    assert!(dir.manage_device(&owner, &selection, true, |_| true, now).unwrap().is_some());
+    assert!(!dir.sessions.contains_key(&id));
+    assert!(dir.forced_signout(&target).unwrap());
+    assert!(!dir.forced_signout(&other).unwrap());
+    assert!(dir.sync(&target, SyncRequest::default(), Instant::now(), |_| true).unwrap().is_none());
+    assert!(dir.store.user(&token_hash(&other)).unwrap().is_some());
+    assert!(dir.sessions.contains_key(&other_id));
+    dir.sessions.remove(&other_id);
+    selection.id = other_id;
+    selection.online = false;
+    assert!(dir.manage_device(&owner, &selection, true, |_| true, now).unwrap().is_some());
+    assert!(dir.store.user(&token_hash(&other)).unwrap().is_none());
+}
