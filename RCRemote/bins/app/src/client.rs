@@ -559,6 +559,8 @@ fn clipboard_worker(
     #[cfg(windows)]
     let mut files_seen = SystemClipboard.paste_sequence();
     #[cfg(windows)]
+    let mut file_sequence = None;
+    #[cfg(windows)]
     let mut sent_files = None::<(ClipboardVersion, u32)>;
     let cancelled = |message: &str| emit(events, NetEvent::Error(tr!(format!("粘贴已取消：{message}"), format!("Paste cancelled  {message}"))));
     while !out.closed.load(Ordering::Acquire) {
@@ -585,6 +587,7 @@ fn clipboard_worker(
         #[cfg(windows)]
         if bulk_stream && out.clipboard_files_enabled.load(Ordering::Acquire) {
             let focus_epoch = CLIPBOARD_FOCUS.lock().unwrap().active_epoch(session);
+            let mut observed = files_seen;
             let files = if let Some(request) = &request {
                 let sequence = request.version.local;
                 let Some(paths) = clip_files::paste_paths(sequence) else {
@@ -592,59 +595,83 @@ fn clipboard_worker(
                     continue;
                 };
                 paths.map(|paths| (sequence, paths))
-            } else if focus_epoch.is_some() && out.clipboard_files.load(Ordering::Acquire) && !transfers.uploading() {
-                clip_files::local_change(&mut files_seen)
+            } else if focus_epoch.is_some() && out.clipboard_files.load(Ordering::Acquire) {
+                clip_files::local_change(&mut observed)
             } else {
                 None
             };
             if let Some((local, paths)) = files {
+                if request.is_none() {
+                    file_sequence = Some(local);
+                }
+                let Some((upload_id, replies)) = transfers.start_upload(out, clip_files::FLAG)
+                else {
+                    if request.is_some() {
+                        cancelled(tr!(
+                            "请等待当前文件传输完成。",
+                            "Wait for the current file transfer to finish."
+                        ));
+                    }
+                    // Leave an automatic copy pending while a manual transfer owns the slot.
+                    continue;
+                };
+                if request.is_none() {
+                    files_seen = observed;
+                }
                 let version = ClipboardVersion { local, peer_epoch: epoch };
                 let still_active = || {
                     focus_epoch.is_some()
                         && CLIPBOARD_FOCUS.lock().unwrap().active_epoch(session) == focus_epoch
                 };
-                let send = || {
-                    if !still_active() {
+                let validate = || {
+                    if transfers.cancel.load(Ordering::Acquire) {
+                        Err(tr!("文件传输已取消", "File transfer cancelled").into())
+                    } else if !still_active() {
                         Err(tr!("活动会话已切换。", "The active session changed.").into())
                     } else if !out.clipboard_files.load(Ordering::Acquire) {
                         Err(tr!("请更新被控端以支持文件剪贴板。", "Update the remote device to sync clipboard files.").into())
                     } else if SystemClipboard.paste_sequence() != local
                         || out.clipboard_epoch.load(Ordering::Acquire) != epoch
                     {
-                        Err(tr!("传输前剪贴板已更改。", "The clipboard changed before the transfer.").into())
+                        Err(tr!("文件传输期间剪贴板已更改。", "The clipboard changed during transfer.").into())
                     } else {
-                        transfers.send_clipboard_files(out, epoch, paths)
+                        Ok(())
                     }
                 };
-                let id = if !still_active() {
-                    Err(tr!("活动会话已切换。", "The active session changed.").into())
-                } else {
+                let result = validate().and_then(|()| {
+                    let send = || {
+                        transfers.send_clipboard_files(out, upload_id, replies, paths, &validate)
+                    };
                     clipboard_file_batch(&mut sent_files, version, request.is_some(), send, |id| {
                         out.write_clipboard(ClipboardWork::Prepare(id), epoch)
                     })
-                };
-                match id {
-                    Ok(id) => {
-                        if let Some(request) = request {
-                            if !still_active() {
-                                cancelled(tr!("活动会话已切换。", "The active session changed."));
-                            } else if out.write_clipboard(ClipboardWork::Paste(request.stroke, id), epoch).is_err() {
-                                sent_files = None;
-                                cancelled(tr!("被控端无法确认文件剪贴板。", "The remote device could not confirm the file clipboard."));
-                            }
+                }).and_then(|id| {
+                    if let Some(request) = &request {
+                        validate()?;
+                        if out.write_clipboard(ClipboardWork::Paste(request.stroke, id), epoch).is_err() {
+                            sent_files = None;
+                            return Err(tr!("被控端无法确认文件剪贴板。", "The remote device could not confirm the file clipboard.").into());
                         }
                     }
+                    Ok(())
+                });
+                transfers.replies.lock().unwrap().take();
+                match result {
+                    Ok(()) => {}
                     Err(error) if request.is_some() => cancelled(&error),
                     Err(message) => emit(events, NetEvent::FileStatus { session, message }),
                 }
                 continue;
             }
-            // A file list can also advertise text. Do not replace the file list
-            // just published on the peer with a fallback text representation.
-            if request.is_none() && sent_files.is_some_and(|(version, _)| version.peer_epoch == epoch
-                && version.local == SystemClipboard.paste_sequence())
-            {
-                continue;
+            files_seen = observed;
+            // Explorer can also expose text for these files even when the batch failed.
+            if request.is_none() {
+                let local = SystemClipboard.paste_sequence();
+                if file_sequence == Some(local)
+                    || sent_files.is_some_and(|(version, _)| version.peer_epoch == epoch && version.local == local)
+                {
+                    continue;
+                }
             }
         }
         let mut sync = clipboard.lock().unwrap();
@@ -879,19 +906,25 @@ impl Outbox {
         seq: u32,
         payload: Vec<u8>,
         cancelled: &AtomicBool,
+        validate: impl Fn() -> Result<(), String>,
     ) -> Result<(), String> {
         let lost = || tr!("发送文件的连接已中断", "Connection lost while sending the file").into();
+        let stopped = || tr!("文件传输已取消", "File transfer cancelled").into();
         if kind == MsgType::FileChunk {
             self.file_credit
                 .wait(|| self.closed.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire))
                 .map_err(|_| {
                     if cancelled.load(Ordering::Acquire) {
-                        tr!("文件传输已取消", "File transfer cancelled").into()
+                        stopped()
                     } else {
                         lost()
                     }
                 })?;
         }
+        if cancelled.load(Ordering::Acquire) {
+            return Err(stopped());
+        }
+        validate()?;
         let (flushed_tx, flushed_rx) = mpsc::sync_channel(1);
         self.enqueue(kind, seq, payload, Some(flushed_tx));
         flushed_rx.recv_timeout(BULK_WRITE_TIMEOUT).map_err(|_| lost())
@@ -1179,35 +1212,46 @@ impl Transfers {
         self.next.fetch_add(1, Ordering::Relaxed) % ((DOWNLOAD_FLAG >> 1) - 1) + 1
     }
 
-    #[cfg(windows)]
-    fn uploading(&self) -> bool {
-        self.replies.lock().unwrap().is_some()
+    fn start_upload(
+        &self,
+        out: &Outbox,
+        flags: u32,
+    ) -> Option<(u32, mpsc::Receiver<transfer::Reply>)> {
+        let mut replies = self.replies.lock().unwrap();
+        let download = self.download.lock().unwrap();
+        if replies.is_some() || download.busy() || out.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let id = self.next_id() | flags;
+        let (tx, rx) = mpsc::channel();
+        self.cancel.store(false, Ordering::Release);
+        *replies = Some((id, tx));
+        Some((id, rx))
     }
 
     #[cfg(windows)]
-    fn send_clipboard_files(&self, out: &Outbox, epoch: u64, paths: Vec<PathBuf>) -> Result<u32, String> {
-        let id = self.next_id() | clip_files::FLAG;
-        let (tx, rx) = mpsc::channel();
-        {
-            let mut replies = self.replies.lock().unwrap();
-            if replies.is_some() {
-                return Err(tr!("请等待当前文件发送完成。", "Wait for the current upload to finish.").into());
-            }
-            self.cancel.store(false, Ordering::Release);
-            *replies = Some((id, tx));
-        }
-        let result = clip_files::send_batch(paths, |kind, payload| {
+    fn send_clipboard_files(
+        &self,
+        out: &Outbox,
+        id: u32,
+        replies: mpsc::Receiver<transfer::Reply>,
+        paths: Vec<PathBuf>,
+        validate: impl Fn() -> Result<(), String>,
+    ) -> Result<u32, String> {
+        let send = |kind, payload| {
             if kind == MsgType::FileCancel {
                 out.send_tagged(kind, id, payload);
                 return Ok(());
             }
-            if out.clipboard_epoch.load(Ordering::Acquire) != epoch {
-                return Err(tr!("文件传输期间剪贴板已更改。", "The clipboard changed during transfer.").into());
+            let result = out.write_file(kind, id, payload, &self.cancel, &validate);
+            if kind == MsgType::ClipboardFiles && result.is_err() {
+                out.send_tagged(MsgType::FileCancel, id, Vec::new());
             }
-            out.write_file(kind, id, payload, &self.cancel)
-        }, rx, &self.cancel);
-        self.replies.lock().unwrap().take();
-        result.map(|()| id)
+            result
+        };
+        clip_files::send_batch(paths, send, replies, &self.cancel)
+            .map(|()| id)
+            .map_err(|error| validate().err().unwrap_or(error))
     }
 
     fn stop_download(
@@ -1683,11 +1727,10 @@ impl ClientHandle {
     }
 
     pub fn download_file(&self, name: String) -> bool {
-        if self.transferring() {
-            return false;
-        }
+        // Use the same lock order as upload admission and keep both locks until reserved.
+        let replies = self.transfers.replies.lock().unwrap();
         let mut download = self.transfers.download.lock().unwrap();
-        if download.busy() {
+        if replies.is_some() || download.busy() || self.out.closed.load(Ordering::Acquire) {
             return false;
         }
         let id = self.transfers.next_id() | DOWNLOAD_FLAG;
@@ -1728,17 +1771,12 @@ impl ClientHandle {
     }
 
     pub fn send_files(&self, paths: Vec<PathBuf>) -> bool {
-        if paths.is_empty() || self.transferring() {
+        if paths.is_empty() {
             return false;
         }
-        let (replies_tx, replies_rx) = mpsc::channel();
-        let mut replies = self.transfers.replies.lock().unwrap();
-        if replies.is_some() {
+        let Some((id, replies_rx)) = self.transfers.start_upload(&self.out, 0) else {
             return false;
-        }
-        self.transfers.cancel.store(false, Ordering::Release);
-        let id = self.transfers.next_id();
-        *replies = Some((id, replies_tx));
+        };
         let transfers = self.transfers.clone();
         let out = self.out.clone();
         let events = self.events.clone();
@@ -1746,7 +1784,7 @@ impl ClientHandle {
         std::thread::spawn(move || {
             let message = crate::transfer::run(
                 paths,
-                |kind, payload| out.write_file(kind, id, payload, &transfers.cancel),
+                |kind, payload| out.write_file(kind, id, payload, &transfers.cancel, || Ok(())),
                 replies_rx,
                 || out.send_tagged(MsgType::FileCancel, id, Vec::new()),
                 &transfers.cancel,
@@ -2852,6 +2890,10 @@ fn receive(
     if let Some(thread) = bulk_thread {
         let _ = thread.join();
     }
+    #[cfg(windows)]
+    {
+        *out.incoming_clipboard_files.lock().unwrap() = clip_files::Incoming::default();
+    }
     *transfers.download.lock().unwrap() = DownloadState::default();
     audio.lock().unwrap().take();
     let write_result = write_thread.join();
@@ -2956,6 +2998,14 @@ fn download_frame(
             };
             active.take();
             Some(error)
+        }
+        MsgType::FileCancel => {
+            let mut file = active.take().unwrap();
+            let message = match file.recv.cancel_checked() {
+                Ok(()) => tr!("远端取消了下载", "The remote device cancelled the download"),
+                Err(_) => tr!("远端取消了下载，未能删除未完成文件", "The remote device cancelled the download. The partial file could not be removed."),
+            };
+            Some(message.into())
         }
         _ => None,
     }
@@ -3660,6 +3710,73 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
         assert!(out.closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn upload_admission_waits_for_download_cleanup() {
+        use super::{Outbox, Transfers, DOWNLOAD_FLAG};
+
+        let out = Outbox::default();
+        let transfers = Transfers::default();
+        let download_id = DOWNLOAD_FLAG | 42;
+        transfers.download.lock().unwrap().cancelling = Some(download_id);
+        assert!(transfers.start_upload(&out, 0).is_none());
+        #[cfg(windows)]
+        assert!(transfers.start_upload(&out, crate::clip_files::FLAG).is_none());
+
+        transfers.download.lock().unwrap().cancelling = None;
+        let (id, _replies) = transfers.start_upload(&out, 0).unwrap();
+        assert!(transfers.start_upload(&out, 0).is_none());
+        transfers.replies.lock().unwrap().take();
+        let (next, _replies) = transfers.start_upload(&out, 0).unwrap();
+        assert_ne!(next, id);
+    }
+
+    #[test]
+    fn remote_download_cancel_only_removes_the_matching_partial_file() {
+        use super::{
+            bulk, ClipboardSync, DownloadPhase, Frame, IncomingFile, Outbox, RecvState,
+            Transfers, DOWNLOAD_FLAG,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let id = DOWNLOAD_FLAG | 42;
+        let session = 1;
+        let out = Outbox::default();
+        let transfers = Transfers::default();
+        let clipboard = Mutex::new(ClipboardSync::new(false));
+        let (events, _rx) = mpsc::channel();
+        let name = "partial.bin";
+        transfers.download.lock().unwrap().active = Some(IncomingFile {
+            id,
+            name: name.into(),
+            recv: RecvState::new(dir.path().to_owned()),
+            last: Instant::now(),
+            phase: DownloadPhase::Preparing { checked: None },
+        });
+        let dispatch = |kind, id, payload| {
+            bulk::dispatch(
+                Frame::new(kind, id, payload), &out, &transfers, &clipboard, &events, session,
+            );
+        };
+        let mut offer = Writer::new();
+        offer.str(name).u64(512).u32(0);
+        dispatch(MsgType::FileOffer, id, offer.finish());
+        let mut staged = dir.path().read_dir().unwrap();
+        let path = staged.next().unwrap().unwrap().path();
+        assert!(staged.next().is_none());
+        drop(staged);
+        assert!(path.is_file());
+        assert!(!dir.path().join(name).exists());
+
+        dispatch(MsgType::FileCancel, id + 1, Vec::new());
+        assert!(path.is_file());
+        assert!(transfers.start_upload(&out, 0).is_none());
+
+        dispatch(MsgType::FileCancel, id, Vec::new());
+        assert!(!path.exists());
+        assert!(!transfers.download.lock().unwrap().busy());
+        assert!(transfers.start_upload(&out, 0).is_some());
     }
 
     #[test]

@@ -156,6 +156,7 @@ pub(super) enum RowStyle {
     #[default]
     Item,
     Navigation,
+    Switch,
     Tonal,
     Outlined,
     Filled,
@@ -199,7 +200,9 @@ impl MenuRow<'_> {
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(width, self.height), Sense::click());
             response.widget_info(|| {
-                if selected || matches!(self.style, RowStyle::Navigation) {
+                if matches!(self.style, RowStyle::Switch) {
+                    egui::WidgetInfo::selected(egui::WidgetType::Checkbox, response.enabled(), selected, label)
+                } else if selected || matches!(self.style, RowStyle::Navigation) {
                     egui::WidgetInfo::selected(
                         egui::WidgetType::Button,
                         response.enabled(),
@@ -236,7 +239,10 @@ impl MenuRow<'_> {
                 let secondary = if filled { ink } else { secondary_ink(palette) };
                 let pressed = enabled && response.is_pointer_button_down_on();
                 let hovered = enabled && !keyboard && response.hovered();
-                let base = if filled {
+                let toggle = matches!(self.style, RowStyle::Switch);
+                let base = if toggle {
+                    theme::color(palette.paper)
+                } else if filled {
                     accent
                 } else if enabled && (selected || matches!(self.style, RowStyle::Tonal)) {
                     selected_surface(palette)
@@ -256,20 +262,30 @@ impl MenuRow<'_> {
                     Stroke::new(2.0_f32, ink)
                 } else if focused || pressed {
                     Stroke::new(2.0_f32, theme::color(palette.trace))
-                } else if matches!(self.style, RowStyle::Item | RowStyle::Outlined) {
+                } else if matches!(self.style, RowStyle::Outlined) {
                     Stroke::new(1.0_f32, theme::color(palette.rule))
                 } else {
                     Stroke::NONE
                 };
                 let radius = match self.style {
-                    RowStyle::Item | RowStyle::Navigation => 12,
+                    RowStyle::Item | RowStyle::Switch => 10,
+                    RowStyle::Navigation => 20,
                     RowStyle::Tonal | RowStyle::Outlined | RowStyle::Filled => {
                         (rect.height() / 2.0).round() as u8
                     }
                 };
                 let painter = ui.painter().with_clip_rect(rect);
                 painter.rect(rect, radius, fill, border, StrokeKind::Inside);
-                if selected {
+                if toggle {
+                    let track = Rect::from_center_size(
+                        egui::pos2(rect.right() - 29.0, rect.center().y), egui::vec2(36.0, 20.0),
+                    );
+                    let on = selected;
+                    let color = if on { accent } else { theme::color(palette.rule) };
+                    painter.rect_filled(track, 10, color);
+                    let thumb = if on { theme::color(palette.on_accent) } else { secondary };
+                    painter.circle_filled(track.center() + egui::vec2(if on { 8.0 } else { -8.0 }, 0.0), 7.0, thumb);
+                } else if selected && matches!(self.style, RowStyle::Navigation) {
                     let indicator = Rect::from_center_size(
                         egui::pos2(rect.left() + 4.0, rect.center().y),
                         egui::vec2(2.0, 14.0),
@@ -277,7 +293,14 @@ impl MenuRow<'_> {
                     painter.rect_filled(indicator, 1, if enabled { accent } else { secondary });
                 }
                 let icon = egui::pos2(rect.left() + 15.0, rect.center().y);
-                self.icon.paint(&painter, icon, secondary, 1.0);
+                if !toggle && !matches!(self.icon, Icon::Option) {
+                    self.icon.paint(&painter, icon, secondary, 1.0);
+                } else if !toggle && selected {
+                    painter.add(egui::Shape::line(vec![
+                        icon + egui::vec2(-5.0, 0.0), icon + egui::vec2(-1.5, 3.5),
+                        icon + egui::vec2(5.0, -4.0),
+                    ], Stroke::new(1.8_f32, accent)));
+                }
                 if self.submenu {
                     let at = egui::pos2(rect.right() - 9.0, rect.center().y);
                     painter.add(egui::Shape::line(
@@ -295,8 +318,8 @@ impl MenuRow<'_> {
                 } else {
                     theme::Face::Body
                 };
-                let right = rect.right() - if self.submenu { 16.0 } else { 7.0 };
-                let left = rect.left() + 28.0;
+                let right = rect.right() - if toggle { 55.0 } else if self.submenu { 16.0 } else { 7.0 };
+                let left = rect.left() + if toggle { 12.0 } else { 28.0 };
                 self.paint_text(
                     ui,
                     &painter,
@@ -343,7 +366,7 @@ impl MenuRow<'_> {
         let mut label_position = anchor - egui::vec2(0.0, label.size().y / 2.0);
         if !self.detail.is_empty() {
             let detail = layout(self.detail, theme::Face::Body.id(13), muted, 1);
-            let detail_position = if !label.elided
+            let detail_position = if !matches!(self.style, RowStyle::Switch) && !label.elided
                 && !detail.elided
                 && label.size().x + detail.size().x + 8.0 <= width
             {

@@ -4,6 +4,12 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.26
+
+- Controls now separate video effects, session settings and file transfers. The performance overlay is under Frame rate.
+- Windows controllers enable motion interpolation and FSR 1 upscaling by default. Unavailable controls explain their requirements.
+- Send files and open the received files folder directly. Clipboard and manual transfers coordinate access, clean up cancelled downloads and report more specific errors.
+
 ## v1.9.25
 
 - Fixed Windows virtual display flicker when automatic interpolation changes the stream rate. With both ends updated, the display follows the selected refresh rate while streaming can adapt independently.

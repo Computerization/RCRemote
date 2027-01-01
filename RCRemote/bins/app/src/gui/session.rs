@@ -107,6 +107,7 @@ enum Section {
     Display,
     FrameRate,
     Quality,
+    Effects,
     VideoCodec,
     Bitrate,
     Controls,
@@ -121,6 +122,7 @@ impl Section {
             Self::Display => MenuIcon::Display,
             Self::FrameRate => MenuIcon::FrameRate,
             Self::Quality => MenuIcon::Quality,
+            Self::Effects => MenuIcon::Refresh,
             Self::VideoCodec => MenuIcon::Video,
             Self::Bitrate => MenuIcon::Bitrate,
             Self::Controls => MenuIcon::Input,
@@ -129,16 +131,17 @@ impl Section {
         }
     }
 
-    fn menu() -> [(Self, &'static str, &'static str); 8] {
+    fn menu() -> [(Self, &'static str, &'static str); 9] {
         [
             (Self::Display, tr!("屏幕与分辨率", "Displays"), tr!("选择要查看的远端屏幕，或更改该屏幕的分辨率。", "Select a remote display or change its resolution.")),
             (Self::FrameRate, tr!("帧率", "Frame rate"), tr!("设置被控端每秒最多发送多少帧。", "Set the maximum remote frame rate.")),
             (Self::Quality, tr!("画质", "Quality"), tr!("选择画质策略和桌面色深，或请求关键帧。", "Set the quality profile and desktop color depth, or request a keyframe.")),
+            (Self::Effects, tr!("画面增强", "Effects"), tr!("在本机生成中间帧或放大低分辨率画面。", "Generate intermediate frames or upscale video locally.")),
+            (Self::Controls, tr!("会话控制", "Session"), tr!("管理输入权限、远端声音和剪贴板。", "Manage input permissions, audio and clipboard sync.")),
+            (Self::Files, tr!("文件传输", "Files"), tr!("拖入发送到远端桌面，或在两端复制粘贴文件。", "Drop files onto the remote desktop or copy and paste between devices.")),
+            (Self::Advanced, tr!("连接方式", "Routing"), tr!("查看当前线路，或通过组织服务切换直连与中继。", "View the current route or switch between direct and relay connections through the organization service.")),
             (Self::VideoCodec, tr!("视频编码", "Video codec"), tr!("选择远端画面使用的编码方式。", "Choose how the remote desktop is encoded.")),
             (Self::Bitrate, tr!("码率", "Bitrate"), tr!("查看直连状态，或设置中继传输的码率上限。", "View direct connection status or set the relay bitrate limit.")),
-            (Self::Controls, tr!("操作", "Input"), tr!("管理剪贴板、仅观看模式和远控数据面板。", "Manage clipboard sync, view-only mode, and the remote session data panel.")),
-            (Self::Advanced, tr!("连接方式", "Routing"), tr!("查看当前线路，或通过组织服务切换直连与中继。", "View the current route or switch between direct and relay connections through the organization service.")),
-            (Self::Files, tr!("文件", "Files"), tr!("拖入发送到远端桌面，或在两端复制粘贴文件。", "Drop files onto the remote desktop or copy and paste between devices.")),
         ]
     }
 }
@@ -486,11 +489,9 @@ pub struct Session {
     #[cfg(windows)]
     synchronized_video: bool,
     #[cfg(windows)]
-    interpolate_video: Option<bool>,
+    interpolate_video: bool,
     #[cfg(windows)]
-    low_latency_video: bool,
-    #[cfg(windows)]
-    upscale_video: Option<bool>,
+    upscale_video: bool,
     #[cfg(windows)]
     automatic_video: automatic_video::AutomaticVideo,
     lock_after_disconnect: bool,
@@ -689,11 +690,9 @@ impl Session {
             #[cfg(windows)]
             synchronized_video: false,
             #[cfg(windows)]
-            interpolate_video: None,
+            interpolate_video: true,
             #[cfg(windows)]
-            low_latency_video: false,
-            #[cfg(windows)]
-            upscale_video: None,
+            upscale_video: true,
             #[cfg(windows)]
             automatic_video: Default::default(),
             lock_after_disconnect: false,
@@ -1742,7 +1741,7 @@ impl Session {
                     self.host_timings = timings;
                     #[cfg(windows)]
                     {
-                        let can_interpolate = self.interpolate_video != Some(false)
+                        let can_interpolate = self.interpolate_video
                             && self.interpolation_fits() && self.can_present_directly()
                             && self.gpu_video.effects_source() && self.automatic_video.controller_ready(Instant::now());
                         if self.automatic_video.observe_host(self.goal, timings, can_interpolate, limited) {
@@ -2054,8 +2053,7 @@ impl Session {
             let native = ready && !self.updating() && self.can_present_directly();
             let (motion, upscale) = self.video_effects(ctx, area, native);
             self.gpu_video.set_effects(motion, upscale);
-            (native && (self.low_latency_video || (self.view_only && self.synchronized_video) || motion || upscale))
-                .then_some(area)
+            native.then_some(area)
         };
         #[cfg(not(windows))]
         let direct_picture: Option<egui::Rect> = None;
@@ -2093,7 +2091,7 @@ impl Session {
             .show(ctx, |ui| self.picture(ui, input, dock.rect, unobstructed));
 
         if self.menu.is_some() {
-            let width = (screen.width() - 24.0).clamp(1.0, 540.0);
+            let width = (screen.width() - 24.0).clamp(1.0, 596.0);
             let (bounds, pivot) = chrome::panel_bounds(screen, dock.rect, width);
             let origin = pivot.pos_in_rect(&bounds);
             let panel = egui::Area::new(self.id.0.with("session-controls"))
@@ -2101,7 +2099,7 @@ impl Session {
                 .fade_in(false)
                 .pivot(pivot)
                 .fixed_pos(origin)
-                .default_size(egui::vec2(bounds.width(), bounds.height().min(530.0)))
+                .default_size(egui::vec2(bounds.width(), bounds.height().min(566.0)))
                 .constrain_to(bounds)
                 .show(ctx, |ui| {
                     menu::panel_frame(pal)
@@ -2213,10 +2211,9 @@ impl Session {
         if self.texture.handle.is_none() && !has_gpu {
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             self.gpu_video.paint(ui, ui.max_rect(), false);
-            super::toast::notice(
-                ui.ctx(),
-                tr!("正在等待画面", "Waiting for the remote screen…"),
-            );
+            if self.menu.is_none() {
+                super::toast::notice(ui.ctx(), tr!("正在等待画面", "Waiting for the remote screen…"));
+            }
             return None;
         }
         let available = ui.max_rect().shrink(gutter);
@@ -2257,17 +2254,16 @@ impl Session {
         rates: Option<RelayRates<'_>>,
     ) {
         let width = available.x.max(1.0);
-        let height = available.y.clamp(1.0, 456.0);
+        let height = available.y.clamp(1.0, 488.0);
         let palette = theme::palette();
         ui.set_width(width);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = if width >= 420.0 { 12.0 } else { 8.0 };
             ui.vertical(|ui| {
-                ui.set_width((width * 0.40).min(124.0));
-                // Keep all eight destinations visible at the minimum session
-                // height. Only the detail pane needs to scroll in this layout.
+                ui.set_width((width * 0.40).min(136.0));
+                let count = Section::menu().len() as f32;
                 let gap = (height / 100.0).floor().min(4.0);
-                let row_height = ((height - 7.0 * gap) / 8.0).floor().clamp(24.0, 44.0);
+                let row_height = ((height - (count - 1.0) * gap) / count).floor().clamp(21.0, 44.0);
                 ui.spacing_mut().item_spacing.y = gap;
                 ui.spacing_mut().interact_size.y = row_height;
                 egui::Frame::NONE
@@ -2304,6 +2300,7 @@ impl Session {
                             Section::Display => self.display_controls(ui),
                             Section::FrameRate => self.fps_controls(ui),
                             Section::Quality => self.quality_controls(ui),
+                            Section::Effects => self.presentation_controls(ui),
                             Section::VideoCodec => self.video_codec_controls(ui),
                             Section::Bitrate => self.bitrate_controls(ui, rates),
                             Section::Controls => self.operation_controls(ui),
@@ -2541,6 +2538,11 @@ impl Session {
     }
 
     fn fps_controls(&mut self, ui: &mut Ui) {
+        if toggle(ui, tr!("性能统计", "Performance overlay"), "", tr!("在画面右下角显示帧率、码率、往返延迟（RTT）和传输线路。", "Show frame rate, bitrate, round-trip latency (RTT), and route in the lower right."), self.overlay, true)
+        {
+            self.overlay = !self.overlay;
+        }
+        group_title(ui, tr!("目标帧率", "Target frame rate"));
         if let Some(hz) = self.host_timings.display_hz {
             ui.label(tr!(format!("被控端屏幕 {hz} Hz"), format!("Remote display {hz} Hz")));
         }
@@ -2549,7 +2551,7 @@ impl Session {
             ui.label(tr!(format!("采集新画面 {captured:.1} FPS"), format!("New frames captured {captured:.1} FPS")));
         }
         #[cfg(windows)]
-        if self.automatic_video.target(self.goal) < self.goal {
+        if supports_display_goal(self.peer.as_ref()) && self.automatic_video.target(self.goal) < self.goal {
             let fps = self.automatic_video.target(self.goal);
             ui.label(tr!(format!("编码负载高，正在以 {fps} FPS 为发送目标"), format!("High encoder load  sending target {fps} FPS")));
         }
@@ -2568,6 +2570,7 @@ impl Session {
     }
 
     fn quality_controls(&mut self, ui: &mut Ui) {
+        group_title(ui, tr!("画质偏好", "Quality preset"));
         for (label, profile, hint) in [
             (tr!("均衡", "Balanced"), Profile::Balanced, tr!("兼顾流畅度和色彩。带宽紧张时，可降低帧率或减少颜色。", "Balance motion and color. Limited bandwidth can reduce frame rate or colors.")),
             (tr!("省流", "Data saver"), Profile::DataSaver, tr!("优先节省带宽。默认使用标准色彩，带宽紧张时可加强压缩。", "Save bandwidth with standard color and stronger compression when needed.")),
@@ -2578,15 +2581,15 @@ impl Session {
                 self.tune();
             }
         }
-        ui.separator();
-        if row(ui, tr!("请求关键帧", "Request keyframe"), tr!("请求被控端发送一张可独立解码的画面，用于恢复残影或画面缺块。", "Request an independently decodable frame to clear stale or missing regions."), false, true)
+        group_title(ui, tr!("画面修复", "Troubleshooting"));
+        if row(ui, tr!("刷新画面", "Refresh picture"), tr!("请求被控端发送一张可独立解码的画面，用于恢复残影或画面缺块。", "Request an independently decodable frame to clear stale or missing regions."), false, true)
         {
             if let Some(handle) = &self.handle {
                 handle.request_keyframe();
             }
         }
         #[cfg(windows)]
-        if row(ui, tr!("恢复画面", "Recover picture"),
+        if row(ui, tr!("切换到桌面差分", "Use desktop delta"),
             tr!("重置解码器，本次连接切换到自适应桌面差分，绕过硬件视频路径。", "Reset decoding and switch this connection to adaptive desktop delta, bypassing hardware video."),
             false, self.handle.is_some() && self.desktop_available)
         {
@@ -2883,26 +2886,23 @@ impl Session {
     }
 
     fn operation_controls(&mut self, ui: &mut Ui) {
-        if row(ui, tr!("远控数据面板", "Remote session data"), tr!("在画面右下角显示帧率、码率、往返延迟（RTT）和传输线路。", "Show frame rate, bitrate, round-trip latency (RTT), and route in the lower right."), self.overlay, true)
-        {
-            self.overlay = !self.overlay;
-        }
+        group_title(ui, tr!("输入与声音", "Input and audio"));
         let Some(handle) = &self.handle else { return };
         let clipboard_hint = if self.view_only {
             tr!("退出「仅观看」后可以同步剪贴板。", "Turn off view only to sync the clipboard.")
         } else {
             tr!("控制此画面时同步两端剪贴板。双方支持时可同步文本、图片和文件。", "Sync text, images, and files while controlling the remote display, when supported by both devices.")
         };
-        if row(ui, tr!("自动同步剪贴板", "Sync clipboard"), clipboard_hint, self.clipboard, !self.view_only) {
+        if toggle(ui, tr!("同步剪贴板", "Sync clipboard"), tr!("文字、图片和文件", "Text, images and files"), clipboard_hint, self.clipboard, !self.view_only) {
             self.clipboard = !self.clipboard;
             handle.set_clipboard_sync(self.clipboard);
         }
         #[cfg(windows)]
-        if row(ui, tr!("播放远端声音", "Play remote audio"), tr!("在本机播放被控端的系统声音。", "Play the remote device's system audio here."), self.audio, true) {
+        if toggle(ui, tr!("远端声音", "Remote audio"), "", tr!("在本机播放被控端的系统声音。", "Play the remote device's system audio here."), self.audio, true) {
             self.audio = !self.audio;
             handle.set_audio(self.audio);
         }
-        if row(ui, tr!("仅观看", "View only"), tr!("只查看远端画面，同时停用远程键鼠、剪贴板同步和文件传输。", "View the screen with remote input, clipboard sync, and file transfers disabled."), self.view_only, true)
+        if toggle(ui, tr!("仅观看", "View only"), tr!("禁用远程输入和文件传输", "Disable input and transfers"), tr!("只查看远端画面，同时停用远程键鼠、剪贴板同步和文件传输。", "View the screen with remote input, clipboard sync, and file transfers disabled."), self.view_only, true)
         {
             self.view_only = !self.view_only;
             #[cfg(windows)]
@@ -2913,10 +2913,10 @@ impl Session {
                 handle.cancel_files();
             }
         }
-        self.presentation_controls(ui);
-        if row(
+        group_title(ui, tr!("断开连接", "On disconnect"));
+        if toggle(
             ui,
-            tr!("断开时锁定被控端", "Lock remote device on disconnect"),
+            tr!("锁定远端屏幕", "Lock remote screen"), "",
             tr!("与这台设备断开时，请求锁定它的系统桌面。", "Ask this device to lock its desktop when the session ends."),
             self.lock_after_disconnect,
             true,
@@ -2953,79 +2953,62 @@ impl Session {
         if !native || !self.gpu_video.effects_source() {
             return (false, false);
         }
-        let automatic = self.automatic_video.controller_ready(Instant::now());
-        let motion = self.interpolation_fits()
-            && self.interpolate_video.unwrap_or(automatic && self.automatic_video.steady_low_rate_candidate());
-        let meaningful_scale = area.width() * ctx.pixels_per_point() >= self.size[0] as f32 * 1.25;
-        let upscale = self.upscale_fits(ctx, area) && self.upscale_video.unwrap_or(automatic && meaningful_scale);
-        (motion, upscale)
+        (self.interpolate_video && self.interpolation_fits(),
+         self.upscale_video && self.upscale_fits(ctx, area))
     }
 
     #[cfg(windows)]
     fn presentation_controls(&mut self, ui: &mut Ui) {
-        let native = self.can_present_directly();
-        let shader = native && self.gpu_video.effects_source();
-        let native_required = tr!("需要全桌面硬件解码和 Windows 直接呈现。", "Requires full-desktop hardware decoding and Windows direct presentation.");
-        let shader_required = tr!("需要支持 D3D11 着色器的全桌面硬件视频。", "Requires full-desktop hardware video with D3D11 shader support.");
-        let view_required = tr!("先打开「仅观看」。", "Turn on View only first.");
-        let direct_hint = if native {
-            tr!("由 Windows 视频线程直接提交画面。可用 Ctrl+Alt+Space 打开控制中心。", "Presents video on a dedicated Windows thread. Press Ctrl+Alt+Space to open Controls.")
-        } else { native_required };
-        if row(ui, tr!("低延迟直接呈现", "Low-latency direct presentation"), direct_hint, self.low_latency_video, native) {
-            self.low_latency_video = !self.low_latency_video;
-        }
-
-        let sync_hint = if !native { native_required } else if !self.view_only { view_required } else {
-            tr!("按显示器刷新节奏提交画面，可能增加一个刷新周期的延迟。", "Synchronizes video to display refresh. It can add one refresh interval of delay.")
+        group_title(ui, tr!("本机画面增强", "Local video effects"));
+        let shader = self.can_present_directly() && self.gpu_video.effects_source();
+        let area = fitted_picture(ui.ctx().screen_rect(), self.size);
+        let unavailable = if self.window_view.scoped() {
+            tr!("仅支持完整桌面", "Full desktop only")
+        } else {
+            tr!("需要 GPU 硬件解码", "Hardware decoding required")
         };
-        if row(ui, tr!("同步显示刷新", "Sync to display refresh"), sync_hint, self.synchronized_video, native && self.view_only) {
+        let motion = shader && self.interpolation_fits();
+        let upscale = shader && self.upscale_fits(ui.ctx(), area);
+        let motion_detail = if !shader { unavailable } else if !motion {
+            tr!("输入最高 4K", "Up to 4K input")
+        } else { tr!("低帧率时生成中间帧", "Generate frames at low FPS") };
+        if toggle(ui, tr!("运动补帧", "Motion interpolation"), motion_detail,
+            tr!("在主控端生成中间帧。帧率稳定且偏低时生效，可能增加少量延迟。", "Generate frames locally at steady low frame rates. This can add latency."),
+            self.interpolate_video, motion) {
+            self.interpolate_video = !self.interpolate_video;
+        }
+        let detail = if !shader { unavailable } else if !upscale {
+            tr!("仅在放大时生效，最高 4K", "Enlarge video up to 4K")
+        } else { tr!("放大低分辨率画面", "Upscale smaller video") };
+        if toggle(ui, tr!("FSR 1 超分", "FSR 1 upscaling"), detail,
+            tr!("使用 AMD FSR 1 放大到主控窗口大小。原尺寸显示时不处理。", "AMD FSR 1 upscales to the viewer size. Native-size video is unchanged."),
+            self.upscale_video, upscale) {
+            self.upscale_video = !self.upscale_video;
+        }
+        if self.view_only && toggle(ui, tr!("垂直同步", "VSync"), tr!("仅观看模式", "View only"),
+            tr!("减少画面撕裂，可能增加一帧延迟。", "Reduce tearing at the cost of up to one frame of latency."),
+            self.synchronized_video, self.can_present_directly()) {
             self.synchronized_video = !self.synchronized_video;
             self.gpu_video.synchronize(self.synchronized_video);
         }
-
-        let interpolation_fits = self.interpolation_fits();
-        let area = fitted_picture(ui.ctx().screen_rect(), self.size);
-        let (motion, upscale) = self.video_effects(ui.ctx(), area, native);
-        let motion_hint = if !shader { shader_required } else if !interpolation_fits {
-            tr!("源画面需为 3840×2160 或更小。", "Requires a source of 3840×2160 or smaller.")
+        ui.add_space(6.0);
+        if !shader {
+            ui.label(tr!("灰色开关保留偏好。切换到支持硬件解码的完整桌面后自动应用。", "Dimmed switches retain your preference. Use a hardware-decoded desktop to apply effects."));
         } else {
-            tr!("键鼠操作时也可使用。低帧率稳定时生成中间帧，17 FPS 时最新画面最多延后约 44 ms，30 FPS 时约 17 ms。", "Works during remote input. Generates frames at steady low frame rates and delays the latest image by up to 44 ms at 17 FPS or 17 ms at 30 FPS.")
-        };
-        if row(ui, tr!("运动补帧", "Motion interpolation"), motion_hint, self.interpolate_video.unwrap_or(motion),
-               shader && interpolation_fits) {
-            self.interpolate_video = Some(!self.interpolate_video.unwrap_or(motion));
-        }
-
-        let upscale_fits = self.upscale_fits(ui.ctx(), area);
-        let upscale_hint = if !shader { shader_required } else if !upscale_fits {
-            tr!("仅在放大时生效，最高输出 4K。可选较低的远端分辨率，再放大主控窗口。", "Applies only when enlarging the picture, up to 4K. Select a lower remote resolution and enlarge the controller window.")
-        } else {
-            tr!("用 AMD FSR 1 放大硬件解码画面。", "Upscales hardware-decoded video with AMD FSR 1.")
-        };
-        if row(ui, tr!("FSR 1 超分", "FSR 1 upscaling"), upscale_hint, self.upscale_video.unwrap_or(upscale), shader && upscale_fits) {
-            self.upscale_video = Some(!self.upscale_video.unwrap_or(upscale));
-        }
-        if (self.interpolate_video.is_some() || self.upscale_video.is_some())
-            && row(ui, tr!("恢复自动视频效果", "Restore automatic video effects"), "", false, true) {
-            self.interpolate_video = None;
-            self.upscale_video = None;
+            ui.label(tr!("关闭控制中心后生效。", "Effects resume when you close Controls."));
         }
     }
 
     #[cfg(not(windows))]
     fn presentation_controls(&self, ui: &mut Ui) {
-        let hint = tr!("当前主控平台尚未提供此视频模式。", "This video mode is unavailable on the current controller platform.");
-        row(ui, tr!("运动补帧", "Motion interpolation"), hint, false, false);
-        row(ui, tr!("视频超分", "Video upscaling"), hint, false, false);
+        group_title(ui, tr!("本机画面增强", "Local video effects"));
+        let hint = tr!("当前平台不支持手动切换", "Manual control unavailable");
+        toggle(ui, tr!("运动补帧", "Motion interpolation"), hint, hint, false, false);
+        toggle(ui, tr!("视频超分", "Video upscaling"), hint, hint, false, false);
     }
 
     fn file_controls(&mut self, ui: &mut Ui) {
         let Some(handle) = &self.handle else { return };
-        if let Some(progress) = handle.download_progress() {
-            ui.label(RichText::new(progress).strong());
-        } else if let Some((_, message)) = &self.file_notice {
-            ui.label(message);
-        }
         let busy = handle.transferring();
         let enabled = !busy && !self.view_only && self.handover.is_none();
         let unavailable = if self.handover.is_some() {
@@ -3037,59 +3020,69 @@ impl Session {
         } else {
             None
         };
+        group_title(ui, tr!("文件传输", "Transfer files"));
+        if let Some(progress) = handle.download_progress() {
+            ui.label(RichText::new(progress).strong().color(theme::color(theme::palette().ink)));
+        } else if let Some((_, message)) = &self.file_notice {
+            ui.label(message);
+        } else if busy {
+            ui.label(tr!("正在传输…", "Transferring…"));
+        }
+        if busy {
+            if row(ui, tr!("取消传输", "Cancel transfer"), tr!("远程连接将保持。", "Keep the session connected."), false, true) {
+                handle.cancel_files();
+            }
+        } else if let Some(reason) = unavailable {
+            ui.label(reason);
+        }
         #[cfg(windows)]
-        let elevated = crate::server::input_elevation::current_process_elevation() == Ok(true);
-        #[cfg(not(windows))]
-        let elevated = false;
-        let send_hint = unavailable.unwrap_or(if elevated {
-            tr!("当前窗口是手动以管理员身份打开的。可点击选择文件；正常启动 RCRemote 即可同时使用拖放和后台管理员窗口控制。", "This window was opened as administrator. Click to choose files; a normal RCRemote launch supports both drag/drop and elevated-window control through the installed service.")
-        } else if cfg!(windows) {
-            tr!("选择文件，或将文件拖入远程窗口。新版被控端会保存到桌面，同名自动编号。", "Choose files or drop them onto the remote window to save them on the updated host’s desktop.")
-        } else {
-            tr!("请将本机文件拖入远程画面窗口发送。", "Drop a local file on the remote screen to send it.")
-        });
-        if row(ui, tr!("发送到远端桌面…", "Send to remote desktop…"), send_hint, false, enabled && cfg!(windows)) {
-            self.pick_files_requested = Some(handle.session);
-        }
-        if cfg!(windows) && !self.view_only {
-            if row(ui, tr!("双向复制粘贴", "Copy and paste both ways"),
-                tr!("两端均支持时，在一端复制文件，在另一端的目标位置粘贴。", "Copy files on one device and paste at the destination on the other when supported."),
-                self.clipboard, true) {
-                self.clipboard = !self.clipboard;
-                handle.set_clipboard_sync(self.clipboard);
-            }
-            ui.label(tr!("在远端选中文件按 Ctrl+C，回本机按 Ctrl+V。", "Press Ctrl+C on remote files, then Ctrl+V locally."));
-        }
-        let refresh_hint = if self.view_only {
-            tr!("退出「仅观看」后可以查看远端共享文件。", "Turn off view only to view remote shared files.")
-        } else {
-            tr!("重新读取被控端共享目录，更新可下载的文件列表。", "Refresh the list of downloadable files in the remote Shared folder.")
-        };
-        if row(ui, tr!("旧版共享文件", "Legacy shared files"), refresh_hint, false, !self.view_only) {
-            handle.query_shared_files();
-        }
-        if row(ui, tr!("打开本机保存位置", "Open local destination"), tr!("在本机的文件管理器中查看收到的文件。", "View received files in your local file manager."), false, true)
         {
+            let send = MenuRow { icon: MenuIcon::Files, style: menu::RowStyle::Filled, ..Default::default() };
+            if send.show(ui, tr!("发送文件", "Send files"), unavailable.unwrap_or(tr!("选择本机文件发送到远端桌面。", "Choose local files to send to the remote desktop.")), false, enabled).clicked() {
+                self.pick_files_requested = Some(handle.session);
+            }
+        }
+        let folder = MenuRow { icon: MenuIcon::Files, style: menu::RowStyle::Outlined, ..Default::default() };
+        if folder.show(ui, tr!("打开接收文件夹", "Open received files"), tr!("查看本机收到的文件。", "Show files received on this computer."), false, true).clicked() {
             if let Err(error) = super::open_folder(&crate::paths::direct_dir()) {
-                self.status = tr!(format!("无法打开保存位置 / {error}"), format!("Could not open the destination / {error}"));
+                self.file_notice = Some((Instant::now(), tr!(format!("无法打开接收文件夹  {error}"), format!("Could not open folder  {error}"))));
             }
         }
-        if busy && row(ui, tr!("取消当前传输", "Cancel transfer"), tr!("停止正在进行的文件传输，远程连接继续。", "Stop the transfer and keep the remote session open."), false, true)
-        {
-            handle.cancel_files();
-        }
-        if let Some(files) = &self.files {
-            for (name, size) in files {
-                let help = unavailable.unwrap_or(tr!("将这个文件下载到本机桌面。", "Download this file to the local desktop."));
-                let hint = tr!(format!("{help}\n{name}（{size} 字节）"), format!("{help}\n{name} ({size} bytes)"));
-                if ui
-                    .push_id(name, |ui| row(ui, &tr!(format!("下载 {name}  {size} B"), format!("Download {name}  {size} B")), &hint, false, enabled))
-                    .inner
-                    && handle.download_file(name.clone())
-                {
-                    self.status.clear();
+        if !self.view_only {
+            ui.add_space(4.0);
+            #[cfg(windows)]
+            if crate::server::input_elevation::current_process_elevation() == Ok(true) {
+                ui.label(tr!("管理员窗口请用“发送文件”，拖放可能受限。", "Use Send files in elevated windows. Drag and drop may be blocked."));
+            } else {
+                ui.label(tr!("拖入文件即可发送到远端桌面。", "Drop files here to send them to the remote desktop."));
+            }
+            #[cfg(not(windows))]
+            ui.label(tr!("拖入文件即可发送到远端桌面。", "Drop files here to send them to the remote desktop."));
+            #[cfg(windows)]
+            if self.clipboard {
+                ui.label(tr!("也可在一端复制文件，在另一端粘贴。", "You can also copy files on one device and paste on the other."));
+            } else {
+                ui.label(tr!("如需复制粘贴，请在会话控制中开启同步剪贴板。", "Enable clipboard sync in Session to copy and paste."));
+            }
+            ui.add_space(6.0);
+            ui.collapsing(tr!("远端共享目录", "Remote shared folder"), |ui| {
+                if row(ui, tr!("刷新文件列表", "Refresh files"), "", false, enabled) {
+                    handle.query_shared_files();
                 }
-            }
+                if let Some(files) = &self.files {
+                    for (name, size) in files {
+                        let help = unavailable.unwrap_or(tr!("将这个文件下载到本机桌面。", "Download this file to the local desktop."));
+                        let hint = tr!(format!("{help}\n{name}（{size} 字节）"), format!("{help}\n{name} ({size} bytes)"));
+                        if ui
+                            .push_id(name, |ui| row(ui, &tr!(format!("下载 {name}  {size} B"), format!("Download {name}  {size} B")), &hint, false, enabled))
+                            .inner
+                            && handle.download_file(name.clone())
+                        {
+                            self.status.clear();
+                        }
+                    }
+                }
+            });
         }
     }
 
@@ -3296,6 +3289,21 @@ fn fitted_picture(available: egui::Rect, size: [u32; 2]) -> egui::Rect {
     let [width, height] = size.map(|value| value.max(1) as f32);
     let scale = (available.width() / width).min(available.height() / height);
     egui::Rect::from_center_size(available.center(), egui::vec2(width, height) * scale)
+}
+
+fn group_title(ui: &mut Ui, title: &str) {
+    ui.add_space(3.0);
+    ui.label(RichText::new(title).size(15.0).strong().color(theme::color(theme::palette().ink)));
+    ui.add_space(3.0);
+}
+
+fn toggle(ui: &mut Ui, label: &str, detail: &str, hint: &str, on: bool, enabled: bool) -> bool {
+    MenuRow {
+        style: menu::RowStyle::Switch,
+        detail,
+        height: if detail.is_empty() { 42.0 } else { 56.0 },
+        ..Default::default()
+    }.show(ui, label, hint, on, enabled).clicked()
 }
 
 fn row(ui: &mut Ui, label: &str, message: &str, selected: bool, enabled: bool) -> bool {
@@ -3679,6 +3687,32 @@ pub(super) mod tests {
             assert!(old_slot.lock().unwrap().is_none());
             assert_eq!(session.size, [2, 2]);
         }
+    }
+
+    #[test]
+    fn controls_keep_file_actions_and_video_effects_separate() {
+        let ctx = Context::default();
+        theme::load_fonts(&ctx);
+        let (mut session, _peer, _relay) = live_relay_session();
+        let mut draw = |section, time| {
+            session.menu = Some(section);
+            ctx.run(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(628.0, 570.0))),
+                time: Some(time), ..Default::default()
+            }, |ctx| { session.draw(ctx, None); })
+        };
+        draw(Section::Controls, 0.0);
+        let controls = draw(Section::Controls, 0.1);
+        assert!(visible_text(&controls, "同步剪贴板").is_some());
+        assert!(visible_text(&controls, "运动补帧").is_none());
+        let files = draw(Section::Files, 0.2);
+        assert!(visible_text(&files, "打开接收文件夹").is_some());
+        #[cfg(windows)]
+        assert!(visible_text(&files, "发送文件").is_some());
+        assert!(visible_text(&files, "同步剪贴板").is_none());
+        let effects = draw(Section::Effects, 0.3);
+        assert!(visible_text(&effects, "运动补帧").is_some());
+        assert!(visible_text(&effects, "仅观看").is_none());
     }
 
     #[test]
@@ -5352,16 +5386,16 @@ pub(super) mod tests {
             })
         };
         let output = draw(&mut session, 0.0, vec![]);
-        for (index, name) in ["低延迟直接呈现", "同步显示刷新", "运动补帧", "FSR 1 超分"].into_iter().enumerate() {
+        for (index, name) in ["垂直同步", "运动补帧", "FSR 1 超分"].into_iter().enumerate() {
             let position = visible_text(&output, name).unwrap().center();
             let time = index as f64 + 1.0;
             draw(&mut session, time, vec![Event::PointerMoved(position), pointer(position, true)]);
             draw(&mut session, time + 0.01, vec![pointer(position, false)]);
         }
         let hover = draw(&mut session, 6.0, vec![]);
-        assert!(visible_text(&hover, "需要支持 D3D11 着色器的全桌面硬件视频。").is_some());
-        assert!(!session.low_latency_video && !session.synchronized_video);
-        assert_eq!((session.interpolate_video, session.upscale_video), (None, None));
+        assert!(visible_text(&hover, "需要 GPU 硬件解码").is_some());
+        assert!(!session.synchronized_video);
+        assert!(session.interpolate_video && session.upscale_video);
     }
 
     #[test]

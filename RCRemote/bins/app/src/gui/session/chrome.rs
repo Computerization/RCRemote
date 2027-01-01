@@ -342,7 +342,18 @@ impl Session {
             let count = if self.window_view.scoped() { 3.0 } else { 2.0 };
             let available = ui.available_width();
             let gap = ui.spacing().item_spacing.x;
-            let width = ((available - (count - 1.0) * gap) / count).clamp(1.0, 130.0);
+            let show_title = available >= 470.0 && !windows;
+            let title_space = if show_title { 110.0 } else { 0.0 };
+            let width = ((available - title_space - (count - 1.0) * gap) / count).clamp(1.0, 116.0);
+            if show_title {
+                ui.allocate_ui(egui::vec2(title_space - gap, 36.0), |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(egui::RichText::new(tr!("控制中心", "Controls")).size(17.0).strong()
+                            .color(theme::color(theme::palette().ink)));
+                    });
+                });
+                ui.add_space((available - title_space - count * width - (count - 1.0) * gap).max(0.0));
+            }
             let action = |icon| MenuRow {
                 icon,
                 width,
@@ -375,7 +386,7 @@ impl Session {
                     self.show_window_picker();
                 }
             }
-            ui.add_space((available - count * width - (count - 1.0) * gap).max(0.0));
+            if !show_title { ui.add_space((available - count * width - (count - 1.0) * gap).max(0.0)); }
             let label = if fullscreen {
                 tr!("退出全屏", "Exit full screen")
             } else {

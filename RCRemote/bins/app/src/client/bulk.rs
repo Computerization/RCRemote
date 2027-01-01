@@ -48,7 +48,8 @@ pub(super) fn dispatch(
         let kind = MsgType::from_u16(f.msg_type).unwrap();
         let id = f.seq;
         let mut incoming = out.incoming_clipboard_files.lock().unwrap();
-        let enabled = out.clipboard_files.load(Ordering::Acquire)
+        let enabled = out.clipboard_files_enabled.load(Ordering::Acquire)
+            && out.clipboard_files.load(Ordering::Acquire)
             && super::CLIPBOARD_FOCUS.lock().unwrap().can_receive_files(event_session);
         if kind == MsgType::ClipboardFiles && enabled {
             out.clipboard_epoch.fetch_add(1, Ordering::AcqRel);
@@ -117,6 +118,7 @@ pub(super) fn dispatch(
             | MsgType::FileOffer
             | MsgType::FileChunk
             | MsgType::FileDone
+            | MsgType::FileCancel
             | MsgType::FileResult),
         ) if f.seq & DOWNLOAD_FLAG != 0 => {
             let mut download = transfers.download.lock().unwrap();
@@ -125,16 +127,20 @@ pub(super) fn dispatch(
                 download.publish(events, event_session, id, message);
             }
         }
-        Some(kind @ (MsgType::FileAccept | MsgType::FileResult)) => {
+        Some(kind @ (MsgType::FileAccept | MsgType::FileResult | MsgType::FileCancel)) => {
             if let Some((id, tx)) = &*transfers.replies.lock().unwrap() {
                 if *id == f.seq {
-                    let reply = transfer::reply(kind, &f.payload);
-                    if matches!(reply, transfer::Reply::Accepted { .. }) {
-                        // The accepted offer follows the previous chunks on the same
-                        // ordered stream, even if their credit Pong never arrived.
+                    let reply = if kind == MsgType::FileCancel {
+                        transfer::Reply::Failed(crate::tr!("远端取消了文件发送", "The remote device cancelled the upload").into())
+                    } else {
+                        transfer::reply(kind, &f.payload)
+                    };
+                    let reset_credit = matches!(reply, transfer::Reply::Accepted { .. } | transfer::Reply::Failed(_));
+                    let _ = tx.send(reply);
+                    if reset_credit {
+                        // An accepted offer or a transfer failure supersedes the pending Pong.
                         out.file_credit.reset();
                     }
-                    let _ = tx.send(reply);
                 }
             }
         }

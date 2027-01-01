@@ -263,22 +263,93 @@ pub(crate) fn send_one_with_preparation(
     report_preparation: bool,
     progress: impl Fn(u64, u64),
 ) -> Result<Option<String>, String> {
-    let mut file = File::open(path).map_err(|error| format!("打开文件失败（{error}）"))?;
+    send_one_checked(
+        path,
+        send,
+        responses,
+        cancelled,
+        report_preparation,
+        false,
+        progress,
+    )
+    .map_err(|error| error.detail)
+}
+
+#[derive(Debug)]
+pub(crate) struct SendFailure {
+    pub(crate) stage: &'static str,
+    pub(crate) reason: &'static str,
+    pub(crate) detail: String,
+    pub(crate) os_code: Option<i32>,
+}
+
+impl SendFailure {
+    pub(crate) fn new(
+        stage: &'static str,
+        reason: &'static str,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            stage,
+            reason,
+            detail: detail.into(),
+            os_code: None,
+        }
+    }
+
+    pub(crate) fn source_io(stage: &'static str, error: std::io::Error) -> Self {
+        let reason = match error.kind() {
+            std::io::ErrorKind::NotFound => "source_missing",
+            std::io::ErrorKind::PermissionDenied => "source_access_denied",
+            _ => "source_io",
+        };
+        let os_code = error.raw_os_error();
+        Self {
+            os_code,
+            ..Self::new(stage, reason, error.to_string())
+        }
+    }
+}
+
+pub(crate) fn send_one_checked(
+    path: &Path,
+    send: &impl Fn(MsgType, Vec<u8>) -> Result<(), String>,
+    responses: &Receiver<Reply>,
+    cancelled: &AtomicBool,
+    report_preparation: bool,
+    require_save: bool,
+    progress: impl Fn(u64, u64),
+) -> Result<Option<String>, SendFailure> {
+    let mut file = File::open(path).map_err(|error| {
+        let detail = format!("打开文件失败（{error}）");
+        SendFailure {
+            detail,
+            ..SendFailure::source_io("open", error)
+        }
+    })?;
     if !file
         .metadata()
-        .map_err(|error| error.to_string())?
+        .map_err(|error| SendFailure::source_io("metadata", error))?
         .is_file()
     {
-        return Err("请选择普通文件".into());
+        return Err(SendFailure::new(
+            "metadata",
+            "unsupported_file",
+            "请选择普通文件",
+        ));
     }
     progress(0, 1);
     let is_cancelled = || cancelled.load(Ordering::Acquire);
-    let read_error = |error: std::io::Error| {
+    let stopped = || SendFailure::new("send", "cancelled", "文件传输已取消");
+    let read_error = |stage, error| {
         if is_cancelled() {
-            "文件传输已取消".into()
+            stopped()
         } else {
-            error.to_string()
+            SendFailure::source_io(stage, error)
         }
+    };
+    let send_frame = |kind, stage, payload| {
+        send(kind, payload).map_err(|error| SendFailure::new(stage, "write_failed", error))
     };
     let mut last_report = None;
     let mut buffer = vec![0; SEND_CHUNK];
@@ -290,35 +361,47 @@ pub(crate) fn send_one_with_preparation(
         }
         Ok(())
     })
-    .map_err(read_error)?;
+    .map_err(|error| read_error("checksum", error))?;
     file.seek(SeekFrom::Start(0))
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| SendFailure::source_io("seek", error))?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or("文件名无法编码")?;
+        .ok_or_else(|| SendFailure::new("offer", "invalid_name", "文件名无法编码"))?;
     let mut offer = Writer::new();
     offer.str(&sanitize_filename(name)).u64(size).u32(crc);
     if is_cancelled() {
-        return Err("文件传输已取消".into());
+        return Err(stopped());
     }
-    send(MsgType::FileOffer, offer.finish())?;
-    let confirmed_save = match wait(responses, cancelled)? {
+    send_frame(MsgType::FileOffer, "offer", offer.finish())?;
+    let confirmed_save = match wait(responses, cancelled, "accept")? {
         Reply::Accepted { confirmed_save } => confirmed_save,
-        Reply::Failed(error) => return Err(error),
-        Reply::Saved(_) => return Err("收到意外的文件确认".into()),
+        Reply::Failed(error) => return Err(SendFailure::new("accept", "peer_rejected", error)),
+        Reply::Saved(_) => return Err(unexpected_reply("accept")),
     };
+    if require_save && !confirmed_save {
+        return Err(SendFailure::new(
+            "accept",
+            "save_ack_unsupported",
+            "对端未承诺确认文件保存",
+        ));
+    }
     let mut seq = 0u32;
     let mut sent = 0u64;
     let mut sent_crc = 0;
     let mut last_percent = 0;
     loop {
         if let Ok(Reply::Failed(error)) = responses.try_recv() {
-            return Err(error);
+            return Err(SendFailure::new("chunk", "peer_rejected", error));
         }
-        let n = read_chunk_until(&mut file, &mut buffer, is_cancelled).map_err(read_error)?;
+        let n = read_chunk_until(&mut file, &mut buffer, is_cancelled)
+            .map_err(|error| read_error("read", error))?;
         if n as u64 != (size - sent).min(SEND_CHUNK as u64) {
-            return Err("源文件大小已更改".into());
+            return Err(SendFailure::new(
+                "read",
+                "source_changed",
+                "源文件大小已更改",
+            ));
         }
         if n == 0 {
             break;
@@ -329,9 +412,9 @@ pub(crate) fn send_one_with_preparation(
         };
         chunk.u32(seq).bytes(&buffer[..n]);
         if is_cancelled() {
-            return Err("文件传输已取消".into());
+            return Err(stopped());
         }
-        send(MsgType::FileChunk, chunk.finish())?;
+        send_frame(MsgType::FileChunk, "chunk", chunk.finish())?;
         seq = seq.wrapping_add(1);
         sent += n as u64;
         let percent = sent.saturating_mul(100) / size.max(1);
@@ -341,37 +424,55 @@ pub(crate) fn send_one_with_preparation(
         }
     }
     if sent_crc != crc {
-        return Err("源文件内容已更改".into());
+        return Err(SendFailure::new(
+            "checksum",
+            "source_changed",
+            "源文件内容已更改",
+        ));
     }
     if is_cancelled() {
-        return Err("文件传输已取消".into());
+        return Err(stopped());
     }
     let mut done = Writer::new();
     done.u64(sent).u32(crc);
-    send(MsgType::FileDone, done.finish())?;
+    send_frame(MsgType::FileDone, "done", done.finish())?;
     if confirmed_save {
-        match wait(responses, cancelled)? {
+        match wait(responses, cancelled, "save")? {
             Reply::Saved(location) => return Ok(Some(location)),
-            Reply::Failed(error) => return Err(error),
-            _ => return Err("收到意外的文件确认".into()),
+            Reply::Failed(error) => return Err(SendFailure::new("save", "peer_rejected", error)),
+            _ => return Err(unexpected_reply("save")),
         }
     }
     Ok(None)
 }
 
-fn wait(responses: &Receiver<Reply>, cancelled: &AtomicBool) -> Result<Reply, String> {
+fn unexpected_reply(stage: &'static str) -> SendFailure {
+    SendFailure::new(stage, "unexpected_reply", "收到意外的文件确认")
+}
+
+fn wait(
+    responses: &Receiver<Reply>,
+    cancelled: &AtomicBool,
+    stage: &'static str,
+) -> Result<Reply, SendFailure> {
     let start = std::time::Instant::now();
     while start.elapsed() < Duration::from_secs(8) && !cancelled.load(Ordering::Acquire) {
         match responses.recv_timeout(Duration::from_millis(100)) {
             Ok(reply) => return Ok(reply),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(_) => return Err("文件传输连接已断开".into()),
+            Err(_) => {
+                return Err(SendFailure::new(
+                    stage,
+                    "disconnected",
+                    "文件传输连接已断开",
+                ))
+            }
         }
     }
     Err(if cancelled.load(Ordering::Acquire) {
-        "文件传输已取消".into()
+        SendFailure::new(stage, "cancelled", "文件传输已取消")
     } else {
-        "远端文件确认超时".into()
+        SendFailure::new(stage, "ack_timeout", "远端文件确认超时")
     })
 }
 

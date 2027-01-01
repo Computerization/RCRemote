@@ -28,9 +28,9 @@ If clicks fail only in elevated windows, install machine Setup v1.8.84 or later 
 
 ## Windows interpolation and upscaling
 
-Windows controllers select interpolation and upscaling automatically based on host encoding time, local decoding and presentation. Both effects run on the controller, while the network carries the encoded source video. For full-desktop hardware video, use **Control Center → Input** to override either effect or restore automatic behavior. Motion interpolation supports steady low-rate sources up to 4K and delays the latest picture by about 17 ms at 30 FPS. FSR 1 applies when the controller window enlarges the picture, up to a 4K output. The **Frame rate** page shows the remote display refresh rate and the rate of new captures when the host reports them.
+On Windows, motion interpolation and FSR 1 upscaling are on by default. Use **Controls → Effects** to turn either off. Both run locally and require compatible hardware decoding in a full-desktop session. Motion interpolation works with steady low-rate sources up to 4K and adds about 17 ms at 30 FPS. FSR 1 only applies when enlarging a picture, up to 4K output. With both devices updated, adaptive streaming leaves the selected virtual display refresh rate unchanged.
 
-For presentation alone, try **Low-latency direct presentation**, which sends full-desktop hardware-decoded video through a dedicated presentation thread. Move the pointer to the floating button or press `Ctrl+Alt+Space` to open Control Center. Unavailable modes are disabled. Hover over one to see why.
+Press `Ctrl+Alt+Space` or click the floating button to open Controls. Disabled effects retain their settings and show what they require.
 
 With a presentation option enabled, move the pointer to the Control Center button to reveal it, or press `Ctrl+Alt+Space` to open the controls. Opening the menu, showing the statistics panel, or displaying a notification returns the picture to standard presentation.
 
@@ -159,10 +159,10 @@ On the controller, enter **`relay://relay.example.net:9100/MY-ROOM EXAMPLE-REPLA
 
 ## Using a session
 
-- **Input** enables clipboard sync by default. Copy on one computer and paste on the other. The menu also offers view-only mode, remote audio playback, and locking the host on disconnect. Remote audio is off by default.
+- **Session** enables clipboard sync by default. Copy on one computer and paste on the other. The menu also offers view-only mode, remote audio playback, and locking the host on disconnect. Remote audio is off by default.
 - **Direct transfers** — Drop files into the session to save them on the updated host's desktop. Duplicate names receive a number. The receipt shows the final name after verification. If no desktop is available, files go to Received.
-- **Copy and paste** — With clipboard sync enabled on both Windows devices, copy files on one and paste at the destination on the other. Files shows the last transfer status and loads legacy shares on demand. For a specific folder, press Ctrl+C on the source and Ctrl+V at the destination. Update both devices to see the final name. Older hosts still save to Received.
-- **Controls** lets you change quality and bitrate. **Displays** lists host display modes and lets you choose one or all monitors. **Input → Remote session data** shows the route, frame rate, bitrate, and round-trip time.
+- **Copy and paste** — With clipboard sync enabled on both Windows devices, copy files on one and paste at the destination on the other. Use Files to send files, open the received files folder or check transfer status. Expand Remote shared folder to list downloads. For a specific folder, press Ctrl+C on the source and Ctrl+V at the destination. Update both devices to see the final name. Older hosts still save to Received.
+- **Controls** lets you change quality and bitrate. **Displays** lists host display modes and lets you choose one or all monitors. **Frame rate → Performance overlay** shows the route, frame rate, bitrate, and round-trip time.
 - Move the pointer to the top center of the picture to reveal the floating controls. Toggle full screen with **Full screen** or Ctrl+Alt+F11. Open Controls with Ctrl+Alt+Space. Closing the session window disconnects it.
 - **Window mode** — Update the controller and a Windows host with Windows Graphics Capture to v1.9.1, then open **Windows** from the floating controls and select a running app. A teal outline identifies the remote window. Drag its local edges to resize the app within the limits it supports, and use the controller's input method to compose Pinyin and choose candidates. Select another app to open an independent view. One session supports up to four apps. **Close view** on an additional window closes that view. Use **Remote desktop** for system prompts, certain floating menus, and route changes. Windows and applications can restrict capture of protected content.
 - Clipboard sync supports Unicode text and, when supported by both endpoints, screenshots. You can also send files through the **Files** menu.
@@ -243,7 +243,7 @@ Two-device sessions, public NAT traversal, use on Mac hardware and a full cross-
 | True Color | A separate switch requests richer color. Check the stats overlay for the active color mode. |
 | Refresh Screen | Requests one full frame to clear stale or missing areas. |
 
-**Paste a screenshot** — Enable clipboard sync under Operations, take a screenshot on the controller, focus the target session and paste into an app that accepts images. This also works with a screenshot copied before connecting. Windows reads PNG, DIB, DIBV5 and BMP clipboard data. Peers that both support chunking transfer large images losslessly. The host waits until the complete image is on its clipboard before pasting. If the clipboard stays busy, it skips that paste. Each background session keeps its pending copy separate from the controller’s current clipboard.
+**Paste a screenshot** — Enable clipboard sync under Session, take a screenshot on the controller, focus the target session and paste into an app that accepts images. This also works with a screenshot copied before connecting. Windows reads PNG, DIB, DIBV5 and BMP clipboard data. Peers that both support chunking transfer large images losslessly. The host waits until the complete image is on its clipboard before pasting. If the clipboard stays busy, it skips that paste. Each background session keeps its pending copy separate from the controller’s current clipboard.
 
 **Input and updates** — The Windows close confirmation takes exclusive input. Clicking its backdrop or pressing Esc dismisses the dialog without activating the page behind it. Typing directly after an IME commit preserves both inputs in order, including a Chinese character followed by `a`. With the new Windows updater, a failed replacement or failed startup automatically restores and reopens the previous version.
 

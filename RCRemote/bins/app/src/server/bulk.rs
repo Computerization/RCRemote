@@ -3,12 +3,13 @@ use super::{
 };
 use crate::clip_files;
 use crate::clip_sync::{send_parts, ClipboardSync};
+use crate::transfer::DirectReceive as RecvState;
 use crate::transfer::{self, DOWNLOAD_FLAG};
 use rcremote::clipboard::WriteReceipt;
-use crate::transfer::DirectReceive as RecvState;
 use rcremote::net::{ConnReader, ConnWriter};
 use rcremote::proto::{Frame, MsgType, Writer, DOWNLOAD_PROGRESS_QUERY};
 use rcremote::{info, util, warn2};
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -249,9 +250,11 @@ impl Traffic {
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = cancelled.clone();
         let alive = paste.alive.clone();
+        let control = paste.control.clone();
         let writer = writer.clone();
         let session = self.session;
         let thread = thread::spawn(move || {
+            let socket_error = Cell::new(None);
             let send = |kind, payload| {
                 let mut writer = writer.lock().unwrap();
                 // A cancelled worker may still have been waiting for the shared writer.
@@ -260,14 +263,24 @@ impl Traffic {
                 }
                 writer
                     .send(&Frame::new(kind, id, payload))
-                    .inspect_err(|_| writer.shutdown())
+                    .inspect_err(|error| {
+                        socket_error.set(Some(error.kind()));
+                        writer.shutdown();
+                    })
                     .map_err(|error| error.to_string())
             };
-            if clip_files::send_batch(paths, send, responses, &stop).is_err()
-                && !stop.load(Ordering::Acquire)
-                && alive.load(Ordering::Acquire)
-            {
-                warn2!("[host:{session:016x}] clipboard_file_send_failed");
+            if let Err(error) = clip_files::send_batch_checked(paths, send, responses, &stop) {
+                let socket_error = socket_error.get();
+                if stop.load(Ordering::Acquire) && socket_error.is_none() {
+                    return;
+                }
+                let stage = error.stage;
+                let reason = clip_files::reason(&error);
+                let os_code = error.os_code;
+                warn2!("[host:{session:016x}] clipboard_file_send_failed transfer={id} stage={stage} reason={reason} os_code={os_code:?} socket_error={socket_error:?}");
+                // A bulk write failure can end the session concurrently. The
+                // control stream can still carry the transfer error if available.
+                let _ = send_error(&control, id, clip_files::user_message(&error));
             }
         });
         self.file_clipboard_send = Some(ClipboardFileSend {
@@ -414,7 +427,21 @@ impl Traffic {
                     .filter(|job| job.id == frame.seq)
                 {
                     if kind == MsgType::FileCancel {
+                        let running = !job.thread.is_finished();
                         self.file_clipboard_send = None;
+                        if running {
+                            warn2!("[host:{session:016x}] clipboard_file_send_cancelled transfer={} reason=peer_cancelled", frame.seq);
+                            if let Some(paste) = paste {
+                                let _ = send_error(
+                                    &paste.control,
+                                    frame.seq,
+                                    crate::tr!(
+                                        "对端取消了剪贴板文件接收，请使目标窗口保持活动并重新复制。",
+                                        "The receiver cancelled the clipboard transfer. Keep the destination window active and copy the files again."
+                                    ),
+                                );
+                            }
+                        }
                     } else {
                         let _ = job.replies.send(transfer::reply(kind, &frame.payload));
                     }
@@ -497,7 +524,8 @@ impl Traffic {
                     }
                     Err(_) => {
                         warn2!("[host:{session:016x}] file_offer_rejected");
-                        out.u8(0).str("远端无法创建临时文件，请检查写入权限及可用空间");
+                        out.u8(0)
+                            .str("远端无法创建临时文件，请检查写入权限及可用空间");
                     }
                 }
                 Self::on_bulk(
