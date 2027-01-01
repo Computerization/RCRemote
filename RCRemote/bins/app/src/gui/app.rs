@@ -1131,6 +1131,13 @@ impl Controller {
             )
         };
 
+        if layout.home() {
+            if let Some(settings) = layout.buttons.iter_mut().find(|b| b.action == Action::Settings) {
+                let right = account_area.left() as i32 - 10;
+                settings.rect.left = right - 44;
+                settings.rect.right = right;
+            }
+        }
         let modal_active = close_modal || self.organization_page.confirming_logout() || snapshot.update_prompt.is_some();
         #[cfg(windows)]
         let hardware_dialog = !modal_active
@@ -1737,7 +1744,7 @@ mod tests {
             w.app.organization.state.online = true;
             w.app.organization.state.local_device_id = Some("device1".into());
             w.frame(vec![]);
-            let opener = label_rect(&w.frame(vec![]), tr!("复制连接码", "Copy Code"));
+            let opener = label_rect(&w.frame(vec![]), tr!("允许他人访问", "Share this device"));
             w.pointer(opener.center(), true);
             w.pointer(opener.center(), false);
             assert!(copy_route::open(&w.ctx));

@@ -132,6 +132,9 @@ impl Session {
             {
                 self.release_workspace_input();
             }
+            if let Some(handle) = &self.handle {
+                for window in self.workspace.windows.values() { handle.leave_pointer(window.viewport); }
+            }
             self.workspace.windows.clear();
             self.control_notice = Some((
                 std::time::Instant::now(),
@@ -153,6 +156,7 @@ impl Session {
             self.release_workspace_input();
         }
         if let Some(window) = self.workspace.windows.remove(&request) {
+            if let Some(handle) = &self.handle { handle.leave_pointer(window.viewport); }
             if window.fit {
                 self.control_notice = Some((
                     std::time::Instant::now(),
@@ -181,6 +185,7 @@ impl Session {
                 }
                 Update::Picture(_) => {}
                 Update::Paused => {
+                    if let Some(handle) = &self.handle { handle.leave_pointer(window.viewport); }
                     window.pause();
                     if self
                         .workspace
@@ -204,6 +209,7 @@ impl Session {
             self.release_workspace_input();
         }
         for window in self.workspace.windows.values_mut() {
+            if let Some(handle) = &self.handle { handle.leave_pointer(window.viewport); }
             window.pause();
         }
     }
@@ -350,7 +356,7 @@ impl Session {
                     );
                     let moving = !window.menu && !dock.clicked()
                         && chrome::caption_drag(ui, area, dock.rect);
-                    if let Some(handle) = self.handle.as_ref().filter(|_| bound) {
+                    if let Some(handle) = self.handle.as_ref().filter(|_| !self.view_only) {
                         let mode = if dock.clicked() || moving {
                             CanvasInput::Blocked
                         } else if window.menu {
@@ -358,7 +364,10 @@ impl Session {
                         } else {
                             CanvasInput::Enabled
                         };
-                        if window
+                        if !bound && !ui.input(|i| i.focused) {
+                            window.input.hover_input(ui, &response, handle, window.size, mode, epoch);
+                        }
+                        if bound && window
                             .input
                             .forward(ui, &response, handle, window.size, mode, true)
                             && mode == CanvasInput::PressToFocus

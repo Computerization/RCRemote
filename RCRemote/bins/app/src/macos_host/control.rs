@@ -538,8 +538,27 @@ fn read_controls(
     authorized: fn() -> bool,
     mut submit: impl FnMut(QueuedInput) -> bool,
 ) {
+    unsafe extern "C" {
+        fn rcr_macos_cursor_shape() -> u8;
+    }
+    let mut cursor_seq = None;
+    let mut moved = false;
+    let mut shape = 0;
     let mut last = Instant::now();
+    let mut sampled = last;
     while !state.done.load(Ordering::Acquire) && !attempt.is_cancelled() {
+        if let Some(seq) = cursor_seq.filter(|_| moved && sampled.elapsed() >= Duration::from_millis(32)) {
+            sampled = Instant::now();
+            let next = if authorized() { unsafe { rcr_macos_cursor_shape() } } else { 0 };
+            if next != shape {
+                if let Ok(mut channel) = writer.try_lock() {
+                    if channel.send(&Frame::new(MsgType::WindowCursor, seq, vec![next])).is_err() {
+                        break;
+                    }
+                    shape = next;
+                }
+            }
+        }
         let frame = match pending.pop_front().map_or_else(|| reader.recv(), |frame| Ok(Some(frame))) {
             Ok(Some(frame)) => frame,
             Ok(None) if last.elapsed() < Duration::from_secs(35) => continue,
@@ -611,6 +630,11 @@ fn read_controls(
                     state.wake_capture();
                 }
             }
+            Some(MsgType::WindowCursor) => {
+                cursor_seq = (frame.payload == [0; 4]).then_some(frame.seq);
+                moved = false;
+                shape = 0;
+            }
             Some(MsgType::AudioMode) if frame.payload == [1] => {
                 let _ = writer.lock().unwrap().send(&Frame::new(
                     MsgType::AudioMode,
@@ -621,6 +645,7 @@ fn read_controls(
             Some(MsgType::Disconnect) => break,
             Some(kind) => {
                 if let Ok(Some(command)) = decode_input(kind, payload) {
+                    moved |= kind == MsgType::MouseMove;
                     if !submit(command.into()) {
                         rcremote::warn2!("[mac-host] input submission stopped");
                         break;

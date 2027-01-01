@@ -93,6 +93,22 @@ fn draw_bar(
     dc.type_line(rc(title_x, 0, title_end, bottom),
         "RCRemote", pal.ink, title_size, Face::Bold, Align::Left);
 
+    if layout.home() {
+        if let Some(settings) = layout.buttons.iter().find(|b| b.action == Action::Settings) {
+            let rect = settings.rect;
+            let key = Some((Action::Settings, 0));
+            if hover == key || focus == key {
+                dc.surface(rect, pal.chip, if focus == key { pal.trace } else { pal.chip }, 22);
+            }
+            let x = (rect.left + rect.right) / 2;
+            let y = (rect.top + rect.bottom) / 2;
+            for (dy, dx) in [(-7, -4), (0, 5), (7, -2)] {
+                dc.polyline(&[(x - 10, y + dy), (x + 10, y + dy)], pal.ink, 2);
+                dc.disc(rc(x + dx - 3, y + dy - 3, x + dx + 3, y + dy + 3), pal.panel, pal.ink, 2);
+            }
+        }
+        return;
+    }
     let height = p(36).max(30);
     let top = (bottom - height) / 2;
     let crumb = rc(layout.crumb_left, top, layout.crumb_left + layout.crumb_capsule_width, top + height);

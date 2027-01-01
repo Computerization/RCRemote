@@ -70,6 +70,28 @@ API_AVAILABLE(macos(12.3))
 }
 @end
 
+// Sample AppKit on its main queue without blocking QUIC input.
+uint8_t rcr_macos_cursor_shape(void) {
+    static atomic_uchar shape;
+    static atomic_bool pending;
+    if (!atomic_exchange(&pending, true)) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSCursor *cursor = NSCursor.currentSystemCursor;
+            uint8_t next = 0;
+            if ([cursor isEqual:NSCursor.IBeamCursor] || [cursor isEqual:NSCursor.IBeamCursorForVerticalLayout]) next = 1;
+            else if ([cursor isEqual:NSCursor.pointingHandCursor]) next = 2;
+            else if ([cursor isEqual:NSCursor.crosshairCursor]) next = 3;
+            else if ([cursor isEqual:NSCursor.resizeLeftRightCursor] || [cursor isEqual:NSCursor.resizeLeftCursor] || [cursor isEqual:NSCursor.resizeRightCursor]) next = 4;
+            else if ([cursor isEqual:NSCursor.resizeUpDownCursor] || [cursor isEqual:NSCursor.resizeUpCursor] || [cursor isEqual:NSCursor.resizeDownCursor]) next = 5;
+            else if ([cursor isEqual:NSCursor.openHandCursor] || [cursor isEqual:NSCursor.closedHandCursor]) next = 8;
+            else if ([cursor isEqual:NSCursor.operationNotAllowedCursor]) next = 11;
+            atomic_store(&shape, next);
+            atomic_store(&pending, false);
+        });
+    }
+    return atomic_load(&shape);
+}
+
 static os_unfair_lock cursorLock = OS_UNFAIR_LOCK_INIT;
 static unsigned cursorUsers;
 typedef int (*CursorConnection)(void);
@@ -367,7 +389,7 @@ static SCStreamConfiguration *stream_configuration(uint16_t width, uint16_t heig
     if (format != CaptureBgra) config.colorSpaceName = kCGColorSpaceSRGB;
     config.minimumFrameInterval = systemCadence ? kCMTimeZero : CMTimeMake(1, (int32_t)fps);
     config.queueDepth = 3;
-    config.showsCursor = YES;
+    config.showsCursor = NO;
     return config;
 }
 

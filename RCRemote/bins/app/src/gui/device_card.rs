@@ -1,7 +1,8 @@
 use super::*;
 use crate::gui::dropdown::{self, Icon};
 
-const CARD_ASPECT: f32 = 2.35;
+const CARD_ASPECT: f32 = 1.96;
+const DEVICE_INFO_HEIGHT: f32 = 50.0;
 const CARD_MAX_HEIGHT: f32 = 240.0;
 
 fn update_locked(s: &State, id: &str) -> bool {
@@ -238,58 +239,11 @@ fn paint_wallpaper(
     painter.image(texture.id(), image, uv, Color32::WHITE);
 }
 
-fn paint_device_footer(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    radius: u8,
-    caption: &str,
-    enabled: bool,
-) {
-    let height = (rect.height() * 0.58).min(76.0);
-    let top = rect.bottom() - height;
-    let radius = f32::from(radius).min(height * 0.5);
-    let arc_top = rect.bottom() - radius;
-    let mut gradient = egui::Mesh::default();
-    gradient.colored_vertex(egui::pos2(rect.left(), top), Color32::TRANSPARENT);
-    gradient.colored_vertex(egui::pos2(rect.right(), top), Color32::TRANSPARENT);
-    // Follow the rounded bottom edge while interpolating the opacity vertically.
-    for step in 0..=8 {
-        let angle = step as f32 * std::f32::consts::FRAC_PI_2 / 8.0;
-        let (sin, cos) = angle.sin_cos();
-        let y = arc_top + radius * sin;
-        let inset = radius * (1.0 - cos);
-        let shade = Color32::from_black_alpha((232.0 * (y - top) / height) as u8);
-        gradient.colored_vertex(egui::pos2(rect.left() + inset, y), shade);
-        gradient.colored_vertex(egui::pos2(rect.right() - inset, y), shade);
-        let i = 2 * step;
-        gradient.add_triangle(i, i + 1, i + 2);
-        gradient.add_triangle(i + 1, i + 3, i + 2);
-    }
-    painter.add(egui::Shape::mesh(gradient));
-
-    let color = if enabled {
-        Color32::WHITE
-    } else {
-        Color32::from_gray(211)
-    };
-    let center = rect.center_bottom() - egui::vec2(0.0, (rect.height() * 0.18).clamp(15.0, 25.0));
-    let arrow_space = if enabled { 28.0 } else { 0.0 };
-    let galley = painter.layout_no_wrap(caption.into(), Face::Bold.id(16), color);
-    let start = center - egui::vec2((galley.size().x + arrow_space) * 0.5, 0.0);
-    if enabled {
-        let end = start + egui::vec2(galley.size().x + arrow_space, 0.0);
-        let pen = egui::Stroke::new(1.4_f32, color);
-        painter.line_segment([end - egui::vec2(19.0, 0.0), end], pen);
-        painter.line_segment([end - egui::vec2(4.5, -4.0), end], pen);
-        painter.line_segment([end - egui::vec2(4.5, 4.0), end], pen);
-    }
-    let y = center.y - galley.size().y * 0.5;
-    painter
-        .with_clip_rect(rect)
-        .galley(egui::pos2(start.x, y), galley, color);
+pub(in crate::gui) fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, s: &State) -> Option<Action> {
+    device_tile(ui, row, s, CARD_MAX_HEIGHT)
 }
 
-pub(in crate::gui) fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, s: &State) -> Option<Action> {
+pub(in crate::gui) fn device_tile(ui: &mut Ui, row: &ListedDevice<'_>, s: &State, max_height: f32) -> Option<Action> {
     let (status, available) = row.availability(s.online);
     let controlled = s.controlled_devices.iter().any(|id| id == row.id);
     let dimmed = row.offline || !s.online;
@@ -318,14 +272,17 @@ pub(in crate::gui) fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, s: &State)
         10
     };
     let width = ui.available_width();
-    let height = (width / CARD_ASPECT).min(CARD_MAX_HEIGHT);
-    let (card, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-    let inner = card.shrink(1.0);
+    let height = (width / CARD_ASPECT).min(max_height);
+    let (card, _) = ui.allocate_exact_size(
+        egui::vec2(width, height + DEVICE_INFO_HEIGHT), egui::Sense::hover(),
+    );
+    let preview = egui::Rect::from_min_size(card.min, egui::vec2(width, height));
+    let inner = preview.shrink(1.0);
     if !inner.is_positive() {
         return None;
     }
     let painter = ui.painter().clone();
-    painter.rect_filled(card, radius, theme::color(p.paper));
+    painter.rect_filled(preview, radius, theme::color(p.paper));
     if let Some(preview) = s.desktop_previews.get(row.id) {
         let (texture, margins) = preview.texture[usize::from(dimmed)].get_or_init(|| {
             let mut image = preview.image.clone();
@@ -350,7 +307,7 @@ pub(in crate::gui) fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, s: &State)
     } else {
         painter.rect_filled(inner, radius - 1, panel);
         if height >= 80.0 {
-            let center = egui::pos2(inner.center().x, inner.center().y.max(card.top() + 53.0));
+            let center = inner.center();
             painter.text(
                 center,
                 egui::Align2::CENTER_CENTER,
@@ -364,10 +321,10 @@ pub(in crate::gui) fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, s: &State)
     if dimmed {
         painter.rect_filled(inner, radius - 1, dim);
     }
-    paint_device_footer(&painter, inner, radius - 1, footer, enabled);
+
 
     let menu_rect = egui::Rect::from_min_size(
-        inner.right_top() + egui::vec2(-TOUCH - 6.0, 6.0),
+        preview.right_bottom() + egui::vec2(-TOUCH, 3.0),
         egui::Vec2::splat(TOUCH),
     );
     let main_target =
@@ -413,33 +370,28 @@ pub(in crate::gui) fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, s: &State)
             hit |= ui.interact(rect, open_id.with(side), pointer_click);
         }
     }
-    let title_width = painter
-        .layout_no_wrap(row.name.into(), Face::Bold.id(17), ink)
-        .size()
-        .x;
-    let badge = egui::Rect::from_min_size(
-        inner.min + egui::vec2(6.0, 10.0),
-        egui::vec2((title_width + 62.0).min(width - TOUCH - 20.0), 36.0),
+    let info = egui::Rect::from_min_max(preview.left_bottom(), menu_rect.left_bottom());
+    let center = menu_rect.center().y;
+    let status_text = if row.offline { tr!("离线", "Offline") } else if enabled && !waiting && row.session == DeviceSession::Idle {
+        tr!("在线", "Online")
+    } else { footer };
+    let muted = theme::color(p.ink2);
+    let status_size = painter.layout_no_wrap(status_text.into(), Face::Body.id(14), muted).size();
+    let mut end = info.right() - 4.0;
+    if info.width() >= status_size.x + 126.0 {
+        painter.with_clip_rect(info).text(egui::pos2(end, center), egui::Align2::RIGHT_CENTER, status_text, Face::Body.id(14), muted);
+        end -= status_size.x + 12.0;
+    }
+    let heading = egui::Rect::from_min_max(
+        egui::pos2(info.left() + 2.0, center - 12.0),
+        egui::pos2(end, center + 12.0),
     );
-    let (title_fill, title_ink) = if dimmed {
-        (
-            panel.lerp_to_gamma(Color32::GRAY, 0.20),
-            ink.lerp_to_gamma(Color32::GRAY, 0.30),
-        )
-    } else {
-        (panel, ink)
-    };
-    painter.rect_filled(badge, 14, title_fill);
-    let mut header = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt("device-heading")
-            .max_rect(badge.shrink2(egui::vec2(9.0, 6.0))),
-    );
+    let mut header = ui.new_child(egui::UiBuilder::new().id_salt("device-heading").max_rect(heading));
     header.spacing_mut().interact_size.y = 24.0;
-    device_heading(&mut header, row.name, !dimmed, title_ink);
+    device_heading(&mut header, row.name, !dimmed, if dimmed { muted } else { ink });
     let highlighted = enabled && (hit.hovered() || hit.has_focus());
     painter.rect_stroke(
-        card,
+        preview,
         radius,
         egui::Stroke::new(
             if highlighted { 2.0_f32 } else { 1.0_f32 },
@@ -487,7 +439,7 @@ pub(in crate::gui) fn device_row(ui: &mut Ui, row: &ListedDevice<'_>, s: &State)
         if active {
             theme::color(p.bar_chip)
         } else {
-            panel
+            Color32::TRANSPARENT
         },
     );
     for dy in [-7.0, 0.0, 7.0] {
@@ -701,7 +653,7 @@ mod tests {
                 )));
             } else {
                 assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-                    egui::Shape::Text(t) if t.galley.text() == "进入桌面"
+                    egui::Shape::Text(t) if t.galley.text() == "在线"
                 )));
             }
         }
@@ -798,7 +750,7 @@ mod tests {
                     "unexpected menu at {pos:?}"
                 );
             }
-            assert!(click(egui::pos2(410.0, 28.0)).is_none());
+            assert!(click(egui::pos2(418.0, 440.0 / CARD_ASPECT + 25.0)).is_none());
             draw(vec![]);
             let out = draw(vec![]).0;
             assert!(
@@ -857,7 +809,7 @@ mod tests {
                         egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(
                                 egui::Pos2::ZERO,
-                                egui::vec2(width, 180.0),
+                                egui::vec2(width, 400.0),
                             )),
                             ..Default::default()
                         },
@@ -866,7 +818,7 @@ mod tests {
                                 ctx,
                                 |ui| {
                                     let pane = ui.available_rect_before_wrap().shrink(16.0);
-                                    column(ui, pane, "organization-devices", |ui| {
+                                    ui.scope_builder(egui::UiBuilder::new().max_rect(pane), |ui| {
                                         pane_right = ui.available_rect_before_wrap().right();
                                         ui.push_id(row.id, |ui| device_row(ui, &row, &agent.state));
                                     });

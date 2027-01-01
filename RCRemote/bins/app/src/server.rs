@@ -1019,7 +1019,7 @@ pub(crate) fn handle_client_with_offer(
                         caret.subscribe(&frame);
                         continue;
                     }
-                    Some(MsgType::WindowCursor) if window_mode => {
+                    Some(MsgType::WindowCursor) => {
                         window_cursor.subscribe(&frame);
                         continue;
                     }
@@ -1332,6 +1332,9 @@ fn handle_control(
             let x = origin_x + x.clamp(0, width.saturating_sub(1).max(0));
             let y = origin_y + y.clamp(0, height.saturating_sub(1).max(0));
             if let Some(desktop) = s.input_desktop().filter(|desktop| Some(*desktop) == input_desktop) {
+                if input_scope.is_none() {
+                    s.windows.pointer = Some(windows::Win32::Foundation::POINT { x, y });
+                }
                 s.inject_pointer(desktop, (x, y));
             }
         }

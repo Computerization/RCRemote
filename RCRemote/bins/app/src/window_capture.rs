@@ -371,6 +371,109 @@ impl Stream {
     }
 }
 
+fn cursorless_pool(
+    device: &ID3D11Device, item: &GraphicsCaptureItem, size: SizeInt32, format: DirectXPixelFormat,
+) -> windows::core::Result<(IDirect3DDevice, Direct3D11CaptureFramePool, GraphicsCaptureSession)> {
+    let dxgi: IDXGIDevice = device.cast()?;
+    let runtime_device: IDirect3DDevice =
+        unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()? };
+    let pool_factory =
+        factory::<Direct3D11CaptureFramePool, IDirect3D11CaptureFramePoolStatics2>()?;
+    let pool: Direct3D11CaptureFramePool = unsafe {
+        let mut result = std::ptr::null_mut();
+        (Interface::vtable(&pool_factory).CreateFreeThreaded)(
+            pool_factory.as_raw(),
+            runtime_device.as_raw(),
+            format,
+            2,
+            size,
+            &mut result,
+        )
+        .ok()?;
+        windows::core::Type::from_abi(result)?
+    };
+    let session = pool.CreateCaptureSession(item)?;
+    // The controller already draws its own pointer over the native viewport.
+    session.SetIsCursorCaptureEnabled(false)?;
+    Ok((runtime_device, pool, session))
+}
+
+// WinRT initialization must be balanced on the calling thread, even if the
+// capturer subsequently moves to another worker.
+thread_local! {
+    static CAPTURE_RUNTIME: Option<Apartment> = Apartment::enter().ok();
+}
+
+pub(crate) struct MonitorStream {
+    session: GraphicsCaptureSession,
+    pool: Direct3D11CaptureFramePool,
+    item: GraphicsCaptureItem,
+    closed: Arc<AtomicBool>,
+    token: windows::Foundation::EventRegistrationToken,
+    size: SizeInt32,
+    _device: IDirect3DDevice,
+    started: Instant,
+    delivered: bool,
+}
+
+impl MonitorStream {
+    pub(crate) fn new(device: &ID3D11Device, monitor: windows::Win32::Graphics::Gdi::HMONITOR, hdr: bool) -> windows::core::Result<Self> {
+        CAPTURE_RUNTIME.with(|_| ());
+        let item: GraphicsCaptureItem = unsafe {
+            factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForMonitor(monitor)?
+        };
+        let format = if hdr { DirectXPixelFormat::R16G16B16A16Float } else { FORMAT };
+        let size = item.Size()?;
+        let (runtime, pool, session) = cursorless_pool(device, &item, size, format)?;
+        let closed = Arc::new(AtomicBool::new(false));
+        let signal = closed.clone();
+        let token = item.Closed(&TypedEventHandler::new(move |_, _| {
+            signal.store(true, Ordering::Release);
+            Ok(())
+        }))?;
+        session.StartCapture()?;
+        Ok(Self { session, pool, item, closed, token, size, _device: runtime, started: Instant::now(), delivered: false })
+    }
+
+    pub(crate) fn next(&mut self) -> windows::core::Result<Option<(Direct3D11CaptureFrame, windows::Win32::Graphics::Dxgi::IDXGIResource)>> {
+        CAPTURE_RUNTIME.with(|_| ());
+        if self.closed.load(Ordering::Acquire) {
+            return Err(windows::Win32::Foundation::E_FAIL.into());
+        }
+        let pool: IDirect3D11CaptureFramePool = self.pool.cast()?;
+        let mut latest = None;
+        for _ in 0..2 {
+            let mut raw = std::ptr::null_mut();
+            unsafe { (Interface::vtable(&pool).TryGetNextFrame)(pool.as_raw(), &mut raw).ok()? };
+            if raw.is_null() { break; }
+            latest = Some(unsafe { Direct3D11CaptureFrame::from_raw(raw) });
+        }
+        let Some(frame) = latest else {
+            if !self.delivered && self.started.elapsed() > Duration::from_secs(2) {
+                return Err(windows::core::Error::from_win32());
+            }
+            return Ok(None);
+        };
+        let size = frame.ContentSize()?;
+        let expected = self.size;
+        if size.Width != expected.Width || size.Height != expected.Height {
+            return Err(windows::core::Error::from_win32());
+        }
+        let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+        let resource = unsafe { surface.GetInterface()? };
+        self.delivered = true;
+        Ok(Some((frame, resource)))
+    }
+}
+
+impl Drop for MonitorStream {
+    fn drop(&mut self) {
+        let _ = self.item.RemoveClosed(self.token);
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
 struct Source {
     target: Window,
     item: GraphicsCaptureItem,
@@ -411,27 +514,7 @@ impl Source {
             )?;
         }
         let device = device.unwrap();
-        let dxgi: IDXGIDevice = device.cast()?;
-        let runtime_device: IDirect3DDevice =
-            unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()? };
-        let pool_factory =
-            factory::<Direct3D11CaptureFramePool, IDirect3D11CaptureFramePoolStatics2>()?;
-        let pool: Direct3D11CaptureFramePool = unsafe {
-            let mut result = std::ptr::null_mut();
-            (Interface::vtable(&pool_factory).CreateFreeThreaded)(
-                pool_factory.as_raw(),
-                runtime_device.as_raw(),
-                FORMAT,
-                2,
-                size,
-                &mut result,
-            )
-            .ok()?;
-            windows::core::Type::from_abi(result)?
-        };
-        let session = pool.CreateCaptureSession(&item)?;
-        // The controller already draws its own pointer over the native viewport.
-        let _ = session.SetIsCursorCaptureEnabled(false);
+        let (runtime_device, pool, session) = cursorless_pool(&device, &item, size, FORMAT)?;
         let closed = Arc::new(AtomicBool::new(false));
         let signal = closed.clone();
         let closed_token = item.Closed(&TypedEventHandler::new(move |_, _| {
@@ -549,6 +632,7 @@ mod tests {
 
     static LAST_CHAR: AtomicUsize = AtomicUsize::new(0);
     static CHAR_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static WHEELS: AtomicUsize = AtomicUsize::new(0);
     static CLICKS: AtomicUsize = AtomicUsize::new(0);
     const CLOSE_FIXTURE_POPUP: u32 = WM_APP + 1;
     const SET_FIXTURE_CURSOR: u32 = WM_APP + 2;
@@ -564,6 +648,10 @@ mod tests {
                     CHAR_COUNT.fetch_add(1, Ordering::Relaxed);
                     LAST_CHAR.store(w.0, Ordering::Release);
                 }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                WHEELS.fetch_add(1, Ordering::Relaxed);
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
@@ -707,7 +795,9 @@ mod tests {
         while handle.window_cursor() != expected && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(handle.window_cursor(), expected);
+        let mut info = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+        unsafe { GetCursorInfo(&mut info).unwrap() };
+        assert_eq!(handle.window_cursor(), expected, "pointer {:?}", info.ptScreenPos);
     }
 
     #[test]
@@ -780,9 +870,16 @@ mod tests {
     #[test]
     #[ignore = "requires an unlocked Windows desktop and foreground access"]
     fn window_stream_loopback_selects_scopes_and_returns_to_desktop() {
+        unsafe { let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
         assert!(supported());
         let (window, gui) = fixture(false, WS_EX_TOPMOST);
         let (auxiliary, auxiliary_gui) = fixture(true, WS_EX_TOPMOST);
+        let mut original = POINT::default();
+        unsafe { GetCursorPos(&mut original).unwrap() };
+        std::thread::sleep(Duration::from_millis(450));
+        let start = window.bounds().unwrap();
+        assert!(window.under_pointer(POINT { x: start.left + 90, y: start.top + 100 }), "test area is obscured");
+        unsafe { SetCursorPos(start.left + 90, start.top + 100).unwrap() };
         let listener = Listener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let token = "window-fixture";
@@ -808,7 +905,43 @@ mod tests {
         event(&receive, |event| {
             matches!(event, NetEvent::WindowWorkspaceAvailable(true)).then_some(())
         });
+        handle.set_quality(78, 60, 0, false, false, Default::default());
         handle.set_video_mode(VideoMode::Desktop);
+        let initial = event(&receive, |event| match event {
+            NetEvent::Frame(latest) => latest.lock().unwrap().take(),
+            _ => None,
+        });
+        let visible = window.under_pointer(POINT { x: start.left + 90, y: start.top + 100 });
+        unsafe { SetCursorPos(original.x, original.y).unwrap() };
+        assert!(visible, "test area was obscured during capture");
+        let pointer = original;
+        let base = (start.top + 100) as usize * initial.stride + (start.left + 150) as usize * 4;
+        let reference = &initial.data[base..base + 3];
+        assert!(reference[2] > reference[0].saturating_add(80), "expected red fixture, got {reference:?}");
+        for y in start.top + 80..start.top + 120 {
+            for x in start.left + 70..start.left + 110 {
+                let offset = y as usize * initial.stride + x as usize * 4;
+                let pixel = &initial.data[offset..offset + 3];
+                assert!(pixel.iter().zip(reference).all(|(a,b)| a.abs_diff(*b) < 50), "cursor in desktop at ({x},{y}): {pixel:?} vs {reference:?}");
+            }
+        }
+        drop(initial);
+        handle.set_input_epoch(u32::MAX);
+        handle.track_pointer(0, Some(eframe::egui::ViewportId::ROOT));
+        let bounds = window.bounds().unwrap();
+        handle.pointer_move(bounds.left + 101, bounds.top + 111, Some(0));
+        expect_cursor(&handle, WindowCursor::Text);
+        handle.pointer_move(bounds.right - 90, bounds.top + 100, Some(0));
+        expect_cursor(&handle, WindowCursor::ResizeNwSe);
+        handle.pointer_wheel(-120, false, Some(0));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while WHEELS.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        unsafe { SetCursorPos(pointer.x, pointer.y).unwrap() };
+        assert_eq!(WHEELS.load(Ordering::Acquire), 1);
+        handle.leave_pointer(eframe::egui::ViewportId::ROOT);
+        handle.set_input_epoch(0);
         handle.list_windows();
         let (id, auxiliary_id) = event(&receive, |message| match message {
             NetEvent::RemoteWindows(entries) => {
@@ -890,7 +1023,13 @@ mod tests {
         let _ = picture(&receive, maximized_epoch);
         assert!(unsafe { IsZoomed(window.hwnd()) }.as_bool());
         let target = [531, 403];
-        handle.resize_window(maximized_epoch, target);
+        std::thread::sleep(Duration::from_millis(350));
+        for _ in 0..3 {
+            handle.resize_window(maximized_epoch, target);
+            std::thread::sleep(Duration::from_millis(180));
+            if !unsafe { IsZoomed(window.hwnd()) }.as_bool() { break; }
+        }
+        assert!(!unsafe { IsZoomed(window.hwnd()) }.as_bool(), "failed to restore {:?}", window.bounds());
         let (mut restored_epoch, _) = surface(&receive, 1);
         assert!(!unsafe { IsZoomed(window.hwnd()) }.as_bool());
         let mut restored = picture(&receive, restored_epoch);
@@ -916,7 +1055,11 @@ mod tests {
         assert!(aux.epoch >= crate::window_workspace::EXTRA_EPOCH_START);
         let resized = [aux.surface_size[0] + 75, aux.surface_size[1] + 45];
         handle.resize_window(aux.epoch, resized);
-        let aux_resized = aux_picture(Some(resized));
+        let mut aux_resized = aux_picture(None);
+        if aux_resized.surface_size != resized {
+            handle.resize_window(aux_resized.epoch, resized);
+            aux_resized = aux_picture(Some(resized));
+        }
         assert_ne!(aux.epoch, aux_resized.epoch);
         let bounds = auxiliary.bounds().unwrap();
         assert_eq!([(bounds.right - bounds.left) as u32, (bounds.bottom - bounds.top) as u32], resized);

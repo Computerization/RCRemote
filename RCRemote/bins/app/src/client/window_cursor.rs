@@ -19,6 +19,13 @@ impl State {
         Some(self.seq)
     }
 
+    pub(super) fn leave(&mut self, viewport: ViewportId) -> Option<u32> {
+        if self.target?.1 != viewport {
+            return None;
+        }
+        self.track(None)
+    }
+
     pub(super) fn update(&mut self, seq: u32, payload: &[u8]) -> Option<ViewportId> {
         let (_, viewport) = self.target?;
         if seq != self.seq {
@@ -60,7 +67,9 @@ mod tests {
         );
         assert_eq!(state.shape(), WindowCursor::ResizeNeSw);
 
-        state.track(None);
+        assert!(state.leave(primary).is_none());
+        assert_eq!(state.shape(), WindowCursor::ResizeNeSw);
+        state.leave(secondary);
         assert_eq!(state.update(next, &[WindowCursor::Hand as u8]), None);
         assert_eq!(state.shape(), WindowCursor::Arrow);
     }

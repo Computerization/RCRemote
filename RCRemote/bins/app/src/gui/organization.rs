@@ -720,75 +720,59 @@ pub fn dashboard(
     devices: &[ListedDevice<'_>],
 ) -> Option<Action> {
     configure(ui);
-    let bounds = ui.max_rect();
-    if bounds.width() < 464.0 {
-        return egui::ScrollArea::vertical()
-            .id_salt("organization-dashboard")
-            .show(ui, |ui| {
-                let devices = dashboard_devices(ui, state, devices);
-                ui.add_space(12.0);
-                let access = dashboard_access(ui, snapshot, state, code);
-                access.or(devices)
-            })
-            .inner;
-    }
-    let gap = 16.0;
-    let room = bounds.width() - gap;
-    let split = bounds.left() + (room * 0.5 - 12.0).max(room - 460.0);
-    let left = egui::Rect::from_min_max(bounds.min, egui::pos2(split, bounds.bottom()));
-    let right = egui::Rect::from_min_max(egui::pos2(split + gap, bounds.top()), bounds.max);
-    let devices = column(ui, left, "organization-devices", |ui| {
-        dashboard_devices(ui, state, devices)
+    let mut action = None;
+    let compact = ui.available_height() < 380.0;
+    ui.horizontal(|ui| {
+        ui.set_height(TOUCH);
+        ui.label(text(tr!("我的设备", "My Devices"), if compact { 23 } else { 30 }, true));
+        #[cfg(windows)]
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let width = tr!(178.0_f32, 208.0_f32).min(ui.available_width());
+            ui.allocate_ui_with_layout(egui::vec2(width, TOUCH), egui::Layout::top_down(egui::Align::Min), |ui| {
+                action = dashboard_share(ui, snapshot, state);
+            });
+        });
     });
-    let access = column(ui, right, "organization-connect", |ui| {
-        dashboard_access(ui, snapshot, state, code)
-    });
-    access.or(devices)
-}
-
-fn dashboard_devices(ui: &mut Ui, state: &State, devices: &[ListedDevice<'_>]) -> Option<Action> {
-    ui.label(text(tr!("我的设备", "My Devices"), 23, true));
-    service_error(ui, state);
-    if devices.is_empty() && state.online {
-        ui.label(
-            text(
-                tr!(
+    #[cfg(not(windows))]
+    { action = dashboard_share(ui, snapshot, state); }
+    if !compact { ui.add_space(4.0); }
+    let footer = if ui.available_width() < 610.0 { 100.0 } else { 76.0 } + snapshot.preview.len() as f32 * 28.0;
+    let shelf_height = (ui.available_height() - footer).max(64.0);
+    let shelf = egui::ScrollArea::vertical()
+        .id_salt("organization-devices")
+        .max_height(shelf_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            service_error(ui, state);
+            if devices.is_empty() && state.online {
+                ui.label(text(tr!(
                     "使用同一 GitHub 账号接入的其他设备会显示在这里。",
                     "Other devices signed in with the same GitHub account appear here."
-                ),
-                15,
-                false,
-            )
-            .color(theme::color(theme::palette().ink2)),
-        );
-    }
-    let mut action = None;
-    for row in devices {
-        if let Some(next) = ui.push_id(row.id, |ui| device_row(ui, row, state)).inner {
-            action = Some(next);
-        }
-    }
-    action
-}
-
-fn dashboard_access(
-    ui: &mut Ui,
-    snapshot: &Snapshot,
-    state: &State,
-    code: &mut String,
-) -> Option<Action> {
-    let inset = if ui.available_width() >= 300.0 { 18 } else { 10 };
-    let connect = surface(inset).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        dashboard_connect(ui, snapshot, code)
-    }).inner;
-    ui.add_space(4.0);
-    let local = surface(inset).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(text(tr!("本机访问", "Access This Device"), 18, true));
-        dashboard_share(ui, snapshot, state)
-    }).inner;
-    connect.or(local)
+                ), 15, false).color(theme::color(theme::palette().ink2)));
+            }
+            let columns = if ui.available_width() < 450.0 { 1 } else { 2 };
+            let gap = if compact { 14.0 } else { 24.0 };
+            let width = ((ui.available_width() - gap * (columns - 1) as f32) / columns as f32).min(502.0);
+            let mut selected = None;
+            for pair in devices.chunks(columns) {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for row in pair {
+                        let result = ui.allocate_ui_with_layout(
+                            egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min),
+                            |ui| ui.push_id(row.id, |ui| device_row(ui, row, state)).inner,
+                        );
+                        if result.inner.is_some() { selected = result.inner; }
+                    }
+                });
+            }
+            selected
+        });
+    let extra = (shelf_height - shelf.inner_rect.height()).clamp(0.0, 22.0);
+    if extra > 0.0 { ui.add_space(extra); }
+    ui.separator();
+    let connect = dashboard_connect(ui, snapshot, code);
+    action.or(shelf.inner).or(connect)
 }
 
 fn dashboard_share(ui: &mut Ui, snapshot: &Snapshot, state: &State) -> Option<Action> {
@@ -824,16 +808,30 @@ fn dashboard_share(ui: &mut Ui, snapshot: &Snapshot, state: &State) -> Option<Ac
 
 fn dashboard_connect(ui: &mut Ui, snapshot: &Snapshot, code: &mut String) -> Option<Action> {
     let mut action = None;
-    let label = ui.label(text(tr!("连接其他设备", "Connect to Device"), 18, true));
-    let width = ui.available_width();
-    let field = paste_field(
-        ui,
-        "dashboard-code",
-        code,
-        width,
-        !snapshot.connecting,
-    )
-    .labelled_by(label.id);
+    let inline = ui.available_width() >= 610.0;
+    let title = tr!("连接其他设备", "Connect to Device");
+    let heading = (!inline).then(|| ui.label(text(title, 16, true)));
+    let join = code.trim().starts_with(rcremote::hub::JOIN_PREFIX) || rcremote::relay::is_invitation(code.trim());
+    ui.horizontal(|ui| {
+        let label = heading.unwrap_or_else(|| ui.label(text(title, 18, true)));
+        let button_width = if snapshot.connecting { 156.0 } else { 92.0 };
+        let width = ui.available_width().min(520.0);
+        let spare = (ui.available_width() - width - ui.spacing().item_spacing.x).max(0.0);
+        if spare > 0.0 { ui.add_space(spare); }
+        let field = paste_field(ui, "dashboard-code", code, width - button_width - ui.spacing().item_spacing.x, !snapshot.connecting)
+            .labelled_by(label.id);
+        if snapshot.connecting {
+            if button(ui, tr!("取消连接", "Cancel Connection"), button_width, false, true) {
+                action = Some(Action::Cancel);
+            }
+        } else {
+            let ready = !code.trim().is_empty();
+            let caption = if join { tr!("接入", "Join") } else { tr!("连接", "Connect") };
+            if button(ui, caption, button_width, true, ready) || ready && submitted(ui, &field) {
+                action = Some(Action::Connect);
+            }
+        }
+    });
     let trimmed = code.trim();
     let input_type = if trimmed.starts_with(rcremote::hub::JOIN_PREFIX) {
         Some(tr!("组织接入码", "Organization Join Code"))
@@ -847,21 +845,6 @@ fn dashboard_connect(ui: &mut Ui, snapshot: &Snapshot, code: &mut String) -> Opt
     } else {
         for line in &snapshot.preview {
             ui.label(text(line, 15, true));
-        }
-    }
-    if snapshot.connecting {
-        if button(ui, tr!("取消连接", "Cancel Connection"), width, false, true) {
-            action = Some(Action::Cancel);
-        }
-    } else {
-        let label = if input_type.is_some() {
-            tr!("接入", "Join")
-        } else {
-            tr!("连接", "Connect")
-        };
-        let ready = !trimmed.is_empty();
-        if button(ui, label, width, true, ready) || ready && submitted(ui, &field) {
-            action = Some(Action::Connect);
         }
     }
     action
@@ -888,23 +871,6 @@ pub(super) fn mac_organization_host_labels(state: &State) -> Option<(&'static st
         tr!("开启组织被控", "Enable Organization Hosting")
     };
     Some((label, status))
-}
-
-fn column<R>(
-    ui: &mut Ui,
-    rect: egui::Rect,
-    id: &'static str,
-    draw: impl FnOnce(&mut Ui) -> R,
-) -> R {
-    let content = rect.shrink(2.0);
-    ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
-        ui.set_clip_rect(ui.clip_rect().intersect(content));
-        egui::ScrollArea::vertical()
-            .id_salt(id)
-            .show(ui, draw)
-            .inner
-    })
-    .inner
 }
 
 #[path = "device_card.rs"]
@@ -1379,7 +1345,7 @@ fn code_field(
     let size = egui::vec2(width, TOUCH);
     let edit = egui::TextEdit::singleline(code)
         .id(ui.id().with(id))
-        .hint_text(if id == "dashboard-code" { tr!("连接码", "Code") } else { "" })
+        .hint_text(if id == "dashboard-code" { tr!("输入或粘贴连接码", "Enter or paste code") } else { "" })
         .font(Face::Body.id(16))
         .password(true)
         .char_limit(768)

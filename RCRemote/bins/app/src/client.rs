@@ -304,7 +304,9 @@ fn is_only_mouse_move(queue: &VecDeque<Command>) -> bool {
 
 fn queue_message(queue: &mut VecDeque<Command>, message: Outgoing) -> bool {
     if let Some(Command::Send(last)) = queue.back_mut() {
-        if message.kind == MsgType::MouseMove && last.kind == MsgType::MouseMove {
+        if message.kind == MsgType::MouseMove && last.kind == MsgType::MouseMove
+            && message.input_epoch == last.input_epoch
+        {
             *last = message;
             return true;
         }
@@ -839,6 +841,10 @@ impl Outbox {
     }
 
     fn enqueue(&self, kind: MsgType, seq: u32, payload: Vec<u8>, flushed: Option<SyncSender<()>>) {
+        self.enqueue_scoped(kind, seq, payload, flushed, None);
+    }
+
+    fn enqueue_scoped(&self, kind: MsgType, seq: u32, payload: Vec<u8>, flushed: Option<SyncSender<()>>, pointer_scope: Option<u32>) {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
@@ -847,7 +853,7 @@ impl Outbox {
             return;
         }
         let queued = Instant::now();
-        let input_epoch = self.input_epoch.load(Ordering::Acquire);
+        let input_epoch = pointer_scope.unwrap_or_else(|| self.input_epoch.load(Ordering::Acquire));
         if is_input(kind) && input_epoch == u32::MAX {
             return;
         }
@@ -1364,14 +1370,29 @@ impl ClientHandle {
         }
     }
 
+    pub(crate) fn pointer_epoch(&self) -> u32 {
+        self.out.input_epoch.load(Ordering::Acquire)
+    }
+
     pub(crate) fn track_window_cursor(&self, viewport: Option<eframe::egui::ViewportId>) -> bool {
         let epoch = self.out.input_epoch.load(Ordering::Acquire);
-        let target = viewport.filter(|_| epoch != 0 && epoch != u32::MAX).map(|id| (epoch, id));
+        self.track_pointer(epoch, viewport)
+    }
+
+    pub(crate) fn track_pointer(&self, epoch: u32, viewport: Option<eframe::egui::ViewportId>) -> bool {
+        let target = viewport.filter(|_| epoch != u32::MAX).map(|id| (epoch, id));
         let mut cursor = self.out.window_cursor.lock().unwrap();
         let Some(seq) = cursor.track(target) else { return false };
         let payload = target.map_or_else(Vec::new, |(epoch, _)| epoch.to_le_bytes().to_vec());
         self.out.send_tagged(MsgType::WindowCursor, seq, payload);
         target.is_some()
+    }
+
+    pub(crate) fn leave_pointer(&self, viewport: eframe::egui::ViewportId) {
+        let mut state = self.out.window_cursor.lock().unwrap();
+        if let Some(seq) = state.leave(viewport) {
+            self.out.send_tagged(MsgType::WindowCursor, seq, Vec::new());
+        }
     }
 
     pub(crate) fn window_cursor(&self) -> WindowCursor {
@@ -1395,9 +1416,13 @@ impl ClientHandle {
     }
 
     pub fn send_mouse_move(&self, x: i32, y: i32) {
+        self.pointer_move(x, y, None);
+    }
+
+    pub(crate) fn pointer_move(&self, x: i32, y: i32, scope: Option<u32>) {
         let mut w = Writer::new();
         w.i32(x).i32(y);
-        self.send(MsgType::MouseMove, w.finish());
+        self.out.enqueue_scoped(MsgType::MouseMove, 0, w.finish(), None, scope);
     }
 
     #[cfg(windows)]
@@ -1416,11 +1441,15 @@ impl ClientHandle {
     }
 
     pub fn send_wheel(&self, delta: i16, horizontal: bool) {
+        self.pointer_wheel(delta, horizontal, None);
+    }
+
+    pub(crate) fn pointer_wheel(&self, delta: i16, horizontal: bool, scope: Option<u32>) {
         #[cfg(windows)]
         self.out.picture_interaction.store(true, Ordering::Release);
         let mut w = Writer::new();
         w.i16(delta).u8(u8::from(horizontal));
-        self.send(MsgType::MouseWheel, w.finish());
+        self.out.enqueue_scoped(MsgType::MouseWheel, 0, w.finish(), None, scope);
     }
 
     pub fn send_key(&self, vk: u16, down: bool) {

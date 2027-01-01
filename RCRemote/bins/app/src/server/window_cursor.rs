@@ -22,7 +22,7 @@ impl Tracker {
         self.subscription = match frame.payload.as_slice() {
             [] => None,
             bytes => match <[u8; 4]>::try_from(bytes).map(u32::from_le_bytes) {
-                Ok(epoch) if epoch != 0 && epoch != u32::MAX => Some((frame.seq, epoch)),
+                Ok(epoch) if epoch != u32::MAX => Some((frame.seq, epoch)),
                 _ => return,
             },
         };
@@ -74,7 +74,8 @@ impl Tracker {
 }
 
 fn scoped_cursor(state: &SessionState, epoch: u32) -> Option<HCURSOR> {
-    if state.windows.input_scope != Some(epoch)
+    let scope = (epoch != 0).then_some(epoch);
+    if state.windows.input_scope != scope || !state.accepts_input_scope(scope)
         || state.desktop_input_blocked
         || state.paused
         || crate::secure_desktop::secure_active()
@@ -86,8 +87,16 @@ fn scoped_cursor(state: &SessionState, epoch: u32) -> Option<HCURSOR> {
         ..Default::default()
     };
     unsafe { GetCursorInfo(&mut info).ok()? };
-    (info.flags == CURSOR_SHOWING && state.window_pointer_matches(epoch, info.ptScreenPos))
-        .then_some(info.hCursor)
+    let point = info.ptScreenPos;
+    let matches = match scope {
+        Some(epoch) => state.window_pointer_matches(epoch, point),
+        None => state.windows.pointer.is_some_and(|sent| {
+            sent.x.abs_diff(point.x) <= 2 && sent.y.abs_diff(point.y) <= 2
+                && (0..state.size.0).contains(&point.x.saturating_sub(state.origin.0))
+                && (0..state.size.1).contains(&point.y.saturating_sub(state.origin.1))
+        }),
+    };
+    (matches && info.flags == CURSOR_SHOWING).then_some(info.hCursor)
 }
 
 fn system_cursors() -> Vec<(HCURSOR, WindowCursor)> {

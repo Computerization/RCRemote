@@ -2187,6 +2187,9 @@ impl Session {
             let input = if self.view_only || moving { CanvasInput::Blocked } else { input };
             let epoch = self.window_view.input_epoch();
             let bound = self.bind_primary_input(ui.ctx(), epoch);
+            if !bound && !self.view_only && !ui.input(|i| i.focused) && self.secure_desktop.is_none() {
+                self.input.hover_input(ui, &response, self.handle.as_ref().unwrap(), size, input, epoch);
+            }
             if bound && self.input.forward(ui, &response, self.handle.as_ref().unwrap(), size, input, self.window_view.scoped())
                 && input == CanvasInput::PressToFocus
             {
@@ -2900,6 +2903,7 @@ impl Session {
             self.gpu_video.synchronize(self.view_only && self.synchronized_video);
             handle.set_clipboard_sync(self.clipboard && !self.view_only);
             if self.view_only {
+                handle.track_window_cursor(None);
                 handle.cancel_files();
             }
         }
@@ -5156,6 +5160,65 @@ pub(super) mod tests {
             read_input(&session),
             [Move(200, 450), Button(true), Move(200, 450), Button(false)]
         );
+    }
+
+    #[test]
+    fn unfocused_canvas_scrolls_without_sending_keys_or_activating_the_window() {
+        use rcremote::proto::{MsgType, Reader};
+        let (mut session, mut peer, _relay) = live_relay_session();
+        let ctx = Context::default();
+        session.texture.handle = Some(ctx.load_texture(
+            "hover-test", egui::ColorImage::new([1, 1], Color32::WHITE), Default::default(),
+        ));
+        session.size = [401, 301];
+        session.screen_size = session.size;
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(401.0, 301.0));
+        let draw = |session: &mut Session, mode, events| {
+            let _ = ctx.run(RawInput {
+                screen_rect: Some(screen), focused: false, events, ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    session.picture(ui, mode, Rect::NOTHING, false);
+                });
+            });
+        };
+        let scroll = || vec![
+            Event::PointerMoved(screen.center()),
+            Event::Text("private".into()),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0.0, -1.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        draw(&mut session, CanvasInput::Enabled, vec![]);
+        draw(&mut session, CanvasInput::Enabled, scroll());
+        draw(&mut session, CanvasInput::PressToFocus, scroll());
+        session.view_only = true;
+        draw(&mut session, CanvasInput::Enabled, scroll());
+        session.handle.as_ref().unwrap().select_monitor(u8::MAX);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut moved = false;
+        let mut wheels = 0;
+        loop {
+            let packet = peer.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap().expect("missing input marker");
+            let mut data = Reader::new(&packet.payload);
+            match MsgType::from_u16(packet.msg_type) {
+                Some(MsgType::SelectMonitor) if packet.payload == [u8::MAX] => break,
+                Some(MsgType::MouseMove) => {
+                    assert_eq!((data.i32().unwrap(), data.i32().unwrap()), (200, 150));
+                    moved = true;
+                }
+                Some(MsgType::MouseWheel) => {
+                    assert!(moved);
+                    assert_eq!((data.i16().unwrap(), data.u8().unwrap()), (-120, 0));
+                    wheels += 1;
+                }
+                Some(MsgType::WindowFocus | MsgType::MouseButton | MsgType::KeyEvent) => panic!("focus leak"),
+                _ => {}
+            }
+        }
+        assert_eq!(wheels, 1);
     }
 
     #[cfg(windows)]

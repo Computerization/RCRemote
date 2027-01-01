@@ -20,12 +20,13 @@ pub struct RemoteInput {
     keys: BTreeSet<u16>,
     buttons: BTreeSet<u8>,
     cursor: Option<Pos2>,
-    window_cursor_tracking: bool,
+    window_cursor_tracking: Option<egui::ViewportId>,
     paste: paste::Shortcut,
     offered_focus: bool,
     recovery: InputRecovery,
     coordinate_space: Option<(egui::ViewportId, f32)>,
     local_ime: bool,
+    forwarding: bool,
     preedit: String,
     ime_anchor: Option<Pos2>,
     #[cfg(windows)]
@@ -74,12 +75,13 @@ impl RemoteInput {
     }
 
     pub fn release(&mut self, handle: &ClientHandle) {
-        if std::mem::take(&mut self.window_cursor_tracking) {
-            handle.track_window_cursor(None);
+        if let Some(viewport) = self.window_cursor_tracking.take() {
+            handle.leave_pointer(viewport);
         }
         if std::mem::take(&mut self.local_ime) {
             handle.set_ime_tracking(false);
         }
+        self.forwarding = false;
         self.preedit.clear();
         handle.set_clipboard_active(false);
         self.paste = paste::Shortcut::default();
@@ -92,6 +94,66 @@ impl RemoteInput {
             handle.send_mouse_button(button, false);
         }
         self.cursor = None;
+    }
+
+    /// A background viewport can route pointer motion and scrolling without
+    /// transferring keyboard, clipboard, IME or remote window focus.
+    pub(super) fn hover_input(
+        &mut self, ui: &egui::Ui, canvas: &egui::Response, handle: &ClientHandle,
+        size: [u32; 2], mode: CanvasInput, epoch: u32,
+    ) {
+        let ctx = ui.ctx();
+        let transform = ctx.layer_transform_to_global(canvas.layer_id).unwrap_or_default();
+        let area = transform * canvas.rect;
+        let visible = (transform * canvas.interact_rect).intersect(ctx.screen_rect());
+        let pos = ui.input(|input| input.pointer.hover_pos()).filter(|&pos| {
+            mode == CanvasInput::Enabled && epoch != u32::MAX && !self.awaiting_rearm()
+                && canvas.enabled() && canvas.contains_pointer() && visible.contains(pos)
+                && ctx.layer_id_at(pos) == Some(canvas.layer_id)
+                && ui.memory(|memory| memory.allows_interaction(canvas.layer_id) && !memory.any_popup_open())
+                && !ui.input(|input| input.pointer.any_down())
+        });
+        let Some(pos) = pos else {
+            if let Some(viewport) = self.window_cursor_tracking.take() {
+                handle.leave_pointer(viewport);
+            }
+            return;
+        };
+        let viewport = ctx.viewport_id();
+        let entered = handle.track_pointer(epoch, Some(viewport));
+        self.window_cursor_tracking = Some(viewport);
+        ctx.set_cursor_icon(window_cursor_icon(handle.window_cursor()));
+        let [x, y] = remote_position(pos, area, size);
+        let mut moved = entered;
+        let events = ui.input(|input| input.events.clone());
+        {
+            let start = events.iter().rposition(|event| matches!(event, Event::WindowFocused(false)))
+                .map_or(0, |index| index + 1);
+            let mut at = Some(pos);
+            for event in &events[start..] {
+                match event {
+                    Event::PointerGone => at = None,
+                    Event::PointerMoved(point) => {
+                        at = Some(*point);
+                        moved = true;
+                    }
+                    Event::MouseWheel { unit, delta, .. } => {
+                        let Some(point) = at.filter(|p| visible.contains(*p)
+                            && ctx.layer_id_at(*p) == Some(canvas.layer_id)) else { continue };
+                        let [x, y] = remote_position(point, area, size);
+                        handle.pointer_move(x, y, Some(epoch));
+                        wheel_axes(*unit, *delta, |amount, horizontal| {
+                            handle.pointer_wheel(amount, horizontal, Some(epoch));
+                        });
+                        moved = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if moved {
+            handle.pointer_move(x, y, Some(epoch));
+        }
     }
 
     /// Forward input in the canvas viewport and report whether it took input.
@@ -183,7 +245,12 @@ impl RemoteInput {
         let offer_focus = !std::mem::replace(&mut self.offered_focus, true)
             && mode == CanvasInput::Enabled;
         if !focus_canvas(canvas, &mut events, mode == CanvasInput::PressToFocus, offer_focus, on_canvas) {
-            self.release(handle);
+            if self.forwarding || mode != CanvasInput::Enabled {
+                self.release(handle);
+            }
+            if mode == CanvasInput::Enabled {
+                self.hover_input(ui, canvas, handle, size, mode, handle.pointer_epoch());
+            }
             return false;
         }
         #[cfg(windows)]
@@ -193,17 +260,19 @@ impl RemoteInput {
             strokes.drain(..strokes.len().saturating_sub(kept));
             self.window.watch(local_text);
         }
+        self.forwarding = true;
         handle.set_clipboard_active(true);
         let cursor_pos = ui.input(|i| i.pointer.hover_pos())
-            .filter(|&pos| window_mode && on_canvas(pos));
+            .filter(|&pos| on_canvas(pos) || !self.buttons.is_empty());
         if let Some(pos) = cursor_pos {
-            if handle.track_window_cursor(Some(ctx.viewport_id())) {
+            if handle.track_window_cursor(Some(ctx.viewport_id())) && !events.iter().any(|event| matches!(event, Event::PointerMoved(_) | Event::PointerButton { .. })) {
                 send_position(handle, pos, area, size);
             }
-            self.window_cursor_tracking = true;
+            self.window_cursor_tracking = Some(ctx.viewport_id());
+            self.cursor = Some(pos);
             ctx.set_cursor_icon(window_cursor_icon(handle.window_cursor()));
-        } else if std::mem::take(&mut self.window_cursor_tracking) {
-            handle.track_window_cursor(None);
+        } else if let Some(viewport) = self.window_cursor_tracking.take() {
+            handle.leave_pointer(viewport);
         }
         if window_mode || self.local_ime {
             handle.set_ime_tracking(window_mode);
@@ -260,17 +329,7 @@ impl RemoteInput {
                     }
                 }
                 Event::MouseWheel { unit, delta, .. } if self.cursor.is_some_and(on_canvas) => {
-                    let scale = match unit {
-                        MouseWheelUnit::Point => 4.0,
-                        MouseWheelUnit::Line => 120.0,
-                        MouseWheelUnit::Page => 360.0,
-                    };
-                    for (delta, horizontal) in [(delta.x, true), (delta.y, false)] {
-                        let delta = (delta * scale).round() as i16;
-                        if delta != 0 {
-                            handle.send_wheel(delta, horizontal);
-                        }
-                    }
+                    wheel_axes(unit, delta, |amount, horizontal| handle.send_wheel(amount, horizontal));
                 }
                 Event::Key {
                     key,
@@ -502,6 +561,20 @@ fn window_cursor_icon(cursor: WindowCursor) -> egui::CursorIcon {
         WindowCursor::Progress => egui::CursorIcon::Progress,
         WindowCursor::NotAllowed => egui::CursorIcon::NotAllowed,
         WindowCursor::Help => egui::CursorIcon::Help,
+    }
+}
+
+fn wheel_axes(unit: MouseWheelUnit, delta: egui::Vec2, mut send: impl FnMut(i16, bool)) {
+    let scale = match unit {
+        MouseWheelUnit::Point => 4.0,
+        MouseWheelUnit::Line => 120.0,
+        MouseWheelUnit::Page => 360.0,
+    };
+    for (value, horizontal) in [(delta.x, true), (delta.y, false)] {
+        let amount = (value * scale).round() as i16;
+        if amount != 0 {
+            send(amount, horizontal);
+        }
     }
 }
 

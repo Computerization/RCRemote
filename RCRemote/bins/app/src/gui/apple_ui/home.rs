@@ -35,8 +35,9 @@ impl Controller {
                     tr!("等待组织服务同步设备", "Waiting for the organization to sync devices")
                 });
             }
+            let height = (ui.clip_rect().height() - 140.0).clamp(76.0, 240.0);
             for row in &devices {
-                if let Some(action) = ui.push_id(row.id, |ui| organization::device_row(ui, row, state)).inner {
+                if let Some(action) = ui.push_id(row.id, |ui| organization::device_card::device_tile(ui, row, state, height)).inner {
                     open = Some(action);
                 }
             }

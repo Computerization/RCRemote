@@ -69,7 +69,7 @@ pub(crate) fn close(ctx: &egui::Context) {
 
 pub(super) fn trigger(ui: &mut egui::Ui) -> egui::Response {
     let open = open(ui.ctx());
-    dropdown::trigger(ui, Icon::Copy, tr!("复制连接码", "Copy Code"), open)
+    dropdown::trigger(ui, Icon::Copy, tr!("允许他人访问", "Share this device"), open)
 }
 
 pub(crate) fn picker(

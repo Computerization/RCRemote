@@ -252,6 +252,10 @@ pub struct DxgiCapturer {
     pub monitor_index: usize,
     have_frame: bool,
     owns_duplication_frame: bool,
+    monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+    cursorless: Option<crate::window_capture::MonitorStream>,
+    separate_cursor: bool,
+    attempted_cursorless: bool,
     // 上次桌面已完整存入 staging，且可作为 DXGI 更新元数据的基准。
     damage_base_valid: bool,
     // 仅在局部复制时使用。对外移交的 Vec 可以被改写或延后回收。
@@ -373,6 +377,10 @@ impl DxgiCapturer {
                 monitor_index,
                 have_frame: false,
                 owns_duplication_frame: false,
+                monitor: desc.Monitor,
+                cursorless: None,
+                separate_cursor: false,
+                attempted_cursorless: false,
                 damage_base_valid: false,
                 cpu_baseline: Vec::new(),
                 move_rects: Vec::new(),
@@ -437,9 +445,31 @@ impl DxgiCapturer {
                 self.have_frame = false;
             }
         }
+        if self.cursorless.is_some() {
+            return self.grab_cursorless();
+        }
         acquire_desktop(self.timeout_ms, |timeout_ms| {
             self.acquire_update(timeout_ms, collect_damage)
         })
+    }
+
+    fn grab_cursorless(&mut self) -> Result<bool, GrabError> {
+        let next = self.cursorless.as_mut().unwrap().next()
+            .map_err(|err| GrabError::Capture(format!("monitor capture: {err}")))?;
+        let Some((_frame, resource)) = next else { return Ok(false) };
+        self.damage_base_valid = false;
+        unsafe { self.read_frame(Some(resource), &DXGI_OUTDUPL_FRAME_INFO::default(), false)?; }
+        self.have_frame = true;
+        Ok(true)
+    }
+
+    fn cursor_on_output(&self) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO, CURSOR_SHOWING};
+        let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+        (unsafe { GetCursorInfo(&mut info).is_ok() })
+            && info.flags == CURSOR_SHOWING
+            && (0..self.width).contains(&info.ptScreenPos.x.saturating_sub(self.origin.0))
+            && (0..self.height).contains(&info.ptScreenPos.y.saturating_sub(self.origin.1))
     }
 
     fn acquire_update(&mut self, timeout_ms: u32, collect_damage: bool) -> Result<Update, GrabError> {
@@ -464,6 +494,24 @@ impl DxgiCapturer {
             }
 
             self.owns_duplication_frame = true;
+            // A visible system pointer without a separate DXGI pointer plane
+            // can already be composited into the video by the display driver.
+            if frame_info.LastMouseUpdateTime != 0 {
+                self.separate_cursor = frame_info.PointerPosition.Visible.as_bool();
+            }
+            if !self.separate_cursor && !self.attempted_cursorless && self.cursor_on_output() {
+                self.attempted_cursorless = true;
+                match crate::window_capture::MonitorStream::new(&self.device, self.monitor, self.scrgb) {
+                    Ok(stream) => {
+                        self.release_frame()?;
+                        self.invalidate_frame();
+                        self.cursorless = Some(stream);
+                        rcremote::info!("monitor_capture cursorless=WGC monitor={}", self.monitor_index);
+                        return Ok(if self.grab_cursorless()? { Update::Desktop } else { Update::Timeout });
+                    }
+                    Err(err) => rcremote::warn2!("cursorless capture unavailable: {err}"),
+                }
+            }
             let desktop_updated = frame_info.LastPresentTime != 0;
             if self.have_frame && !desktop_updated && resource.is_some() {
                 self.acquisition.pointer_only += 1;
