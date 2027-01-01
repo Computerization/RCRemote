@@ -44,7 +44,13 @@ if ($BaselineRef) {
 
 function Stage-MotionTest([string]$stage, [string]$commit) {
     New-Item -Path (Join-Path $stage 'fsr1') -ItemType Directory | Out-Null
-    foreach ($file in $sources) {
+    $files = $sources
+    $header = if ($commit) { git -C $nativeDir show "${commit}:${gitPrefix}video_effects.h" } else { Get-Content (Join-Path $nativeDir 'video_effects.h') }
+    if ($header -match 'core/estimate_motion.inc') {
+        New-Item -Path (Join-Path $stage 'core') -ItemType Directory | Out-Null
+        $files += 'core/estimate_motion.inc', 'core/interpolate_frame.inc'
+    }
+    foreach ($file in $files) {
         $destination = Join-Path $stage $file
         if ($commit) {
             $content = & git -C $nativeDir show "${commit}:$gitPrefix$file"
@@ -63,6 +69,7 @@ function Build-MotionTest([string]$stage) {
     Push-Location -LiteralPath $stage
     try {
         foreach ($entry in $shaders.Keys) {
+            if (Test-Path "core/$entry.inc") { continue }
             $compilerOutput = & $fxc.FullName /nologo /WX /O3 /T $shaders[$entry] /E $entry /Fh "$entry.inc" /Vn $entry video_effects.hlsl
             if ($LASTEXITCODE -ne 0) {
                 $compilerOutput | Out-Host

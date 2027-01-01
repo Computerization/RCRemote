@@ -74,6 +74,8 @@ Enter a shared RCU organization code or a native RCRemote join code in **Organiz
 
 ## Build from source
 
+The desktop build links precompiled RCRemote video components in `RCRemote/bins/app/native/core`. These include motion estimation, interpolation, frame scheduling and workload selection. The repository includes the binaries for Windows x64 (MSVC), Linux x64 (GNU) and macOS (Apple Silicon and Intel). Building requires no private repository access. AMD FSR 1 retains its original license.
+
 On Windows x64, install the Rust MSVC toolchain, MSVC Build Tools, and the Windows SDK. The build produces `target/release/rcr.exe`.
 
 ```powershell

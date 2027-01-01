@@ -75,6 +75,8 @@ Windows 在「设置 → 中继」中选择「中继接入」或「运行中继�
 
 ## 从源码构建
 
+桌面端构建时会链接 `RCRemote/bins/app/native/core` 下的闭源组件，涵盖运动估计、画面插值、补帧调度和双端负载判断。仓库已包含 Windows x64 MSVC、Linux x64 GNU、macOS Apple Silicon 和 Intel 的编译产物，构建时无需访问私有仓库。AMD FSR 1 沿用原许可。
+
 Windows x64 需要 Rust MSVC 工具链、MSVC Build Tools 和 Windows SDK。构建后生成 `target/release/rcr.exe`。
 
 ```powershell

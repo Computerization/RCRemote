@@ -220,11 +220,9 @@ impl Page {
         egui::ScrollArea::vertical()
             .id_salt("github-login")
             .show(ui, |ui| {
-                if button(ui, tr!("返回", "Back"), 84.0, false, true) {
+                if page_heading(ui, tr!("GitHub 登录", "GitHub Sign-In"), 474.0) {
                     action = Some(Action::Back);
                 }
-                ui.add_space(8.0);
-                title(ui, tr!("GitHub 登录", "GitHub Sign-In"));
                 if !account.status.is_empty() {
                     status(ui, &account.status);
                 }
@@ -238,7 +236,7 @@ impl Page {
                         } else if button(
                             ui,
                             tr!("使用 GitHub 登录", "Sign In with GitHub"),
-                            204.0,
+                            ui.available_width(),
                             true,
                             true,
                         ) {
@@ -316,11 +314,9 @@ impl Page {
         egui::ScrollArea::vertical()
             .id_salt("organization-join")
             .show(ui, |ui| {
-                if button(ui, tr!("返回", "Back"), 84.0, false, true) {
+                if page_heading(ui, tr!("组织服务", "Organization"), 554.0) {
                     action = Some(Action::Back);
                 }
-                ui.add_space(8.0);
-                title(ui, tr!("组织服务", "Organization"));
                 profile_status(ui, &agent.state);
                 if agent.state.signed_in {
                     self.code.clear();
@@ -428,7 +424,7 @@ impl Page {
         if button(
             ui,
             tr!("接入组织服务", "Join Organization"),
-            190.0,
+            width,
             true,
             ready,
         ) || ready && submitted(ui, &field)
@@ -729,19 +725,16 @@ pub fn dashboard(
         return egui::ScrollArea::vertical()
             .id_salt("organization-dashboard")
             .show(ui, |ui| {
-                let access = surface(12)
-                    .show(ui, |ui| dashboard_access(ui, snapshot, state, code))
-                    .inner;
-                ui.add_space(8.0);
-                let devices = surface(12)
-                    .show(ui, |ui| dashboard_devices(ui, state, devices))
-                    .inner;
+                let devices = dashboard_devices(ui, state, devices);
+                ui.add_space(12.0);
+                let access = dashboard_access(ui, snapshot, state, code);
                 access.or(devices)
             })
             .inner;
     }
     let gap = 16.0;
-    let split = bounds.left() + (bounds.width() - gap) * 0.50;
+    let room = bounds.width() - gap;
+    let split = bounds.left() + (room * 0.5 - 12.0).max(room - 460.0);
     let left = egui::Rect::from_min_max(bounds.min, egui::pos2(split, bounds.bottom()));
     let right = egui::Rect::from_min_max(egui::pos2(split + gap, bounds.top()), bounds.max);
     let devices = column(ui, left, "organization-devices", |ui| {
@@ -784,11 +777,21 @@ fn dashboard_access(
     state: &State,
     code: &mut String,
 ) -> Option<Action> {
-    ui.label(text(
-        tr!("本机访问", "Access This Device"),
-        20,
-        true,
-    ));
+    let inset = if ui.available_width() >= 300.0 { 18 } else { 10 };
+    let connect = surface(inset).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        dashboard_connect(ui, snapshot, code)
+    }).inner;
+    ui.add_space(4.0);
+    let local = surface(inset).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(text(tr!("本机访问", "Access This Device"), 18, true));
+        dashboard_share(ui, snapshot, state)
+    }).inner;
+    connect.or(local)
+}
+
+fn dashboard_share(ui: &mut Ui, snapshot: &Snapshot, state: &State) -> Option<Action> {
     control_banner(ui, snapshot);
     let mut action = None;
     if cfg!(windows) {
@@ -816,9 +819,12 @@ fn dashboard_access(
             }
         }
     }
-    ui.add_space(4.0);
-    ui.separator();
-    let label = ui.label(text(tr!("连接码", "Connection Code"), 16, true));
+    action
+}
+
+fn dashboard_connect(ui: &mut Ui, snapshot: &Snapshot, code: &mut String) -> Option<Action> {
+    let mut action = None;
+    let label = ui.label(text(tr!("连接其他设备", "Connect to Device"), 18, true));
     let width = ui.available_width();
     let field = paste_field(
         ui,
@@ -844,7 +850,7 @@ fn dashboard_access(
         }
     }
     if snapshot.connecting {
-        if button(ui, tr!("取消连接", "Cancel Connection"), 150.0, false, true) {
+        if button(ui, tr!("取消连接", "Cancel Connection"), width, false, true) {
             action = Some(Action::Cancel);
         }
     } else {
@@ -854,7 +860,7 @@ fn dashboard_access(
             tr!("连接", "Connect")
         };
         let ready = !trimmed.is_empty();
-        if button(ui, label, 112.0, true, ready) || ready && submitted(ui, &field) {
+        if button(ui, label, width, true, ready) || ready && submitted(ui, &field) {
             action = Some(Action::Connect);
         }
     }
@@ -890,15 +896,7 @@ fn column<R>(
     id: &'static str,
     draw: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    let p = theme::palette();
-    ui.painter().rect(
-        rect,
-        18,
-        theme::color(p.panel),
-        egui::Stroke::new(1.0_f32, theme::color(p.rule)),
-        egui::StrokeKind::Inside,
-    );
-    let content = rect.shrink(12.0);
+    let content = rect.shrink(2.0);
     ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
         ui.set_clip_rect(ui.clip_rect().intersect(content));
         egui::ScrollArea::vertical()
@@ -1311,8 +1309,14 @@ fn text(value: impl Into<String>, size: i32, bold: bool) -> RichText {
     RichText::new(value).font(if bold { Face::Bold } else { Face::Body }.id(size))
 }
 
-fn title(ui: &mut Ui, title: &str) {
-    ui.label(text(title, 28, true));
+fn page_heading(ui: &mut Ui, label: &str, width: f32) -> bool {
+    ui.set_max_width(width.min(ui.available_width()));
+    ui.spacing_mut().item_spacing.y = 12.0;
+    ui.horizontal(|ui| {
+        let back = button(ui, tr!("返回", "Back"), 84.0, false, true);
+        ui.label(text(label, 23, true));
+        back
+    }).inner
 }
 
 fn surface(inset: i8) -> egui::Frame {
@@ -1375,6 +1379,7 @@ fn code_field(
     let size = egui::vec2(width, TOUCH);
     let edit = egui::TextEdit::singleline(code)
         .id(ui.id().with(id))
+        .hint_text(if id == "dashboard-code" { tr!("连接码", "Code") } else { "" })
         .font(Face::Body.id(16))
         .password(true)
         .char_limit(768)
@@ -1392,7 +1397,7 @@ fn paste_field(
     width: f32,
     enabled: bool,
 ) -> egui::Response {
-    let paste_width = 72.0;
+    let paste_width = if width < 230.0 { 60.0 } else { 72.0 };
     let button_space = paste_width + ui.spacing().item_spacing.x;
     let (layout, field_width, height) = if width < 88.0 + button_space {
         (

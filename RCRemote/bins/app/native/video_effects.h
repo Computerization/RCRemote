@@ -1,7 +1,7 @@
 // Windows DirectComposition video effects. Included in the video plane's namespace.
 #include "fullscreen_vertex.inc"
-#include "estimate_motion.inc"
-#include "interpolate_frame.inc"
+#include "core/estimate_motion.inc"
+#include "core/interpolate_frame.inc"
 #include "spatial_upscale.inc"
 #include "spatial_sharpen.inc"
 

@@ -57,8 +57,6 @@ fn build_video_effects(out: &std::path::Path) {
     }
     for (entry, target) in [
         ("fullscreen_vertex", "vs_5_0"),
-        ("estimate_motion", "ps_5_0"),
-        ("interpolate_frame", "ps_5_0"),
         ("spatial_upscale", "ps_5_0"),
         ("spatial_sharpen", "ps_5_0"),
     ] {
@@ -75,6 +73,12 @@ fn build_video_effects(out: &std::path::Path) {
 }
 
 fn main() {
+    let target = std::env::var("TARGET").unwrap();
+    let policy = format!("native/core/{target}.bin");
+    println!("cargo:rerun-if-changed={policy}");
+    let object = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("video_policy.o");
+    std::fs::copy(&policy, &object).unwrap_or_else(|err| panic!("video policy {target}: {err}"));
+    cc::Build::new().object(object).compile("rcr_video_policy");
     println!("cargo:rerun-if-env-changed=RCR_GITHUB_CLIENT_ID");
     println!("cargo:rerun-if-env-changed=RCR_ACCOUNT_ISSUER");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {

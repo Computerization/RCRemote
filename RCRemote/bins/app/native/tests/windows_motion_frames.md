@@ -6,7 +6,7 @@
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File RCRemote/bins/app/native/tests/run_windows_motion_frames.ps1 -BaselineRef v1.9.20
 ```
 
-省略 `-BaselineRef` 时仅测当前工作树。指定旧版时，从 Git 读取该版本的着色器、FSR 头文件和 `VideoEffects`，用同一份测试编译并运行两套实现。输出列出 staged HLSL 的 SHA-256。脚本用生产的 FXC 参数编译着色器，以等尺寸 BGRA8 渲染并读取像素，关闭 FSR。质量断言以当前工作树结果决定退出码。加 `-ReportOnly` 可在记录数值时忽略质量断言失败，编译和 D3D11 执行错误仍使命令失败。
+省略 `-BaselineRef` 时仅测当前工作树。指定旧版时，从 Git 读取该版本的着色器、FSR 头文件和 `VideoEffects`，用同一份测试编译并运行两套实现。输出列出 staged HLSL 的 SHA-256。从 v1.9.23 起，脚本直接加载随客户端提供的运动估计和插帧字节码，用生产的 FXC 参数编译其余着色器，以等尺寸 BGRA8 渲染并读取像素，关闭 FSR。质量断言以当前工作树结果决定退出码。加 `-ReportOnly` 可在记录数值时忽略质量断言失败，编译和 D3D11 执行错误仍使命令失败。
 
 - 普通平移和 30 像素滚动使用独立重画的中间相位作真值，并验证重用运动场和重新估计的结果逐像素相同。
 - 高反差字形的源帧位移为 5.5 像素，真值由一像素笔画的覆盖率生成。RGB MAE 和一阶边缘 MAE 均须比直接复用当前帧与未对齐交叉淡化中更好的结果低至少 10%。这个判定用于合成场景中的回归检测。另以 RGB 亚像素彩边的一像素笔芯检查三个相位的位置和旧位置残影。

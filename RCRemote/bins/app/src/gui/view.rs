@@ -96,9 +96,11 @@ fn draw_bar(
     let height = p(36).max(30);
     let top = (bottom - height) / 2;
     let crumb = rc(layout.crumb_left, top, layout.crumb_left + layout.crumb_capsule_width, top + height);
-    let selected = selected_tint(pal);
-    dc.surface(crumb, selected, selected, (height / 2) as u8);
-    dc.type_line(crumb, layout.crumb, pal.ink, p(15).max(13), Face::Bold, Align::Center);
+    let tab_size = p(15).max(13);
+    let center = (crumb.left + crumb.right) / 2;
+    let half = (dc.text_width(layout.crumb, tab_size, Face::Bold) / 2 + 4).min(crumb.width() / 2);
+    dc.fill(rc(center - half, bottom - 3, center + half, bottom), pal.trace);
+    dc.type_line(crumb, layout.crumb, pal.trace, tab_size, Face::Bold, Align::Center);
 
     let mut nav_end = crumb.right;
     for b in layout.buttons.iter().filter(|b| b.rect.bottom <= bottom) {
@@ -134,7 +136,7 @@ fn draw_home(
         dc.type_line(
             rc(rect.left + inset, rect.top + p(18), rect.right - inset,
                 rect.top + p(58).max(44)),
-            text, pal.ink, p(28).max(19), Face::Bold, Align::Left,
+            text, pal.ink, p(23).max(18), Face::Bold, Align::Left,
         );
     };
     for panel in [guest, host] {
@@ -278,13 +280,23 @@ fn draw_settings(
     let apple = layout.style == ThemeStyle::Apple;
     if !apple {
         let mut rows = layout.settings_entries().peekable();
-        while let Some((_, first)) = rows.next() {
+        while let Some((section, first)) = rows.next() {
+            let margin = layout.window.right - first.right;
+            if first.left > margin {
+                let heading = match section {
+                    SettingRow::Startup => tr!("常规", "General"),
+                    SettingRow::Language => tr!("界面", "Interface"),
+                    _ => tr!("远程访问", "Remote access"),
+                };
+                dc.type_line(rc(margin, first.top, first.left - 8, first.bottom),
+                    heading, pal.trace, 15, Face::Bold, Align::Left);
+            }
             let mut bottom = first.bottom;
             while let Some((_, row)) = rows.next_if(|(_, row)| row.top == bottom) {
                 bottom = row.bottom;
             }
             dc.surface(rc(first.left, first.top, first.right, bottom),
-                pal.panel, pal.rule, p(20).max(12) as u8);
+                pal.panel, pal.panel, p(20).max(12) as u8);
         }
     }
 
@@ -333,9 +345,10 @@ fn draw_settings(
         let title_size = if apple { 16 } else { p(17).max(14) };
         let value_size = if apple { 14 } else { p(15).max(13) };
         let mid = row.top + row.height() / 2;
+        let title_face = if apple { Face::Bold } else { Face::Body };
         let compact = !apple && row.height() < 48;
         let (title_rect, value_rect) = if compact && !value.is_empty() {
-            let title_right = (x + dc.text_width(title, title_size, Face::Bold) + 2).min(control_left);
+            let title_right = (x + dc.text_width(title, title_size, title_face) + 2).min(control_left);
             let value_left = title_right + p(14).max(8);
             (rc(x, row.top, title_right, row.bottom), rc(value_left, row.top, control_left, row.bottom))
         } else if value.is_empty() {
@@ -343,10 +356,10 @@ fn draw_settings(
         } else {
             (rc(x, row.top, control_left, mid + 1), rc(x, mid + 1, control_left, row.bottom))
         };
-        dc.type_line(title_rect, title, pal.ink, title_size, Face::Bold, Align::Left);
+        dc.type_line(title_rect, title, pal.ink, title_size, title_face, Align::Left);
         dc.type_line(value_rect, value, pal.ink2, value_size, Face::Body, Align::Left);
         if rows.peek().is_some_and(|(_, next)| next.top == row.bottom) {
-            dc.hline(x, row.right - inset, row.bottom - 1, pal.rule);
+            dc.hline(x, row.right - inset, row.bottom - 1, mix(pal.panel, pal.rule, 0.55));
         }
     }
 
@@ -547,7 +560,9 @@ fn draw_relay(
     let help = layout.buttons.iter().find(|b| b.kind == Kind::Help && b.group == 9);
     let title_right = help.map_or(panel.right - inset, |b| b.rect.left - p(8));
     if !apple {
-        dc.surface(panel, pal.panel, pal.rule, p(20).max(12) as u8);
+        let mut form = panel;
+        form.bottom = (layout.relay_note.top + p(8)).min(panel.bottom);
+        dc.surface(form, pal.panel, pal.panel, p(20).max(12) as u8);
     }
     dc.type_line(
         rc(left, top, title_right, top + p(36).max(30)),
@@ -557,7 +572,7 @@ fn draw_relay(
             tr!("让这台电脑通过中继节点跨网接入", "Use a Relay for Remote Access")
         },
         pal.ink,
-        p(26).max(19),
+        p(23).max(18),
         Face::Bold,
         Align::Left,
     );

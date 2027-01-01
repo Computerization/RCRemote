@@ -4,6 +4,12 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.23
+
+- The home screen separates connecting to another device from sharing this computer. Desktop previews and direct connection actions stay together.
+- Settings group general, remote access and interface controls on larger windows. Compact layouts retain full control widths.
+- The desktop build now uses precompiled motion and video scheduling components.
+
 ## v1.9.22
 
 - **Desktop interface**　Material-inspired navigation, connection forms, settings, administration and Control Center with consistent focus and selection states in light and dark modes.

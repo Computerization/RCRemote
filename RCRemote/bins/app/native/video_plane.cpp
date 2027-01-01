@@ -51,6 +51,8 @@ struct Frame {
     int clip_x = 0, clip_y = 0;
 };
 
+extern "C" int rcr_motion_slots_v1(int64_t gap_ns, int64_t last_ns, double* remainder);
+
 class Interpolation {
 public:
     void reset() { *this = {}; }
@@ -71,13 +73,12 @@ public:
         frame.texture->GetDesc(&next);
         if (previous.Width != next.Width || previous.Height != next.Height) return;
         gap_ = frame.arrived - previous_.arrived;
-        const auto jitter = (std::max)(gap_, last_gap_) - (std::min)(gap_, last_gap_);
-        midpoint = gap_ >= 24ms && gap_ <= 76ms && jitter <= gap_ / 3;
-        // Carry fractional slots so a steady 17 Hz source alternates 3 and 4 presents.
+        const int slots = rcr_motion_slots_v1(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(gap_).count(),
+            std::chrono::duration_cast<std::chrono::nanoseconds>(last_gap_).count(), &remainder_);
+        midpoint = slots > 1;
         if (midpoint) {
-            const double slots = std::chrono::duration<double>(gap_).count() * 60 + remainder_;
-            count_ = std::clamp(int(slots), 2, 4);
-            remainder_ = slots - int(slots);
+            count_ = slots;
             step_ = 1;
         }
     }

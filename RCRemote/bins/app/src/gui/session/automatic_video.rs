@@ -1,20 +1,33 @@
 use crate::telemetry::HostTimings;
-use std::time::{Duration, Instant};
+use std::time::Instant;
+#[cfg(test)]
+use std::time::Duration;
 
-const LIGHTER_HOST_FPS: u32 = 30;
-
+#[repr(C)]
 #[derive(Default)]
-pub(super) struct AutomaticVideo {
+struct Load {
     constrained: bool,
     pressure_windows: u8,
     recovery_windows: u8,
+}
+
+unsafe extern "C" {
+    fn rcr_video_target_v1(load: &Load, requested: u32) -> u32;
+    fn rcr_controller_ready_v1(fps: u32, decode_us: u64, quiet_ms: u64) -> bool;
+    fn rcr_motion_candidate_v1(fps: u32) -> bool;
+    fn rcr_video_observe_v1(load: &mut Load, intended: u32, available: bool, sampled: bool, encode: u64) -> bool;
+}
+
+#[derive(Default)]
+pub(super) struct AutomaticVideo {
+    load: Load,
     controller_pressure: Option<Instant>,
     decode_sample: Option<(u32, u64)>,
 }
 
 impl AutomaticVideo {
     pub(super) fn target(&self, requested: u32) -> u32 {
-        if self.constrained { requested.min(LIGHTER_HOST_FPS) } else { requested }
+        unsafe { rcr_video_target_v1(&self.load, requested) }
     }
 
     pub(super) fn record_controller_pressure(&mut self, observed: Option<Instant>) {
@@ -30,42 +43,25 @@ impl AutomaticVideo {
     }
 
     pub(super) fn controller_ready(&self, now: Instant) -> bool {
-        self.decode_sample.is_some_and(|(fps, us)| us <= 1_000_000 / u64::from(fps.max(24)) / 3)
-            && self.controller_pressure.is_none_or(|pressure| now.saturating_duration_since(pressure) >= Duration::from_secs(10))
+        let Some((fps, us)) = self.decode_sample else { return false };
+        let quiet_ms = self.controller_pressure.map_or(u64::MAX, |last| {
+            now.saturating_duration_since(last).as_millis().try_into().unwrap_or(u64::MAX)
+        });
+        unsafe { rcr_controller_ready_v1(fps, us, quiet_ms) }
     }
 
     pub(super) fn steady_low_rate_candidate(&self) -> bool {
-        self.decode_sample.is_some_and(|(fps, _)| (15..=41).contains(&fps))
+        self.decode_sample.is_some_and(|(fps, _)| unsafe { rcr_motion_candidate_v1(fps) })
     }
 
-    /// Reduce work at the host only after sustained encoder pressure, and only
-    /// when the controller can compensate with interpolation. Transport limiting
-    /// already has its own policy. The user-requested frame rate remains a ceiling.
     pub(super) fn observe_host(&mut self, requested: u32, timings: HostTimings, can_interpolate: bool, limited: bool) -> bool {
-        let previous = self.constrained;
         let source_hz = timings.display_hz.and_then(|hz| u32::try_from(hz).ok());
         let intended = source_hz.map_or(requested, |hz| requested.min(hz));
-        if intended <= LIGHTER_HOST_FPS || !can_interpolate || limited {
-            self.constrained = false;
-            self.pressure_windows = 0;
-            self.recovery_windows = 0;
-        } else if let Some(encode) = timings.encode_us {
-            let interval = 1_000_000 / u64::from(intended);
-            if self.constrained {
-                self.recovery_windows = if encode <= interval / 2 { self.recovery_windows + 1 } else { 0 };
-                if self.recovery_windows >= 5 {
-                    self.constrained = false;
-                    self.recovery_windows = 0;
-                }
-            } else {
-                self.pressure_windows = if encode >= interval * 3 / 4 { self.pressure_windows + 1 } else { 0 };
-                if self.pressure_windows >= 3 {
-                    self.constrained = true;
-                    self.pressure_windows = 0;
-                }
-            }
+        // The core only borrows the state for this call and never retains a pointer.
+        unsafe {
+            rcr_video_observe_v1(&mut self.load, intended, can_interpolate && !limited,
+                timings.encode_us.is_some(), timings.encode_us.unwrap_or_default())
         }
-        previous != self.constrained
     }
 }
 

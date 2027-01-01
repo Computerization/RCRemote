@@ -302,6 +302,7 @@ impl Layout {
             crumb_width = p(tr!(64, 88)).max(tr!(48, 76));
             let windows = state.settings_platform == SettingsPlatform::Windows;
             let settings = SettingRow::order(style, windows);
+            let section_width = if !apple && column >= 800 { 132 } else { 0 };
             let mut y = bar_h + if apple {
                 // Fit six targets, status and a bottom inset.
                 (h - bar_h - 6 * TOUCH - p(48) - 4).clamp(1, 6)
@@ -339,7 +340,7 @@ impl Layout {
                 {
                     y += group_gap;
                 }
-                let row = rc(left, y, right, y + row_height);
+                let row = rc(left + section_width, y, right, y + row_height);
                 y = row.bottom;
                 if setting == SettingRow::Language {
                     language_row = row;
@@ -616,7 +617,7 @@ impl Layout {
             let action_top = field_top + field_h + p(16);
             add(
                 if connecting { CancelConnect } else { Connect },
-                rc(x, action_top, x + p(144).max(104), action_top + button_h),
+                rc(x, action_top, if apple { x + p(144).max(104) } else { end }, action_top + button_h),
                 if connecting { tr!("取消连接", "Cancel") } else { tr!("连接", "Connect") },
                 Kind::Primary,
                 true,
