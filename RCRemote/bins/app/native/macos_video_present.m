@@ -210,12 +210,12 @@ uint8_t rcr_macos_video_present_format(CVPixelBufferRef pixels) {
 static Class spatial_descriptor(void) {
     static Class descriptor;
     static dispatch_once_t once;
-    if (@available(macOS 13.0, *)) {
-        dispatch_once(&once, ^{
-            if (dlopen("/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_LAZY | RTLD_LOCAL))
-                descriptor = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
-        });
-    }
+    dispatch_once(&once, ^{
+        const NSOperatingSystemVersion minimum = {13, 0, 0};
+        if ([[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:minimum] &&
+            dlopen("/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_LAZY | RTLD_LOCAL))
+            descriptor = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
+    });
     return descriptor;
 }
 
@@ -260,21 +260,22 @@ static Class spatial_descriptor(void) {
     if (_cache) CFRelease(_cache);
 }
 
+// spatial_descriptor checks system availability through Foundation so the
+// Rust-linked binary does not need Clang's availability runtime symbol.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
 - (bool)supportsSpatialScaling {
-    if (@available(macOS 13.0, *)) {
-        Class descriptor = spatial_descriptor();
-        return descriptor && [descriptor supportsDevice:_queue.device];
-    }
-    return false;
+    Class descriptor = spatial_descriptor();
+    return descriptor && [descriptor supportsDevice:_queue.device];
 }
 
 - (bool)encodeScale:(id<MTLCommandBuffer>)command input:(id<MTLTexture>)input
                 width:(NSUInteger)width height:(NSUInteger)height {
-    if (@available(macOS 13.0, *)) {
+    Class type = spatial_descriptor();
+    if (type) {
         id<MTLFXSpatialScaler> scaler = _scaler;
         if (!scaler || scaler.inputWidth != input.width || scaler.inputHeight != input.height ||
             scaler.outputWidth != width || scaler.outputHeight != height) {
-            Class type = spatial_descriptor();
             MTLFXSpatialScalerDescriptor *descriptor = [type new];
             if (!descriptor) return false;
             descriptor.inputWidth = input.width;
@@ -326,6 +327,7 @@ static Class spatial_descriptor(void) {
     }
     return false;
 }
+#pragma clang diagnostic pop
 
 - (bool)prepareScratch:(size_t)width height:(size_t)height {
     if (!_scratch || CVPixelBufferGetWidth(_scratch) != width ||
