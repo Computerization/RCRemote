@@ -11,10 +11,12 @@
 #![cfg(windows)]
 
 use crate::secure_desktop::{self, wide, SERVICE_NAME};
+use crate::virtual_display::service as virtual_display;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
+use std::thread;
 use std::time::Duration;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -90,6 +92,13 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
         terminate_all(&mut bridges);
         return;
     }
+    let (display_stop, display_stop_rx) = mpsc::channel();
+    let display_worker = thread::Builder::new()
+        .name("virtual-display".into())
+        .spawn(move || virtual_display::run(display_stop_rx));
+    if let Err(error) = &display_worker {
+        secure_desktop::log_line(&format!("虚拟显示器线程启动失败: {error}"));
+    }
     loop {
         if STOP.load(Ordering::Acquire) {
             break;
@@ -112,7 +121,13 @@ unsafe extern "system" fn service_main(_: u32, _: *mut PWSTR) {
         reconcile(&mut bridges, pending, &sid);
     }
     let _ = report(handle, SERVICE_STOP_PENDING, 0, 1, 5000);
+    drop(display_stop);
     terminate_all(&mut bridges);
+    if let Ok(worker) = display_worker {
+        if worker.join().is_err() {
+            secure_desktop::log_line("虚拟显示器线程异常退出");
+        }
+    }
     let _ = report(handle, SERVICE_STOPPED, 0, 0, 0);
 }
 

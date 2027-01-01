@@ -1,4 +1,5 @@
 use super::api::{Command, Data, Device, Page, Policy, Relay, RelayUpdate, User};
+use super::material::{self, Action};
 use super::{Editor, Query, Tab};
 use crate::tr;
 use eframe::egui::{self, Ui};
@@ -18,46 +19,52 @@ pub(super) fn show(ui: &mut Ui, tab: Tab, data: &Data, account: u64, query: &Que
     match data {
         Data::Overview(data, updates) => match tab {
             Tab::Overview => {
-                ui.label(format!("Hub v{}", data.version));
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(format!(
-                        "{} {}/{}",
-                        tr!("在线成员", "Members online"),
-                        data.totals.users.online,
-                        data.totals.users.total
-                    ));
-                    ui.label(format!(
-                        "{} {}/{}",
-                        tr!("在线设备", "Devices online"),
-                        data.totals.devices.online,
-                        data.totals.devices.total
-                    ));
-                    ui.label(format!(
-                        "{} {}",
-                        tr!("会话", "Sessions"),
-                        data.sessions.len()
-                    ));
-                    ui.label(format!(
-                        "{} {}/{}",
-                        tr!("健康中继", "Healthy relays"),
-                        data.relays.iter().filter(|relay| relay.healthy).count(),
-                        data.relays.len()
-                    ));
-                });
-                ui.add_space(12.0);
-                ui.heading(tr!("最近的管理操作", "Recent administrative activity"));
+                material::supporting(ui, format!("Hub v{}", data.version));
+                ui.add_space(6.0);
+                metrics(
+                    ui,
+                    [
+                        (
+                            tr!("在线成员", "Members online"),
+                            format!("{}/{}", data.totals.users.online, data.totals.users.total),
+                        ),
+                        (
+                            tr!("在线设备", "Devices online"),
+                            format!(
+                                "{}/{}",
+                                data.totals.devices.online, data.totals.devices.total
+                            ),
+                        ),
+                        (tr!("会话", "Sessions"), data.sessions.len().to_string()),
+                        (
+                            tr!("健康中继", "Healthy relays"),
+                            format!(
+                                "{}/{}",
+                                data.relays.iter().filter(|relay| relay.healthy).count(),
+                                data.relays.len()
+                            ),
+                        ),
+                    ],
+                );
+                ui.add_space(16.0);
+                material::heading(
+                    ui,
+                    tr!("最近的管理操作", "Recent administrative activity"),
+                    19.0,
+                );
                 empty(ui, data.audit.is_empty());
-                for entry in &data.audit {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong(status(&entry.action));
-                        ui.label(&entry.actor);
-                        if !entry.target.is_empty() {
-                            ui.label(&entry.target);
-                        }
-                        if !entry.node.is_empty() {
-                            ui.label(&entry.node);
-                        }
-                        ui.label(age(entry.unix_time));
+                for (index, entry) in data.audit.iter().enumerate() {
+                    row(ui, ("audit", index), status(&entry.action), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(&entry.actor);
+                            if !entry.target.is_empty() {
+                                ui.label(&entry.target);
+                            }
+                            if !entry.node.is_empty() {
+                                ui.label(&entry.node);
+                            }
+                            material::supporting(ui, age(entry.unix_time));
+                        });
                     });
                 }
             }
@@ -83,14 +90,21 @@ pub(super) fn show(ui: &mut Ui, tab: Tab, data: &Data, account: u64, query: &Que
                                 }
                             });
                             let label = tr!("断开会话", "End session");
-                            if ui.button(label).clicked() {
-                                result.editor = Some(Editor::confirm(
-                                    label,
-                                    format!("{} → {}", session.controller, session.host),
-                                    label,
-                                    Command::new(Method::DELETE, &["sessions", &session.id], None),
-                                    tr!("已断开远程会话。", "Remote session ended."),
-                                ));
+                            if material::secondary(ui, label).clicked() {
+                                result.editor = Some(
+                                    Editor::confirm(
+                                        label,
+                                        format!("{} → {}", session.controller, session.host),
+                                        label,
+                                        Command::new(
+                                            Method::DELETE,
+                                            &["sessions", &session.id],
+                                            None,
+                                        ),
+                                        tr!("已断开远程会话。", "Remote session ended."),
+                                    )
+                                    .dangerous(),
+                                );
                             }
                         },
                     );
@@ -123,30 +137,46 @@ pub(super) fn show(ui: &mut Ui, tab: Tab, data: &Data, account: u64, query: &Que
             } else {
                 tr!("开启诊断采集", "Enable diagnostics")
             };
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(if usage.enabled { tr!("诊断采集已开启", "Diagnostics enabled") }
-                    else { tr!("诊断采集已关闭", "Diagnostics disabled") });
-                ui.label(format!("{} {} {}", tr!("保留", "Retained for"), usage.retention_days, tr!("天", "days")));
-                if ui.button(label).clicked() {
-                    result.editor = Some(Editor::confirm(label,
-                        tr!("更改组织设备的诊断采集设置。", "Change diagnostics collection for organization devices."), label,
-                        Command::new(Method::POST, &["telemetry"], Some(json!({ "enabled": !usage.enabled }))),
-                        tr!("已更新诊断采集设置。", "Diagnostics settings updated.")));
-                }
-                let clear = tr!("清空诊断数据", "Clear diagnostics");
-                if ui.button(clear).clicked() {
-                    result.editor = Some(Editor::confirm(clear,
-                        tr!("永久清除 Hub 中已保存的组织诊断、编解码器报告和日志。", "Permanently erase stored organization diagnostics, codec reports, and logs."), clear,
-                        Command::new(Method::POST, &["telemetry"], Some(json!({ "clear": true }))),
-                        tr!("已清空诊断数据。", "Diagnostics cleared.")));
-                }
+            let collection = if usage.enabled {
+                tr!("诊断采集已开启", "Diagnostics enabled")
+            } else {
+                tr!("诊断采集已关闭", "Diagnostics disabled")
+            };
+            row(ui, "diagnostics-collection", collection, |ui| {
+                material::supporting(
+                    ui,
+                    format!(
+                        "{} {} {}",
+                        tr!("保留", "Retained for"),
+                        usage.retention_days,
+                        tr!("天", "days")
+                    ),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if material::secondary(ui, label).clicked() {
+                        result.editor = Some(Editor::confirm(label,
+                            tr!("更改组织设备的诊断采集设置。", "Change diagnostics collection for organization devices."), label,
+                            Command::new(Method::POST, &["telemetry"], Some(json!({ "enabled": !usage.enabled }))),
+                            tr!("已更新诊断采集设置。", "Diagnostics settings updated.")));
+                    }
+                    let clear = tr!("清空诊断数据", "Clear diagnostics");
+                    if material::secondary(ui, clear).clicked() {
+                        result.editor = Some(Editor::confirm(clear,
+                            tr!("永久清除 Hub 中已保存的组织诊断、编解码器报告和日志。", "Permanently erase stored organization diagnostics, codec reports, and logs."), clear,
+                            Command::new(Method::POST, &["telemetry"], Some(json!({ "clear": true }))),
+                            tr!("已清空诊断数据。", "Diagnostics cleared.")).dangerous());
+                    }
+                });
             });
-            ui.separator();
             if usage.truncated {
-                ui.label(tr!(
-                    "结果已截断，请缩短时间范围。",
-                    "Results are truncated. Choose a shorter period."
-                ));
+                material::notice(
+                    ui,
+                    tr!(
+                        "结果已截断，请缩短时间范围。",
+                        "Results are truncated. Choose a shorter period."
+                    ),
+                    false,
+                );
             }
             empty(ui, usage.rows.is_empty());
             for (index, sample) in usage.rows.iter().enumerate() {
@@ -183,7 +213,7 @@ pub(super) fn show(ui: &mut Ui, tab: Tab, data: &Data, account: u64, query: &Que
             }
         }
         Data::Reports(codecs, logs) => {
-            ui.heading(tr!("编解码器报告", "Codec reports"));
+            material::heading(ui, tr!("编解码器报告", "Codec reports"), 19.0);
             if codecs.truncated {
                 ui.label(tr!(
                     "仅显示最近的 100 条报告。",
@@ -214,10 +244,11 @@ pub(super) fn show(ui: &mut Ui, tab: Tab, data: &Data, account: u64, query: &Que
                 });
             }
             ui.add_space(12.0);
-            ui.heading(tr!("设备日志", "Device logs"));
+            material::heading(ui, tr!("设备日志", "Device logs"), 19.0);
             empty(ui, logs.rows.is_empty());
-            ui.horizontal(|ui| {
-                if query.before.is_some() && ui.button(tr!("最新日志", "Latest logs")).clicked()
+            ui.horizontal_wrapped(|ui| {
+                if query.before.is_some()
+                    && material::secondary(ui, tr!("最新日志", "Latest logs")).clicked()
                 {
                     result.before = Some(None);
                 }
@@ -226,7 +257,7 @@ pub(super) fn show(ui: &mut Ui, tab: Tab, data: &Data, account: u64, query: &Que
                     .as_ref()
                     .and_then(|value| value.parse().ok())
                 {
-                    if ui.button(tr!("更早日志", "Older logs")).clicked() {
+                    if material::secondary(ui, tr!("更早日志", "Older logs")).clicked() {
                         result.before = Some(Some(cursor));
                     }
                 }
@@ -285,7 +316,7 @@ fn user_row(ui: &mut Ui, user: &User, account: u64, result: &mut Interaction) {
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("GitHub {id}"));
             ui.label(status(&user.role));
-            ui.label(status(&user.status));
+            ui.strong(status(&user.status));
             if user.administrator {
                 ui.label(tr!("管理员", "Administrator"));
             }
@@ -297,14 +328,14 @@ fn user_row(ui: &mut Ui, user: &User, account: u64, result: &mut Interaction) {
             ));
         });
         ui.horizontal_wrapped(|ui| {
-            if ui.button(tr!("查看设备", "View devices")).clicked() {
+            if material::secondary(ui, tr!("查看设备", "View devices")).clicked() {
                 result.search = Some(id.into());
             }
             if user.role == "owner" { return }
             let self_edit = id.parse() == Ok(account);
             let vip = user.role == "vip";
             let label = if vip { tr!("移除 VIP", "Remove VIP") } else { tr!("设为 VIP", "Make VIP") };
-            if ui.add_enabled(vip || !self_edit, egui::Button::new(label)).clicked() {
+            if material::button(ui, label, Action::Text, vip || !self_edit).clicked() {
                 let role = if vip { "member" } else { "vip" };
                 result.editor = Some(Editor::confirm(label, name, label,
                     Command::new(Method::PATCH, &["users", id], Some(json!({ "role": role }))),
@@ -312,13 +343,14 @@ fn user_row(ui: &mut Ui, user: &User, account: u64, result: &mut Interaction) {
             }
             let suspended = user.status == "suspended";
             let label = if suspended { tr!("恢复访问", "Restore access") } else { tr!("停用账号", "Suspend account") };
-            if ui.button(label).clicked() {
+            if material::secondary(ui, label).clicked() {
                 let description = if suspended { name.to_owned() } else {
                     format!("{name}\n{}", tr!("该成员的远程会话将结束，设备将在恢复访问后重新获准连接。", "This member's sessions will end. Registered devices can connect again when access is restored."))
                 };
-                result.editor = Some(Editor::confirm(label, description, label,
+                let editor = Editor::confirm(label, description, label,
                     Command::new(Method::PATCH, &["users", id], Some(json!({ "status": if suspended { "active" } else { "suspended" } }))),
-                    tr!("已更新成员访问状态。", "Member access updated.")));
+                    tr!("已更新成员访问状态。", "Member access updated."));
+                result.editor = Some(if suspended { editor } else { editor.dangerous() });
             }
         });
     });
@@ -333,45 +365,51 @@ fn device_row(ui: &mut Ui, device: &Device, result: &mut Interaction) {
     };
     row(ui, id, name, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(if device.boot_only {
+            ui.strong(if device.boot_only {
                 tr!("等待系统登录", "Waiting for system sign-in")
             } else {
                 status(&device.status)
             });
-            ui.label(format!("{}  GitHub {}", device.login, device.github_id));
+            ui.label(&device.login);
+            ui.label(format!("GitHub {}", device.github_id));
             if let Some(version) = &device.version {
                 ui.label(format!("v{version}"));
             }
         });
         ui.horizontal_wrapped(|ui| {
             let label = tr!("断开会话", "End sessions");
-            if ui
-                .add_enabled(device.online && !device.boot_only, egui::Button::new(label))
+            if material::button(ui, label, Action::Text, device.online && !device.boot_only)
                 .clicked()
             {
-                result.editor = Some(Editor::confirm(
-                    label,
-                    name,
-                    label,
-                    Command::new(Method::POST, &["devices", id, "disconnect"], None),
-                    tr!("已断开设备的远程会话。", "Device sessions ended."),
-                ));
+                result.editor = Some(
+                    Editor::confirm(
+                        label,
+                        name,
+                        label,
+                        Command::new(Method::POST, &["devices", id, "disconnect"], None),
+                        tr!("已断开设备的远程会话。", "Device sessions ended."),
+                    )
+                    .dangerous(),
+                );
             }
             let label = tr!("撤销设备授权", "Revoke device");
-            if ui.button(label).clicked() {
-                result.editor = Some(Editor::confirm(
-                    label,
-                    format!(
-                        "{name}\n{}",
-                        tr!(
-                            "设备必须重新登录组织才能恢复访问。",
-                            "This device must sign in again to restore access."
-                        )
-                    ),
-                    label,
-                    Command::new(Method::DELETE, &["devices", id], None),
-                    tr!("已撤销设备授权。", "Device access revoked."),
-                ));
+            if material::secondary(ui, label).clicked() {
+                result.editor = Some(
+                    Editor::confirm(
+                        label,
+                        format!(
+                            "{name}\n{}",
+                            tr!(
+                                "设备必须重新登录组织才能恢复访问。",
+                                "This device must sign in again to restore access."
+                            )
+                        ),
+                        label,
+                        Command::new(Method::DELETE, &["devices", id], None),
+                        tr!("已撤销设备授权。", "Device access revoked."),
+                    )
+                    .dangerous(),
+                );
             }
         });
     });
@@ -394,7 +432,7 @@ fn relay_row(ui: &mut Ui, relay: &Relay, updates: &[RelayUpdate], result: &mut I
             tr!("离线", "Offline")
         };
         ui.horizontal_wrapped(|ui| {
-            ui.label(health);
+            ui.strong(health);
             ui.label(format!(
                 "{}/{} {}",
                 relay.occupied_rooms,
@@ -431,11 +469,19 @@ fn relay_row(ui: &mut Ui, relay: &Relay, updates: &[RelayUpdate], result: &mut I
             }
         }
         ui.collapsing(tr!("节点详情", "Relay details"), |ui| {
-            ui.label(format!("{}  {}  {}", node.id, node.address, node.region));
-            ui.label(format!(
-                "{} / {} Mbps",
-                relay.ingress_mbps, relay.egress_mbps
-            ));
+            material::detail(ui, tr!("节点 ID", "Relay ID"), &node.id);
+            material::detail(ui, tr!("地址", "Address"), &node.address);
+            material::detail(ui, tr!("调度区域", "Scheduling region"), &node.region);
+            material::detail(
+                ui,
+                tr!("入口带宽", "Ingress"),
+                &format!("{} Mbps", relay.ingress_mbps),
+            );
+            material::detail(
+                ui,
+                tr!("出口带宽", "Egress"),
+                &format!("{} Mbps", relay.egress_mbps),
+            );
             if let Some(capacity) = relay.node_capacity {
                 ui.label(format!(
                     "{} {capacity}",
@@ -451,27 +497,27 @@ fn relay_row(ui: &mut Ui, relay: &Relay, updates: &[RelayUpdate], result: &mut I
             }
         });
         ui.horizontal_wrapped(|ui| {
-            if ui.button(tr!("节点设置", "Settings")).clicked() {
+            if material::secondary(ui, tr!("节点设置", "Settings")).clicked() {
                 result.editor = Some(Editor::relay(name, relay));
             }
             let label = if relay.enabled { tr!("暂停新连接", "Pause new sessions") } else { tr!("恢复接入", "Resume admission") };
-            if ui.add_enabled(relay.removal_state.is_none(), egui::Button::new(label)).clicked() {
+            if material::button(ui, label, Action::Text, relay.removal_state.is_none()).clicked() {
                 result.editor = Some(Editor::confirm(label, name, label,
                     Command::new(Method::PATCH, &["relays", &node.id], Some(json!({ "enabled": !relay.enabled }))),
                     tr!("已更新中继接入状态。", "Relay admission updated.")));
             }
-            if relay.allow_updates && ui.button(tr!("安排更新", "Schedule update")).clicked() {
+            if relay.allow_updates && material::secondary(ui, tr!("安排更新", "Schedule update")).clicked() {
                 result.editor = Some(Editor::queue(name, relay));
             }
             if let Some(update) = update.filter(|update| matches!(update.state.as_str(), "queued" | "waiting_for_idle" | "downloading")) {
                 let label = tr!("取消更新", "Cancel update");
-                if ui.button(label).clicked() {
+                if material::secondary(ui, label).clicked() {
                     result.editor = Some(Editor::confirm(label, format!("{name}  v{}", update.version), label,
                         Command::new(Method::DELETE, &["relay-updates", &node.id], None),
                         tr!("已取消中继更新。", "Relay update cancelled.")));
                 }
             }
-            if relay.removal_ready && ui.button(tr!("移除节点", "Remove relay")).clicked() {
+            if relay.removal_ready && material::secondary(ui, tr!("移除节点", "Remove relay")).clicked() {
                 let mut command = Command::new(Method::POST, &["relays", &node.id, "removal", "prepare"], None);
                 command.prepare_removal = true;
                 result.editor = Some(Editor::confirm(tr!("移除中继  1/2", "Remove relay  1/2"),
@@ -484,58 +530,89 @@ fn relay_row(ui: &mut Ui, relay: &Relay, updates: &[RelayUpdate], result: &mut I
 }
 
 fn policy(ui: &mut Ui, policy: &Policy, result: &mut Interaction) {
-    for (label, value) in [
-        (
-            tr!("带宽准入上限", "Bandwidth admission limit"),
-            format!("{}%", policy.admission_percent),
-        ),
-        (
-            tr!("预留余量", "Reserved headroom"),
-            format!("{}%", policy.headroom_percent),
-        ),
-        (
-            tr!("普通成员码率上限", "Member bitrate limit"),
-            format!("{} Mbps", mbps(policy.member_max_kbps)),
-        ),
-        (
-            tr!("VIP 码率上限", "VIP bitrate limit"),
-            format!("{} Mbps", mbps(policy.vip_max_kbps)),
-        ),
-        (
-            tr!("码率档位 (Mbps)", "Bitrate presets (Mbps)"),
-            presets(policy),
-        ),
-        (
-            tr!("所有者 GitHub ID", "Owner GitHub ID"),
-            policy
-                .owner_github_user
-                .clone()
-                .unwrap_or_else(|| "—".into()),
-        ),
-        (
-            tr!("VIP 成员数", "VIP members"),
-            policy.vip_github_users.len().to_string(),
-        ),
-    ] {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(label);
-            ui.strong(value);
+    material::surface(16).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        for (label, value) in [
+            (
+                tr!("带宽准入上限", "Bandwidth admission limit"),
+                format!("{}%", policy.admission_percent),
+            ),
+            (
+                tr!("预留余量", "Reserved headroom"),
+                format!("{}%", policy.headroom_percent),
+            ),
+            (
+                tr!("普通成员码率上限", "Member bitrate limit"),
+                format!("{} Mbps", mbps(policy.member_max_kbps)),
+            ),
+            (
+                tr!("VIP 码率上限", "VIP bitrate limit"),
+                format!("{} Mbps", mbps(policy.vip_max_kbps)),
+            ),
+            (
+                tr!("码率档位 (Mbps)", "Bitrate presets (Mbps)"),
+                presets(policy),
+            ),
+            (
+                tr!("所有者 GitHub ID", "Owner GitHub ID"),
+                policy
+                    .owner_github_user
+                    .clone()
+                    .unwrap_or_else(|| "—".into()),
+            ),
+            (
+                tr!("VIP 成员数", "VIP members"),
+                policy.vip_github_users.len().to_string(),
+            ),
+        ] {
+            material::detail(ui, label, &value);
+        }
+        ui.add_space(8.0);
+        if material::button(ui, tr!("编辑策略", "Edit policy"), Action::Primary, true).clicked()
+        {
+            result.editor = Some(Editor::policy(policy));
+        }
+    });
+}
+
+fn metrics(ui: &mut Ui, items: [(&str, String); 4]) {
+    let width = ui.available_width();
+    let columns = if width >= 640.0 {
+        4
+    } else if width >= 310.0 {
+        2
+    } else {
+        1
+    };
+    let card_width = (width - ui.spacing().item_spacing.x * (columns - 1) as f32) / columns as f32;
+    for group in items.chunks(columns) {
+        ui.horizontal_top(|ui| {
+            for (label, value) in group {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(card_width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(card_width);
+                        material::surface(12).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.set_min_height(66.0);
+                            material::supporting(ui, *label);
+                            material::heading(ui, value.as_str(), 24.0);
+                        });
+                    },
+                );
+            }
         });
-    }
-    if ui.button(tr!("编辑策略", "Edit policy")).clicked() {
-        result.editor = Some(Editor::policy(policy));
     }
 }
 
 fn row(ui: &mut Ui, id: impl std::hash::Hash, title: &str, content: impl FnOnce(&mut Ui)) {
     ui.push_id(id, |ui| {
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.strong(title);
-                content(ui);
-            });
+        material::surface(12).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            material::heading(ui, title, 17.0);
+            content(ui);
+        });
         ui.add_space(6.0);
     });
 }
@@ -550,18 +627,17 @@ fn pagination<T>(ui: &mut Ui, page: &Page<T>, result: &mut Interaction) {
             page.page,
             page_count
         ));
-        if ui
-            .add_enabled(page.page > 1, egui::Button::new(tr!("上一页", "Previous")))
-            .clicked()
+        if material::button(ui, tr!("上一页", "Previous"), Action::Text, page.page > 1).clicked()
         {
             result.page = Some(page.page.saturating_sub(1).min(page_count));
         }
-        if ui
-            .add_enabled(
-                page.page < page_count,
-                egui::Button::new(tr!("下一页", "Next")),
-            )
-            .clicked()
+        if material::button(
+            ui,
+            tr!("下一页", "Next"),
+            Action::Text,
+            page.page < page_count,
+        )
+        .clicked()
         {
             result.page = Some(page.page + 1);
         }
@@ -571,7 +647,7 @@ fn pagination<T>(ui: &mut Ui, page: &Page<T>, result: &mut Interaction) {
 
 fn empty(ui: &mut Ui, is_empty: bool) {
     if is_empty {
-        ui.label(tr!("暂无记录。", "No records to display."));
+        material::notice(ui, tr!("暂无记录。", "No records to display."), false);
     }
 }
 

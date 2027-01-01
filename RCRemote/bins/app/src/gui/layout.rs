@@ -1,10 +1,7 @@
 //! Geometry and hit testing for each page, shared by every desktop client.
-//!
-//! The numbers are the ones the Windows interface has always used, so the
-//! portable build lays its pages out exactly like the original.
 
 use super::state::{CloseChoice, PublicStatus, SettingsPlatform, Snapshot, Startup, UpdateStatus};
-use super::theme::{inside, inside_cut, rc, theme_style, ThemeStyle, RECT};
+use super::theme::{inside, rc, theme_style, ThemeStyle, RECT};
 use crate::locale::{language, Language as LocaleLanguage};
 use crate::tr;
 use eframe::egui;
@@ -27,6 +24,7 @@ pub enum Action {
     CheckUpdate,
     DownloadSetup,
     InstallUpdate,
+    ConfigureVirtualDisplay,
     ConfirmUpdate,
     DeferUpdate,
     Appearance,
@@ -68,13 +66,14 @@ pub(super) enum SettingRow {
     Language,
     Diagnostics,
     SecureDesktop,
+    VirtualDisplay = 10,
 }
 
 impl SettingRow {
     fn order(style: ThemeStyle, windows: bool) -> &'static [Self] {
         use SettingRow::*;
         match style {
-            ThemeStyle::Endfield if windows => &[Startup, Close, AutoUpdate, Update, SecureDesktop, Relay, Diagnostics, Language, Appearance],
+            ThemeStyle::Endfield if windows => &[Startup, Close, AutoUpdate, Update, VirtualDisplay, SecureDesktop, Relay, Diagnostics, Language, Appearance],
             ThemeStyle::Endfield => &[Startup, Close, AutoUpdate, Update, Relay, Diagnostics, Language, Appearance],
             ThemeStyle::Apple => &[Startup, AutoUpdate, Update, Relay, Appearance, Close],
         }
@@ -84,19 +83,19 @@ impl SettingRow {
 /// How a pressable block is drawn.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
-    /// Quiet action: chip fill, accent wipe on hover.
+    /// Secondary action.
     Quiet,
     /// The one main action of a group: accent fill at rest.
     Primary,
     /// Action that opens a menu; carries a caret.
     Menu,
-    /// Two-state switch: square track and knob.
+    /// Two-state switch.
     Switch,
     /// One segment of a segmented choice.
     Segment,
-    /// Segment that is selected: ink fill, reversed text.
+    /// Segment that is selected.
     SegmentOn,
-    /// A small square back button with a chevron.
+    /// Back navigation.
     Back,
     /// Shows or hides the explanation for one row: a circle with a question
     /// mark.
@@ -124,17 +123,21 @@ pub struct Layout {
     pub dpi: u32,
     pub page: Page,
     pub header: RECT,
-    /// The page name shown in the command bar.
+    /// The page name shown in the top app bar.
     pub crumb: &'static str,
+    pub(super) crumb_left: i32,
+    pub(super) crumb_capsule_width: i32,
+    /// Reserve enough of the existing account-width budget for the navigation.
     pub crumb_width: i32,
     /// Home: the two panels. Settings and relay: the content column.
     pub panels: [RECT; 2],
     /// Settings: six shared row slots in visual order.
     pub settings_rows: [RECT; 6],
-    /// Endfield's extra row, before appearance.
+    /// Material's extra rows.
     language_row: RECT,
     diagnostics_row: RECT,
     secure_desktop_row: Option<RECT>,
+    virtual_display_row: Option<RECT>,
     /// Settings: where the explanation appears when a row's disclosure is open.
     pub note: RECT,
     /// Relay pages: the content column.
@@ -142,8 +145,8 @@ pub struct Layout {
     pub relay_inputs: [Option<RECT>; 3],
     /// Relay pages: where the explanation appears.
     pub relay_note: RECT,
-    /// Full-width address line when the public buttons leave too little room.
-    pub(super) public_address_line: Option<RECT>,
+    /// Full-width status line when the public buttons leave too little room.
+    pub(super) public_status_line: Option<RECT>,
     pub footer: RECT,
 }
 
@@ -171,24 +174,27 @@ fn control_right_rect(right: i32, width: i32, top: i32, height: i32) -> RECT {
 fn add_segments(
     buttons: &mut Vec<Button>,
     action: Action,
-    track: RECT,
-    choices: &[(&'static str, bool)],
+    right: i32,
+    top: i32,
+    height: i32,
+    choices: &[(&'static str, bool, i32)],
     enabled: bool,
 ) -> i32 {
-    let width = track.width() / choices.len() as i32;
-    for (index, &(label, on)) in choices.iter().enumerate() {
-        let left = track.left + width * index as i32;
+    let total = choices.iter().map(|&(_, _, width)| width).sum::<i32>();
+    let mut left = right - total;
+    for (index, &(label, on, width)) in choices.iter().enumerate() {
         buttons.push(Button {
             action,
-            rect: rc(left, track.top, left + width, track.bottom),
+            rect: rc(left, top, left + width, top + height),
             label,
             kind: if on { Kind::SegmentOn } else { Kind::Segment },
             enabled,
             on,
             group: index as u8,
         });
+        left += width;
     }
-    track.width()
+    total
 }
 
 /// Widest the content column gets at 96 DPI. Lines stay readable on a very
@@ -197,12 +203,19 @@ const COLUMN: i32 = 1120;
 const COLUMN_MIN: i32 = 620;
 const BAR_H: i32 = 64;
 const ROW_H: i32 = 64;
-pub const BUTTON_H: i32 = 38;
 pub const FIELD_H: i32 = 46;
 const NOTE_H: i32 = 132;
 
 pub(super) fn home_row_step(dpi: u32) -> i32 {
     scale(52, dpi).max(TOUCH + 2)
+}
+
+pub(super) fn home_inset(dpi: u32, apple: bool) -> i32 {
+    scale(if apple { 28 } else { 24 }, dpi)
+}
+
+pub(super) fn home_heading_space(dpi: u32, apple: bool) -> i32 {
+    if apple { scale(116, dpi) } else { scale(86, dpi).max(62) }
 }
 
 impl Layout {
@@ -234,59 +247,76 @@ impl Layout {
                 group: 0,
             });
         };
-        let pad = p(32);
-        let bar_h = if apple || page == Page::Home { p(BAR_H).max(46) } else { p(BAR_H) };
-        let button_h = if apple { TOUCH } else { p(BUTTON_H) };
-        let back_rect = |x| {
-            let y = if apple { (bar_h - button_h) / 2 } else { bar_h + p(10) };
-            rc(x, y, x + button_h, y + button_h)
+        let pad = if apple { p(32) } else { p(32).max(18) };
+        let bar_h = p(BAR_H).max(if apple { 46 } else { 48 });
+        let button_h = if apple { TOUCH } else { p(40).max(28) };
+        let bar_button = |x, width| {
+            let y = (bar_h - TOUCH) / 2;
+            rc(x, y, x + width, y + TOUCH)
         };
         let header = rc(0, 0, w, bar_h);
         let footer = rc(0, h, w, h);
         let mut input = RECT::default();
         let mut panels = [RECT::default(); 2];
-        let mut public_address_line = None;
+        let mut public_status_line = None;
         let mut settings_rows = [RECT::default(); 6];
         let mut language_row = RECT::default();
         let mut diagnostics_row = RECT::default();
         let mut secure_desktop_row = None;
+        let mut virtual_display_row = None;
         let mut note = RECT::default();
         let mut relay_panel = RECT::default();
         let mut relay_inputs = [None; 3];
         let mut relay_note = RECT::default();
         let mut crumb = tr!("首页", "Home");
-        let mut crumb_width = p(56);
+        let mut crumb_width = p(64).max(48);
+        let crumb_left = if page == Page::Home {
+            p(208).max(136)
+        } else {
+            p(208).max(165)
+        };
 
         let column = (w - pad * 2).clamp(p(COLUMN_MIN), p(COLUMN));
         let left = (w - column) / 2;
         let right = left + column;
 
+        if !apple && page == Page::Home {
+            add(
+                Settings,
+                bar_button(crumb_left + crumb_width + p(8), p(92).max(68)),
+                tr!("设置", "Settings"),
+                Kind::Quiet,
+                true,
+                false,
+            );
+        }
+
         if matches!(page, Page::Organization | Page::Account) {
             (crumb, crumb_width) = if page == Page::Account {
-                (tr!("账号登录", "Sign In"), p(76))
+                (tr!("账号登录", "Sign In"), p(80).max(70))
             } else {
-                (tr!("组织接入", "Organization"), p(tr!(76, 122)))
+                (tr!("组织接入", "Organization"), p(tr!(88, 132)).max(tr!(72, 106)))
             };
         } else if page == Page::Settings {
             crumb = tr!("设置", "Settings");
-            crumb_width = p(tr!(56, 80));
+            crumb_width = p(tr!(64, 88)).max(tr!(48, 76));
             let windows = state.settings_platform == SettingsPlatform::Windows;
             let settings = SettingRow::order(style, windows);
             let mut y = bar_h + if apple {
                 // Fit six targets, status and a bottom inset.
                 (h - bar_h - 6 * TOUCH - p(48) - 4).clamp(1, 6)
-            } else {
-                p(32)
-            };
+            } else { p(20).max(12) };
+            let group_gap = if apple { 0 } else { p(14).max(8) };
             let row_height = if apple {
                 // Reserve space for the status line.
                 ((h - y - p(48) - 4) / 6).clamp(TOUCH, ROW_H)
             } else {
-                ((h - y - p(48) - 4) / settings.len() as i32).clamp(button_h, p(ROW_H))
+                ((h - y - p(44) - group_gap * 2) / settings.len() as i32)
+                    .clamp(button_h, p(ROW_H).max(button_h))
             };
             add(
                 Back,
-                back_rect(left),
+                bar_button(if apple { left } else { p(16).max(10) }, TOUCH),
                 tr!("返回", "Back"),
                 Kind::Back,
                 true,
@@ -296,14 +326,19 @@ impl Layout {
             let control_right = right - p(20);
             let row_mid = |row: RECT| row.top + (row.height() - button_h) / 2;
             let switch_w = if apple { 56 } else { p(56) };
-            let help_d = if apple { TOUCH } else { p(36) };
+            let help_d = if apple { TOUCH } else { p(44).max(28).min(row_height) };
             let gap = p(10);
             let update_supported = !matches!(state.update_status, UpdateStatus::Unsupported);
-            let update_w = if apple { p(132).max(100) } else { p(tr!(132, 170)) };
-            let appearance_w = if apple { p(112).max(72) } else { p(112) };
-            let close_w = if apple { p(124).max(104) } else { p(124) };
+            let update_w = if apple { p(132).max(100) } else { p(tr!(132, 180)).max(tr!(92, 152)) };
+            let appearance_w = p(112).max(if apple { 72 } else { 78 });
+            let close_w = p(124).max(if apple { 104 } else { 92 });
             let mut slots = settings_rows.iter_mut();
             for &setting in settings {
+                if !apple && (matches!(setting, SettingRow::VirtualDisplay | SettingRow::Language)
+                    || !windows && setting == SettingRow::Relay)
+                {
+                    y += group_gap;
+                }
                 let row = rc(left, y, right, y + row_height);
                 y = row.bottom;
                 if setting == SettingRow::Language {
@@ -312,6 +347,8 @@ impl Layout {
                     diagnostics_row = row;
                 } else if setting == SettingRow::SecureDesktop {
                     secure_desktop_row = Some(row);
+                } else if setting == SettingRow::VirtualDisplay {
+                    virtual_display_row = Some(row);
                 } else {
                     *slots.next().expect("shared settings row") = row;
                 }
@@ -329,6 +366,17 @@ impl Layout {
                     width
                 };
                 let reserved = match setting {
+                    SettingRow::VirtualDisplay => {
+                        control(
+                            ConfigureVirtualDisplay,
+                            p(tr!(142, 218)).max(tr!(110, 192)),
+                            super::virtual_display_settings::configure_label(),
+                            Kind::Quiet,
+                            true,
+                            false,
+                        );
+                        continue;
+                    }
                     SettingRow::SecureDesktop => 0,
                     SettingRow::Diagnostics => control(
                         ToggleDiagnosticOptOut, switch_w, "", Kind::Switch, true,
@@ -384,23 +432,25 @@ impl Layout {
                     SettingRow::Appearance => {
                         use super::theme::Appearance as ColorMode;
                         let choices = [ColorMode::System, ColorMode::Light, ColorMode::Dark]
-                            .map(|choice| (choice.label(), state.appearance == choice));
-                        add_segments(&mut buttons, Appearance, control_right_rect(
-                            control_right, appearance_w * 3, top, button_h,
-                        ), &choices, true)
+                            .map(|choice| (choice.label(), state.appearance == choice, appearance_w));
+                        add_segments(&mut buttons, Appearance, control_right, top, button_h, &choices, true)
                     }
                     SettingRow::Close => {
-                        let choices = [CloseChoice::Ask, CloseChoice::Tray, CloseChoice::Quit]
-                            .map(|choice| (choice.label(), windows && state.close_behavior == choice));
-                        add_segments(&mut buttons, CloseBehavior, control_right_rect(
-                            control_right, close_w * 3, top, button_h,
-                        ), &choices, windows)
+                        let widths = if !apple && english {
+                            [p(88).max(64), p(156).max(132), p(88).max(64)]
+                        } else {
+                            [close_w; 3]
+                        };
+                        let choices = std::array::from_fn::<_, 3, _>(|index| {
+                            let choice = [CloseChoice::Ask, CloseChoice::Tray, CloseChoice::Quit][index];
+                            (choice.label(), windows && state.close_behavior == choice, widths[index])
+                        });
+                        add_segments(&mut buttons, CloseBehavior, control_right, top, button_h, &choices, windows)
                     }
                     SettingRow::Language => {
-                        let choices = [("简体中文", !english), ("English", english)];
-                        add_segments(&mut buttons, Action::Language, control_right_rect(
-                            control_right, p(112) * 2, top, button_h,
-                        ), &choices, true)
+                        let width = p(112).max(76);
+                        let choices = [("简体中文", !english, width), ("English", english, width)];
+                        add_segments(&mut buttons, Action::Language, control_right, top, button_h, &choices, true)
                     }
                 };
                 let x = control_right - reserved - gap - help_d;
@@ -420,32 +470,30 @@ impl Layout {
         } else if matches!(page, Page::RelayHost | Page::RelayNode) {
             let node_page = page == Page::RelayNode;
             (crumb, crumb_width) = if node_page {
-                (tr!("中继节点", "Relay Node"), p(tr!(76, 106)))
+                (tr!("中继节点", "Relay Node"), p(tr!(88, 112)).max(tr!(72, 94)))
             } else {
-                (tr!("中继接入", "Relay Access"), p(tr!(76, 120)))
+                (tr!("中继接入", "Relay Access"), p(tr!(88, 124)).max(tr!(72, 104)))
             };
-            let top = bar_h + if apple { p(20) } else { p(32 + BUTTON_H + 24) };
+            let top = bar_h + p(20).max(12);
             relay_panel = rc(left, top, right, h - p(20));
             add(
                 Back,
-                back_rect(left),
+                bar_button(if apple { left } else { p(16).max(10) }, TOUCH),
                 tr!("返回", "Back"),
                 Kind::Back,
                 true,
                 false,
             );
-            // Title block: eyebrow 18, title 40, then 28 of air.
-            let field_top = top + p(18 + 40 + 28 + 28);
-            let field_h = if apple { p(FIELD_H).max(TOUCH) } else { p(FIELD_H) };
+            let inset = if apple { 0 } else { p(24).max(16) };
+            let (left, right) = (left + inset, right - inset);
+            let field_top = top + if apple { p(114) } else { p(104).max(76) };
+            let field_h = p(FIELD_H).max(TOUCH);
             let field = |x, end| rc(x, field_top, end, field_top + field_h);
-            let action_top = if apple { field_top + field_h + p(18) } else { field_top + p(FIELD_H + 18) };
-            let main_right = left + if apple { p(180).max(136) } else { p(180) };
+            let action_top = field_top + field_h + p(18);
+            let main_right = left + p(180).max(136);
+            let button_h = button_h.max(TOUCH);
             let main = rc(left, action_top, main_right, action_top + button_h);
-            let secondary = if apple {
-                rc(main.right + 8, action_top, main.right + 8 + p(150).max(116), main.bottom)
-            } else {
-                rc(left + p(190), action_top, left + p(190 + 150), main.bottom)
-            };
+            let secondary = rc(main.right + 8, action_top, main.right + 8 + p(150).max(116), main.bottom);
             if node_page {
                 relay_inputs[0] = Some(field(left, left + p(150)));
                 relay_inputs[1] = Some(field(left + p(162), right));
@@ -487,14 +535,7 @@ impl Layout {
                     );
                     add(
                         RenewRelayCode,
-                        if apple {
-                            rc(secondary.right + 8, action_top, secondary.right + 8 + secondary.width(), main.bottom)
-                        } else { rc(
-                            left + p(350),
-                            action_top,
-                            left + p(350 + 150),
-                            action_top + button_h,
-                        ) },
+                        rc(secondary.right + 8, action_top, secondary.right + 8 + secondary.width(), main.bottom),
                         tr!("更换中继连接码", "Renew Code"),
                         Kind::Quiet,
                         host.code.is_some(),
@@ -511,17 +552,17 @@ impl Layout {
                     );
                 }
             }
-            let note_top = if apple { action_top + button_h + 8 } else { action_top + p(BUTTON_H + 24) };
+            let note_top = main.bottom + if apple { 8 } else { p(20).max(12) };
             relay_note = rc(left, note_top, right, note_top + p(NOTE_H));
             buttons.push(Button {
                 action: ToggleNote,
                 rect: if apple {
                     rc(right - TOUCH, top, right, top + TOUCH)
                 } else { rc(
-                    right - p(36),
-                    bar_h + p(10),
+                    right - TOUCH,
+                    top + p(12),
                     right,
-                    bar_h + p(10 + BUTTON_H),
+                    top + p(12) + TOUCH,
                 ) },
                 label: "",
                 kind: Kind::Help,
@@ -531,34 +572,42 @@ impl Layout {
             });
         } else if !state.organization_home {
             // Home before joining an organization.
-            let gap = p(24);
-            let split = left + (column - gap) * if apple { 46 } else { 54 } / 100;
+            let gap = p(24).max(14);
+            let split = left + (column - gap) * if apple { 46 } else { 48 } / 100;
             let button_h = button_h.max(TOUCH);
             let row_step = home_row_step(dpi);
-            let public_button_w = p(60).max(TOUCH);
-            let host_text_width = right - split - gap - p(28) * 2 - p(22);
-            let address_below_actions = english
-                && !apple
-                && state.settings_platform == SettingsPlatform::Windows
-                && matches!(state.public_status, PublicStatus::Open)
-                && state.public_address.is_some()
-                && host_text_width - (2 * public_button_w + p(8) + 4) < p(200);
-            let extra = if address_below_actions { p(24) } else { 0 };
-            let card_h = p(116) + 4 * row_step + 6 + extra;
+            let inset = home_inset(dpi, apple);
+            let route_w = p(124).max(116);
+            let public_copy_w = if apple { route_w } else { p(tr!(136, 64)).max(tr!(102, 58)) };
+            let public_close_w = if apple { TOUCH } else { p(64).max(50) };
+            let host_text_width = right - split - gap - inset * 2;
+            let status_below_actions = !apple && state.settings_platform == SettingsPlatform::Windows
+                && match &state.public_status {
+                    PublicStatus::Open => state.public_address.is_some()
+                        && host_text_width - public_copy_w - public_close_w - p(16) < p(260).max(170),
+                    PublicStatus::Working | PublicStatus::Unavailable(_) =>
+                        host_text_width - route_w - p(28) < p(190).max(150),
+                    PublicStatus::Closed => false,
+                };
+            let extra = if status_below_actions { p(28).max(22) } else { 0 };
+            let heading_space = home_heading_space(dpi, apple);
+            let card_h = heading_space + 4 * row_step + p(20).max(12) + extra;
             let footer = if matches!(state.public_status, PublicStatus::Unavailable(_)) { p(78) } else { 0 };
-            let top = bar_h + 6 + ((h - bar_h - 6 - card_h - footer) / 2).max(0);
+            let margin = if apple { 6 } else { p(20).max(12) };
+            let top = bar_h + margin + ((h - bar_h - margin - card_h - footer) / 2).max(0);
             let bottom = top + card_h;
             panels[0] = rc(left, top, split, bottom);
             panels[1] = rc(split + gap, top, right, bottom);
             let connecting = state.connecting;
-            let x = panels[0].left + p(28);
-            let end = panels[0].right - p(28);
-            let field_top = top + p(124);
+            let x = panels[0].left + inset;
+            let end = panels[0].right - inset;
+            let field_top = top + if apple { p(124) } else { p(108).max(84) };
             let field_h = p(FIELD_H).max(TOUCH);
-            input = rc(x, field_top, end - p(88), field_top + field_h);
+            let paste_w = p(80).max(TOUCH + 12);
+            input = rc(x, field_top, end - paste_w - p(8), field_top + field_h);
             add(
                 PasteCode,
-                rc(end - p(80), field_top, end, field_top + field_h),
+                rc(end - paste_w, field_top, end, field_top + field_h),
                 tr!("粘贴", "Paste"),
                 Kind::Quiet,
                 !connecting,
@@ -567,25 +616,25 @@ impl Layout {
             let action_top = field_top + field_h + p(16);
             add(
                 if connecting { CancelConnect } else { Connect },
-                rc(x, action_top, x + p(132), action_top + button_h),
+                rc(x, action_top, x + p(144).max(104), action_top + button_h),
                 if connecting { tr!("取消连接", "Cancel") } else { tr!("连接", "Connect") },
                 Kind::Primary,
                 true,
                 false,
             );
             // Right panel: one row per access route, each with its action.
-            let hright = panels[1].right - p(28);
-            let row_top = top + p(116);
-            if address_below_actions {
-                let address_top = row_top + 2 * row_step + button_h + p(4);
-                public_address_line = Some(rc(
-                    panels[1].left + p(28) + p(22),
-                    address_top,
+            let hleft = panels[1].left + inset;
+            let hright = panels[1].right - inset;
+            let row_top = top + heading_space;
+            if status_below_actions {
+                let status_top = row_top + 2 * row_step + button_h + p(4);
+                public_status_line = Some(rc(
+                    hleft + p(22),
+                    status_top,
                     hright,
-                    address_top + p(20),
+                    status_top + p(22).max(18),
                 ));
             }
-            let route_w = if apple { p(124).max(116) } else { p(124) };
             let lan_button = (Copy, tr!("复制连接码", "Copy Code"), !state.host_code.is_empty() || state.relay_registration.as_ref().is_some_and(|r| r.code.is_some()));
             #[cfg(target_os = "macos")]
             let lan_button = if state.macos_host {
@@ -595,7 +644,8 @@ impl Layout {
             };
             let lan_rect = if lan_button.0 == Copy {
                 let copy_top = row_top + row_step;
-                rc(panels[1].left + p(28), copy_top, hright, copy_top + button_h)
+                let end = if apple { hright } else { hleft + p(154).max(112) };
+                rc(hleft, copy_top, end, copy_top + button_h)
             } else {
                 rc(hright - route_w, row_top, hright, row_top + button_h)
             };
@@ -605,11 +655,7 @@ impl Layout {
             match (state.settings_platform, &state.public_status) {
                 (SettingsPlatform::Linux | SettingsPlatform::MacOS, _) => {}
                 (_, PublicStatus::Open) => {
-                    let (copy_w, close_w) = if english && !apple {
-                        (public_button_w, public_button_w)
-                    } else {
-                        (route_w, TOUCH)
-                    };
+                    let (copy_w, close_w) = (public_copy_w, public_close_w);
                     add(
                         CopyPublicCode,
                         rc(
@@ -672,15 +718,21 @@ impl Layout {
                 LocalOptions,
                 rc(
                     hright - route_w,
-                    bottom - 6 - button_h,
+                    bottom - p(14).max(8) - button_h,
                     hright,
-                    bottom - 6,
+                    bottom - p(14).max(8),
                 ),
                 tr!("本机选项", "Options"),
                 Kind::Menu,
                 true,
                 false,
             );
+        }
+
+        let crumb_capsule_width = crumb_width;
+        if !apple && page == Page::Home {
+            let nav_right = crumb_left + crumb_width + p(8) + p(92).max(68);
+            crumb_width = crumb_width.max(nav_right + p(12) - p(312));
         }
 
         Self {
@@ -693,17 +745,20 @@ impl Layout {
             language_row,
             diagnostics_row,
             secure_desktop_row,
+            virtual_display_row,
             note,
             relay_panel,
             relay_inputs,
             relay_note,
             input,
-            public_address_line,
+            public_status_line,
             buttons,
             footer,
             dpi,
             page,
             crumb,
+            crumb_left,
+            crumb_capsule_width,
             crumb_width,
         }
     }
@@ -724,7 +779,9 @@ impl Layout {
             } else if setting == SettingRow::Diagnostics {
                 self.diagnostics_row
             } else if setting == SettingRow::SecureDesktop {
-                self.secure_desktop_row.expect("Windows Endfield settings row")
+                self.secure_desktop_row.expect("Windows Material settings row")
+            } else if setting == SettingRow::VirtualDisplay {
+                self.virtual_display_row.expect("Windows Material settings row")
             } else {
                 slots.next().expect("shared settings row")
             };
@@ -800,25 +857,9 @@ impl Layout {
 
     /// The block under the point, with the part of a multi-part control.
     pub fn block_at(&self, point: (i32, i32)) -> Option<(Action, u8)> {
-        let cut = scale(8, self.dpi);
         self.buttons
             .iter()
-            .find(|b| {
-                if !b.enabled {
-                    return false;
-                }
-                if self.home() || self.style == ThemeStyle::Apple {
-                    return inside(b.rect, point);
-                }
-                if b.kind == Kind::Help {
-                    let dx = point.0 - (b.rect.left + b.rect.right) / 2;
-                    let dy = point.1 - (b.rect.top + b.rect.bottom) / 2;
-                    let r = (b.rect.right - b.rect.left) / 2;
-                    dx * dx + dy * dy <= r * r
-                } else {
-                    inside_cut(b.rect, cut, point)
-                }
-            })
+            .find(|b| b.enabled && inside(b.rect, point))
             .map(|b| (b.action, b.group))
     }
 
@@ -856,20 +897,9 @@ impl Layout {
 
     /// The row whose help button is under the point.
     pub fn note_of(&self, point: (i32, i32)) -> Option<u8> {
-        let r = scale(18, self.dpi);
         self.buttons
             .iter()
-            .find(|b| {
-                if b.kind != Kind::Help {
-                    return false;
-                }
-                if self.style == ThemeStyle::Apple {
-                    return inside(b.rect, point);
-                }
-                let dx = point.0 - (b.rect.left + b.rect.right) / 2;
-                let dy = point.1 - (b.rect.top + b.rect.bottom) / 2;
-                dx * dx + dy * dy <= r * r
-            })
+            .find(|b| b.kind == Kind::Help && b.enabled && inside(b.rect, point))
             .map(|b| b.group)
     }
 }
@@ -879,7 +909,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn endfield_home_targets_fit_and_route_their_edges_at_minimum_size() {
+    fn material_home_targets_fit_and_route_their_edges_at_minimum_size() {
         for (w, h) in [(560, 400), (744, 400), (980, 610)] {
             let window = rc(0, 0, w, h);
             for connecting in [false, true] {
@@ -900,15 +930,21 @@ mod tests {
                     assert!(window.rect().contains_rect(layout.panels[1].rect()));
                     assert!(layout.buttons.iter().all(|b| b.action != Action::RelayHostPage));
                     let copy = layout.buttons.iter().find(|b| b.action == Action::Copy).unwrap();
-                    assert_eq!(copy.rect.left - layout.panels[1].left, scale(28, layout.dpi));
-                    assert_eq!(layout.panels[1].right - copy.rect.right, scale(28, layout.dpi));
+                    assert_eq!(copy.rect.left - layout.panels[1].left, home_inset(layout.dpi, false));
+                    assert_eq!(copy.rect.width(), scale(154, layout.dpi).max(112));
                     assert_eq!(layout.centre_of(Action::CopyPublicCode, 0).is_some(), open);
                     assert_eq!(layout.centre_of(Action::PublicRoute, 0).is_some(), !working);
                     for (i, button) in layout.buttons.iter().enumerate() {
                         let rect = button.rect;
                         assert!(rect.width() >= TOUCH && rect.height() >= TOUCH, "{:?}", button.action);
-                        let panel = if rect.left < layout.panels[1].left { 0 } else { 1 };
-                        assert!(layout.panels[panel].rect().contains_rect(rect.rect()));
+                        if button.action == Action::Settings {
+                            assert!(layout.header.rect().contains_rect(rect.rect()));
+                            assert!(rect.left > layout.crumb_left + layout.crumb_capsule_width);
+                            assert!(rect.right <= scale(312, layout.dpi) + layout.crumb_width);
+                        } else {
+                            let panel = if rect.left < layout.panels[1].left { 0 } else { 1 };
+                            assert!(layout.panels[panel].rect().contains_rect(rect.rect()));
+                        }
                         assert!(!field.intersect(rect.rect()).is_positive());
                         for other in &layout.buttons[i + 1..] {
                             assert!(!rect.rect().intersect(other.rect.rect()).is_positive());
@@ -994,10 +1030,12 @@ mod tests {
             page: Page::Settings,
             ..Default::default()
         };
-        let endfield = Layout::for_style(window, 96, &state, ThemeStyle::Endfield);
-        let help = endfield.buttons.iter().find(|b| b.kind == Kind::Help).unwrap();
-        assert_eq!(help.rect.width(), scale(36, endfield.dpi));
-        assert_eq!(endfield.block_at((help.rect.left, help.rect.top)), None);
+        let material = Layout::for_style(window, 96, &state, ThemeStyle::Endfield);
+        let help = material.buttons.iter().find(|b| b.kind == Kind::Help).unwrap();
+        assert!(help.rect.width() >= 28 && help.rect.width() == help.rect.height());
+        let edge = (help.rect.left, help.rect.top);
+        assert_eq!(material.block_at(edge), Some((Action::ToggleNote, help.group)));
+        assert_eq!(material.note_of(edge), Some(help.group));
     }
 
     #[test]

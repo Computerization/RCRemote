@@ -8,7 +8,7 @@ use std::sync::Arc;
 pub(crate) struct Preview {
     pub revision: String,
     pub image: eframe::egui::ColorImage,
-    pub texture: [std::sync::OnceLock<eframe::egui::TextureHandle>; 2],
+    pub texture: [std::sync::OnceLock<(eframe::egui::TextureHandle, eframe::egui::TextureHandle)>; 2],
 }
 
 impl Preview {

@@ -144,6 +144,11 @@ Name: "ffmpeg"; Description: "Install FFmpeg Essentials for full-chroma video (G
 
 [Files]
 Source: "{#BridgeScript}"; Flags: dontcopy
+; This only ships the pinned package. Installing it requires a separate user action.
+Source: "virtual-display\MttVDD.inf"; DestDir: "{app}\virtual-display"; Flags: ignoreversion
+Source: "virtual-display\MttVDD.cat"; DestDir: "{app}\virtual-display"; Flags: ignoreversion
+Source: "virtual-display\MttVDD.dll"; DestDir: "{app}\virtual-display"; Flags: ignoreversion
+Source: "virtual-display\LICENSE.txt"; DestDir: "{app}\licenses"; DestName: "Virtual-Display-Driver.txt"; Flags: ignoreversion
 Source: "{#AppExe}"; DestName: "rcr.exe"; Flags: dontcopy
 Source: "{#UpdaterExe}"; DestName: "rcr-updater.exe"; Flags: dontcopy
 Source: "..\bins\app\native\fsr1\license.txt"; DestDir: "{app}\licenses"; DestName: "AMD-FidelityFX-FSR1.txt"; Flags: ignoreversion

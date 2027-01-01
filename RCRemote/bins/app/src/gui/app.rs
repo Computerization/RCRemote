@@ -165,6 +165,8 @@ pub struct Controller {
     toast: super::toast::Toast,
     page: Page,
     note_row: Option<u8>,
+    #[cfg(windows)]
+    virtual_display: super::virtual_display_settings::Settings,
     status: String,
     account: Account,
     account_from: Page,
@@ -200,6 +202,8 @@ impl Controller {
             toast: Default::default(),
             page: Page::Home,
             note_row: None,
+            #[cfg(windows)]
+            virtual_display: Default::default(),
             status: String::new(),
             account: Account::load(),
             account_from: Page::Home,
@@ -805,6 +809,12 @@ impl Controller {
         // Navigation belongs to the shared controller, so every platform has
         // the same pages.
         match action {
+            #[cfg(windows)]
+            ConfigureVirtualDisplay => {
+                self.virtual_display.open();
+                ctx.request_repaint();
+                return;
+            }
             ToggleDiagnosticOptOut => {
                 self.status = match crate::telemetry::set_opted_out(!crate::telemetry::opted_out()) {
                     Ok(()) => String::new(),
@@ -950,8 +960,8 @@ impl Controller {
             ui.set_clip_rect(ui.clip_rect().intersect(area));
             let pal = theme::palette();
             ui.visuals_mut().override_text_color = Some(theme::color(pal.ink));
-            ui.visuals_mut().selection.bg_fill = theme::color(pal.accent);
-            ui.visuals_mut().selection.stroke.color = theme::color(pal.on_accent);
+            ui.visuals_mut().selection.bg_fill = theme::color(pal.bar_chip);
+            ui.visuals_mut().selection.stroke.color = theme::color(pal.ink);
             let edit = egui::TextEdit::singleline(&mut self.fields[index])
                 .id(egui::Id::new(("connection-field", index)))
                 .font(font)
@@ -966,7 +976,7 @@ impl Controller {
             let response = ui.put(area, edit);
             if response.has_focus() && !read_only && layout.style == theme::ThemeStyle::Endfield {
                 let tint = if index == FIELD_CODE { pal.accent } else { pal.trace };
-                ui.painter().rect_stroke(area, 3, egui::Stroke::new(2.0_f32, theme::color(tint)), egui::StrokeKind::Inside);
+                ui.painter().rect_stroke(area, 10, egui::Stroke::new(2.0_f32, theme::color(tint)), egui::StrokeKind::Inside);
             }
             if response.changed() {
                 self.status.clear();
@@ -1045,6 +1055,19 @@ impl Controller {
                 return;
             }
         }
+        #[cfg(windows)]
+        let close_modal = if !close_modal
+            && self.page == Page::Settings
+            && self.snapshot.settings_platform == super::state::SettingsPlatform::Windows
+            && !self.organization_page.confirming_logout()
+            && self.snapshot.update_prompt.is_none()
+            && self.virtual_display.is_open()
+        {
+            self.virtual_display.show(ctx, style);
+            true
+        } else {
+            close_modal
+        };
         if close_modal {
             // The dialog has handled its buttons and Escape. A losing-focus
             // editor must not see the same Enter, paste, or IME event below.
@@ -1305,9 +1328,11 @@ fn update_prompt_action(ctx: &Context, version: &str, migration: bool) -> Option
     let colors = theme::palette();
     let ink = theme::color(colors.ink);
     let modal = egui::Modal::new(egui::Id::new("update-reminder"))
-        .frame(egui::Frame::new().inner_margin(16).fill(theme::color(colors.panel))
+        .frame(egui::Frame::new().corner_radius(24).inner_margin(22).fill(theme::color(colors.panel))
             .stroke(egui::Stroke::new(1.0_f32, theme::color(colors.rule))))
         .show(ctx, |ui| {
+            ui.set_width((ctx.screen_rect().width() - 72.0).clamp(220.0, 408.0));
+            ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
             let text = |label: &str, size, face: theme::Face| {
                 egui::RichText::new(label).font(face.id(size)).color(ink)
             };
@@ -1316,7 +1341,7 @@ fn update_prompt_action(ctx: &Context, version: &str, migration: bool) -> Option
             let detail = if migration {
                 tr!("将保留现有配置并迁移到系统安装目录，配置 UAC 安全桌面服务。Windows 会请求管理员确认，完成后重启 RCRemote。", "Keep your settings and move to the system installation directory with the UAC secure desktop service. Windows will request administrator approval, then RCRemote will restart.")
             } else { tr!("下载后将重启 RCRemote，正在进行的连接会断开。", "RCRemote will restart after downloading. Active connections will close.") };
-            ui.label(text(&title, 20, theme::Face::Bold));
+            ui.label(text(&title, 22, theme::Face::Bold));
             ui.label(text(detail, 15, theme::Face::Body));
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -1325,8 +1350,8 @@ fn update_prompt_action(ctx: &Context, version: &str, migration: bool) -> Option
                 let update = egui::Button::new(text(tr!("立即更新", "Update now"), 15, theme::Face::Bold)
                     .color(theme::color(colors.on_accent)))
                     .fill(theme::color(colors.accent));
-                let later = ui.add_sized([82.0, 34.0], later).clicked();
-                let update = ui.add_sized([112.0, 34.0], update).clicked();
+                let later = ui.add_sized([86.0, 44.0], later.corner_radius(22)).clicked();
+                let update = ui.add_sized([124.0, 44.0], update.corner_radius(22)).clicked();
                 (later, update)
             }).inner
         });
@@ -1340,8 +1365,6 @@ fn update_prompt_action(ctx: &Context, version: &str, migration: bool) -> Option
     }
 }
 
-/// The geometry of an open menu: a panel under its button with one row per
-/// entry, the same cut-corner shape the buttons use.
 impl Controller {
     fn local_options_click(&mut self, ctx: &Context) -> Option<RECT> {
         use egui::{Event, PointerButton};
@@ -1380,22 +1403,37 @@ impl Controller {
 
     fn local_menu(&mut self, ctx: &Context) -> bool {
         let Some(anchor) = self.menu else { return false };
+        let menu_size = egui::vec2(242.0, 158.0);
+        let gap = 6.0;
+        let mut corner = egui::pos2(anchor.left as f32 - gap, anchor.bottom as f32);
+        if let Some(copy) = self.layout.buttons.iter().find(|button| button.action == Action::Copy) {
+            // Leave the copy target clear as the folder menu grows to fit touch rows.
+            let copy = copy.rect.rect();
+            let below_copy = copy.bottom() + gap + menu_size.y;
+            if below_copy <= ctx.screen_rect().bottom() - gap {
+                corner.y = corner.y.max(below_copy);
+            } else {
+                corner.x = corner.x.min(copy.left() - gap);
+            }
+        }
         let palette = theme::palette();
         let response = egui::Area::new(egui::Id::new("local-folders"))
             .order(egui::Order::Foreground)
-            .default_size(egui::vec2(218.0, 108.0))
+            .default_size(menu_size)
             .pivot(egui::Align2::RIGHT_BOTTOM)
-            .fixed_pos(egui::pos2(anchor.left as f32 - 6.0, anchor.bottom as f32))
+            .fixed_pos(corner)
             .show(ctx, |ui| {
+                use super::dropdown::{self, Icon};
+                dropdown::style(ui);
                 egui::Frame::popup(ui.style()).fill(theme::color(palette.panel))
-                    .corner_radius(3).stroke((1.0_f32, theme::color(palette.rule))).show(ui, |ui| {
-                    ui.set_width(204.0);
+                    .corner_radius(12).stroke((1.0_f32, theme::color(palette.rule))).show(ui, |ui| {
+                    ui.set_width(228.0);
                     for (label, path) in [
                         (tr!("打开保存位置", "Open destination"), crate::paths::direct_dir()),
                         (tr!("旧版接收目录", "Legacy Received folder"), crate::paths::received_dir()),
                         (tr!("旧版共享目录", "Open Shared folder"), crate::paths::shared_dir()),
                     ] {
-                        if ui.add_sized([204.0, 28.0], egui::Button::new(label)).clicked() {
+                        if dropdown::item(ui, Icon::Folder, label, true, false).clicked() {
                             if let Err(error) = super::open_folder(&path) {
                                 self.status = tr!(format!("无法打开目录 / {error}"), format!("Could not open folder / {error}"));
                             }

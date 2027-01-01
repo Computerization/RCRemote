@@ -10,13 +10,19 @@ pub(super) struct Draft {
 impl Controller {
     pub(super) fn apple_profile(&mut self, ui: &mut Ui) {
         let state = &self.organization.state;
+        let can_manage = organization::management_origin(state).is_some();
+        let mut manage = false;
         group(ui, tr!("当前组织", "Current Organization"), |ui| {
             organization::profile_status(ui, state);
-            ui.label(format!("@{}", state.account));
+            ui.strong(if state.display_name.is_empty() {
+                format!("@{}", state.account)
+            } else {
+                state.display_name.clone()
+            });
             if !state.display_name.is_empty() {
-                ui.label(&state.display_name);
+                ui.label(format!("@{}", state.account));
             }
-            ui.label(&state.settings.url);
+            ui.label(RichText::new(&state.settings.url).color(theme::color(theme::palette().ink2)));
             if !state.service_version.is_empty() {
                 let version = &state.service_version;
                 ui.label(tr!(
@@ -24,10 +30,12 @@ impl Controller {
                     format!("Service Version  v{version}")
                 ));
             }
+            if can_manage {
+                manage =
+                    button(ui, tr!("组织管理", "Organization Management"), true, false).clicked();
+            }
         });
-        if organization::management_origin(state).is_some()
-            && button(ui, tr!("组织管理", "Organization Management"), true, false).clicked()
-        {
+        if manage {
             self.organization_action(ui.ctx(), organization::Action::Manage);
         }
         group(ui, tr!("本机资料", "This Device’s Profile"), |ui| {
@@ -55,21 +63,13 @@ impl Controller {
                     32,
                 ),
             ] {
-                let caption = ui.label(label);
-                let width = ui.available_width();
                 let id = ui.id().with(id);
-                ui.add_enabled(
+                widgets::text_field(
+                    ui,
+                    label,
+                    egui::TextEdit::singleline(value).id(id).char_limit(limit),
                     enabled,
-                    egui::TextEdit::singleline(value)
-                        .id(id)
-                        .char_limit(limit)
-                        .interactive(enabled)
-                        .desired_width(width)
-                        .min_size(vec2(width, TOUCH))
-                        .vertical_align(Align::Center)
-                        .margin(egui::Margin::symmetric(12, 0)),
-                )
-                .labelled_by(caption.id);
+                );
             }
             #[cfg(windows)]
             if draft.edited.can_host {
@@ -96,27 +96,27 @@ impl Controller {
                 self.organization.apply(draft.edited.clone());
             }
         });
-        if button(
+        ui.add_space(4.0);
+        let leave = button(
             ui,
             tr!("退出组织服务", "Leave Organization"),
             !self.organization.state.busy,
             false,
-        )
-        .clicked()
-        {
+        );
+        if leave.clicked() {
+            self.apple_navigation.leave_opener = Some(leave.id);
             self.apple_navigation.leave_organization = true;
         }
     }
 
     pub(super) fn apple_leave_alert(&mut self, ctx: &Context) {
-        let modal = egui::Modal::new("apple-leave-organization".into()).show(ctx, |ui| {
-            ui.set_max_width(320.0);
+        let modal = widgets::dialog(ctx, "apple-leave-organization", |ui| {
             ui.heading(tr!("退出组织服务？", "Leave this organization?"));
             ui.label(tr!(
                 "本机立即退出，个人 GitHub 登录保留。",
                 "This device leaves immediately. Your personal GitHub sign-in stays active."
             ));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let cancel = button(ui, tr!("取消", "Cancel"), true, false).clicked();
                 let leave = button(ui, tr!("确认退出", "Leave"), true, false).clicked();
                 (cancel, leave)
@@ -126,6 +126,9 @@ impl Controller {
         let (cancel, leave) = modal.inner;
         if cancel || leave || modal.should_close() {
             self.apple_navigation.leave_organization = false;
+            if let Some(opener) = self.apple_navigation.leave_opener.take().filter(|_| !leave) {
+                ctx.memory_mut(|memory| memory.request_focus(opener));
+            }
         }
         if leave {
             self.organization_action(

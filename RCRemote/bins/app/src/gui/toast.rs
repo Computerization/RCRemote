@@ -1,5 +1,5 @@
 use super::theme;
-use eframe::egui::{self, FontId, Id, LayerId, Order, Rect, Shape, Stroke};
+use eframe::egui::{self, FontId, Id, LayerId, Order, Rect};
 use std::time::{Duration, Instant};
 
 const ENTER: Duration = Duration::from_millis(190);
@@ -112,7 +112,7 @@ fn paint_notice(ctx: &egui::Context, message: &str, top: f32, opacity: f32) -> f
         .with_clip_rect(screen);
     painter.set_opacity(opacity);
     let palette = theme::palette();
-    let ink = theme::color(palette.ink);
+    let ink = theme::color(palette.panel);
     let mut text = egui::text::LayoutJob::simple(
         message.to_owned(),
         font,
@@ -125,28 +125,7 @@ fn paint_notice(ctx: &egui::Context, message: &str, top: f32, opacity: f32) -> f
     let size = galley.size() + 2.0 * padding;
     let origin = egui::pos2(screen.center().x - size.x / 2.0, top);
     let panel = Rect::from_min_size(origin, size);
-    let cut = 10.0;
-    if theme::theme_style() == theme::ThemeStyle::Apple {
-        painter.rect_filled(panel, 12, theme::color(palette.panel));
-        painter.rect_stroke(
-            panel,
-            12,
-            Stroke::new(1.0_f32, theme::color(palette.rule)),
-            egui::StrokeKind::Inside,
-        );
-    } else {
-        painter.add(Shape::convex_polygon(
-            vec![
-                panel.left_top(),
-                panel.right_top(),
-                panel.right_bottom() - egui::vec2(0.0, cut),
-                panel.right_bottom() - egui::vec2(cut, 0.0),
-                panel.left_bottom(),
-            ],
-            theme::color(palette.panel),
-            Stroke::new(1.0_f32, ink),
-        ));
-    }
+    painter.rect_filled(panel, 14, theme::color(palette.ink));
     painter.galley(origin + padding, galley, ink);
     panel.bottom()
 }
@@ -265,7 +244,7 @@ mod tests {
         assert_eq!(shown.rect, baseline.rect);
         let last = output.shapes.last().unwrap();
         assert!(
-            matches!(&last.shape, Shape::Text(text) if text.galley.text() == "Connecting to device")
+            matches!(&last.shape, egui::Shape::Text(text) if text.galley.text() == "Connecting to device")
         );
 
         let event = |pressed| Event::PointerButton {

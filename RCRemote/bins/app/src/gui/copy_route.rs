@@ -1,6 +1,7 @@
 //! Organization codes identify a device already visible to this account.
 //! They never carry the organization invitation or a session credential.
-use super::{button, configure, configure_popup, control, theme, tr, Action, Snapshot, State, TOUCH};
+use super::{tr, Action, Snapshot, State};
+use crate::gui::dropdown::{self, Icon};
 use eframe::egui;
 use rcremote::hub::Device;
 
@@ -66,6 +67,11 @@ pub(crate) fn close(ctx: &egui::Context) {
     }
 }
 
+pub(super) fn trigger(ui: &mut egui::Ui) -> egui::Response {
+    let open = open(ui.ctx());
+    dropdown::trigger(ui, Icon::Copy, tr!("复制连接码", "Copy Code"), open)
+}
+
 pub(crate) fn picker(
     ui: &mut egui::Ui,
     response: egui::Response,
@@ -77,6 +83,7 @@ pub(crate) fn picker(
         return None;
     }
     if response.clicked() {
+        response.request_focus();
         ui.memory_mut(|m| m.toggle_popup(popup_id()));
     }
     if !open(ui.ctx()) {
@@ -84,6 +91,7 @@ pub(crate) fn picker(
     }
     if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         close(ui.ctx());
+        response.request_focus();
         return None;
     }
     let org = state.signed_in;
@@ -101,53 +109,50 @@ pub(crate) fn picker(
     } else {
         tr!("独立中继", "Standalone Relay")
     };
-    let style = ui.style().clone();
-    configure_popup(ui, theme::palette());
-    let frame_width = egui::Frame::popup(ui.style()).total_margin().sum().x;
-    let width = (response.rect.width() - frame_width).max(0.0);
-    let choice = egui::popup_above_or_below_widget(
-        ui,
-        popup_id(),
-        &response,
-        egui::AboveOrBelow::Below,
-        egui::PopupCloseBehavior::CloseOnClickOutside,
-        |ui| {
-            configure(ui);
-            ui.set_width(width);
-            ui.spacing_mut().interact_size.y = TOUCH;
-            if button(
-                ui,
-                tr!("局域网", "LAN"),
-                width,
-                false,
-                !snapshot.host_code.is_empty(),
-            ) {
-                return Some(Action::CopyHost);
-            }
-            let other = control(ui, label, width, false, ready, false, None);
-            if !ready {
-                other.on_hover_text(if org {
-                    tr!(
-                        "等待组织服务提供本机设备码",
-                        "Waiting for the Hub to provide a device code"
-                    )
-                } else {
-                    tr!("请先在设置中接入独立中继", "Join a relay in Settings first")
-                });
-            } else if other.clicked() {
-                return Some(if org {
-                    Action::CopyOrganization
-                } else {
-                    Action::CopyStandalone
-                });
-            }
+    let screen = ui.ctx().screen_rect();
+    let side = if screen.bottom() - response.rect.bottom() < 112.0
+        && response.rect.top() - screen.top() > screen.bottom() - response.rect.bottom()
+    {
+        egui::AboveOrBelow::Above
+    } else {
+        egui::AboveOrBelow::Below
+    };
+    let choice = dropdown::popup(ui, popup_id(), &response, side, |ui| {
+        let lan = dropdown::item(
+            ui,
+            Icon::Copy,
+            tr!("局域网", "LAN"),
+            !snapshot.host_code.is_empty(),
+            false,
+        );
+        let other = dropdown::item(ui, Icon::Network, label, ready, false);
+        let other_clicked = other.clicked();
+        if !ready {
+            other.on_disabled_hover_text(if org {
+                tr!(
+                    "等待组织服务提供本机设备码",
+                    "Waiting for the Hub to provide a device code"
+                )
+            } else {
+                tr!("请先在设置中接入独立中继", "Join a relay in Settings first")
+            });
+        }
+        if lan.clicked() {
+            Some(Action::CopyHost)
+        } else if other_clicked {
+            Some(if org {
+                Action::CopyOrganization
+            } else {
+                Action::CopyStandalone
+            })
+        } else {
             None
-        },
-    )
+        }
+    })
     .flatten();
-    ui.set_style(style);
     if choice.is_some() {
         close(ui.ctx());
+        response.request_focus();
     }
     choice
 }

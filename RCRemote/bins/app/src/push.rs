@@ -413,7 +413,8 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut latest_needs_encoding = false;
     let mut last_partial_tile = None;
     let mut pending: Option<PendingFrame> = None;
-    let mut display_change = None::<(DisplayChange, Instant)>;
+    let mut display_change = None::<(DisplayChange, Instant, bool)>;
+    let mut last_refresh_request = None::<(usize, u32)>;
     let mut limiter = RateLimiter::new(ctx.cfg.bitrate_kbps);
     let mut next_frame = Instant::now();
     let timer = timer::FrameTimer::new();
@@ -516,9 +517,21 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             window_selected = target.is_some();
             window_failed = false;
             cap.select_window(target);
-            if let Some((change, _)) = display_change.take() {
+            if let Some((change, _, _)) = display_change.take() {
+                if change.virtual_display {
+                    last_refresh_request = None;
+                }
                 change.restore();
             }
+        }
+        let abandoned_virtual_change = !window_selected && monitor != cap.monitor_index
+            && display_change.as_ref().is_some_and(|(change, ..)| change.virtual_display);
+        if abandoned_virtual_change {
+            if let Some((change, _, _)) = display_change.take() {
+                change.restore();
+            }
+            last_refresh_request = None;
+            cap.display_changed();
         }
         let secure = window_selected.then(crate::secure_desktop::active_secure_epoch).flatten();
         if window_secure != secure {
@@ -526,7 +539,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         }
         window_secure = secure;
         let desktop_interrupted = cap.take_desktop_interruption();
-        if desktop_interrupted || window_selection.is_some() {
+        if desktop_interrupted || window_selection.is_some() || abandoned_virtual_change {
             last_capture = None;
             first_frame = silence::FirstFrame::default();
             previous = None;
@@ -679,7 +692,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                     rcremote::info!("[host:{:016x}] desktop_resumed", ctx.session);
                     desktop_waiting = false;
                 }
-                if let Some((change, started)) = display_change.take() {
+                if let Some((change, started, _)) = display_change.take() {
                     rcremote::info!("[host:{:016x}] display_mode_confirmed refresh_hz={} recovery_ms={}", ctx.session, change.refresh_hz, started.elapsed().as_millis());
                     change.confirm();
                 }
@@ -751,42 +764,65 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             last_tick = None;
         }
 
-        if let Some((index, resolution)) = display_request.filter(|_| !window_selected) {
-            if usize::from(index) != monitor || display_change.is_some() {
-                send_error(&ctx.writer, "请选择当前的单个远端屏幕，等待上一次切换完成")?;
-            } else {
-                let mode_started = Instant::now();
-                match DisplayChange::apply(index, resolution, target_fps) {
-                    Ok(Some(change)) => {
-                        rcremote::info!(
-                            "[host:{:016x}] display_mode monitor={index} size={}x{} refresh_hz={} target_fps={target_fps} elapsed_ms={}",
-                            ctx.session,
-                            resolution.0,
-                            resolution.1,
-                            change.refresh_hz,
-                            mode_started.elapsed().as_millis(),
-                        );
-                        last_capture = None;
-                        display_refresh = Some(change.refresh_hz);
-                        display_change = Some((change, Instant::now()));
-                        pending = None;
-                        previous = None;
-                        latest = None;
-                        hardware = h264::HardwareStream::default();
-                        recovery_ack = None;
-                        need_keyframe = true;
-                        cap.display_changed();
-                    }
-                    Ok(None) => {}
-                    Err(error) => send_error(&ctx.writer, &error)?,
+        let display_request = display_request.filter(|_| !window_selected);
+        let adjust_virtual_refresh = epoch != 0 && !paused && !desktop_waiting
+            && display_change.is_none()
+            && refresh_source == Some(cap.monitor_index)
+            && last_refresh_request != Some((monitor, target_fps));
+        let automatic_change_pending = display_change.as_ref().is_some_and(|(_, _, automatic)| *automatic);
+        if let Some(request) = display_request.filter(|(index, _)| {
+            usize::from(*index) == monitor && automatic_change_pending
+        }) {
+            // Keep a user's resolution request queued while an automatic change recovers.
+            ctx.state.lock().unwrap().display_request.get_or_insert(request);
+        } else if display_request.is_some() || adjust_virtual_refresh {
+            let automatic = display_request.is_none();
+            let mode_started = Instant::now();
+            // Use the FPS received from the controller, before applying host pacing caps.
+            let result = match display_request {
+                Some((index, resolution)) if usize::from(index) == monitor && display_change.is_none() => {
+                    DisplayChange::apply(index, resolution, target_fps)
                 }
+                Some(_) => Err("请选择当前的单个远端屏幕，等待上一次切换完成".into()),
+                None => DisplayChange::apply_virtual_refresh(monitor, target_fps),
+            };
+            if automatic || result.is_ok() {
+                last_refresh_request = Some((monitor, target_fps));
+            }
+            match result {
+                Ok(Some(change)) => {
+                    rcremote::info!(
+                        "[host:{:016x}] display_mode monitor={monitor} size={}x{} refresh_hz={} target_fps={target_fps} elapsed_ms={}",
+                        ctx.session,
+                        change.target.0,
+                        change.target.1,
+                        change.refresh_hz,
+                        mode_started.elapsed().as_millis(),
+                    );
+                    last_capture = None;
+                    display_refresh = Some(change.refresh_hz);
+                    display_change = Some((change, Instant::now(), automatic));
+                    pending = None;
+                    previous = None;
+                    latest = None;
+                    hardware = h264::HardwareStream::default();
+                    recovery_ack = None;
+                    need_keyframe = true;
+                    cap.display_changed();
+                }
+                Ok(None) => {}
+                Err(error) if automatic => rcremote::warn2!(
+                    "[host:{:016x}] virtual_refresh_failed monitor={monitor} target_fps={target_fps} error={error}",
+                    ctx.session
+                ),
+                Err(error) => send_error(&ctx.writer, &error)?,
             }
         }
         if display_change
             .as_ref()
-            .is_some_and(|(_, started)| started.elapsed() >= Duration::from_secs(6))
+            .is_some_and(|(_, started, _)| started.elapsed() >= Duration::from_secs(6))
         {
-            let (change, started) = display_change.take().unwrap();
+            let (change, started, automatic) = display_change.take().unwrap();
             let restored = change.restore();
             display_refresh = refresh_source.and_then(crate::display::refresh_hz);
             rcremote::warn2!("[host:{:016x}] display_mode_unconfirmed restored={restored} recovery_ms={}", ctx.session, started.elapsed().as_millis());
@@ -797,14 +833,16 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             recovery_ack = None;
             need_keyframe = true;
             cap.display_changed();
-            send_error(
-                &ctx.writer,
-                if restored {
-                    "新分辨率暂时无法采集，已恢复原分辨率"
-                } else {
-                    "无法确认新分辨率的画面，请重新选择"
-                },
-            )?;
+            if !automatic {
+                send_error(
+                    &ctx.writer,
+                    if restored {
+                        "新分辨率暂时无法采集，已恢复原分辨率"
+                    } else {
+                        "无法确认新分辨率的画面，请重新选择"
+                    },
+                )?;
+            }
         }
 
         if !window_selected && monitor != cap.monitor_index {
@@ -935,7 +973,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             }
             let size = Resolution(cap.width as u16, cap.height as u16);
             let grabbed = match grabbed {
-                Ok(Some(data)) if display_change.as_ref().is_some_and(|(change, _)| size != change.target) => {
+                Ok(Some(data)) if display_change.as_ref().is_some_and(|(change, ..)| size != change.target) => {
                     // DXGI may still return a frame from the previous mode.
                     // Keep the old viewport until pixels match the new mode.
                     if let Captured::Pixels(pixels) = data { cap.recycle(pixels); }

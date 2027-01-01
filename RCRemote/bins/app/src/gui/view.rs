@@ -1,16 +1,7 @@
 //! Drawing for the home screen, settings, and relay pages.
-//!
-//! Home and the session chrome are a console: a dark command bar, then paper.
-//! Settings and the relay pages are reading screens: quiet rows split by
-//! hairlines.
-//!
-//! Rules that hold everywhere: one accent, used only as a fill under ink text;
-//! a shape with one corner cut is pressable and nothing else is; hairlines
-//! split sections instead of cards; every figure on screen is a real value.
-//! Explanations are hidden behind a disclosure, never set in small grey text.
 
-use super::layout::{scale, Action, Button, Kind, Layout, Page, SettingRow};
-use super::motion::{progress, MotionFrame};
+use super::layout::{home_heading_space, home_inset, scale, Action, Button, Kind, Layout, Page, SettingRow};
+use super::motion::MotionFrame;
 use super::state::{Snapshot, HOST_KIND_LISTEN};
 use super::theme::*;
 use super::state::{PublicStatus, SettingsPlatform, UpdateStatus};
@@ -28,7 +19,6 @@ pub fn chrome(
     account_left: i32,
 ) {
     let pal = palette();
-    let p = |n| scale(n, layout.dpi);
     let w = layout.window.right;
 
     let h = layout.window.bottom;
@@ -36,17 +26,6 @@ pub fn chrome(
         .map_or((hover, focus), |feedback| (feedback.hover, feedback.focus));
     dc.fill(rc(0, 0, w, h), pal.paper);
     draw_bar(dc, layout, hover, focus, motion, pal, account_left);
-
-    // The tri-colour strip closes the command bar and sweeps in once per page.
-    // It is drawn before the page so a floating explanation is never covered
-    // by it.
-    let y = layout.header.bottom;
-    dc.reveal(
-        rc(0, y, w, y + p(STRIP_H)),
-        progress(motion.scene_ms, 0, 600),
-        0,
-        |dc| dc.strip(0, w, y, p(STRIP_H)),
-    );
 
     match layout.page {
         Page::Settings => draw_settings(dc, layout, state, hover, focus, motion, pal),
@@ -59,7 +38,7 @@ pub fn chrome(
     }
 }
 
-/// The command bar: application icon, title, current page, version and actions.
+/// App identity, current destination, and the actions available from it.
 fn draw_bar(
     dc: &Canvas,
     layout: &Layout,
@@ -72,9 +51,8 @@ fn draw_bar(
     let p = |n| scale(n, layout.dpi);
     let w = layout.window.right;
     let bottom = layout.header.bottom;
-    dc.fill(rc(0, 0, w, bottom), pal.bar);
-
     if layout.style == ThemeStyle::Apple {
+        dc.fill(rc(0, 0, w, bottom), pal.bar);
         let back = layout.buttons.iter().find(|b| b.action == Action::Back);
         let mut x = back.map_or(20, |b| b.rect.right + 8);
         if layout.home() {
@@ -97,54 +75,47 @@ fn draw_bar(
         return;
     }
 
-    let side = p(24);
-    let top = (bottom - side) / 2;
-    dc.app_icon(rc(p(32), top, p(32) + side, top + side));
+    dc.fill(layout.header, pal.panel);
+    dc.hline(0, w, bottom - 1, pal.rule);
+    let title_x = if let Some(back) = layout.buttons.iter().find(|b| b.action == Action::Back) {
+        back.rect.right + p(10)
+    } else {
+        let side = p(24).max(20);
+        let x = p(24).max(16);
+        let y = (bottom - side) / 2;
+        dc.app_icon(rc(x, y, x + side, y + side));
+        x + side + p(10)
+    };
+    let title_end = layout.crumb_left - p(16).max(10);
+    let title_size = (14..=p(21).max(16)).rev()
+        .find(|&size| dc.text_width("RCRemote", size, Face::Bold) <= title_end - title_x)
+        .unwrap_or(14);
+    dc.type_line(rc(title_x, 0, title_end, bottom),
+        "RCRemote", pal.ink, title_size, Face::Bold, Align::Left);
 
-    let mark = rc(p(66), p(18), p(66 + 160), p(46));
-    dc.reveal(mark, progress(motion.scene_ms, 0, 320), p(18), |dc| {
-        dc.type_tracked(
-            mark,
-            "RCREMOTE",
-            pal.bar_ink,
-            p(18),
-            Face::Wordmark,
-            p(1),
-            Align::Left,
-        );
-    });
+    let height = p(36).max(30);
+    let top = (bottom - height) / 2;
+    let crumb = rc(layout.crumb_left, top, layout.crumb_left + layout.crumb_capsule_width, top + height);
+    let selected = selected_tint(pal);
+    dc.surface(crumb, selected, selected, (height / 2) as u8);
+    dc.type_line(crumb, layout.crumb, pal.ink, p(15).max(13), Face::Bold, Align::Center);
 
-    // Current page: the only accent on the bar, and it reads the same in both
-    // themes because the bar is dark in both.
-    let crumb = rc(p(232), p(20), p(232) + layout.crumb_width, p(20 + 24));
-    dc.fill(crumb, pal.accent);
-    dc.type_line(crumb, layout.crumb, pal.on_accent, p(14), Face::Bold, Align::Center);
-
-    // The version is a fact about the app, so it lives with the other facts in
-    // the bar rather than in a bottom bar.
-    let version = format!("V{}", rcremote::VERSION_STR);
-    let right = account_left - p(12);
-    let left = (right - p(100)).max(crumb.right + p(12));
-    if right - left >= p(56) {
-        dc.type_tracked(
-            rc(left, p(22), right, p(44)),
-            &version,
-            pal.bar_ink2,
-            p(13),
-            Face::Field,
-            p(1),
-            Align::Right,
-        );
+    let mut nav_end = crumb.right;
+    for b in layout.buttons.iter().filter(|b| b.rect.bottom <= bottom) {
+        draw_button(dc, b, hover, focus, motion, layout, pal);
+        nav_end = nav_end.max(b.rect.right);
     }
-
-    for b in &layout.buttons {
-        if b.rect.bottom <= bottom {
-            draw_button(dc, b, hover, focus, motion, layout, pal);
-        }
+    let version = format!("v{}", rcremote::VERSION_STR);
+    let right = account_left - p(12);
+    let left = nav_end + p(14);
+    let size = p(14).max(13);
+    if right - left >= dc.text_width(&version, size, Face::Body) {
+        dc.type_line(rc(left, 0, right, bottom), &version, pal.ink2, size, Face::Body, Align::Right);
     }
 }
 
-/// Home: two panels of equal height.
+/// The connection form and access routes share a baseline. Each action stays
+/// with the device or route it affects.
 fn draw_home(
     dc: &Canvas,
     layout: &Layout,
@@ -155,191 +126,123 @@ fn draw_home(
     pal: Palette,
 ) {
     let p = |n| scale(n, layout.dpi);
-    let t = motion.scene_ms;
+    let apple = layout.style == ThemeStyle::Apple;
     let [guest, host] = layout.panels;
-
+    let inset = home_inset(layout.dpi, apple);
+    let radius = p(20).max(12) as u8;
+    let heading = |rect: RECT, text: &str| {
+        dc.type_line(
+            rc(rect.left + inset, rect.top + p(18), rect.right - inset,
+                rect.top + p(58).max(44)),
+            text, pal.ink, p(28).max(19), Face::Bold, Align::Left,
+        );
+    };
     for panel in [guest, host] {
-        dc.surface(grow(panel, -4), pal.panel, pal.rule, 16);
+        dc.surface(panel, pal.panel, pal.rule, radius);
     }
-    // Left panel: connect to a remote device.
-    {
-        let x = guest.left + p(28);
-        let end = guest.right - p(28);
-        dc.type_tracked(
-            rc(x, guest.top + p(26), end, guest.top + p(44)),
-            "// CONNECT",
-            pal.ink2,
-            p(11),
-            Face::Eyebrow,
-            p(2),
-            Align::Left,
-        );
-        dc.type_line(
-            rc(x, guest.top + p(46), end, guest.top + p(88)),
-            tr!("连接远端设备", "Connect to a Device"),
-            pal.ink,
-            p(30),
-            Face::Bold,
-            Align::Left,
-        );
-        // The field's own label, above the field.
-        dc.type_line(
-            rc(x, guest.top + p(98), end, guest.top + p(120)),
-            tr!("对方的连接码", "Connection Code"),
-            pal.ink,
-            p(15),
-            Face::Bold,
-            Align::Left,
-        );
-    }
-    draw_input(dc, layout.input, pal, layout.dpi);
-    for b in &layout.buttons {
-        if b.rect.left < guest.right && b.rect.top > guest.top {
-            draw_button(dc, b, hover, focus, motion, layout, pal);
-        }
-    }
-    let connect_bottom = layout.buttons.iter().find(|b| matches!(b.action, Action::Connect | Action::CancelConnect))
+    heading(guest, tr!("连接远端设备", "Connect to a Device"));
+    heading(host, tr!("本机远程访问", "Remote Access"));
+
+    let input = layout.input;
+    dc.type_line(
+        rc(input.left, input.top - p(30).max(25), guest.right - inset, input.top - p(7)),
+        tr!("对方的连接码", "Connection Code"), pal.ink, p(15).max(13), Face::Bold, Align::Left,
+    );
+    draw_input(dc, input, pal, layout.dpi);
+    let connect_bottom = layout.buttons.iter()
+        .find(|b| matches!(b.action, Action::Connect | Action::CancelConnect))
         .map_or(guest.top, |b| b.rect.bottom);
+    let status_step = p(31).max(25);
     for (index, text) in state.preview.iter().enumerate() {
-        let top = connect_bottom + 4 + p(27) * index as i32;
-        if top + p(24) > guest.bottom { break; }
-        draw_status_line(
-            dc,
-            rc(guest.left + p(28), top, guest.right - p(28), top + p(24)),
-            text,
-            pal,
-            p(14),
+        let y = connect_bottom + p(8) + status_step * index as i32;
+        if y + status_step > guest.bottom - p(8) { break; }
+        draw_status_line(dc,
+            rc(input.left, y, guest.right - inset, y + status_step - 3),
+            text, pal, p(14).max(13),
         );
     }
-    // Right panel: this machine's remote access, one row per route.
-    dc.reveal(host, progress(t, 100, 360), p(24), |dc| {
-        let x = host.left + p(28);
-        let end = host.right - p(28);
-        dc.type_tracked(
-            rc(x, host.top + p(26), end, host.top + p(44)),
-            "// THIS DEVICE",
-            pal.ink2,
-            p(11),
-            Face::Eyebrow,
-            p(2),
-            Align::Left,
-        );
 
+    let x = host.left + inset;
+    let end = host.right - inset;
+    let row_top = host.top + home_heading_space(layout.dpi, apple);
+    let route = |y: i32, name: &str, status: &str, live: bool, status_line: Option<RECT>| {
+        let text_right = layout.buttons.iter()
+            .filter(|b| b.rect.top == y && b.rect.left >= host.left)
+            .map(|b| b.rect.left - p(6)).min().unwrap_or(end);
+        let diameter = p(10).max(7);
+        let mark_y = y + p(7).max(5);
+        let mark = rc(x, mark_y, x + diameter, mark_y + diameter);
+        dc.disc(mark, if live { pal.accent } else { pal.panel },
+            if live { pal.accent } else { pal.ink2 }, 1);
+        let text_left = x + p(22);
+        let line_h = p(24).max(19);
+        dc.type_line(rc(text_left, y, text_right, y + line_h),
+            name, pal.ink, p(17).max(14), Face::Bold, Align::Left);
         dc.type_line(
-            rc(x, host.top + p(46), end, host.top + p(88)),
-            tr!("本机远程访问", "Remote Access"),
-            pal.ink,
-            p(30),
-            Face::Bold,
-            Align::Left,
+            status_line.unwrap_or_else(|| rc(text_left, y + line_h, text_right, y + line_h * 2)),
+            status, pal.ink2, p(15).max(13), Face::Body, Align::Left,
         );
+    };
+    let lan_live = state.host_kind == HOST_KIND_LISTEN;
+    let lan_status = match (lan_live, state.host_address.map(|address| address.port())) {
+        #[cfg(target_os = "macos")]
+        (false, _) if state.macos_host && state.relay_registration.is_some() => tr!("未开启", "Off").to_owned(),
+        #[cfg(target_os = "macos")]
+        (true, _) if state.macos_host => state.host_status.clone(),
+        (true, Some(port)) => tr!(format!("正在监听 UDP {port}"), format!("Listening on UDP {port}")),
+        _ => state.host_status.clone(),
+    };
+    route(row_top, tr!("局域网直连", "LAN Direct"), &lan_status, lan_live, None);
 
-        let port = state.host_address.map(|address| address.port());
-        let row_top = host.top + p(116);
-        let route = |y: i32, name: &str, status: &str, live: bool, status_line: Option<RECT>| {
-            let text_right = layout.buttons.iter().filter(|b| b.rect.top == y && b.rect.left >= host.left)
-                .map(|b| b.rect.left - 4).min().unwrap_or(end);
-            // State mark: filled when in effect, outlined when not. The fill
-            // carries the state, so it does not rely on colour alone.
-            let mark = rc(x, y + p(9), x + p(11), y + p(21));
-            if live {
-                dc.fill(mark, pal.ink);
-            } else {
-                dc.frame(mark, pal.ink2);
-            }
-            let text_left = x + p(22);
-            dc.type_line(
-                rc(text_left, y, text_right, y + p(26)),
-                name,
-                pal.ink,
-                p(17),
-                Face::Bold,
-                Align::Left,
+    let public_y = row_top + 2 * super::layout::home_row_step(layout.dpi);
+    let (public_label, public_live) = match (state.settings_platform, &state.public_status) {
+        #[cfg(target_os = "macos")]
+        (SettingsPlatform::MacOS, _) if state.macos_host =>
+            (tr!("可使用自建中继跨网连接", "Use a relay across networks").to_owned(), false),
+        (SettingsPlatform::Linux | SettingsPlatform::MacOS, _) =>
+            (tr!("此版本仅支持主控，无法接受公网直连", "This build can only control devices").to_owned(), false),
+        (_, PublicStatus::Open) => {
+            let address = state.public_address.map_or_else(
+                || tr!("已开放", "Open").to_owned(),
+                |address| tr!(format!("已开放  {address}"), address.to_string()),
             );
-            dc.type_mixed(
-                status_line.unwrap_or_else(|| rc(text_left, y + p(24), text_right, y + p(46))),
-                status,
-                pal.ink2,
-                p(14),
-                tr!(Face::Field, Face::Note),
-                Face::Note,
-                0,
-                Align::Left,
-            );
-            dc.hline(x, end, status_line.map_or(y + p(50), |line| line.bottom + p(2)), pal.rule);
-        };
-        let lan_live = state.host_kind == HOST_KIND_LISTEN;
-        let lan_status = match (lan_live, port) {
-            #[cfg(target_os = "macos")]
-            (false, _) if state.macos_host && state.relay_registration.is_some() => tr!("未开启", "Off").to_owned(),
-            #[cfg(target_os = "macos")]
-            (true, _) if state.macos_host => state.host_status.clone(),
-            (true, Some(port)) => tr!(format!("正在监听 UDP {port}"), format!("Listening on UDP {port}")),
-            _ => state.host_status.clone(),
-        };
-        route(row_top, tr!("局域网直连", "LAN Direct"), &lan_status, lan_live, None);
-        let row_step = super::layout::home_row_step(layout.dpi);
-        let (public_label, public_live) = match (state.settings_platform, &state.public_status) {
-            #[cfg(target_os = "macos")]
-            (SettingsPlatform::MacOS, _) if state.macos_host => (tr!("可使用自建中继跨网连接", "Use a relay across networks").to_owned(), false),
-            (SettingsPlatform::Linux | SettingsPlatform::MacOS, _) => {
-                (tr!("此版本仅支持主控，无法接受公网直连", "Controller only  cannot host").to_owned(), false)
-            }
-            (_, PublicStatus::Open) => {
-                let address = state.public_address.map_or_else(
-                    || tr!("已开放", "Open").to_owned(),
-                    |address| tr!(format!("已开放  {address}"), address.to_string()),
-                );
-                (address, true)
-            }
-            (_, PublicStatus::Working) => (tr!("正在请路由器开放端口", "Opening port…").to_owned(), false),
-            (_, PublicStatus::Unavailable(_)) => {
-                (tr!("路由器不支持自动开放", "Auto-forwarding failed").to_owned(), false)
-            }
-            (_, PublicStatus::Closed) => (tr!("未开启", "Off").to_owned(), false),
-        };
-        route(
-            row_top + 2 * row_step,
-            tr!("公网直连", "Public Direct"),
-            &public_label,
-            public_live,
-            layout.public_address_line,
-        );
-
-    });
-    for b in &layout.buttons {
-        if b.rect.left >= host.left && b.rect.top > host.top {
-            draw_button(dc, b, hover, focus, motion, layout, pal);
+            (address, true)
         }
-    }
+        (_, PublicStatus::Working) => (tr!("正在请路由器开放端口", "Opening port…").to_owned(), false),
+        (_, PublicStatus::Unavailable(_)) =>
+            (tr!("路由器不支持自动开放", "Auto-forwarding failed").to_owned(), false),
+        (_, PublicStatus::Closed) => (tr!("未开启", "Off").to_owned(), false),
+    };
+    dc.hline(x, end, public_y - 1, pal.rule);
+    let status_line = if state.settings_platform == SettingsPlatform::Windows {
+        layout.public_status_line
+    } else {
+        let line_h = p(24).max(19);
+        Some(rc(x, public_y + line_h, end, public_y + line_h * 2))
+    };
+    route(public_y, tr!("公网直连", "Public Direct"), &public_label, public_live, status_line);
 
+    for b in layout.buttons.iter().filter(|b| b.rect.top >= guest.top) {
+        draw_button(dc, b, hover, focus, motion, layout, pal);
+    }
 }
 
-/// Text that sits on an ink fill: the bar's light ink in both themes.
-fn on_ink(pal: Palette) -> u32 {
-    if pal.ink == INK {
-        BAR_INK
-    } else {
-        pal.paper
-    }
+fn mix(base: u32, tone: u32, amount: f32) -> u32 {
+    let tint = color(base).lerp_to_gamma(color(tone), amount);
+    u32::from(tint.r()) | u32::from(tint.g()) << 8 | u32::from(tint.b()) << 16
+}
+
+fn selected_tint(pal: Palette) -> u32 {
+    mix(pal.panel, pal.accent, 0.13)
 }
 
 fn draw_status_line(dc: &Canvas, rect: RECT, text: &str, pal: Palette, size: i32) {
-    let edge = (size / 3).max(2);
-    dc.fill(rect, pal.bar);
-    dc.fill(rc(rect.left, rect.top, rect.left + edge, rect.bottom), pal.accent);
-    dc.type_line(
-        rc(rect.left + edge * 3, rect.top, rect.right - edge, rect.bottom),
-        text,
-        pal.bar_ink,
-        size,
-        Face::Bold,
-        Align::Left,
-    );
+    let tint = selected_tint(pal);
+    dc.surface(rect, tint, tint, 12);
+    dc.type_line(rc(rect.left + 10, rect.top, rect.right - 10, rect.bottom),
+        text, pal.ink, size, Face::Body, Align::Left);
 }
 
-/// Settings: rows split by hairlines. Each row has a name, a control, and a
-/// disclosure that reveals the explanation. Nothing is set in small grey text.
 fn draw_settings(
     dc: &Canvas,
     layout: &Layout,
@@ -350,7 +253,6 @@ fn draw_settings(
     pal: Palette,
 ) {
     let p = |n| scale(n, layout.dpi);
-    let t = motion.scene_ms;
     let version = tr!(
         format!("软件更新  V{}", rcremote::VERSION_STR),
         format!("App Update  v{}", rcremote::VERSION_STR),
@@ -366,28 +268,54 @@ fn draw_settings(
         super::diagnostic_settings::label(),
         tr!("管理员窗口与 UAC", "Elevated Windows & UAC"),
     ];
+    let label = |setting: SettingRow| match setting {
+        SettingRow::VirtualDisplay => super::virtual_display_settings::title(),
+        _ => labels[setting as usize],
+    };
     let windows = state.settings_platform == SettingsPlatform::Windows;
     let update_status = state.update_status.label();
 
-    for (position, (setting, row)) in layout.settings_entries().enumerate() {
-        let title = labels[setting as usize];
+    let apple = layout.style == ThemeStyle::Apple;
+    if !apple {
+        let mut rows = layout.settings_entries().peekable();
+        while let Some((_, first)) = rows.next() {
+            let mut bottom = first.bottom;
+            while let Some((_, row)) = rows.next_if(|(_, row)| row.top == bottom) {
+                bottom = row.bottom;
+            }
+            dc.surface(rc(first.left, first.top, first.right, bottom),
+                pal.panel, pal.rule, p(20).max(12) as u8);
+        }
+    }
+
+    let mut rows = layout.settings_entries().peekable();
+    while let Some((setting, row)) = rows.next() {
+        let title = label(setting);
         let value = match setting {
+            SettingRow::Diagnostics if !apple && crate::telemetry::enabled_by_org() =>
+                tr!("组织已启用上传", "Org uploads enabled"),
+            SettingRow::Diagnostics if !apple => tr!("组织未启用上传", "Org uploads disabled"),
             SettingRow::Diagnostics => super::diagnostic_settings::status(),
-            SettingRow::Startup if windows => state.startup.label(),
+            SettingRow::Startup if windows && (apple || state.startup == super::state::Startup::OtherCopy) =>
+                state.startup.label(),
+            SettingRow::Startup if windows => "",
             SettingRow::Startup => tr!("此版本不支持", "Unavailable in this build"),
             SettingRow::AutoUpdate if state.update_status == UpdateStatus::Unsupported => {
                 tr!("此版本不支持", "Unavailable in this build")
             }
-            SettingRow::AutoUpdate if state.auto_update => tr!("已开启", "On"),
-            SettingRow::AutoUpdate => tr!("已关闭", "Off"),
+            SettingRow::AutoUpdate if apple && state.auto_update => tr!("已开启", "On"),
+            SettingRow::AutoUpdate if apple => tr!("已关闭", "Off"),
+            SettingRow::AutoUpdate => "",
+            SettingRow::Update if !apple && matches!(state.update_status, UpdateStatus::Idle) => "",
             SettingRow::Update => &update_status,
             SettingRow::Relay => match &state.relay_registration {
                 Some(registration) if registration.code.is_some() => tr!("已上线", "Online"),
                 Some(_) => tr!("正在接入", "Connecting…"),
                 None => tr!("未接入", "Offline"),
             },
-            SettingRow::Close if !windows => tr!("直接退出  不可更改", "Always Quit"),
-            SettingRow::Close | SettingRow::Appearance | SettingRow::Language => "",
+            SettingRow::Close if !windows => tr!("直接退出", "Always Quit"),
+            SettingRow::Close | SettingRow::Appearance | SettingRow::Language
+            | SettingRow::VirtualDisplay => "",
             SettingRow::SecureDesktop => {
                 #[cfg(windows)]
                 { super::secure_desktop_settings::status() }
@@ -395,72 +323,53 @@ fn draw_settings(
                 { "" }
             }
         };
-        let delay = 38 * position as u64;
-        dc.reveal(row, progress(t, delay, 320), p(14), |dc| {
-            let help = layout.buttons.iter().find(|b| b.kind == Kind::Help && b.group == setting as u8);
-            if layout.style == ThemeStyle::Apple {
-                let end = help.map_or(row.right, |b| b.rect.left - 4);
-                let x = row.left + 8;
-                if !value.is_empty() {
-                    let mid = row.top + row.height() / 2;
-                    dc.type_line(rc(x, mid - 21, end, mid + 1), title, pal.ink, 16, Face::Bold, Align::Left);
-                    dc.type_line(rc(x, mid + 1, end, mid + 21), value, pal.ink2, 14, Face::Body, Align::Left);
-                } else {
-                    dc.type_line(rc(x, row.top, end, row.bottom), title, pal.ink, 16, Face::Bold, Align::Left);
-                }
-                if setting != SettingRow::Close {
-                    dc.hline(x, row.right - 8, row.bottom - 1, pal.rule);
-                }
-                return;
-            }
-            // The row number is a real index into the list.
-            dc.type_tracked(
-                rc(row.left, row.top + p(22), row.left + p(44), row.top + p(44)),
-                &format!("{:02}", position + 1),
-                pal.ink2,
-                p(14),
-                Face::Field,
-                p(1),
-                Align::Left,
-            );
-            let text_left = row.left + p(52);
-            let text_right = help.map_or(row.right - p(20), |button| button.rect.left - p(12));
-            let title_bottom = if value.is_empty() {
-                row.bottom
-            } else {
-                row.top + row.height() / 2 + p(2)
-            };
-            dc.type_line(
-                rc(text_left, row.top + p(2), text_right, title_bottom),
-                title,
-                pal.ink,
-                p(17),
-                Face::Bold,
-                Align::Left,
-            );
-            dc.type_line(
-                rc(text_left, title_bottom, text_right, row.bottom - p(3)),
-                value,
-                pal.ink,
-                p(15),
-                Face::Bold,
-                Align::Left,
-            );
-            dc.hline(row.left, row.right, row.bottom - 1, pal.rule);
-        });
+        let inset = if apple { 8 } else { p(22).max(14) };
+        let x = row.left + inset;
+        let control_left = layout.buttons.iter()
+            .filter(|b| b.rect.top >= row.top && b.rect.bottom <= row.bottom)
+            .map(|b| b.rect.left)
+            .min()
+            .map_or(row.right - inset, |left| left - p(10));
+        let title_size = if apple { 16 } else { p(17).max(14) };
+        let value_size = if apple { 14 } else { p(15).max(13) };
+        let mid = row.top + row.height() / 2;
+        let compact = !apple && row.height() < 48;
+        let (title_rect, value_rect) = if compact && !value.is_empty() {
+            let title_right = (x + dc.text_width(title, title_size, Face::Bold) + 2).min(control_left);
+            let value_left = title_right + p(14).max(8);
+            (rc(x, row.top, title_right, row.bottom), rc(value_left, row.top, control_left, row.bottom))
+        } else if value.is_empty() {
+            (rc(x, row.top, control_left, row.bottom), RECT::default())
+        } else {
+            (rc(x, row.top, control_left, mid + 1), rc(x, mid + 1, control_left, row.bottom))
+        };
+        dc.type_line(title_rect, title, pal.ink, title_size, Face::Bold, Align::Left);
+        dc.type_line(value_rect, value, pal.ink2, value_size, Face::Body, Align::Left);
+        if rows.peek().is_some_and(|(_, next)| next.top == row.bottom) {
+            dc.hline(x, row.right - inset, row.bottom - 1, pal.rule);
+        }
     }
 
+    if !apple {
+        for first in layout.buttons.iter().filter(|b| b.group == 0 && matches!(b.kind, Kind::Segment | Kind::SegmentOn)) {
+            let right = layout.buttons.iter().rfind(|b| b.action == first.action)
+                .map_or(first.rect.right, |last| last.rect.right);
+            let track = rc(first.rect.left, first.rect.top + 1, right, first.rect.bottom - 1);
+            let fill = if first.enabled { pal.panel } else { mix(pal.panel, pal.ink, 0.05) };
+            dc.surface(track, fill, pal.rule, (track.height() / 2) as u8);
+        }
+    }
     for b in &layout.buttons {
         if b.rect.top > layout.header.bottom {
             draw_button(dc, b, hover, focus, motion, layout, pal);
         }
     }
 
-    let note = match hover.or(focus) {
-        Some((Action::ToggleDiagnosticOptOut, _)) => Some(SettingRow::Diagnostics as u8),
-        Some((Action::ToggleNote, index)) => Some(index),
+    let note = [focus, hover].into_iter().flatten().find_map(|(action, group)| match action {
+        Action::ToggleDiagnosticOptOut => Some(SettingRow::Diagnostics as u8),
+        Action::ToggleNote => Some(group),
         _ => None,
-    };
+    });
     if let Some((setting, anchor)) = note.and_then(|group| {
         let (setting, _) = layout.settings_entries().find(|(setting, _)| *setting as u8 == group)?;
         let help = layout.buttons.iter().find(|b| b.kind == Kind::Help && b.group == group)?;
@@ -478,10 +387,10 @@ fn draw_settings(
                 hardware_encoder_settings::details(),
                 tr!("点击此问号可打开硬件验证。", "Click this help icon to open hardware verification."),
             );
-            draw_tooltip(dc, anchor, labels[setting as usize], &details, pal, layout);
+            draw_tooltip(dc, anchor, label(setting), &details, pal, layout);
             return;
         }
-        draw_tooltip(dc, anchor, labels[setting as usize], help, pal, layout);
+        draw_tooltip(dc, anchor, label(setting), help, pal, layout);
     }
 }
 
@@ -492,8 +401,10 @@ fn draw_tooltip(dc: &Canvas, anchor: RECT, title: &str, text: &str, pal: Palette
     let surface = dc.width();
     let apple = layout.style == ThemeStyle::Apple;
     let p = |n| if apple { n } else { scale(n, layout.dpi) };
-    let width = p(340).min(surface - p(24));
-    let height = p(34) + dc.block_height(text, width - p(32), p(14), Face::Body) + p(12);
+    let width = p(360).max(270).min(surface - p(24));
+    let size = p(15).max(13);
+    let title_bottom = p(34).max(28);
+    let height = title_bottom + dc.block_height(text, width - p(32), size, Face::Body) + p(12);
     let gap = p(12);
     let fits_left = anchor.left >= width + gap * 2;
     let fits_right = anchor.right + width + gap * 2 <= surface;
@@ -509,24 +420,24 @@ fn draw_tooltip(dc: &Canvas, anchor: RECT, title: &str, text: &str, pal: Palette
             panel.left + p(16),
             panel.top + p(8),
             panel.right - p(14),
-            panel.top + p(32),
+            panel.top + title_bottom,
         ),
         title,
         pal.ink,
-        p(15),
+        size,
         Face::Bold,
         Align::Left,
     );
     dc.type_block(
         rc(
             panel.left + p(16),
-            panel.top + p(34),
+            panel.top + title_bottom,
             panel.right - p(14),
             panel.bottom - p(10),
         ),
         text,
         pal.ink,
-        p(14),
+        size,
         Face::Body,
     );
 }
@@ -589,6 +500,7 @@ fn setting_note(setting: SettingRow, state: &Snapshot) -> &'static str {
             "When you close the window, ask what to do, keep accepting connections in the system tray, or quit.",
         ),
         Diagnostics => super::diagnostic_settings::help(),
+        VirtualDisplay => "",
         SecureDesktop => tr!("系统安装版可在普通启动时控制管理员窗口、锁屏和 UAC，同时保留文件拖放。先用登记账号打开一次 RCRemote，才可尝试开机登录前连接；登录前仅提供画面与键鼠，登录交接可能短暂断开。", "Machine Setup enables elevated-window, lock-screen and UAC control during a normal launch, alongside file drag/drop. Open RCRemote once as the enrolled user for pre-login access. Only video and keyboard/mouse are available before sign-in; sign-in handover may briefly disconnect."),
         Language => tr!(
             "选择后立即切换界面语言。",
@@ -627,36 +539,28 @@ fn draw_relay(
     pal: Palette,
 ) {
     let p = |n| scale(n, layout.dpi);
-    let t = motion.scene_ms;
+    let apple = layout.style == ThemeStyle::Apple;
     let node_page = layout.page == Page::RelayNode;
-    let left = layout.relay_panel.left;
-    let right = layout.relay_panel.right;
-    let top = layout.relay_panel.top;
-
-    let title_right = if layout.style == ThemeStyle::Apple { right - super::layout::TOUCH - 8 } else { right };
-    dc.reveal(rc(left, top, title_right, top + p(72)), progress(t, 0, 320), p(16), |dc| {
-        dc.type_tracked(
-            rc(left, top, title_right, top + p(18)),
-            if node_page { "// RELAY NODE" } else { "// RELAY ACCESS" },
-            pal.ink2,
-            p(11),
-            Face::Eyebrow,
-            p(2),
-            Align::Left,
-        );
-        dc.type_line(
-            rc(left, top + p(20), title_right, top + p(58)),
-            if node_page {
-                tr!("在这台电脑上运行中继节点", "Run a Relay Node on This Device")
-            } else {
-                tr!("让这台电脑通过中继节点跨网接入", "Use a Relay for Remote Access")
-            },
-            pal.ink,
-            p(26),
-            Face::Bold,
-            Align::Left,
-        );
-    });
+    let panel = layout.relay_panel;
+    let inset = if apple { 0 } else { p(24).max(16) };
+    let (left, top) = (panel.left + inset, panel.top + inset);
+    let help = layout.buttons.iter().find(|b| b.kind == Kind::Help && b.group == 9);
+    let title_right = help.map_or(panel.right - inset, |b| b.rect.left - p(8));
+    if !apple {
+        dc.surface(panel, pal.panel, pal.rule, p(20).max(12) as u8);
+    }
+    dc.type_line(
+        rc(left, top, title_right, top + p(36).max(30)),
+        if node_page {
+            tr!("在这台电脑上运行中继节点", "Run a Relay Node on This Device")
+        } else {
+            tr!("让这台电脑通过中继节点跨网接入", "Use a Relay for Remote Access")
+        },
+        pal.ink,
+        p(26).max(19),
+        Face::Bold,
+        Align::Left,
+    );
 
     let labels: [&str; 3] = if node_page {
         [tr!("监听端口", "Listen Port"), tr!("公网地址和端口", "Public Address and Port"), ""]
@@ -666,30 +570,29 @@ fn draw_relay(
     for (input, label) in layout.relay_inputs.iter().zip(labels) {
         let Some(input) = *input else { continue };
         dc.type_line(
-            rc(input.left, input.top - p(30), input.right, input.top - p(8)),
+            rc(input.left, input.top - p(30).max(25), input.right, input.top - p(7)),
             label,
             pal.ink,
-            p(15),
+            p(15).max(13),
             Face::Bold,
             Align::Left,
         );
         draw_input(dc, input, pal, layout.dpi);
     }
 
-    if !node_page {
-        if let Some(text) = &state.relay_node_line {
-            let y = layout.relay_note.top;
-            draw_status_line(dc, rc(left, y, right, y + p(34)), text, pal, p(15));
-        }
-    } else if state.relay_node_running {
+    let local_node_status = state.relay_node_running.then(|| {
         let version = rcremote::VERSION_STR;
         let protocol = rcremote::quic::relay::VERSION;
-        let text = tr!(
-            format!("本机中继 v{version} / 协议 {protocol}"),
-            format!("Local relay v{version} / protocol {protocol}"),
-        );
-        let y = layout.relay_note.top;
-        draw_status_line(dc, rc(left, y, right, y + p(34)), &text, pal, p(15));
+        tr!(
+            format!("本机中继 v{version}，协议 {protocol}"),
+            format!("Local relay v{version}, protocol {protocol}"),
+        )
+    });
+    let status = if node_page { local_node_status.as_deref() } else { state.relay_node_line.as_deref() };
+    if let Some(text) = status {
+        let note = layout.relay_note;
+        draw_status_line(dc, rc(note.left, note.top, note.right, note.top + p(36).max(32)),
+            text, pal, p(15).max(13));
     }
 
     for b in &layout.buttons {
@@ -698,7 +601,7 @@ fn draw_relay(
         }
     }
 
-    if hover.or(focus) == Some((Action::ToggleNote, 9)) {
+    if [hover, focus].contains(&Some((Action::ToggleNote, 9))) {
         let text = if node_page {
             tr!(
                 "在云服务器上放行中继的 UDP 端口。家用宽带可用路由器端口转发，也可选支持 UDP 的内网穿透服务。公网地址填实际可达的 IP 或域名和端口。",
@@ -710,23 +613,18 @@ fn draw_relay(
                 "Paste the full invitation from the relay node and choose Join Relay. Once online, copy the connection code for use on the controlling device.",
             )
         };
-        if let Some(anchor) = layout
-            .buttons
-            .iter()
-            .find(|b| b.kind == Kind::Help && b.group == 9)
-            .map(|b| b.rect)
-        {
-            draw_tooltip(dc, anchor, tr!("说明", "Help"), text, pal, layout);
+        if let Some(help) = help {
+            draw_tooltip(dc, help.rect, tr!("说明", "Help"), text, pal, layout);
         }
     }
 }
 
-/// A text field: panel fill inside an ink frame.
+/// Field outline around the existing native text editor.
 pub fn draw_input(dc: &Canvas, input: RECT, pal: Palette, dpi: u32) {
-    dc.surface(grow(input, 1), pal.paper, pal.ink2, scale(10, dpi) as u8);
+    dc.surface(grow(input, 1), pal.panel, pal.ink2, scale(12, dpi).max(12) as u8);
 }
 
-/// Pressable blocks. One function so every shape in the app agrees.
+/// Selected values, pointer state, and keyboard focus each have a distinct mark.
 fn draw_button(
     dc: &Canvas,
     b: &Button,
@@ -736,159 +634,118 @@ fn draw_button(
     layout: &Layout,
     pal: Palette,
 ) {
-    let p = |n| scale(n, layout.dpi);
-    let cut = p(8);
-    let focused = focus == Some((b.action, b.group)) && b.enabled;
-    let hovered = hover == Some((b.action, b.group)) && b.enabled;
+    let key = (b.action, b.group);
+    let focused = b.enabled && focus == Some(key);
+    let hovered = b.enabled && hover == Some(key);
+    let pressed = b.enabled && layout.interaction.as_ref().map_or_else(
+        || hovered && motion.press_band(b.action, b.group).is_some(),
+        |feedback| feedback.pressed == Some(key),
+    );
     if layout.style == ThemeStyle::Apple {
-        let pressed = layout.interaction.as_ref().map_or_else(
-            || hovered && motion.press_band(b.action, b.group).is_some()
-                && (!matches!(b.kind, Kind::Segment | Kind::SegmentOn | Kind::Help) || b.on),
-            |feedback| feedback.pressed == Some((b.action, b.group)),
-        );
         draw_apple_button(dc, b, hovered, focused, pressed, pal);
         return;
     }
-    let cx = (b.rect.left + b.rect.right) / 2;
-    let cy = (b.rect.top + b.rect.bottom) / 2;
-    let chevron = |color: u32, dx: i32, dy: i32| {
-        dc.polyline(
-            &[
-                (cx + dx + p(3), cy + dy - p(6)),
-                (cx + dx - p(3), cy + dy),
-                (cx + dx + p(3), cy + dy + p(6)),
-            ],
-            color,
-            p(2),
-        );
+    draw_material_button(dc, b, hovered, focused, pressed, pal, layout.dpi);
+}
+
+fn draw_material_button(
+    dc: &Canvas, b: &Button, hovered: bool, focused: bool, pressed: bool, pal: Palette, dpi: u32,
+) {
+    let p = |n| scale(n, dpi);
+    let (cx, cy) = ((b.rect.left + b.rect.right) / 2, (b.rect.top + b.rect.bottom) / 2);
+    let ink = if b.enabled { pal.ink } else { pal.ink2 };
+    let state = if pressed { 0.14 } else if hovered { 0.08 } else { 0.0 };
+    let neutral = if b.enabled { pal.panel } else { mix(pal.panel, pal.ink, 0.05) };
+    let state_fill = |base| mix(base, pal.ink, state);
+    let pill = |rect: RECT, tint, border| {
+        let radius = (rect.height().min(rect.width()) / 2) as u8;
+        if focused {
+            dc.surface(rect, pal.accent, pal.accent, radius);
+            dc.surface(grow(rect, -2), tint, pal.panel, radius.saturating_sub(2));
+        } else {
+            dc.surface(rect, tint, border, radius);
+        }
     };
-    let label = |color: u32| {
-        dc.type_mixed(b.rect, b.label, color, p(15), Face::Ui, Face::Bold, 0, Align::Center);
-    };
-    let menu_label = |color: u32| {
-        let cell = rc(b.rect.left, b.rect.top, b.rect.right - p(26), b.rect.bottom);
-        dc.type_mixed(cell, b.label, color, p(15), Face::Ui, Face::Bold, 0, Align::Center);
-        dc.caret(b.rect.right - p(24), cy - p(2), p(4), color);
-    };
+    let mut face = grow(b.rect, -2);
+    let line = p(2).max(1);
+    let text_size = p(15).max(13);
 
     match b.kind {
         Kind::Switch => {
-            // Square track and knob. On: accent track, ink knob. Off: chip
-            // track, panel knob. The knob position carries the state as well
-            // as the colour.
-            let track = b.rect;
-            dc.clipped_corner(track, cut, if b.on { pal.accent } else { pal.chip });
-            dc.outline(track, cut, if b.enabled { pal.ink } else { pal.rule }, 1);
-            let knob = p(20);
-            let inset = p(7);
-            let x = if b.on {
-                track.right - inset - knob
-            } else {
-                track.left + inset
-            };
-            let y = (track.top + track.bottom - knob) / 2;
-            dc.fill(rc(x, y, x + knob, y + knob), if b.on { pal.ink } else { pal.panel });
+            let half_w = p(24).max(17);
+            let half_h = p(14).max(10);
+            let track = rc(cx - half_w, cy - half_h, cx + half_w, cy + half_h);
+            let fill = state_fill(if b.on { pal.accent } else { neutral });
             if focused {
-                dc.outline(grow(track, p(4)), 0, pal.trace, p(2));
+                let outline = grow(track, 3);
+                dc.surface(outline, pal.panel, pal.accent, (outline.height() / 2) as u8);
             }
-            return;
+            dc.surface(track, fill, if b.on { fill } else { pal.ink2 }, half_h as u8);
+            let radius = if b.on { half_h - 3 } else { half_h - 5 };
+            let thumb = if b.on { track.right - half_h } else { track.left + half_h };
+            let thumb_color = if b.on { pal.on_accent } else { pal.ink2 };
+            dc.disc(rc(thumb - radius, cy - radius, thumb + radius, cy + radius),
+                thumb_color, thumb_color, 1);
         }
         Kind::Segment | Kind::SegmentOn => {
-            // Segmented choice: the selected segment is ink with reversed text.
-            // No accent here; the accent belongs to navigation and main actions.
-            let on = b.kind == Kind::SegmentOn;
-            let border = if b.enabled { pal.ink } else { pal.rule };
-            dc.fill(b.rect, if on { pal.ink } else if b.enabled { pal.panel } else { pal.chip });
-            // The group's frame is drawn by its last segment, so the cut corner
-            // belongs to the group rather than to each cell.
-            let last_group = if b.action == Action::Language { 1 } else { 2 };
-            if b.group == last_group {
-                dc.outline(b.rect, cut, border, 1);
+            face = grow(b.rect, -3);
+            if b.on || hovered || pressed || focused {
+                let tint = state_fill(if b.on { selected_tint(pal) } else { neutral });
+                pill(face, tint, tint);
+            }
+            let text_face = if b.on { Face::Bold } else { Face::Body };
+            let (label, check) = if b.on && face.width() >= dc.text_width(b.label, text_size, text_face) + 26 {
+                (rc(face.left + 17, face.top, face.right - 3, face.bottom), Some(face.left + 10))
             } else {
-                dc.vline(b.rect.right - 1, b.rect.top, b.rect.bottom, border);
-                dc.hline(b.rect.left, b.rect.right, b.rect.top, border);
-                dc.hline(b.rect.left, b.rect.right, b.rect.bottom - 1, border);
-                dc.vline(b.rect.left, b.rect.top, b.rect.bottom, border);
+                (rc(face.left + 2, face.top, face.right - 2, face.bottom), None)
+            };
+            dc.type_line(label, b.label, ink, text_size, text_face, Align::Center);
+            if let Some(x) = check {
+                dc.polyline(&[(x - 4, cy), (x - 1, cy + 3), (x + 4, cy - 3)], ink, line);
             }
-            dc.type_mixed(
-                b.rect,
-                b.label,
-                if on { on_ink(pal) } else if b.enabled { pal.ink } else { pal.ink2 },
-                p(14),
-                Face::Ui,
-                Face::Bold,
-                0,
-                Align::Center,
-            );
-            if focused {
-                dc.outline(grow(b.rect, p(4)), 0, pal.trace, p(2));
+        }
+        Kind::Back | Kind::Help => {
+            let radius = p(16).max(12).min(face.width().min(face.height()) / 2);
+            face = rc(cx - radius, cy - radius, cx + radius, cy + radius);
+            let tint = state_fill(if b.on { selected_tint(pal) } else { pal.panel });
+            if hovered || b.on || focused {
+                pill(face, tint, tint);
             }
-            return;
-        }
-        Kind::Back => {
-            dc.clipped_corner(b.rect, cut, if hovered { pal.accent } else { pal.chip });
-            chevron(if hovered { pal.on_accent } else { pal.ink }, 0, 0);
-            if focused {
-                dc.outline(grow(b.rect, p(3)), cut, pal.trace, p(2));
+            if b.kind == Kind::Back {
+                dc.polyline(&[(cx, cy - 6), (cx - 6, cy), (cx, cy + 6)], ink, line);
+                dc.polyline(&[(cx - 6, cy), (cx + 7, cy)], ink, line);
+            } else {
+                let mark = rc(cx - 8, cy - 8, cx + 8, cy + 8);
+                dc.disc(mark, tint, pal.ink2, 1);
+                dc.polyline(&[(cx, cy - 1), (cx, cy + 4)], ink, 2);
+                dc.disc(rc(cx - 1, cy - 5, cx + 1, cy - 3), ink, ink, 1);
             }
-            return;
         }
-        Kind::Help => {
-            dc.info(b.rect, hovered || focused, pal);
-            return;
-        }
-        _ => {}
-    }
-
-    let (base, ink) = match b.kind {
-        Kind::Primary => (pal.accent, pal.on_accent),
-        _ => (pal.chip, pal.ink),
-    };
-    let wiped_ink = pal.on_accent;
-
-    let inset = motion.press_band(b.action, b.group).map_or(0, |t| (2.0 * (1.0 - t)).round() as i32);
-    let face = grow(b.rect, -inset);
-    dc.clipped_corner(face, cut, base);
-    if !b.enabled {
-        // Disabled: hatch over the shape, under the text so it stays readable.
-        dc.hatch(b.rect, base, p(7));
-    }
-    if b.kind == Kind::Menu {
-        menu_label(ink);
-    } else {
-        label(ink);
-    }
-    if hovered && b.enabled {
-        dc.reveal(b.rect, motion.hover_fill(b.action, b.group), 0, |dc| {
-            dc.clipped_corner(face, cut, pal.accent);
+        _ => {
+            let primary = b.enabled && b.kind == Kind::Primary;
+            let borderless = b.action == Action::Settings;
+            let fill = if primary {
+                mix(pal.accent, pal.on_accent, state)
+            } else {
+                state_fill(neutral)
+            };
+            if !borderless || hovered || focused || pressed {
+                let border = if primary || borderless { fill } else { pal.rule };
+                pill(face, fill, border);
+            }
+            let fg = if primary { pal.on_accent } else { ink };
+            let trailing_icon = b.kind == Kind::Menu || b.action == Action::Connect;
+            let label_right = face.right - if trailing_icon { p(26).max(24) } else { 2 };
+            dc.type_line(rc(face.left + 2, face.top, label_right, face.bottom),
+                b.label, fg, text_size, Face::Bold, Align::Center);
+            let x = face.right - p(17).max(14);
             if b.kind == Kind::Menu {
-                menu_label(wiped_ink);
-            } else {
-                label(wiped_ink);
+                dc.polyline(&[(x - 4, cy - 2), (x, cy + 2), (x + 4, cy - 2)], fg, line);
+            } else if b.action == Action::Connect {
+                dc.polyline(&[(x - 6, cy), (x + 5, cy)], fg, line);
+                dc.polyline(&[(x, cy - 5), (x + 5, cy), (x, cy + 5)], fg, line);
             }
-        });
-    }
-    if let Some(amount) = motion.press_band(b.action, b.group) {
-        // The press answers with a short sweep along the bottom edge.
-        let inset = p(3);
-        let band = rc(
-            b.rect.left + inset,
-            b.rect.bottom - inset,
-            b.rect.right - inset,
-            b.rect.bottom,
-        );
-        let x = band.left + (((band.right - band.left + p(37)) as f32) * amount) as i32;
-        let right = x.min(band.right);
-        let left = (x - p(37)).max(band.left);
-        if left < right {
-            dc.fill(
-                rc(left, band.top, right, band.bottom),
-                if hovered { pal.ink } else { pal.accent },
-            );
         }
-    }
-    if focused {
-        dc.outline(grow(b.rect, p(3)), cut, pal.trace, p(2));
     }
 }
 
@@ -1019,7 +876,7 @@ mod tests {
         for (width, height) in [(560, 400), (880, 600), (1200, 800)] {
             let layout = Layout::for_style(rc(0, 0, width, height), 96, &state, ThemeStyle::Endfield);
             let rows = layout.settings_entries().collect::<Vec<_>>();
-            assert_eq!(rows.len(), 9);
+            assert_eq!(rows.len(), 10);
             assert!(rows.windows(2).all(|pair| pair[0].1.bottom <= pair[1].1.top));
             assert!(rows.last().unwrap().1.bottom < height);
             let (_, row) = rows.iter().find(|(setting, _)| *setting == SettingRow::SecureDesktop).unwrap();
@@ -1089,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn english_endfield_canvas_fits_minimum_window() {
+    fn english_material_canvas_fits_minimum_window() {
         with_language(Language::English, || {
             let ctx = egui::Context::default();
             load_fonts(&ctx);
@@ -1113,7 +970,7 @@ mod tests {
                 let state = Snapshot { page, ..state.clone() };
                 let layout = Layout::for_style(screen, 96, &state, ThemeStyle::Endfield);
                 if page == Page::Home {
-                    let address = layout.public_address_line.unwrap().rect();
+                    let address = layout.public_status_line.unwrap().rect();
                     for button in layout.buttons.iter().filter(|b| {
                         matches!(b.action, Action::CopyPublicCode | Action::PublicRoute)
                     }) {
@@ -1126,7 +983,7 @@ mod tests {
                 let output = ctx.run(raw, |ctx| {
                     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
                         let canvas = Canvas::for_page(ui.painter().clone(), ctx, &layout, false);
-                        let motion = super::super::motion::Motion::new(false).sample();
+                        let motion = super::super::motion::Motion::new(true).sample();
                         chrome(&canvas, &layout, &state, hover, None, motion, 420);
                     });
                 });
@@ -1134,6 +991,7 @@ mod tests {
                 let mut saw_diagnostics_help = false;
                 let mut relay_labels = [false; 2];
                 let mut saw_full_public_address = false;
+                let mut settings_labels = std::collections::HashSet::new();
                 for shape in &output.shapes {
                     if let egui::Shape::Text(text) = &shape.shape {
                         let label_text = text.galley.text();
@@ -1144,8 +1002,12 @@ mod tests {
                         saw_title |= label_text == label;
                         relay_labels[0] |= label_text == "Relay Access";
                         relay_labels[1] |= label_text == "Run Relay";
-                        saw_diagnostics_help |= label_text.contains("retains them for 7 days");
+                        saw_diagnostics_help |= label_text == super::super::diagnostic_settings::help()
+                            && label_text.contains("7 days");
                         saw_full_public_address |= label_text == "255.255.255.255:65535";
+                        if page == Page::Settings {
+                            settings_labels.insert(label_text);
+                        }
                         let bounds = text.visual_bounding_rect();
                         let visible = shape.clip_rect.intersect(screen.rect()).expand(1.5);
                         assert!(visible.contains_rect(bounds),
@@ -1159,6 +1021,13 @@ mod tests {
                 if page == Page::Settings {
                     assert!(saw_diagnostics_help);
                     assert_eq!(relay_labels, [true; 2]);
+                    for label in ["Start at Login", "On Window Close", "Auto-check Updates",
+                        &format!("App Update  v{}", rcremote::VERSION_STR),
+                        super::super::virtual_display_settings::title(), "Elevated Windows & UAC",
+                        "Relay", super::super::diagnostic_settings::label(), "Language", "Appearance"]
+                    {
+                        assert!(settings_labels.contains(label), "missing first-frame settings row: {label}");
+                    }
                 }
             }
         });
@@ -1221,6 +1090,30 @@ mod tests {
                         assert_eq!(id, mesh.texture_id, "appearance switch reallocated the icon");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn material_header_leaves_room_for_the_full_title_at_each_width() {
+        let ctx = egui::Context::default();
+        load_fonts(&ctx);
+        for (width, height) in [(560, 400), (920, 580), (980, 610)] {
+            let screen = rc(0, 0, width, height);
+            let layout = Layout::for_style(screen, 96, &Snapshot::default(), ThemeStyle::Endfield);
+            for pal in [LIGHT, DARK] {
+                let raw = egui::RawInput { screen_rect: Some(screen.rect()), ..Default::default() };
+                let output = ctx.run(raw, |ctx| {
+                    let canvas = Canvas::new(ctx.layer_painter(egui::LayerId::background()), ctx, width);
+                    let motion = super::super::motion::Motion::new(true).sample();
+                    draw_bar(&canvas, &layout, None, None, motion, pal, width - 120);
+                });
+                let visible_title = output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "RCRemote"
+                        && shape.clip_rect.contains_rect(t.visual_bounding_rect())
+                        && layout.crumb_left as f32 - t.visual_bounding_rect().right() >= 9.0)
+                });
+                assert!(visible_title, "the {width}-point header clips or crowds its title");
             }
         }
     }
@@ -1394,8 +1287,11 @@ mod tests {
         let mut cut_switch = false;
         for shape in &output.shapes {
             match &shape.shape {
-                egui::Shape::Circle(c) if start.contains(c.center) && c.fill == egui::Color32::WHITE => {
-                    assert!(c.center.x > start.center().x && c.radius >= 10.0);
+                egui::Shape::Circle(c) if start.contains(c.center) &&
+                    c.fill == if layout.style == ThemeStyle::Apple { egui::Color32::WHITE } else { color(pal.on_accent) } =>
+                {
+                    let min_radius = if layout.style == ThemeStyle::Apple { 10.0 } else { 7.0 };
+                    assert!(c.center.x > start.center().x && c.radius >= min_radius);
                     circular_thumb = true;
                 }
                 egui::Shape::Path(p)
@@ -1409,7 +1305,11 @@ mod tests {
                 egui::Shape::Rect(r) if r.rect.top() >= group.top() && r.rect.bottom() <= group.bottom() => {
                     segmented_track |= r.rect.width() == 3.0 * group.width() && r.corner_radius.nw > 0;
                     selected_face |=
-                        group.contains_rect(r.rect) && r.fill == color(pal.panel) && r.corner_radius.nw > 0;
+                        group.contains_rect(r.rect) && r.fill == color(if layout.style == ThemeStyle::Apple {
+                            pal.panel
+                        } else {
+                            selected_tint(pal)
+                        }) && r.corner_radius.nw > 0;
                 }
                 egui::Shape::Text(t)
                     if layout.style == ThemeStyle::Apple && t.galley.text() == "最小化到托盘" =>
@@ -1420,11 +1320,8 @@ mod tests {
                 _ => {}
             }
         }
-        if layout.style == ThemeStyle::Apple {
-            assert!(circular_thumb && capsule && segmented_track && selected_face);
-        } else {
-            assert!(cut_switch && !circular_thumb && !capsule && !segmented_track);
-        }
+        assert!(circular_thumb && capsule && segmented_track && selected_face);
+        assert!(!cut_switch);
     }
 }
 

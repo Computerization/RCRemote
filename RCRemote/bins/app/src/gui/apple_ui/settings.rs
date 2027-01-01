@@ -50,7 +50,13 @@ impl Controller {
         #[cfg(windows)]
         if windows {
             use crate::gui::secure_desktop_settings;
-            ui.label(format!("UAC  {}", secure_desktop_settings::status()));
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(tr!("管理员窗口与 UAC", "Elevated Windows & UAC"));
+                ui.label(
+                    RichText::new(secure_desktop_settings::status())
+                        .color(theme::color(theme::palette().ink2)),
+                );
+            });
         }
         group(ui, tr!("软件更新", "Software Update"), |ui| {
             let version = rcremote::VERSION_STR;
@@ -180,7 +186,7 @@ impl Controller {
         });
         let next_language = language_row(ui);
         group(ui, tr!("外观", "Appearance"), |ui| {
-            ui.label(tr!("颜色模式", "Color Mode"));
+            ui.strong(tr!("颜色模式", "Color Mode"));
             ui.horizontal_wrapped(|ui| {
                 for appearance in [
                     theme::Appearance::System,

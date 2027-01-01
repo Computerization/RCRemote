@@ -1,14 +1,17 @@
 mod api;
 mod dialogs;
+pub(super) mod material;
 mod views;
 
+use super::dropdown::{self, Icon};
 use crate::{hub, tr};
 use api::{Api, Data, Failure, Receipt, Versions};
 use dialogs::Editor;
 use eframe::egui::{self, Context};
+use material::Action;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Tab {
     Overview,
     Users,
@@ -200,91 +203,103 @@ impl Panel {
         let can_navigate = self.editor.is_none();
         let compact = ctx.screen_rect().width() < 660.0;
         let mut back = false;
-        egui::TopBottomPanel::top("organization-management-header").show(ctx, |ui| {
-            ui.add_enabled_ui(can_navigate, |ui| {
-                ui.horizontal(|ui| {
-                    back = ui.button(tr!("‹ 返回", "‹ Back")).clicked();
-                    ui.heading(tr!("组织管理", "Organization Management"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(!busy, egui::Button::new(tr!("刷新", "Refresh")))
-                            .clicked()
-                        {
+        egui::TopBottomPanel::top("organization-management-header")
+            .frame(material::page(egui::Margin::symmetric(12, 8)))
+            .show(ctx, |ui| {
+                material::configure(ui);
+                ui.add_enabled_ui(can_navigate, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        back = material::secondary(ui, tr!("← 返回", "← Back")).clicked();
+                        material::heading(ui, tr!("组织管理", "Organization management"), 20.0);
+                        let refresh = |ui: &mut egui::Ui| {
+                            material::button(ui, tr!("刷新", "Refresh"), Action::Text, !busy)
+                                .clicked()
+                        };
+                        let requested = if compact {
+                            refresh(ui)
+                        } else {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let requested = refresh(ui);
+                                ui.add(egui::Label::new(&organization.state.account).truncate())
+                                    .on_hover_text(&self.origin);
+                                requested
+                            })
+                            .inner
+                        };
+                        if requested {
                             self.success = None;
                             self.reload = true;
                         }
-                        if !compact {
-                            ui.add(egui::Label::new(&organization.state.account).truncate())
-                                .on_hover_text(&self.origin);
-                        }
                     });
                 });
+                if compact {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| self.navigation(ui, busy, true));
+                }
             });
-            if compact {
-                ui.separator();
-                ui.horizontal_wrapped(|ui| self.navigation(ui, busy));
-            }
-        });
 
-        if back || (can_navigate && ctx.input(|input| input.key_pressed(egui::Key::Escape))) {
+        let filter_open = ctx.memory(|mem| mem.any_popup_open());
+        let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        if back || (can_navigate && !filter_open && escape) {
+            ctx.memory_mut(|mem| mem.close_popup());
             return false;
         }
         if !compact {
             egui::SidePanel::left("organization-management-navigation")
-                .exact_width(132.0)
+                .exact_width(164.0)
                 .resizable(false)
+                .frame(material::page(egui::Margin::same(12)))
                 .show(ctx, |ui| {
-                    ui.add_space(8.0);
-                    self.navigation(ui, busy);
+                    material::configure(ui);
+                    self.navigation(ui, busy, false);
                 });
         }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading(self.tab.label());
-            if let Some(success) = self.success {
-                super::toast::notice(ctx, success);
-            }
-            if let Some(error) = &self.error {
-                super::toast::notice(ctx, error);
-            }
-            if busy && self.editor.is_none() {
-                super::toast::notice(ctx, tr!("正在读取组织数据", "Loading organization data"));
-            }
-            ui.add_enabled_ui(!busy && can_navigate && !self.reload, |ui| {
-                self.filters(ui);
+        egui::CentralPanel::default()
+            .frame(material::page(egui::Margin::symmetric(
+                if compact { 12 } else { 24 },
+                12,
+            )))
+            .show(ctx, |ui| {
+                material::configure(ui);
                 egui::ScrollArea::vertical()
-                    .id_salt(("management", self.tab.label(), self.query.page))
+                    .id_salt(("management", self.tab, self.query.page))
                     .show(ui, |ui| {
-                        if let Some(data) = &self.data {
-                            let response =
-                                views::show(ui, self.tab, data, self.account, &self.query);
-                            if response.editor.is_some() {
-                                self.editor = response.editor;
-                            }
-                            if let Some(page) = response.page {
-                                self.query.page = page;
-                                self.data = None;
-                                self.reload = true;
-                            }
-                            if let Some(before) = response.before {
-                                self.query.before = before;
-                                self.data = None;
-                                self.reload = true;
-                            }
-                            if let Some(search) = response.search {
-                                self.search = search.clone();
-                                self.query = Query {
-                                    github_id: Some(search),
-                                    ..Query::default()
-                                };
-                                self.tab = Tab::Devices;
-                                self.data = None;
+                        ui.set_width(ui.available_width().min(1120.0));
+                        material::heading(ui, self.tab.label(), 28.0);
+                        ui.add_space(8.0);
+                        if let Some(success) = self.success {
+                            material::notice(ui, success, false);
+                        }
+                        if let Some(error) = &self.error {
+                            material::notice(ui, error, true);
+                            if material::button(
+                                ui,
+                                tr!("重试", "Retry"),
+                                Action::Text,
+                                !busy && can_navigate,
+                            )
+                            .clicked()
+                            {
                                 self.reload = true;
                             }
                         }
+                        if busy && can_navigate {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spinner();
+                                ui.label(tr!("正在读取组织数据", "Loading organization data"));
+                            });
+                        }
+                        ui.add_enabled_ui(!busy && can_navigate && !self.reload, |ui| {
+                            self.filters(ui);
+                            if let Some(data) = &self.data {
+                                let response =
+                                    views::show(ui, self.tab, data, self.account, &self.query);
+                                self.apply_interaction(response);
+                            }
+                        });
                     });
             });
-        });
 
         if let Some(editor) = &mut self.editor {
             match editor.draw(ctx, busy) {
@@ -309,10 +324,40 @@ impl Panel {
         true
     }
 
-    fn navigation(&mut self, ui: &mut egui::Ui, busy: bool) {
+    fn apply_interaction(&mut self, response: views::Interaction) {
+        if response.editor.is_some() {
+            self.editor = response.editor;
+        }
+        if let Some(page) = response.page {
+            self.query.page = page;
+            self.data = None;
+            self.reload = true;
+        }
+        if let Some(before) = response.before {
+            self.query.before = before;
+            self.data = None;
+            self.reload = true;
+        }
+        if let Some(search) = response.search {
+            self.search = search.clone();
+            self.query = Query {
+                github_id: Some(search),
+                ..Query::default()
+            };
+            self.tab = Tab::Devices;
+            self.data = None;
+            self.reload = true;
+        }
+    }
+
+    fn navigation(&mut self, ui: &mut egui::Ui, busy: bool, compact: bool) {
         ui.add_enabled_ui(!busy && self.editor.is_none(), |ui| {
             for tab in Tab::ALL {
-                if ui.selectable_label(self.tab == tab, tab.label()).clicked() && self.tab != tab {
+                let width = if compact { 0.0 } else { ui.available_width() };
+                if material::selectable(ui, tab.label(), self.tab == tab, width).clicked()
+                    && self.tab != tab
+                {
+                    ui.memory_mut(|mem| mem.close_popup());
                     self.tab = tab;
                     self.query = Query::default();
                     self.search.clear();
@@ -330,8 +375,9 @@ impl Panel {
             return;
         }
 
-        ui.horizontal_wrapped(|ui| {
-            let hint = match tab {
+        material::surface(12).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let search_for = match tab {
                 Tab::Users => tr!("GitHub 用户名或 ID", "GitHub username or ID"),
                 Tab::Devices => tr!("设备名、账号或 ID", "Device, account, or ID"),
                 _ => tr!(
@@ -339,15 +385,25 @@ impl Panel {
                     "Device name or ID (blank for summary)"
                 ),
             };
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .char_limit(if tab == Tab::Diagnostics { 128 } else { 256 })
-                    .hint_text(hint)
-                    .desired_width(235.0),
-            );
-            if ui.button(tr!("搜索", "Search")).clicked()
-                || (field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
-            {
+            let search_label = material::supporting(ui, search_for);
+            let search = ui
+                .horizontal_wrapped(|ui| {
+                    let width = (ui.available_width() - 104.0).clamp(92.0, 360.0);
+                    let field = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.search)
+                                .char_limit(if tab == Tab::Diagnostics { 128 } else { 256 })
+                                .margin(egui::Margin::symmetric(12, 8))
+                                .desired_width(width),
+                        )
+                        .labelled_by(search_label.id);
+                    material::button(ui, tr!("搜索", "Search"), Action::Primary, true).clicked()
+                        || (field.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                })
+                .inner;
+            if search {
+                ui.memory_mut(|mem| mem.close_popup());
                 self.query.search = self.search.trim().to_owned();
                 self.query.github_id = None;
                 self.query.page = 1;
@@ -356,70 +412,87 @@ impl Panel {
                 self.reload = true;
             }
 
-            if matches!(tab, Tab::Users | Tab::Devices) {
-                let before = self.query.directory;
-                let filters = &mut self.query.directory;
-                let online = [
-                    ("online", tr!("在线", "Online")),
-                    ("offline", tr!("离线", "Offline")),
-                ];
-                if tab == Tab::Users {
+            ui.horizontal_wrapped(|ui| {
+                if matches!(tab, Tab::Users | Tab::Devices) {
+                    let before = self.query.directory;
+                    let filters = &mut self.query.directory;
+                    let online = [
+                        ("online", tr!("在线", "Online")),
+                        ("offline", tr!("离线", "Offline")),
+                    ];
+                    if tab == Tab::Users {
+                        directory_filter(
+                            ui,
+                            "status",
+                            Icon::Info,
+                            tr!("全部访问状态", "All access statuses"),
+                            &mut filters.status,
+                            &[
+                                ("active", tr!("正常", "Active")),
+                                ("suspended", tr!("已停用", "Suspended")),
+                            ],
+                        );
+                        directory_filter(
+                            ui,
+                            "presence",
+                            Icon::Monitor,
+                            tr!("在线与离线", "Online and offline"),
+                            &mut filters.presence,
+                            &online,
+                        );
+                    } else {
+                        directory_filter(
+                            ui,
+                            "status",
+                            Icon::Monitor,
+                            tr!("全部状态", "All statuses"),
+                            &mut filters.status,
+                            &[online[0], online[1], ("expired", tr!("已过期", "Expired"))],
+                        );
+                    }
                     directory_filter(
                         ui,
-                        "status",
-                        tr!("全部访问状态", "All access statuses"),
-                        &mut filters.status,
+                        "role",
+                        Icon::People,
+                        tr!("全部角色", "All roles"),
+                        &mut filters.role,
                         &[
-                            ("active", tr!("正常", "Active")),
-                            ("suspended", tr!("已停用", "Suspended")),
+                            ("member", tr!("普通成员", "Member")),
+                            ("vip", "VIP"),
+                            ("owner", tr!("所有者", "Owner")),
                         ],
                     );
-                    directory_filter(
+                    if *filters != before {
+                        self.query.page = 1;
+                        self.data = None;
+                        self.reload = true;
+                    }
+                } else if self.query.search.is_empty() {
+                    let before = self.query.hours;
+                    let selected = dropdown::combo(
                         ui,
-                        "presence",
-                        tr!("在线与离线", "Online and offline"),
-                        &mut filters.presence,
-                        &online,
+                        "diagnostics-hours",
+                        Icon::Clock,
+                        &format!("{before} h"),
+                        |ui| {
+                            [1, 6, 24, 72, 168].into_iter().find(|&hours| {
+                                dropdown::option(
+                                    ui,
+                                    Icon::Clock,
+                                    &format!("{hours} h"),
+                                    hours == before,
+                                )
+                                .clicked()
+                            })
+                        },
                     );
-                } else {
-                    directory_filter(
-                        ui,
-                        "status",
-                        tr!("全部状态", "All statuses"),
-                        &mut filters.status,
-                        &[online[0], online[1], ("expired", tr!("已过期", "Expired"))],
-                    );
+                    if let Some(hours) = selected.filter(|&hours| hours != before) {
+                        self.query.hours = hours;
+                        self.data = None;
+                        self.reload = true;
+                    }
                 }
-                directory_filter(
-                    ui,
-                    "role",
-                    tr!("全部角色", "All roles"),
-                    &mut filters.role,
-                    &[
-                        ("member", tr!("普通成员", "Member")),
-                        ("vip", "VIP"),
-                        ("owner", tr!("所有者", "Owner")),
-                    ],
-                );
-                if *filters != before {
-                    self.query.page = 1;
-                    self.data = None;
-                    self.reload = true;
-                }
-            } else if self.query.search.is_empty() {
-                let before = self.query.hours;
-                egui::ComboBox::from_id_salt("diagnostics-hours")
-                    .selected_text(format!("{} h", before))
-                    .show_ui(ui, |ui| {
-                        for hours in [1, 6, 24, 72, 168] {
-                            ui.selectable_value(&mut self.query.hours, hours, format!("{hours} h"));
-                        }
-                    });
-                if self.query.hours != before {
-                    self.data = None;
-                    self.reload = true;
-                }
-            }
+            });
         });
         ui.add_space(8.0);
     }
@@ -428,6 +501,7 @@ impl Panel {
 fn directory_filter(
     ui: &mut egui::Ui,
     id: &str,
+    icon: Icon,
     all: &str,
     selected: &mut Option<&'static str>,
     choices: &[(&'static str, &str)],
@@ -436,14 +510,18 @@ fn directory_filter(
         .iter()
         .find(|(value, _)| *selected == Some(*value))
         .map_or(all, |(_, label)| *label);
-    egui::ComboBox::from_id_salt(id)
-        .selected_text(label)
-        .show_ui(ui, |ui| {
-            ui.selectable_value(selected, None, all);
-            for &(value, label) in choices {
-                ui.selectable_value(selected, Some(value), label);
-            }
-        });
+    let next = dropdown::combo(ui, id, icon, label, |ui| {
+        std::iter::once((None, all))
+            .chain(choices.iter().map(|&(value, label)| (Some(value), label)))
+            .find_map(|(value, label)| {
+                dropdown::option(ui, icon, label, *selected == value)
+                    .clicked()
+                    .then_some(value)
+            })
+    });
+    if let Some(value) = next {
+        *selected = value;
+    }
 }
 
 #[cfg(test)]
@@ -462,7 +540,7 @@ mod tests {
 
     #[test]
     fn relay_policy_editor_stays_open_over_the_page_at_both_window_sizes() {
-        for width in [560.0, 980.0] {
+        for width in [360.0, 560.0, 980.0] {
             let origin = "http://127.0.0.1:9800";
             let mut panel = Panel::new(origin.into(), 9);
             let overview: api::Overview = serde_json::from_value(serde_json::json!({
@@ -494,6 +572,24 @@ mod tests {
                 );
                 assert!(panel.editor.is_some());
             }
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 400.0),
+                    )),
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| assert!(panel.draw(ctx, &agent)),
+            );
+            assert!(panel.editor.is_none());
         }
     }
 }

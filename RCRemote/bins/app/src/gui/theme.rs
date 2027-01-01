@@ -1,6 +1,6 @@
 //! Palette, type and drawing primitives for the shared desktop interface.
 //!
-//! Endfield and Apple share layout, actions and an egui painter. Style
+//! Material and Apple share layout, actions and an egui painter. Style
 //! chooses the visual language; appearance chooses light or dark for either.
 
 mod apple;
@@ -18,17 +18,14 @@ const fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 8) | (b << 16)
 }
 
-pub const INK: u32 = rgb(0x16, 0x16, 0x16);
+pub const INK: u32 = rgb(0x1F, 0x1F, 0x1F);
 pub const BAR_INK: u32 = rgb(0xED, 0xED, 0xED);
 
 /// The remote picture's letterbox. Near black in both themes so the picture
 /// keeps its own black level.
 pub const CANVAS: u32 = rgb(0x08, 0x09, 0x08);
 
-/// Tri-colour strip: magenta / accent / mint. Only under the command bar.
-pub const STRIP_A: u32 = rgb(0xFF, 0x00, 0xF0);
-pub const STRIP_C: u32 = rgb(0x00, 0xFF, 0xA2);
-pub const STRIP_H: i32 = 3;
+pub const STRIP_H: i32 = 1;
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -49,7 +46,7 @@ pub struct Palette {
     pub on_accent: u32,
     /// A line that means "here". Ink on light, accent on dark.
     pub trace: u32,
-    /// The command bar stays dark in both themes.
+    /// App bar surface and its selected destination.
     pub bar: u32,
     pub bar_ink: u32,
     pub bar_ink2: u32,
@@ -57,52 +54,41 @@ pub struct Palette {
     pub bar_rule: u32,
 }
 
-const fn build(
-    paper: u32,
-    panel: u32,
-    ink: u32,
-    ink2: u32,
-    rule: u32,
-    chip: u32,
-    trace: u32,
-) -> Palette {
-    Palette {
-        paper,
-        panel,
-        ink,
-        ink2,
-        rule,
-        chip,
-        accent: rgb(0xFF, 0xFA, 0x00),
-        on_accent: rgb(0x16, 0x16, 0x16),
-        trace,
-        bar: rgb(0x16, 0x16, 0x16),
-        bar_ink: rgb(0xED, 0xED, 0xED),
-        bar_ink2: rgb(0xA3, 0xA3, 0xA3),
-        bar_chip: rgb(0x2E, 0x2E, 0x2E),
-        bar_rule: rgb(0x35, 0x35, 0x35),
-    }
-}
+// Strong primary fills meet 7:1 for short white action labels. Keep focus
+// separate from the filled action so a keyboard outline remains recognizable.
+pub const LIGHT: Palette = Palette {
+    paper: rgb(0xF0, 0xF4, 0xF9),
+    panel: rgb(0xFF, 0xFF, 0xFF),
+    ink: INK,
+    ink2: rgb(0x44, 0x47, 0x46),
+    rule: rgb(0xCE, 0xD4, 0xDC),
+    chip: rgb(0xE6, 0xEE, 0xFA),
+    accent: rgb(0x08, 0x4C, 0xB1),
+    on_accent: rgb(0xFF, 0xFF, 0xFF),
+    trace: rgb(0x0B, 0x57, 0xD0),
+    bar: rgb(0xF0, 0xF4, 0xF9),
+    bar_ink: INK,
+    bar_ink2: rgb(0x44, 0x47, 0x46),
+    bar_chip: rgb(0xD3, 0xE3, 0xFD),
+    bar_rule: rgb(0xCE, 0xD4, 0xDC),
+};
 
-pub const LIGHT: Palette = build(
-    rgb(0xF4, 0xF4, 0xF2),
-    rgb(0xFF, 0xFF, 0xFF),
-    rgb(0x16, 0x16, 0x16),
-    rgb(0x5C, 0x5C, 0x5C),
-    rgb(0xD9, 0xD9, 0xD6),
-    rgb(0xE4, 0xE4, 0xE0),
-    rgb(0x16, 0x16, 0x16),
-);
-
-pub const DARK: Palette = build(
-    rgb(0x19, 0x19, 0x19),
-    rgb(0x22, 0x22, 0x22),
-    rgb(0xED, 0xED, 0xED),
-    rgb(0xA3, 0xA3, 0xA3),
-    rgb(0x35, 0x35, 0x35),
-    rgb(0x2E, 0x2E, 0x2E),
-    rgb(0xFF, 0xFA, 0x00),
-);
+pub const DARK: Palette = Palette {
+    paper: rgb(0x13, 0x14, 0x16),
+    panel: rgb(0x1E, 0x20, 0x23),
+    ink: rgb(0xE3, 0xE3, 0xE3),
+    ink2: rgb(0xC4, 0xC7, 0xC5),
+    rule: rgb(0x45, 0x48, 0x50),
+    chip: rgb(0x2C, 0x32, 0x3A),
+    accent: rgb(0xA8, 0xC7, 0xFA),
+    on_accent: rgb(0x06, 0x2E, 0x6F),
+    trace: rgb(0xA8, 0xC7, 0xFA),
+    bar: rgb(0x13, 0x14, 0x16),
+    bar_ink: rgb(0xE3, 0xE3, 0xE3),
+    bar_ink2: rgb(0xC4, 0xC7, 0xC5),
+    bar_chip: rgb(0x00, 0x4A, 0x77),
+    bar_rule: rgb(0x45, 0x48, 0x50),
+};
 
 /// Which appearance the app uses.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -260,11 +246,11 @@ impl Face {
             Self::Body => "cjk",
             Self::Bold => "cjk-bold",
             Self::Note => "cjk",
-            Self::Eyebrow => "saira-label",
-            Self::Wordmark => "saira-wordmark",
+            Self::Eyebrow => "cjk-bold",
+            Self::Wordmark => "cjk-bold",
             Self::Field => "saira-field",
             Self::FieldBold => "saira-field-bold",
-            Self::Ui => "saira-ui",
+            Self::Ui => "cjk-bold",
         }
     }
 
@@ -280,12 +266,9 @@ impl Face {
 /// process. Safe to call more than once.
 pub fn load_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let bundled: [(&str, &[u8]); 5] = [
-        ("saira-label", include_bytes!("../../fonts/Saira-Label.ttf")),
-        ("saira-wordmark", include_bytes!("../../fonts/Saira-Wordmark.ttf")),
+    let bundled: [(&str, &[u8]); 2] = [
         ("saira-field", include_bytes!("../../fonts/Saira-Field.ttf")),
         ("saira-field-bold", include_bytes!("../../fonts/Saira-FieldBold.ttf")),
-        ("saira-ui", include_bytes!("../../fonts/Saira-Ui.ttf")),
     ];
     for (name, bytes) in bundled {
         fonts
@@ -648,22 +631,8 @@ impl Canvas {
         }
     }
 
-    /// Tri-colour strip drawn across `width` pixels starting at `left`.
-    pub fn strip(&self, left: i32, width: i32, y: i32, height: i32) {
-        if theme_style() == ThemeStyle::Apple {
-            self.hline(left, left + width, y, palette().bar_rule);
-            return;
-        }
-        if width <= 0 {
-            return;
-        }
-        let third = width / 3;
-        self.fill(rc(left, y, left + third, y + height), STRIP_A);
-        self.fill(
-            rc(left + third, y, left + third * 2, y + height),
-            palette().accent,
-        );
-        self.fill(rc(left + third * 2, y, left + width, y + height), STRIP_C);
+    pub fn strip(&self, left: i32, width: i32, y: i32, _height: i32) {
+        self.hline(left, left + width, y, palette().bar_rule);
     }
 
     /// Small downward caret for buttons that open a menu.

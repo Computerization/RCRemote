@@ -1,3 +1,4 @@
+use super::dropdown::{self, Icon};
 use super::state::Snapshot;
 #[path = "copy_route.rs"]
 pub(super) mod copy_route;
@@ -17,10 +18,6 @@ const ACCOUNT_PADDING: f32 = 11.0;
 const ACCOUNT_AVATAR_GAP: f32 = 8.0;
 const ACCOUNT_NAME_OFFSET: f32 = ACCOUNT_PADDING + AVATAR_SIZE + ACCOUNT_AVATAR_GAP;
 const TOUCH: f32 = super::layout::TOUCH as f32;
-
-fn apple() -> bool {
-    theme::theme_style() == theme::ThemeStyle::Apple
-}
 
 pub enum Action {
     Back,
@@ -108,7 +105,6 @@ impl Page {
     }
 
     fn account_menu(&mut self, ui: &mut Ui, state: &State, identity: Option<&Identity>, width: f32) -> Option<Action> {
-        let pal = theme::palette();
         let identity_label = account_label(state, identity);
         self.update_avatar(ui.ctx(), identity_label.map_or(0, |(_, _, id)| id));
         let response = if let Some((name, username, _)) = identity_label {
@@ -139,32 +135,34 @@ impl Page {
             return None;
         }
         if response.clicked() {
+            response.request_focus();
             ui.memory_mut(|memory| memory.toggle_popup(popup));
         }
-        configure_popup(ui, pal);
-        let menu_width = width.max(192.0);
-        let frame_width = egui::Frame::popup(ui.style()).total_margin().sum().x;
+        if Self::menu_open(ui.ctx())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            ui.memory_mut(|memory| memory.close_popup());
+            response.request_focus();
+            return None;
+        }
         let mut anchor = response.clone();
-        anchor.rect.min.x = anchor.rect.right() - menu_width - frame_width;
-        let action = egui::popup_below_widget(
+        anchor.rect.min.x = anchor.rect.right() - width.max(256.0);
+        let action = dropdown::popup(
             ui,
             popup,
             &anchor,
-            egui::PopupCloseBehavior::CloseOnClickOutside,
+            egui::AboveOrBelow::Below,
             |ui| {
                 let mut action = None;
-                configure(ui);
-                ui.spacing_mut().interact_size.y = TOUCH;
-                ui.set_width(menu_width);
                 if let Some((_, username, id)) = identity_label {
-                    ui.label(text(format!("@{username}"), 15, true));
+                    ui.add(egui::Label::new(text(format!("@{username}"), 15, true)).truncate());
                     if state.signed_in && state.github_id != id {
                         let account = &state.account;
-                        ui.label(text(
-                            tr!(format!("组织账号 @{account}"), format!("Organization account @{account}")),
-                            15,
-                            false,
-                        ));
+                        let label = tr!(
+                            format!("组织账号 @{account}"),
+                            format!("Organization account @{account}")
+                        );
+                        ui.add(egui::Label::new(text(label, 15, false)).truncate());
                     }
                     ui.separator();
                 }
@@ -173,19 +171,33 @@ impl Page {
                 } else {
                     tr!("接入组织服务", "Join Organization")
                 };
-                if button(ui, label, menu_width, !state.signed_in, true) {
+                if dropdown::item(ui, Icon::Network, label, true, false).clicked() {
                     action = Some(Action::Join);
                 }
                 if management_origin(state).is_some()
-                    && button(ui, tr!("组织管理", "Organization Management"), menu_width, false, true)
+                    && dropdown::item(
+                        ui,
+                        Icon::People,
+                        tr!("组织管理", "Organization Management"),
+                        true,
+                        false,
+                    )
+                    .clicked()
                 {
                     action = Some(Action::Manage);
                 }
-                if button(ui, tr!("设置", "Settings"), menu_width, false, true) {
+                if dropdown::item(ui, Icon::Settings, tr!("设置", "Settings"), true, false).clicked() {
                     action = Some(Action::Settings);
                 }
                 if identity_label.is_some()
-                    && button(ui, tr!("退出登录", "Sign Out"), menu_width, false, !state.busy)
+                    && dropdown::item(
+                        ui,
+                        Icon::SignOut,
+                        tr!("退出登录", "Sign Out"),
+                        !state.busy,
+                        true,
+                    )
+                    .clicked()
                 {
                     self.sign_out = Some(SignOut::Account);
                 }
@@ -195,6 +207,9 @@ impl Page {
         .flatten();
         if action.is_some() || self.sign_out.is_some() {
             ui.memory_mut(|memory| memory.close_popup());
+            if self.sign_out.is_none() {
+                response.request_focus();
+            }
         }
         action
     }
@@ -202,23 +217,36 @@ impl Page {
     pub fn draw_login(&mut self, ui: &mut Ui, account: &mut Account) -> Option<Action> {
         configure(ui);
         let mut action = None;
-        egui::ScrollArea::vertical().id_salt("github-login").show(ui, |ui| {
-            if button(ui, tr!("返回", "Back"), 84.0, false, true) {
-                action = Some(Action::Back);
-            }
-            ui.add_space(12.0);
-            title(ui, "GITHUB", tr!("GitHub 登录", "GitHub Sign-In"));
-            if !account.status.is_empty() {
-                status(ui, &account.status);
-            }
-            if let Some(code) = account.code.as_deref() {
-                if device_code(ui, code) {
+        egui::ScrollArea::vertical()
+            .id_salt("github-login")
+            .show(ui, |ui| {
+                if button(ui, tr!("返回", "Back"), 84.0, false, true) {
                     action = Some(Action::Back);
                 }
-            } else if !account.busy() && button(ui, tr!("使用 GitHub 登录", "Sign In with GitHub"), 190.0, true, true) {
-                account.start(ui.ctx());
-            }
-        });
+                ui.add_space(8.0);
+                title(ui, tr!("GitHub 登录", "GitHub Sign-In"));
+                if !account.status.is_empty() {
+                    status(ui, &account.status);
+                }
+                if account.code.is_some() || !account.busy() {
+                    surface(16).show(ui, |ui| {
+                        ui.set_width(ui.available_width().min(440.0));
+                        if let Some(code) = account.code.as_deref() {
+                            if device_code(ui, code) {
+                                action = Some(Action::Back);
+                            }
+                        } else if button(
+                            ui,
+                            tr!("使用 GitHub 登录", "Sign In with GitHub"),
+                            204.0,
+                            true,
+                            true,
+                        ) {
+                            account.start(ui.ctx());
+                        }
+                    });
+                }
+            });
         action
     }
 
@@ -228,18 +256,12 @@ impl Page {
             SignOut::Account => tr!("退出登录？", "Sign out?"),
             SignOut::Organization => tr!("退出组织服务？", "Leave this organization?"),
         };
-        let pal = theme::palette();
-        let frame = egui::Frame::new()
-            .inner_margin(14)
-            .fill(theme::color(pal.panel))
-            .stroke(egui::Stroke::new(1.0_f32, theme::color(pal.rule)));
-        let frame = if apple() {
-            frame.corner_radius(16).shadow(ctx.style().visuals.window_shadow)
-        } else { frame };
+        let frame = surface(20).corner_radius(20);
         let modal = egui::Modal::new(egui::Id::new("confirm-sign-out"))
             .frame(frame)
             .show(ctx, |ui| {
                 configure(ui);
+                ui.set_width(360.0_f32.min(ctx.screen_rect().width() - 64.0).max(0.0));
                 ui.label(text(title, 20, true));
                 if matches!(scope, SignOut::Organization) {
                     ui.label(text(tr!("本机立即退出，个人 GitHub 登录保留。", "This device leaves immediately. Your personal GitHub sign-in stays active."), 15, false));
@@ -247,7 +269,7 @@ impl Page {
                     ui.label(text(tr!("本机将从组织设备列表下线。", "This device will go offline in the organization’s device list."), 15, false));
                 }
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let cancel = button(ui, tr!("取消", "Cancel"), 84.0, false, true);
                     let label = match scope {
                         SignOut::Account => tr!("确认退出", "Sign Out"),
@@ -283,90 +305,171 @@ impl Page {
         }
     }
 
-    pub fn draw(&mut self, ui: &mut Ui, agent: &mut Agent, account: &mut Account) -> Option<Action> {
+    pub fn draw(
+        &mut self,
+        ui: &mut Ui,
+        agent: &mut Agent,
+        account: &mut Account,
+    ) -> Option<Action> {
         configure(ui);
         let mut action = None;
-        egui::ScrollArea::vertical().id_salt("organization-join").show(ui, |ui| {
-            if button(ui, tr!("返回", "Back"), 84.0, false, true) {
-                action = Some(Action::Back);
-            }
-            ui.add_space(12.0);
-            title(ui, "ORGANIZATION", tr!("组织服务", "Organization"));
-            profile_status(ui, &agent.state);
-            if agent.state.signed_in {
-                self.code.clear();
-                ui.label(text(account_name(&agent.state), 20, true));
-                ui.label(text(&agent.state.settings.url, 15, false));
-                if !agent.state.service_version.is_empty() {
-                    let version = &agent.state.service_version;
-                    ui.label(text(
-                        tr!(format!("服务版本 v{version}"), format!("Service Version v{version}")),
-                        15,
+        egui::ScrollArea::vertical()
+            .id_salt("organization-join")
+            .show(ui, |ui| {
+                if button(ui, tr!("返回", "Back"), 84.0, false, true) {
+                    action = Some(Action::Back);
+                }
+                ui.add_space(8.0);
+                title(ui, tr!("组织服务", "Organization"));
+                profile_status(ui, &agent.state);
+                if agent.state.signed_in {
+                    self.code.clear();
+                    surface(16).show(ui, |ui| {
+                        ui.set_width(ui.available_width().min(520.0));
+                        ui.label(text(account_name(&agent.state), 20, true));
+                        ui.add(
+                            egui::Label::new(text(&agent.state.settings.url, 15, false))
+                                .wrap()
+                                .selectable(true),
+                        );
+                        let connection = if agent.state.online {
+                            tr!("已连接组织服务", "Connected to organization")
+                        } else if agent.state.connection_failed {
+                            tr!("组织服务连接失败", "Organization service unreachable")
+                        } else {
+                            tr!("等待组织服务", "Waiting for organization")
+                        };
+                        ui.label(
+                            text(connection, 15, false).color(theme::color(theme::palette().ink2)),
+                        );
+                        if !agent.state.service_version.is_empty() {
+                            let version = &agent.state.service_version;
+                            ui.label(
+                                text(
+                                    tr!(
+                                        format!("服务版本 v{version}"),
+                                        format!("Service Version v{version}")
+                                    ),
+                                    15,
+                                    false,
+                                )
+                                .color(theme::color(theme::palette().ink2)),
+                            );
+                        }
+                        if management_origin(&agent.state).is_some()
+                            && button(
+                                ui,
+                                tr!("组织管理", "Organization Management"),
+                                220.0,
+                                false,
+                                true,
+                            )
+                        {
+                            action = Some(Action::Manage);
+                        }
+                    });
+                    surface(16).show(ui, |ui| {
+                        ui.set_width(ui.available_width().min(520.0));
+                        self.device_profile(ui, agent);
+                    });
+                    if button(
+                        ui,
+                        tr!("退出组织服务", "Leave Organization"),
+                        168.0,
                         false,
-                    ));
-                }
-                ui.separator();
-                if management_origin(&agent.state).is_some() {
-                    if button(ui, tr!("组织管理", "Organization Management"), 190.0, false, true) {
-                        action = Some(Action::Manage);
+                        !agent.state.busy,
+                    ) {
+                        self.sign_out = Some(SignOut::Organization);
                     }
-                }
-                self.device_profile(ui, agent);
-                if button(ui, tr!("退出组织服务", "Leave Organization"), 144.0, false, !agent.state.busy) {
-                    self.sign_out = Some(SignOut::Organization);
-                }
-            } else if let Some(challenge) = agent.state.challenge.as_ref() {
-                self.device_settings = None;
-                if device_code(ui, &challenge.user_code) {
-                    agent.cancel_login();
-                }
-            } else if self.pending_account_join {
-                status(ui, &account.status);
-                if let Some(code) = account.code.as_deref() {
-                    if device_code(ui, code) {
+                } else if let Some(challenge) = agent.state.challenge.as_ref() {
+                    self.device_settings = None;
+                    if device_code(ui, &challenge.user_code) {
+                        agent.cancel_login();
+                    }
+                } else if self.pending_account_join {
+                    status(ui, &account.status);
+                    if let Some(code) = account.code.as_deref() {
+                        if device_code(ui, code) {
+                            self.cancel_account_join(account);
+                        }
+                    } else if button(ui, tr!("取消", "Cancel"), 92.0, false, true) {
                         self.cancel_account_join(account);
                     }
-                } else if button(ui, tr!("取消", "Cancel"), 92.0, false, true) {
-                    self.cancel_account_join(account);
+                } else {
+                    surface(16).show(ui, |ui| {
+                        ui.set_width(ui.available_width().min(520.0));
+                        self.join_form(ui, agent, account);
+                    });
                 }
-            } else {
-                ui.horizontal(|ui| {
-                    ui.label(text(tr!("组织接入码", "Organization Join Code"), 16, true));
-                    help(ui, tr!("可使用管理员发给你的 RCU 组织码或 RCRemote 接入码。GitHub 登录后，同一账号的设备会自动出现在首页。", "Use the shared RCU or RCRemote join code from your administrator. Devices signed in with the same GitHub account appear on the home page."));
-                });
-                let width = ui.available_width().min(520.0);
-                let field = paste_field(ui, "join-code", &mut self.code, tr!("粘贴组织接入码", "Paste the organization join code"), width, !agent.state.busy);
-                let ready = !agent.state.busy && (!self.code.is_empty() || !agent.state.settings.url.is_empty());
-                if !account.status.is_empty() && !account.busy() {
-                    status(ui, &account.status);
-                }
-                if button(ui, tr!("接入组织服务", "Join Organization"), 190.0, true, ready)
-                    || ready && submitted(ui, &field)
-                {
-                    let session = account.session().zip(account.identity.as_ref().map(|id| id.id));
-                    let origin = if self.code.trim().is_empty() {
-                        Some(agent.state.settings.url.clone())
-                    } else {
-                        rcremote::hub::parse_join_code(&self.code).ok().map(|(origin, _)| origin)
-                            .or_else(|| rcremote::hub::parse_rcu_organization_code(&self.code).ok().map(|(origin, _)| origin))
-                    };
-                    if session.is_none() && account.can_renew()
-                        && origin.is_some_and(|origin| origin.starts_with("https://"))
-                    {
-                        account.start(ui.ctx());
-                        self.pending_account_join = account.busy();
-                    } else {
-                        agent.login(&self.code, session);
-                    }
-                }
-                if agent.state.legacy_login && ready
-                    && button(ui, tr!("为旧版组织单独授权", "Authorize Legacy Organization"), 216.0, false, true)
-                {
-                    agent.login(&self.code, None);
-                }
-            }
-        });
+            });
         action
+    }
+
+    fn join_form(&mut self, ui: &mut Ui, agent: &mut Agent, account: &mut Account) {
+        let caption = ui.horizontal_wrapped(|ui| {
+                    let caption = ui.label(text(tr!("组织接入码", "Organization Join Code"), 16, true));
+                    help(ui, tr!("可使用管理员发给你的 RCU 组织码或 RCRemote 接入码。GitHub 登录后，同一账号的设备会自动出现在首页。", "Use the shared RCU or RCRemote join code from your administrator. Devices signed in with the same GitHub account appear on the home page."));
+                    caption
+                }).inner;
+        let width = ui.available_width().min(520.0);
+        let field = paste_field(
+            ui,
+            "join-code",
+            &mut self.code,
+            width,
+            !agent.state.busy,
+        )
+        .labelled_by(caption.id);
+        let ready =
+            !agent.state.busy && (!self.code.is_empty() || !agent.state.settings.url.is_empty());
+        if !account.status.is_empty() && !account.busy() {
+            status(ui, &account.status);
+        }
+        if button(
+            ui,
+            tr!("接入组织服务", "Join Organization"),
+            190.0,
+            true,
+            ready,
+        ) || ready && submitted(ui, &field)
+        {
+            let session = account
+                .session()
+                .zip(account.identity.as_ref().map(|id| id.id));
+            let origin = if self.code.trim().is_empty() {
+                Some(agent.state.settings.url.clone())
+            } else {
+                rcremote::hub::parse_join_code(&self.code)
+                    .ok()
+                    .map(|(origin, _)| origin)
+                    .or_else(|| {
+                        rcremote::hub::parse_rcu_organization_code(&self.code)
+                            .ok()
+                            .map(|(origin, _)| origin)
+                    })
+            };
+            if session.is_none()
+                && account.can_renew()
+                && origin.is_some_and(|origin| origin.starts_with("https://"))
+            {
+                account.start(ui.ctx());
+                self.pending_account_join = account.busy();
+            } else {
+                agent.login(&self.code, session);
+            }
+        }
+        if agent.state.legacy_login
+            && ready
+            && button(
+                ui,
+                tr!("为旧版组织单独授权", "Authorize Legacy Organization"),
+                264.0,
+                false,
+                true,
+            )
+        {
+            agent.login(&self.code, None);
+        }
     }
 
     fn device_profile(&mut self, ui: &mut Ui, agent: &mut Agent) {
@@ -382,7 +485,12 @@ impl Page {
             .id_salt("device-profile")
             .show(ui, |ui| {
                 for (id, label, field, limit) in [
-                    ("profile-name", tr!("设备名称", "Device Name"), &mut draft.name, 64),
+                    (
+                        "profile-name",
+                        tr!("设备名称", "Device Name"),
+                        &mut draft.name,
+                        64,
+                    ),
                     (
                         "profile-region",
                         tr!("设备地区（可选）", "Device Region (Optional)"),
@@ -397,6 +505,9 @@ impl Page {
                             .id(id)
                             .font(Face::Body.id(16))
                             .char_limit(limit)
+                            .margin(egui::Margin::symmetric(12, 0))
+                            .vertical_align(egui::Align::Center)
+                            .min_size(egui::vec2(0.0, TOUCH))
                             .desired_width(ui.available_width().min(390.0)),
                     )
                     .labelled_by(caption.id);
@@ -414,7 +525,7 @@ impl Page {
                 if button(
                     ui,
                     tr!("保存本机资料", "Save Device Profile"),
-                    140.0,
+                    176.0,
                     true,
                     draft != original && !agent.state.busy,
                 ) {
@@ -613,100 +724,140 @@ pub fn dashboard(
     devices: &[ListedDevice<'_>],
 ) -> Option<Action> {
     configure(ui);
-    ui.spacing_mut().interact_size.y = TOUCH;
-    let mut action = None;
     let bounds = ui.max_rect();
-    let gap = 28.0;
-    let split = bounds.left() + (bounds.width() - gap) * 0.48;
+    if bounds.width() < 464.0 {
+        return egui::ScrollArea::vertical()
+            .id_salt("organization-dashboard")
+            .show(ui, |ui| {
+                let access = surface(12)
+                    .show(ui, |ui| dashboard_access(ui, snapshot, state, code))
+                    .inner;
+                ui.add_space(8.0);
+                let devices = surface(12)
+                    .show(ui, |ui| dashboard_devices(ui, state, devices))
+                    .inner;
+                access.or(devices)
+            })
+            .inner;
+    }
+    let gap = 16.0;
+    let split = bounds.left() + (bounds.width() - gap) * 0.50;
     let left = egui::Rect::from_min_max(bounds.min, egui::pos2(split, bounds.bottom()));
     let right = egui::Rect::from_min_max(egui::pos2(split + gap, bounds.top()), bounds.max);
-    ui.painter().vline(
-        split + gap / 2.0,
-        bounds.y_range(),
-        egui::Stroke::new(1.0_f32, theme::color(theme::palette().rule)),
-    );
-    column(ui, left, "organization-devices", |ui| {
-        dashboard_title(ui, "MY DEVICES", tr!("我的设备", "My Devices"));
-        service_error(ui, state);
-        if devices.is_empty() && state.online {
-            ui.label(text(
-                tr!("使用同一 GitHub 账号接入的其他设备会显示在这里。", "Other devices signed in with the same GitHub account appear here."),
+    let devices = column(ui, left, "organization-devices", |ui| {
+        dashboard_devices(ui, state, devices)
+    });
+    let access = column(ui, right, "organization-connect", |ui| {
+        dashboard_access(ui, snapshot, state, code)
+    });
+    access.or(devices)
+}
+
+fn dashboard_devices(ui: &mut Ui, state: &State, devices: &[ListedDevice<'_>]) -> Option<Action> {
+    ui.label(text(tr!("我的设备", "My Devices"), 23, true));
+    service_error(ui, state);
+    if devices.is_empty() && state.online {
+        ui.label(
+            text(
+                tr!(
+                    "使用同一 GitHub 账号接入的其他设备会显示在这里。",
+                    "Other devices signed in with the same GitHub account appear here."
+                ),
                 15,
                 false,
-            ));
-        }
-        for row in devices {
-            if let Some(next) = ui.push_id(row.id, |ui| device_row(ui, row, state)).inner {
-                action = Some(next);
-            }
-        }
-    });
-    column(ui, right, "organization-connect", |ui| {
-        dashboard_title(ui, "LOCAL ACCESS", tr!("本机远程访问", "This Device’s Remote Access"));
-        control_banner(ui, snapshot);
-        let width = ui.available_width();
-        if cfg!(windows) {
-            let response = control(ui, tr!("复制连接码", "Copy Code"), width, true, true, false, None);
-            if let Some(next) = copy_route::picker(ui, response, snapshot, state) {
-                action = Some(next);
-            }
-        } else {
-            ui.label(text(&snapshot.host_status, 15, false));
-            #[cfg(target_os = "macos")]
-            if snapshot.macos_host {
-                let organization = mac_organization_host_labels(state);
-                ui.horizontal_wrapped(|ui| {
-                    if button(ui, tr!("共享 Mac", "Share Mac"), width.min(150.0), false, true) {
-                        action = Some(Action::MacHost);
-                    }
-                    if let Some((label, _)) = organization {
-                        if button(ui, label, width.min(250.0), false, !state.busy) {
-                            action = Some(Action::ToggleMacOrganizationHost);
-                        }
-                    }
-                });
-                if let Some((_, status)) = organization {
-                    ui.label(text(status, 14, false));
-                }
-            }
-        }
-        ui.add_space(12.0);
-        ui.separator();
-        dashboard_title(ui, "CONNECT", tr!("通过连接码连接", "Connect with a Code"));
-        let field = paste_field(
-            ui,
-            "dashboard-code",
-            code,
-            tr!("粘贴设备连接码", "Paste a device connection code"),
-            width,
-            !snapshot.connecting,
+            )
+            .color(theme::color(theme::palette().ink2)),
         );
-        let mut input_type = None;
-        let trimmed = code.trim();
-        if trimmed.starts_with(rcremote::hub::JOIN_PREFIX) {
-            input_type = Some(tr!("组织接入码", "Organization Join Code"));
-        } else if rcremote::relay::is_invitation(trimmed) {
-            input_type = Some(tr!("中继接入码", "Relay Join Code"));
+    }
+    let mut action = None;
+    for row in devices {
+        if let Some(next) = ui.push_id(row.id, |ui| device_row(ui, row, state)).inner {
+            action = Some(next);
         }
-        if let Some(label) = input_type {
-            ui.label(text(label, 15, true));
+    }
+    action
+}
+
+fn dashboard_access(
+    ui: &mut Ui,
+    snapshot: &Snapshot,
+    state: &State,
+    code: &mut String,
+) -> Option<Action> {
+    ui.label(text(
+        tr!("本机访问", "Access This Device"),
+        20,
+        true,
+    ));
+    control_banner(ui, snapshot);
+    let mut action = None;
+    if cfg!(windows) {
+        let response = copy_route::trigger(ui);
+        action = copy_route::picker(ui, response, snapshot, state);
+    } else {
+        if !snapshot.host_status.is_empty() {
+            ui.label(text(&snapshot.host_status, 15, false));
+        }
+        #[cfg(target_os = "macos")]
+        if snapshot.macos_host {
+            let organization = mac_organization_host_labels(state);
+            ui.horizontal_wrapped(|ui| {
+                if button(ui, tr!("共享 Mac", "Share Mac"), 150.0, false, true) {
+                    action = Some(Action::MacHost);
+                }
+                if let Some((label, _)) = organization {
+                    if button(ui, label, 250.0, false, !state.busy) {
+                        action = Some(Action::ToggleMacOrganizationHost);
+                    }
+                }
+            });
+            if let Some((_, status)) = organization {
+                ui.label(text(status, 15, false));
+            }
+        }
+    }
+    ui.add_space(4.0);
+    ui.separator();
+    let label = ui.label(text(tr!("连接码", "Connection Code"), 16, true));
+    let width = ui.available_width();
+    let field = paste_field(
+        ui,
+        "dashboard-code",
+        code,
+        width,
+        !snapshot.connecting,
+    )
+    .labelled_by(label.id);
+    let trimmed = code.trim();
+    let input_type = if trimmed.starts_with(rcremote::hub::JOIN_PREFIX) {
+        Some(tr!("组织接入码", "Organization Join Code"))
+    } else if rcremote::relay::is_invitation(trimmed) {
+        Some(tr!("中继接入码", "Relay Join Code"))
+    } else {
+        None
+    };
+    if let Some(label) = input_type {
+        ui.label(text(label, 15, true));
+    } else {
+        for line in &snapshot.preview {
+            ui.label(text(line, 15, true));
+        }
+    }
+    if snapshot.connecting {
+        if button(ui, tr!("取消连接", "Cancel Connection"), 150.0, false, true) {
+            action = Some(Action::Cancel);
+        }
+    } else {
+        let label = if input_type.is_some() {
+            tr!("接入", "Join")
         } else {
-            for line in &snapshot.preview {
-                ui.label(text(line, 15, true));
-            }
+            tr!("连接", "Connect")
+        };
+        let ready = !trimmed.is_empty();
+        if button(ui, label, 112.0, true, ready) || ready && submitted(ui, &field) {
+            action = Some(Action::Connect);
         }
-        if snapshot.connecting {
-            if button(ui, tr!("取消连接", "Cancel Connection"), 125.0, true, true) {
-                action = Some(Action::Cancel);
-            }
-        } else {
-            let label = if input_type.is_some() { tr!("接入", "Join") } else { tr!("连接", "Connect") };
-            let ready = !trimmed.is_empty();
-            if button(ui, label, 92.0, true, ready) || ready && submitted(ui, &field) {
-                action = Some(Action::Connect);
-            }
-        }
-    });
+    }
     action
 }
 
@@ -733,19 +884,29 @@ pub(super) fn mac_organization_host_labels(state: &State) -> Option<(&'static st
     Some((label, status))
 }
 
-fn column(ui: &mut Ui, rect: egui::Rect, id: &'static str, draw: impl FnOnce(&mut Ui)) {
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-        ui.set_clip_rect(ui.clip_rect().intersect(rect));
-        egui::ScrollArea::vertical().id_salt(id).show(ui, draw);
-    });
-}
-
-fn dashboard_title(ui: &mut Ui, eyebrow: &str, heading: &str) {
-    if ui.available_width() < 300.0 {
-        ui.label(text(heading, 22, true));
-    } else {
-        title(ui, eyebrow, heading);
-    }
+fn column<R>(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    id: &'static str,
+    draw: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let p = theme::palette();
+    ui.painter().rect(
+        rect,
+        18,
+        theme::color(p.panel),
+        egui::Stroke::new(1.0_f32, theme::color(p.rule)),
+        egui::StrokeKind::Inside,
+    );
+    let content = rect.shrink(12.0);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
+        ui.set_clip_rect(ui.clip_rect().intersect(content));
+        egui::ScrollArea::vertical()
+            .id_salt(id)
+            .show(ui, draw)
+            .inner
+    })
+    .inner
 }
 
 #[path = "device_card.rs"]
@@ -818,6 +979,23 @@ mod tests {
         frame(0.0, vec![]);
         let out = frame(0.1, vec![]);
         let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+        let field = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == egui::accesskit::Role::PasswordInput)
+            .and_then(|(_, node)| node.bounds())
+            .expect("connection code field");
+        let paste = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(tr!("粘贴", "Paste")))
+            .and_then(|(_, node)| node.bounds())
+            .expect("paste button");
+        assert!(
+            (field.y0 - paste.y0).abs() <= 0.5 && (field.y1 - paste.y1).abs() <= 0.5,
+            "connection code field {field:?} and paste button {paste:?} must share a row"
+        );
+        assert!(field.x1 <= paste.x0);
         let mut targets = Vec::new();
         for (_, node) in &tree.nodes {
             if node.role() == egui::accesskit::Role::Button {
@@ -1068,8 +1246,21 @@ mod tests {
 }
 
 fn device_code(ui: &mut Ui, code: &str) -> bool {
-    ui.label(text(tr!("在 GitHub 粘贴验证码", "Paste the verification code on GitHub"), 16, true));
-    ui.label(RichText::new(code).font(Face::Field.id(29)));
+    ui.label(text(
+        tr!(
+            "在 GitHub 粘贴验证码",
+            "Paste the verification code on GitHub"
+        ),
+        16,
+        true,
+    ));
+    egui::Frame::new()
+        .inner_margin(12)
+        .corner_radius(12)
+        .fill(dropdown::tonal_surface(theme::palette()))
+        .show(ui, |ui| {
+            ui.label(RichText::new(code).font(egui::FontId::monospace(26.0)));
+        });
     ui.horizontal_wrapped(|ui| {
         if button(ui, tr!("打开 GitHub", "Open GitHub"), 140.0, true, true) {
             open_github(ui.ctx(), code);
@@ -1078,26 +1269,41 @@ fn device_code(ui: &mut Ui, code: &str) -> bool {
             ui.ctx().copy_text(code.to_owned());
         }
         button(ui, tr!("取消登录", "Cancel Sign-In"), 116.0, false, true)
-    }).inner
+    })
+    .inner
 }
 
 fn configure(ui: &mut Ui) {
-    let pal = theme::palette();
-    ui.spacing_mut().item_spacing = egui::vec2(8.0, 9.0);
-    ui.visuals_mut().override_text_color = Some(theme::color(pal.ink));
-    ui.visuals_mut().extreme_bg_color = theme::color(pal.panel);
-    ui.visuals_mut().selection.bg_fill = theme::color(pal.accent);
-    ui.visuals_mut().selection.stroke.color = theme::color(pal.on_accent);
-    ui.visuals_mut().widgets.noninteractive.bg_stroke.color = theme::color(pal.rule);
-}
-
-fn configure_popup(ui: &mut Ui, pal: theme::Palette) {
+    let p = theme::palette();
+    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+    ui.spacing_mut().interact_size.y = TOUCH;
+    let ink = theme::color(p.ink);
+    let accent = theme::color(p.accent);
+    let panel = theme::color(p.panel);
+    let rule = theme::color(p.rule);
+    let tonal = dropdown::tonal_surface(p);
     let visuals = ui.visuals_mut();
-    visuals.window_fill = theme::color(pal.panel);
-    visuals.window_stroke = egui::Stroke::new(1.0_f32, theme::color(pal.rule));
-    if !apple() {
-        visuals.menu_corner_radius = egui::CornerRadius::ZERO;
-        visuals.popup_shadow = egui::epaint::Shadow::NONE;
+    visuals.override_text_color = Some(ink);
+    visuals.extreme_bg_color = panel;
+    visuals.selection.bg_fill = tonal;
+    visuals.selection.stroke = egui::Stroke::new(2.0_f32, accent);
+    visuals.text_cursor.stroke.color = accent;
+    visuals.widgets.noninteractive.bg_stroke.color = rule;
+    visuals.widgets.noninteractive.fg_stroke.color = theme::color(p.ink2);
+    visuals.widgets.noninteractive.corner_radius = 12.into();
+    visuals.widgets.noninteractive.expansion = 0.0;
+    for (visual, fill, border) in [
+        (&mut visuals.widgets.inactive, panel, rule),
+        (&mut visuals.widgets.hovered, tonal, rule),
+        (&mut visuals.widgets.active, tonal, accent),
+        (&mut visuals.widgets.open, tonal, rule),
+    ] {
+        visual.bg_fill = fill;
+        visual.weak_bg_fill = fill;
+        visual.fg_stroke.color = ink;
+        visual.bg_stroke = egui::Stroke::new(1.0_f32, border);
+        visual.corner_radius = 12.into();
+        visual.expansion = 0.0;
     }
 }
 
@@ -1105,23 +1311,53 @@ fn text(value: impl Into<String>, size: i32, bold: bool) -> RichText {
     RichText::new(value).font(if bold { Face::Bold } else { Face::Body }.id(size))
 }
 
-fn title(ui: &mut Ui, label: &str, title: &str) {
-    if !apple() {
-        ui.label(RichText::new(format!("// {label}")).font(Face::Field.id(13)));
-    }
-    ui.label(text(title, 26, true));
-    ui.add_space(4.0);
+fn title(ui: &mut Ui, title: &str) {
+    ui.label(text(title, 28, true));
+}
+
+fn surface(inset: i8) -> egui::Frame {
+    let p = theme::palette();
+    egui::Frame::new()
+        .inner_margin(inset)
+        .corner_radius(18)
+        .fill(theme::color(p.panel))
+        .stroke(egui::Stroke::new(1.0_f32, theme::color(p.rule)))
 }
 
 fn help(ui: &mut Ui, message: &str) {
     let (rect, r) = ui.allocate_exact_size(egui::Vec2::splat(TOUCH), egui::Sense::click());
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr!("组织接入码说明", "About organization join codes")));
-    let active = r.hovered() || r.has_focus();
-    let t = ui.ctx().animate_bool_with_time(r.id, active, ui.style().animation_time.min(0.12));
-    theme::info_icon(ui.painter(), rect.center(), 10.0 + t - f32::from(r.is_pointer_button_down_on()), active, theme::palette());
-    if r.clicked() { r.request_focus(); }
+    r.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            tr!("组织接入码说明", "About organization join codes"),
+        )
+    });
+    let p = theme::palette();
+    let active = r.hovered() || r.has_focus() || r.is_pointer_button_down_on();
+    if active {
+        let focus = if r.has_focus() {
+            egui::Stroke::new(2.0_f32, theme::color(p.accent))
+        } else {
+            egui::Stroke::NONE
+        };
+        ui.painter().rect(
+            rect,
+            14,
+            dropdown::tonal_surface(p),
+            focus,
+            egui::StrokeKind::Inside,
+        );
+    }
+    dropdown::paint_icon(ui.painter(), Icon::Info, rect.center(), theme::color(p.ink));
+    if r.clicked() {
+        r.request_focus();
+    }
     if active || r.clicked() {
-        r.show_tooltip_ui(|ui| { ui.set_max_width(300.0); ui.label(text(message, 15, false)); });
+        r.show_tooltip_ui(|ui| {
+            ui.set_max_width(300.0);
+            ui.label(text(message, 15, false));
+        });
     }
 }
 
@@ -1133,55 +1369,47 @@ fn code_field(
     ui: &mut Ui,
     id: &'static str,
     code: &mut String,
-    hint: &str,
     width: f32,
     enabled: bool,
 ) -> egui::Response {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 44.0), egui::Sense::hover());
-    let pal = theme::palette();
-    let radius = if apple() { 10.0 } else { 0.0 };
-    ui.painter().rect_filled(rect, radius, theme::color(pal.panel));
+    let size = egui::vec2(width, TOUCH);
     let edit = egui::TextEdit::singleline(code)
         .id(ui.id().with(id))
         .font(Face::Body.id(16))
-        .hint_text(hint)
         .password(true)
         .char_limit(768)
-        .min_size(rect.size())
-        .frame(false)
-        .margin(egui::Margin::symmetric(10, 0))
+        .min_size(size)
+        .margin(egui::Margin::symmetric(12, 0))
         .vertical_align(egui::Align::Center)
         .interactive(enabled && ui.is_enabled());
-    let response = ui.put(rect, edit);
-    ui.painter().rect_stroke(
-        rect,
-        radius,
-        egui::Stroke::new(
-            if response.has_focus() { 2.0_f32 } else { 1.0 },
-            theme::color(if apple() && (response.has_focus() || response.hovered() || response.is_pointer_button_down_on()) && enabled {
-                pal.trace
-            } else if response.has_focus() {
-                pal.ink
-            } else {
-                pal.rule
-            }),
-        ),
-        egui::StrokeKind::Inside,
-    );
-    response
+    ui.add_sized(size, edit)
 }
 
 fn paste_field(
     ui: &mut Ui,
     id: &'static str,
     code: &mut String,
-    hint: &str,
     width: f32,
     enabled: bool,
 ) -> egui::Response {
-    ui.horizontal(|ui| {
-        let field = code_field(ui, id, code, hint, (width - 80.0).max(72.0), enabled);
-        if button(ui, tr!("粘贴", "Paste"), 72.0, false, enabled) {
+    let paste_width = 72.0;
+    let button_space = paste_width + ui.spacing().item_spacing.x;
+    let (layout, field_width, height) = if width < 88.0 + button_space {
+        (
+            egui::Layout::top_down(egui::Align::Min),
+            width,
+            TOUCH * 2.0 + ui.spacing().item_spacing.y,
+        )
+    } else {
+        (
+            egui::Layout::left_to_right(egui::Align::Center),
+            width - button_space,
+            TOUCH,
+        )
+    };
+    ui.allocate_ui_with_layout(egui::vec2(width, height), layout, |ui| {
+        let field = code_field(ui, id, code, field_width, enabled);
+        if button(ui, tr!("粘贴", "Paste"), paste_width, false, enabled) {
             field.request_focus();
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
@@ -1208,17 +1436,11 @@ fn control(
     bar: bool,
     avatar: Option<(Option<&egui::TextureHandle>, &str)>,
 ) -> egui::Response {
-    let pal = theme::palette();
+    let p = theme::palette();
     let enabled = enabled && ui.is_enabled();
-    let primary = primary && enabled;
-    let apple = apple();
+    let size = egui::vec2(width.min(ui.available_width()).max(0.0), TOUCH);
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(
-            width
-                .min(ui.available_width())
-                .max(if apple { TOUCH } else { 16.0 }),
-            if apple || bar { TOUCH } else { ui.spacing().interact_size.y.max(36.0) },
-        ),
+        size,
         if enabled {
             egui::Sense::click()
         } else {
@@ -1226,151 +1448,105 @@ fn control(
         },
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    let hover = enabled && (response.hovered() || response.has_focus());
-    let fill = theme::color(if primary {
-        pal.accent
-    } else if bar {
-        pal.bar_chip
-    } else {
-        pal.chip
-    });
-    let travel = ui.ctx().animate_bool_with_time(response.id.with("travel"), enabled && response.is_pointer_button_down_on(), ui.style().animation_time.min(0.075));
-    let rect = rect.shrink(1.2 * travel).translate(egui::vec2(0.0, travel));
-    if apple {
-        paint_apple_face(ui, &response, rect, fill, enabled, primary, pal);
-    } else {
-        let points = vec![
-            rect.left_top(),
-            rect.right_top(),
-            rect.right_bottom() - egui::vec2(0.0, 7.0),
-            rect.right_bottom() - egui::vec2(7.0, 0.0),
-            rect.left_bottom(),
-        ];
-        let shape = |color| egui::Shape::convex_polygon(points.clone(), color, egui::Stroke::NONE);
-        ui.painter().add(shape(fill.lerp_to_gamma(theme::color(pal.ink), travel * 0.14)));
-        let progress = ui.ctx().animate_bool_with_time(response.id, hover, ui.style().animation_time.min(0.12));
-        if progress > 0.0 && !primary {
-            let wipe = egui::Rect::from_min_max(
-                rect.min,
-                egui::pos2(rect.left() + progress * rect.width(), rect.bottom()),
-            );
-            ui.painter()
-                .with_clip_rect(wipe)
-                .add(shape(theme::color(pal.accent)));
-        }
-    }
-    let ink = theme::color(if primary || !apple && hover {
-        pal.on_accent
-    } else if bar {
-        pal.bar_ink
+
+    let filled = primary && enabled;
+    let foreground = theme::color(if filled {
+        p.on_accent
     } else if enabled {
-        pal.ink
+        p.ink
     } else {
-        pal.ink2
+        p.ink2
     });
-    if let Some((texture, account)) = avatar {
+    let radius = if primary || bar { TOUCH / 2.0 } else { 14.0 };
+    let focus = enabled && response.has_focus();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let hovered = enabled && response.hovered();
+    let base = theme::color(if filled {
+        p.accent
+    } else if primary {
+        p.chip
+    } else {
+        p.panel
+    });
+    let fill = if pressed {
+        base.lerp_to_gamma(foreground, 0.12)
+    } else if hovered && filled {
+        base.lerp_to_gamma(foreground, 0.08)
+    } else if hovered {
+        dropdown::tonal_surface(p)
+    } else {
+        base
+    };
+    let stroke = if !filled {
+        egui::Stroke::new(1.0_f32, theme::color(p.rule))
+    } else {
+        egui::Stroke::NONE
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect(rect, radius, fill, stroke, egui::StrokeKind::Inside);
+    if focus {
+        let ring = if filled { p.on_accent } else { p.accent };
+        let inset = if filled { 2.0 } else { 0.0 };
+        painter.rect_stroke(
+            rect.shrink(inset),
+            radius - inset,
+            egui::Stroke::new(2.0_f32, theme::color(ring)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let text_pos = if let Some((texture, account)) = avatar {
         let at = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + ACCOUNT_PADDING + AVATAR_SIZE / 2.0, rect.center().y),
+            egui::pos2(
+                rect.left() + ACCOUNT_PADDING + AVATAR_SIZE / 2.0,
+                rect.center().y,
+            ),
             egui::Vec2::splat(AVATAR_SIZE),
         );
         if let Some(texture) = texture {
-            if apple {
-                egui::Image::new((texture.id(), at.size()))
-                    .corner_radius(12)
-                    .paint_at(ui, at);
-            } else {
-                ui.painter().image(
-                    texture.id(),
-                    at,
-                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            }
+            egui::Image::new((texture.id(), at.size()))
+                .corner_radius(12)
+                .paint_at(ui, at);
         } else {
-            ui.painter()
-                .rect_filled(at, if apple { 12.0 } else { 0.0 }, theme::color(pal.accent));
-            ui.painter().text(
+            painter.circle_filled(at.center(), at.width() / 2.0, dropdown::tonal_surface(p));
+            painter.text(
                 at.center(),
                 egui::Align2::CENTER_CENTER,
                 account.chars().next().unwrap_or('G').to_ascii_uppercase(),
                 Face::Bold.id(14),
-                theme::color(pal.on_accent),
+                theme::color(p.ink),
             );
         }
-        let label_width = (rect.width() - ACCOUNT_NAME_OFFSET - ACCOUNT_PADDING).max(0.0);
-        let mut job = egui::text::LayoutJob::simple_singleline(label.into(), Face::Bold.id(15), ink);
-        job.wrap = egui::text::TextWrapping::truncate_at_width(label_width);
-        let name = ui.painter().layout_job(job);
-        let elided = name.elided;
-        let pos = egui::pos2(
-            rect.left() + ACCOUNT_NAME_OFFSET,
-            rect.center().y - name.size().y / 2.0,
-        );
-        ui.painter().with_clip_rect(rect).galley(pos, name, ink);
-        return if elided {
-            response.on_hover_text(label)
-        } else {
-            response
-        };
-    }
-    let inset = if rect.width() < 100.0 { 4.0 } else { 10.0 };
-    let label_area = rect.shrink2(egui::vec2(inset, 0.0));
-    ui.painter().with_clip_rect(label_area).text(
-        label_area.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        Face::Bold.id(15),
-        ink,
-    );
-    response
-}
-
-fn paint_apple_face(
-    ui: &Ui,
-    response: &egui::Response,
-    rect: egui::Rect,
-    fill: Color32,
-    enabled: bool,
-    primary: bool,
-    pal: theme::Palette,
-) {
-    let pressed = enabled && response.is_pointer_button_down_on();
-    let hover = enabled && response.hovered();
-    let focus = enabled && response.has_focus();
-    let face = rect.shrink(if pressed { 2.0 } else { 0.0 });
-    let fill = if pressed {
-        fill.lerp_to_gamma(theme::color(pal.ink), 0.15)
-    } else if hover {
-        fill.lerp_to_gamma(
-            theme::color(if primary { pal.on_accent } else { pal.accent }),
-            0.1,
-        )
+        Some(rect.left() + ACCOUNT_NAME_OFFSET)
     } else {
-        fill
+        None
     };
-    ui.painter().rect(
-        face,
-        12,
-        fill,
-        egui::Stroke::new(
-            1.0_f32,
-            theme::color(if hover || focus {
-                pal.trace
-            } else if primary {
-                pal.accent
-            } else {
-                pal.rule
-            }),
-        ),
-        egui::StrokeKind::Inside,
-    );
-    if focus {
-        ui.painter().rect_stroke(
-            rect.shrink(1.0),
-            12,
-            egui::Stroke::new(2.0_f32, theme::color(pal.trace)),
-            egui::StrokeKind::Inside,
-        );
+
+    let right = if avatar.is_some() {
+        ACCOUNT_PADDING
+    } else {
+        8.0
+    };
+    let left = text_pos.unwrap_or(rect.left() + right);
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(label.into(), Face::Bold.id(15), foreground);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - right - left).max(0.0));
+    let galley = painter.layout_job(job);
+    let x = text_pos.unwrap_or(rect.center().x - galley.size().x / 2.0);
+    let y = rect.center().y - galley.size().y / 2.0;
+    let elided = galley.elided;
+    let clip = if bar && avatar.is_none() {
+        rect.shrink2(egui::vec2(4.0, 0.0))
+    } else {
+        rect
+    };
+    painter
+        .with_clip_rect(clip)
+        .galley(egui::pos2(x, y), galley, foreground);
+    if elided {
+        response.on_hover_text(label)
+    } else {
+        response
     }
 }
 

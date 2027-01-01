@@ -11,7 +11,10 @@ thread_local! {
 
 pub(super) fn status() -> &'static str {
     let (_, service, enrolled) = LAST.with(|last| {
-        if let Some(sample) = last.get().filter(|v| v.0.elapsed() < Duration::from_secs(1)) {
+        if let Some(sample) = last
+            .get()
+            .filter(|v| v.0.elapsed() < Duration::from_secs(1))
+        {
             return sample;
         }
         let service = secure_desktop::service_status();
@@ -21,9 +24,17 @@ pub(super) fn status() -> &'static str {
         sample
     });
     if service == ServiceStatus::Running && enrolled && secure_desktop::normal_input_ready() {
-        return tr!("已就绪  可控制管理员窗口", "Ready  Elevated-window control");
+        return tr!(
+            "已就绪，可控制管理员窗口",
+            "Ready to control elevated windows"
+        );
     }
-    label(service, enrolled, secure_desktop::connected(), secure_desktop::secure_active())
+    label(
+        service,
+        enrolled,
+        secure_desktop::connected(),
+        secure_desktop::secure_active(),
+    )
 }
 
 fn label(service: ServiceStatus, enrolled: bool, connected: bool, active: bool) -> &'static str {
@@ -33,8 +44,13 @@ fn label(service: ServiceStatus, enrolled: bool, connected: bool, active: bool) 
         ServiceStatus::Starting => tr!("服务正在启动", "Service starting"),
         ServiceStatus::Stopped => tr!("服务未运行", "Service stopped"),
         ServiceStatus::Running if !enrolled => tr!("无法确认账户登记", "Enrollment unverified"),
-        ServiceStatus::Running if !connected => tr!("服务运行中  未连接", "Service running  Disconnected"),
-        ServiceStatus::Running if active => tr!("正在回传安全桌面画面（锁屏 / 登录 / UAC）", "Streaming secure desktop (lock / sign-in / UAC)"),
+        ServiceStatus::Running if !connected => {
+            tr!("服务运行中，尚未连接", "Service running, disconnected")
+        }
+        ServiceStatus::Running if active => tr!(
+            "正在共享安全桌面（锁屏、登录或 UAC）",
+            "Streaming secure desktop (lock screen, sign-in, or UAC)"
+        ),
         ServiceStatus::Running => tr!("已连接", "Connected"),
     }
 }
@@ -48,14 +64,30 @@ mod tests {
     fn running_service_is_not_a_connection() {
         with_language(Language::Chinese, || {
             for active in [false, true] {
-                assert_eq!(label(ServiceStatus::Running, true, false, active), "服务运行中  未连接");
+                assert_eq!(
+                    label(ServiceStatus::Running, true, false, active),
+                    "服务运行中，尚未连接"
+                );
             }
             assert_eq!(label(ServiceStatus::Running, true, true, false), "已连接");
         });
         with_language(Language::English, || {
-            assert_eq!(label(ServiceStatus::Starting, true, true, true), "Service starting");
-            assert_eq!(label(ServiceStatus::Unknown, true, true, true), "Service status unavailable");
-            assert_eq!(label(ServiceStatus::Running, false, true, true), "Enrollment unverified");
+            assert_eq!(
+                label(ServiceStatus::Starting, true, true, true),
+                "Service starting"
+            );
+            assert_eq!(
+                label(ServiceStatus::Unknown, true, true, true),
+                "Service status unavailable"
+            );
+            assert_eq!(
+                label(ServiceStatus::Running, false, true, true),
+                "Enrollment unverified"
+            );
+            assert_eq!(
+                label(ServiceStatus::Running, true, false, true),
+                "Service running, disconnected"
+            );
         });
     }
 }

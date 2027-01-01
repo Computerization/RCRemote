@@ -95,97 +95,126 @@ pub(super) fn title() -> &'static str {
 
 pub(super) fn details() -> String {
     start_automatic_detection();
-
     let status = match RESULT.get() {
         Some(Some(capabilities)) => format!(
             "HEVC  {}\nAV1  {}",
             describe(capabilities.hevc),
             describe(capabilities.av1),
         ),
-        Some(None) => tr!(
+        state => discovery_notice(state.is_some()).into(),
+    };
+    format!("{status}\n\n{}", discovery_note())
+}
+
+fn discovery_notice(failed: bool) -> &'static str {
+    if failed {
+        tr!(
             "无法启动硬件能力探测。",
             "Could not start hardware capability detection."
         )
-        .into(),
-        None => tr!(
+    } else {
+        tr!(
             "正在检查 Windows Media Foundation…",
             "Checking Windows Media Foundation…"
         )
-        .into(),
-    };
-    let note = tr!(
-        "启动时自动检测。会话取被控端编码与主控端解码能力的交集；实际分辨率下初始化失败时自动回退。",
-        "Detected automatically at startup. Sessions require a host encoder and controller decoder; initialization failure at the requested resolution triggers fallback.",
-    );
-    format!("{status}\n\n{note}")
+    }
+}
+
+fn discovery_note() -> &'static str {
+    tr!(
+        "启动时自动检测。远控会话同时需要被控端编码和主控端解码。若无法按所选分辨率初始化，RCRemote 会自动回退。",
+        "Detected automatically at startup. A session requires an encoder on the host and a decoder on the controller. RCRemote falls back if initialization fails at the requested resolution.",
+    )
 }
 
 pub(super) fn show(ui: &mut egui::Ui) {
-    ui.label(details());
-    ui.separator();
-    ui.label(tr!("本机编解码验证", "Local encode/decode verification"))
-        .on_hover_text(tr!(
-            "使用 320 × 256、30 FPS 的 NV12 合成画面。验证通过不代表所有分辨率、帧率或色度格式都受支持；远控连接会另行协商并初始化。",
-            "Uses synthetic 320 × 256 NV12 video at 30 FPS. Passing does not guarantee every resolution, frame rate or chroma format; each session negotiates and initializes separately.",
-        ));
+    use super::virtual_display_settings::material_dialog;
 
-    let state = *VERIFICATION.lock().unwrap();
-    let label = match state {
-        Verification::Complete(_) | Verification::WorkerUnavailable => {
-            tr!("重新验证", "Verify Again")
-        }
-        _ => tr!("验证 HEVC 和 AV1", "Verify HEVC and AV1"),
-    };
-    if ui
-        .add_enabled(
-            !matches!(state, Verification::Running),
-            egui::Button::new(label),
-        )
-        .clicked()
-    {
-        start_verification();
-        ui.ctx().request_repaint();
-    }
-
-    match state {
-        Verification::Idle => {}
-        Verification::Running => {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(tr!("正在验证…", "Verifying…"));
-            });
-        }
-        Verification::Complete(result) => {
-            for (codec, status) in [("HEVC", result.hevc), ("AV1", result.av1)] {
-                ui.label(format!("{codec}  {}", describe_verification(status)));
+    start_automatic_detection();
+    material_dialog::section(ui, |ui| {
+        ui.strong(tr!("启动时探测", "Detection at startup"));
+        match RESULT.get() {
+            Some(Some(capabilities)) => {
+                for (codec, result) in [("HEVC", capabilities.hevc), ("AV1", capabilities.av1)] {
+                    ui.strong(codec);
+                    ui.label(describe(result));
+                }
+            }
+            state => {
+                ui.label(discovery_notice(state.is_some()));
             }
         }
-        Verification::WorkerUnavailable => {
-            ui.label(tr!(
-                "无法启动后台验证。",
-                "Could not start background verification."
-            ));
+        ui.label(discovery_note());
+    });
+
+    let state = *VERIFICATION.lock().unwrap();
+    let start = material_dialog::section(ui, |ui| {
+        ui.strong(tr!("本机编解码验证", "Local encode/decode verification"));
+        ui.label(tr!(
+            "验证仅覆盖 320 × 256、30 FPS 的 NV12 合成画面。实际会话会另行协商分辨率、帧率和色度格式。",
+            "Verification covers synthetic NV12 video at 320 × 256 and 30 FPS only. Each session negotiates its resolution, frame rate, and chroma format separately.",
+        ));
+
+        match state {
+            Verification::Idle => {}
+            Verification::Running => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(tr!("正在验证…", "Verifying…"));
+                });
+            }
+            Verification::Complete(result) => {
+                for (codec, status) in [("HEVC", result.hevc), ("AV1", result.av1)] {
+                    ui.strong(codec);
+                    ui.label(describe_verification(status));
+                }
+            }
+            Verification::WorkerUnavailable => {
+                ui.label(tr!(
+                    "无法启动后台验证。",
+                    "Could not start background verification."
+                ));
+            }
         }
+
+        let label = match state {
+            Verification::Complete(_) | Verification::WorkerUnavailable => {
+                tr!("重新验证", "Verify Again")
+            }
+            _ => tr!("验证 HEVC 和 AV1", "Verify HEVC and AV1"),
+        };
+        let run = material_dialog::button(ui, label, true, !matches!(state, Verification::Running));
+        if run.gained_focus() {
+            run.scroll_to_me(None);
+        }
+        run.clicked()
+    });
+    if start {
+        start_verification();
+        ui.ctx().request_repaint();
     }
 }
 
 pub(super) fn endfield_modal(ctx: &egui::Context) -> bool {
-    let palette = super::theme::palette();
-    let color = super::theme::color;
-    let response = egui::Modal::new(egui::Id::new("hardware-encoder-verification"))
-        .frame(
-            egui::Frame::new()
-                .inner_margin(16)
-                .fill(color(palette.panel))
-                .stroke(egui::Stroke::new(1.0_f32, color(palette.rule))),
-        )
-        .show(ctx, |ui| {
-            ui.set_width((ctx.screen_rect().width() - 56.0).clamp(180.0, 440.0));
-            ui.visuals_mut().override_text_color = Some(color(palette.ink));
-            ui.heading(title());
-            show(ui);
-            ui.button(tr!("关闭", "Close")).clicked()
-        });
+    use super::virtual_display_settings::material_dialog;
+
+    let response = material_dialog::show(
+        ctx,
+        "hardware-encoder-verification",
+        title(),
+        |ui, height| {
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show(ui, show);
+
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                material_dialog::button(ui, tr!("关闭", "Close"), false, true).clicked()
+            })
+            .inner
+        },
+    );
     response.inner || response.should_close()
 }
 

@@ -33,6 +33,9 @@ mod window_view;
 mod workspace;
 #[path = "session/chrome.rs"]
 mod chrome;
+#[path = "session/menu.rs"]
+mod menu;
+use menu::{Icon as MenuIcon, MenuRow};
 
 use crate::tr;
 use super::{
@@ -112,6 +115,20 @@ enum Section {
 }
 
 impl Section {
+    fn icon(self) -> MenuIcon {
+        match self {
+            Self::Windows => MenuIcon::Window,
+            Self::Display => MenuIcon::Display,
+            Self::FrameRate => MenuIcon::FrameRate,
+            Self::Quality => MenuIcon::Quality,
+            Self::VideoCodec => MenuIcon::Video,
+            Self::Bitrate => MenuIcon::Bitrate,
+            Self::Controls => MenuIcon::Input,
+            Self::Files => MenuIcon::Files,
+            Self::Advanced => MenuIcon::Route,
+        }
+    }
+
     fn menu() -> [(Self, &'static str, &'static str); 8] {
         [
             (Self::Display, tr!("屏幕与分辨率", "Displays"), tr!("选择要查看的远端屏幕，或更改该屏幕的分辨率。", "Select a remote display or change its resolution.")),
@@ -2037,6 +2054,10 @@ impl Session {
         #[cfg(not(windows))]
         let direct_picture: Option<egui::Rect> = None;
         let (dock, dock_visible) = chrome::dock(ctx, self.id.0, &mut self.dock_position, self.menu.is_some(), scoped, ready, direct_picture);
+        if escape || (toggle_controls && menu_was_open) {
+            dock.request_focus();
+            ctx.request_repaint();
+        }
         if dock.clicked() {
             toggled = true;
             self.menu = if self.menu.is_some() { None } else { Some(Section::Display) };
@@ -2077,20 +2098,18 @@ impl Session {
                 .default_size(egui::vec2(bounds.width(), bounds.height().min(530.0)))
                 .constrain_to(bounds)
                 .show(ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(theme::color(pal.panel))
-                        .stroke(egui::Stroke::new(1.0_f32, theme::color(pal.rule)))
-                        .corner_radius(18)
-                        .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 22, spread: 0, color: Color32::from_black_alpha(128) })
+                    menu::panel_frame(pal)
                         .inner_margin(12)
                         .show(ui, |ui| {
                             let available = bounds.size() - egui::Vec2::splat(26.0);
                             ui.set_width(available.x.max(1.0));
                             ui.set_max_height(available.y.max(1.0));
+                            ui.visuals_mut().override_text_color = Some(theme::color(pal.ink));
+                            let top = ui.next_widget_position().y;
                             if self.session_actions(ui, fullscreen) {
                                 return;
                             }
-                            let height = (available.y - 48.0).max(1.0);
+                            let height = (available.y - (ui.next_widget_position().y - top)).max(1.0);
                             if self.menu == Some(Section::Windows) {
                                 self.window_picker(ui, height);
                             } else {
@@ -2228,31 +2247,43 @@ impl Session {
         available: egui::Vec2,
         rates: Option<RelayRates<'_>>,
     ) {
-        let pal = theme::palette();
         let width = available.x.max(1.0);
         let height = available.y.clamp(1.0, 456.0);
+        let palette = theme::palette();
         ui.set_width(width);
-        ui.visuals_mut().override_text_color = Some(theme::color(pal.ink));
         ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = if width >= 420.0 { 12.0 } else { 8.0 };
             ui.vertical(|ui| {
-                ui.set_width((width * 0.32).min(120.0));
+                ui.set_width((width * 0.40).min(124.0));
                 // Keep all eight destinations visible at the minimum session
                 // height. Only the detail pane needs to scroll in this layout.
-                let gap = ui.spacing().item_spacing.y.min((height / 100.0).floor());
+                let gap = (height / 100.0).floor().min(4.0);
                 let row_height = ((height - 7.0 * gap) / 8.0).floor().clamp(24.0, 44.0);
                 ui.spacing_mut().item_spacing.y = gap;
                 ui.spacing_mut().interact_size.y = row_height;
-                egui::ScrollArea::vertical().id_salt("sections").auto_shrink([false, false]).max_height(height).show(ui, |ui| {
-                    for (section, label, hint) in Section::menu() {
-                        if button_sized(ui, label, "", hint, false, self.menu == Some(section), true, row_height).clicked() {
-                            self.menu = Some(section);
-                        }
-                    }
-                });
+                egui::Frame::NONE
+                    .fill(theme::color(palette.paper))
+                    .corner_radius(16)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("sections").auto_shrink([false, false]).max_height(height).show(ui, |ui| {
+                            for (section, label, hint) in Section::menu() {
+                                let item = MenuRow {
+                                    icon: section.icon(),
+                                    height: row_height,
+                                    style: menu::RowStyle::Navigation,
+                                    ..Default::default()
+                                };
+                                if item.show(ui, label, hint, self.menu == Some(section), true).clicked() {
+                                    self.menu = Some(section);
+                                }
+                            }
+                        });
+                    });
             });
             if let Some(section) = self.menu {
                 ui.vertical(|ui| {
                     ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     let submenu = match section {
                         Section::Advanced => self.relay_menu_open,
                         Section::VideoCodec => self.delta_menu_open,
@@ -2303,7 +2334,8 @@ impl Session {
         }
         super::toast::notice(ui.ctx(), &self.switch_result);
         if self.relay_menu_open {
-            if row(ui, tr!("返回连接方式", "Back to connection methods"), tr!("查看自动、直连和中继连接方式。", "View automatic, direct, and relay connection methods."), false, true) {
+            let back = MenuRow { icon: MenuIcon::Back, ..Default::default() };
+            if back.show(ui, tr!("返回连接方式", "Back to connection methods"), tr!("查看自动、直连和中继连接方式。", "View automatic, direct, and relay connection methods."), false, true).clicked() {
                 self.relay_menu_open = false;
                 return;
             }
@@ -2326,26 +2358,13 @@ impl Session {
             }
         }
         let selected = self.method() == ConnectionMethod::Relay;
-        let relay = button(
+        let relay = MenuRow { icon: MenuIcon::Route, submenu: true, ..Default::default() }.show(
             ui,
             method_label(ConnectionMethod::Relay),
             tr!("查看自动选路和各个中继节点。", "View automatic selection and individual relay nodes."),
-            false,
             selected,
             self.route_id.is_some(),
         );
-        let palette = theme::palette();
-        let ink = theme::color(if selected { palette.on_accent } else { palette.ink });
-        let ink = if relay.enabled() { ink } else { ink.gamma_multiply(0.5) };
-        let centre = egui::pos2(relay.rect.right() - 15.0, relay.rect.center().y);
-        ui.painter().add(egui::Shape::line(
-            vec![
-                centre + egui::vec2(-2.0, -4.0),
-                centre + egui::vec2(2.0, 0.0),
-                centre + egui::vec2(-2.0, 4.0),
-            ],
-            (1.5, ink),
-        ));
         if relay.clicked() {
             self.relay_menu_open = true;
         }
@@ -2439,13 +2458,12 @@ impl Session {
                 RelayLatency::Unmeasured => tr!("延迟未测", "Latency pending").into(),
                 RelayLatency::Unavailable => tr!("延迟不可用", "Latency unavailable").into(),
             };
-            let meter = ui.horizontal(|ui| {
+            let meter = ui.vertical(|ui| {
                 ui.label(format!("{status} {percent}%  {latency}"));
-                let width = ui.available_width();
                 ui.add(
                     egui::ProgressBar::new(f32::from(percent) / 100.0)
-                        .desired_width(width)
-                        .desired_height(8.0)
+                        .desired_width(ui.available_width())
+                        .desired_height(5.0)
                         .fill(color),
                 );
             });
@@ -2473,7 +2491,8 @@ impl Session {
                 } else {
                     tr!("只查看这块屏幕，并显示它支持的分辨率。", "View this display and its supported resolutions.")
                 };
-                if row(ui, &label, hint, self.monitor == monitor, true) {
+                let item = MenuRow { icon: MenuIcon::Display, ..Default::default() };
+                if item.show(ui, &label, hint, self.monitor == monitor, true).clicked() {
                     handle.select_monitor(monitor);
                     if let Some(saved) = &mut self.remembered {
                         saved.select_monitor(monitor);
@@ -2492,7 +2511,8 @@ impl Session {
                 } else {
                     tr!("切换远程画面分辨率。Windows 同步更改本机显示设置，Mac 仅更改共享画面。", "Change the remote resolution. Windows also changes the local display; Mac changes only the stream.")
                 };
-                if row(ui, &format!("{} × {}", mode.0, mode.1), hint, current, !self.view_only) {
+                let item = MenuRow { icon: MenuIcon::Display, ..Default::default() };
+                if item.show(ui, &format!("{} × {}", mode.0, mode.1), hint, current, !self.view_only).clicked() {
                     handle.set_display_mode(display.monitor, mode);
                     if let Some(saved) = &mut self.remembered {
                         saved.select_resolution(display.monitor, mode);
@@ -2573,7 +2593,8 @@ impl Session {
     }
 
     fn video_codec_controls(&mut self, ui: &mut Ui) {
-        if self.delta_menu_open && row(ui, tr!("返回视频编码", "Back to video codecs"), tr!("查看所有编码方式。", "View all encoding modes."), false, true) {
+        let back = MenuRow { icon: MenuIcon::Back, ..Default::default() };
+        if self.delta_menu_open && back.show(ui, tr!("返回视频编码", "Back to video codecs"), tr!("查看所有编码方式。", "View all encoding modes."), false, true).clicked() {
             self.delta_menu_open = false;
             return;
         }
@@ -2659,12 +2680,16 @@ impl Session {
                 continue;
             }
             if !self.delta_menu_open && mode == VideoMode::Desktop {
-                if button_with_detail(
+                let delta = MenuRow {
+                    icon: MenuIcon::Video,
+                    detail: tr!("自适应  无损", "Adaptive  Lossless"),
+                    submenu: true,
+                    ..Default::default()
+                };
+                if delta.show(
                     ui,
                     tr!("差分压缩", "Delta compression"),
-                    tr!("自适应  无损 ›", "Adaptive  Lossless ›"),
                     tr!("选择自适应桌面差分或无损全 RGB，并设置桌面差分的真彩色。", "Choose adaptive desktop delta or lossless full RGB, and configure true color for desktop delta."),
-                    false,
                     matches!(selected, Some(VideoMode::Desktop | VideoMode::Lossless)),
                     true,
                 ).clicked() {
@@ -2715,7 +2740,8 @@ impl Session {
             } else {
                 hint
             };
-            if button_with_detail(ui, label, detail, hint, false, selected == Some(mode), enabled).clicked() {
+            let item = MenuRow { icon: MenuIcon::Video, detail, ..Default::default() };
+            if item.show(ui, label, hint, selected == Some(mode), enabled).clicked() {
                 if let Some(handle) = handle {
                     handle.select_video_mode_from_menu(mode);
                     if mode != VideoMode::Raw {
@@ -2807,15 +2833,24 @@ impl Session {
         let selected = self.bitrate_edit.map_or(self.bitrate, |(rate, _)| rate);
         let mut custom = if selected == 0 { max } else { (f64::from(selected) / 1000.0).clamp(min, max) };
         let custom_hint = tr!("拖动滑块或编辑数值，调整中继画面的发送上限。单位为兆比特每秒。", "Drag the slider or enter a send limit in Mbps.");
-        hint(ui.label(tr!("自定义码率", "Custom bitrate")), custom_hint);
-        ui.style_mut().explanation_tooltips = false;
-        ui.spacing_mut().slider_width = (ui.available_width() - 88.0).clamp(16.0, 140.0);
-        let widget = egui::Slider::new(&mut custom, min..=max)
-            .clamping(egui::SliderClamping::Edits)
-            .step_by(step)
-            .max_decimals(3)
-            .suffix(" Mbps");
-        let slider = hint(ui.add(widget), custom_hint);
+        hint(ui.label(RichText::new(tr!("自定义码率", "Custom bitrate")).strong()), custom_hint);
+        let slider = ui.scope(|ui| {
+            let palette = theme::palette();
+            ui.style_mut().explanation_tooltips = false;
+            ui.spacing_mut().slider_width = (ui.available_width() - 88.0).clamp(16.0, 140.0);
+            ui.spacing_mut().slider_rail_height = 4.0;
+            let visuals = ui.visuals_mut();
+            visuals.selection.bg_fill = theme::color(palette.accent);
+            visuals.widgets.inactive.bg_fill = theme::color(palette.chip);
+            visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(2);
+            let widget = egui::Slider::new(&mut custom, min..=max)
+                .clamping(egui::SliderClamping::Edits)
+                .step_by(step)
+                .max_decimals(3)
+                .suffix(" Mbps")
+                .trailing_fill(true);
+            hint(ui.add(widget), custom_hint)
+        }).inner;
         if slider.changed() || (slider.dragged() && self.bitrate_edit.is_some()) {
             let value = ((custom * 1000.0).round() as u32).min(rates.custom_max);
             self.bitrate_edit = Some((value, Instant::now() + BITRATE_EDIT_DELAY));
@@ -2961,7 +2996,7 @@ impl Session {
             self.upscale_video = Some(!self.upscale_video.unwrap_or(upscale));
         }
         if (self.interpolate_video.is_some() || self.upscale_video.is_some())
-            && ui.button(tr!("恢复自动视频效果", "Restore automatic video effects")).clicked() {
+            && row(ui, tr!("恢复自动视频效果", "Restore automatic video effects"), "", false, true) {
             self.interpolate_video = None;
             self.upscale_video = None;
         }
@@ -3050,6 +3085,9 @@ impl Session {
 
     fn draw_overlay(&self, ctx: &Context) {
         let viewport = ctx.screen_rect();
+        let palette = theme::palette();
+        let ink = theme::color(palette.ink);
+        let secondary = menu::secondary_ink(palette);
         // Fit the full relay table beside the viewport edges at small sizes.
         let compact = viewport.width() <= 500.0 || viewport.height() <= 380.0;
         let rows = SessionStats {
@@ -3100,13 +3138,13 @@ impl Session {
         let max_width = (viewport.width() - 2.0 * (inset.x + padding.x)).max(gap.x + 2.0);
         let label_limit = (max_width - gap.x) / 2.0;
         let labels: Vec<_> = rows.iter().map(|(label, _)| {
-            painter.layout((*label).into(), font.clone(), Color32::WHITE, label_limit)
+            painter.layout((*label).into(), font.clone(), secondary, label_limit)
         }).collect();
         let label_width = labels.iter().map(|label| label.size().x).fold(0.0, f32::max);
         let value_offset = label_width + gap.x;
         let min_row_height: f32 = if compact { 0.0 } else { 18.0 };
         let cells: Vec<_> = labels.into_iter().zip(rows).map(|(label, (_, value))| {
-            let value = painter.layout(value, font.clone(), Color32::WHITE, (max_width - value_offset).max(1.0));
+            let value = painter.layout(value, font.clone(), ink, (max_width - value_offset).max(1.0));
             let height = min_row_height.max(label.size().y).max(value.size().y);
             (label, value, height)
         }).collect();
@@ -3114,7 +3152,7 @@ impl Session {
         let mut height = cells.iter().map(|(_, _, height)| height).sum::<f32>()
             + gap.y * cells.len().saturating_sub(1) as f32;
         let notice = (self.limited && self.route == Some(TransportKind::Relay)).then(|| {
-            let color = theme::color(theme::palette().accent);
+            let color = theme::color(palette.trace);
             painter.layout(tr!("码率受限", "Bitrate limited").into(), font, color, max_width)
         });
         let notice_y = height + style.spacing.item_spacing.y;
@@ -3133,18 +3171,18 @@ impl Session {
                 painter.rect_filled(egui::Rect::from_min_max(rect.min, viewport.max), 0.0, Color32::from_rgb(17, 19, 23));
             }
         }
-        painter.rect_filled(rect, 0.0, Color32::from_black_alpha(205));
+        painter.rect(rect, 16, theme::color(palette.panel), (1.0_f32, theme::color(palette.rule)), egui::StrokeKind::Inside);
         let origin = rect.min + padding;
         let mut y = origin.y;
         for (label, value, height) in cells {
             let label_y = y + (height - label.size().y) / 2.0;
             let value_y = y + (height - value.size().y) / 2.0;
-            painter.galley(egui::pos2(origin.x, label_y), label, Color32::WHITE);
-            painter.galley(egui::pos2(origin.x + value_offset, value_y), value, Color32::WHITE);
+            painter.galley(egui::pos2(origin.x, label_y), label, secondary);
+            painter.galley(egui::pos2(origin.x + value_offset, value_y), value, ink);
             y += height + gap.y;
         }
         if let Some(notice) = notice {
-            painter.galley(origin + egui::vec2(0.0, notice_y), notice, Color32::WHITE);
+            painter.galley(origin + egui::vec2(0.0, notice_y), notice, ink);
         }
     }
 }
@@ -3159,7 +3197,7 @@ impl Drop for Session {
 fn track_menu_navigation(ctx: &Context) {
     let keyboard = ctx.input(|i| {
         i.events.iter().rev().find_map(|event| match event {
-            egui::Event::Key { pressed: true, .. } => Some(true),
+            egui::Event::Key { pressed: true, .. } | egui::Event::AccessKitActionRequest(_) => Some(true),
             egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::Touch { .. } => {
                 Some(false)
             }
@@ -3180,38 +3218,48 @@ fn using_menu_keyboard(ctx: &Context) -> bool {
 /// Use egui's tooltip timing and popup frame, but only paint it. A tooltip
 /// Area over the next menu row would otherwise receive its first pointer press.
 fn hint(response: egui::Response, message: &str) -> egui::Response {
-    if !response.contains_pointer() || using_menu_keyboard(&response.ctx) {
-        return response;
-    }
     let ctx = &response.ctx;
     let style = ctx.style();
-    let input = ctx.input(|i| {
-        let hit = i.pointer.hover_pos().is_some_and(|p| response.interact_rect.contains(p));
-        (hit && !i.pointer.any_down() && !i.any_touches())
-            .then_some((i.time, i.pointer.time_since_last_click().min(i.time_since_last_scroll())))
-    });
-    let Some((now, since_input)) = input else { return response };
-    let pass = ctx.cumulative_pass_nr();
-    let key = ctx.viewport_id().0.with("session-help-hover");
-    let entered = ctx.data_mut(|d| {
-        let entry = d.get_temp_mut_or_insert_with(key, || (response.id, pass, now));
-        if entry.0 != response.id || pass.saturating_sub(entry.1) > 1 {
-            *entry = (response.id, pass, now);
+    if using_menu_keyboard(ctx) {
+        if !response.has_focus() || !response.interact_rect.is_positive() {
+            return response;
         }
-        entry.1 = pass;
-        entry.2
-    });
-    let age = since_input.min((now - entered) as f32);
-    if age < style.interaction.tooltip_delay {
-        ctx.request_repaint_after_secs(style.interaction.tooltip_delay - age);
-        return response;
+    } else {
+        if !response.contains_pointer() {
+            return response;
+        }
+        let input = ctx.input(|i| {
+            let hit = i.pointer.hover_pos().is_some_and(|p| response.interact_rect.contains(p));
+            (hit && !i.pointer.any_down() && !i.any_touches())
+                .then_some((i.time, i.pointer.time_since_last_click().min(i.time_since_last_scroll())))
+        });
+        let Some((now, since_input)) = input else { return response };
+        let pass = ctx.cumulative_pass_nr();
+        let key = ctx.viewport_id().0.with("session-help-hover");
+        let entered = ctx.data_mut(|d| {
+            let entry = d.get_temp_mut_or_insert_with(key, || (response.id, pass, now));
+            if entry.0 != response.id || pass.saturating_sub(entry.1) > 1 {
+                *entry = (response.id, pass, now);
+            }
+            entry.1 = pass;
+            entry.2
+        });
+        let age = since_input.min((now - entered) as f32);
+        if age < style.interaction.tooltip_delay {
+            ctx.request_repaint_after_secs(style.interaction.tooltip_delay - age);
+            return response;
+        }
     }
     let screen = ctx.screen_rect().shrink(4.0);
-    let frame = egui::Frame::popup(&style);
+    let palette = theme::palette();
+    let frame = egui::Frame::popup(&style)
+        .fill(theme::color(palette.panel))
+        .stroke(egui::Stroke::new(1.0_f32, theme::color(palette.rule)))
+        .corner_radius(12);
     let pad = egui::vec2(10.0, 8.0);
     let painter =
         ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, ctx.viewport_id().0.with("session-help")));
-    let ink = style.visuals.text_color();
+    let ink = theme::color(palette.ink);
     let width = style.spacing.tooltip_width.min(screen.width() - 2.0 * pad.x).max(1.0);
     let text = painter.layout(message.to_owned(), theme::Face::Body.id(14), ink, width);
     let size = text.size() + 2.0 * pad;
@@ -3234,72 +3282,6 @@ fn hint(response: egui::Response, message: &str) -> egui::Response {
     response
 }
 
-fn button(ui: &mut Ui, label: &str, message: &str, bar: bool, selected: bool, enabled: bool) -> egui::Response {
-    button_with_detail(ui, label, "", message, bar, selected, enabled)
-}
-
-fn button_with_detail(ui: &mut Ui, label: &str, detail: &str, message: &str, bar: bool, selected: bool, enabled: bool) -> egui::Response {
-    button_sized(ui, label, detail, message, bar, selected, enabled, if bar { 36.0 } else { 44.0 })
-}
-
-fn button_sized(ui: &mut Ui, label: &str, detail: &str, message: &str, bar: bool, selected: bool, enabled: bool, height: f32) -> egui::Response {
-    let pal = theme::palette();
-    let (fill, ink) = if selected {
-        (pal.accent, pal.on_accent)
-    } else if bar {
-        (pal.bar_chip, pal.bar_ink)
-    } else {
-        (pal.chip, pal.ink)
-    };
-    let width = if bar { ui.spacing().interact_size.x } else { ui.available_width() };
-    let weight = if selected { theme::Face::Bold } else { theme::Face::Body };
-    let widget = egui::Button::new(RichText::new(label).color(theme::color(ink)).font(weight.id(14)))
-        .shortcut_text(RichText::new(detail).color(theme::color(ink)).font(theme::Face::Body.id(11)))
-        .fill(theme::color(fill))
-        .stroke(egui::Stroke::NONE)
-        .corner_radius(if bar { 16 } else { 8 })
-        .truncate()
-        .min_size(egui::vec2(width, height));
-    let response = ui.add_enabled(enabled, widget);
-    if response.enabled() {
-        let pressed = response.is_pointer_button_down_on() || response.clicked();
-        let keyboard = using_menu_keyboard(ui.ctx());
-        if response.clicked() && !keyboard {
-            response.request_focus();
-        }
-        let focused = keyboard && response.has_focus();
-        let hovered = !keyboard && response.hovered();
-        if focused && response.gained_focus() {
-            response.scroll_to_me(None);
-        }
-        let amount = ui.ctx().animate_bool(response.id.with("hover"), hovered);
-        let outline = theme::color(if selected {
-            pal.on_accent
-        } else if bar {
-            pal.bar_ink
-        } else {
-            pal.trace
-        });
-        if pressed || focused || hovered {
-            let rect = response.rect.shrink(if pressed { 2.0 } else { 1.0 });
-            let stroke = if pressed || focused { 2.0_f32 } else { 1.0 };
-            let radius = if bar { 14 } else { 7 };
-            ui.painter().rect_stroke(rect, radius, (stroke, outline), egui::StrokeKind::Inside);
-            // A held touch is visible immediately. Only the current pointer target
-            // paints the animated edge, even while another row's animation decays.
-            if !bar && (pressed || hovered) {
-                let fraction = if pressed { 1.0 } else { amount };
-                let band = egui::Rect::from_min_size(
-                    rect.left_bottom() - egui::vec2(0.0, 3.0),
-                    egui::vec2(rect.width() * fraction, 3.0),
-                );
-                ui.painter().rect_filled(band, 1.0, outline);
-            }
-        }
-    }
-    hint(response, message)
-}
-
 fn fitted_picture(available: egui::Rect, size: [u32; 2]) -> egui::Rect {
     let [width, height] = size.map(|value| value.max(1) as f32);
     let scale = (available.width() / width).min(available.height() / height);
@@ -3307,7 +3289,7 @@ fn fitted_picture(available: egui::Rect, size: [u32; 2]) -> egui::Rect {
 }
 
 fn row(ui: &mut Ui, label: &str, message: &str, selected: bool, enabled: bool) -> bool {
-    button(ui, label, message, false, selected, enabled).clicked()
+    MenuRow::default().show(ui, label, message, selected, enabled).clicked()
 }
 
 #[derive(Default)]
@@ -3691,21 +3673,37 @@ pub(super) mod tests {
 
     #[test]
     fn menu_navigation_fits_short_and_center_docked_windows() {
-        for (w, h) in [(450.0, 320.0), (800.0, 540.0), (1280.0, 720.0)] {
-            let ctx = Context::default();
-            theme::load_fonts(&ctx);
-            let mut session = Session::new(1, "test".into());
-            session.menu = Some(Section::Display);
-            session.dock_position = Some(egui::pos2(w * 0.5, h * 0.5));
-            let bounds = Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h));
-            let mut draw = || ctx.run(RawInput { screen_rect: Some(bounds), ..Default::default() },
-                |ctx| { session.draw(ctx, None); });
-            draw();
-            let output = draw();
-            for (_, label, _) in Section::menu() {
-                let text = visible_text(&output, label).unwrap_or_else(|| panic!("{w}x{h}: missing {label}"));
-                assert!(bounds.contains_rect(text));
-            }
+        for language in [crate::locale::Language::Chinese, crate::locale::Language::English] {
+            crate::locale::with_language(language, || {
+                for (w, h, center_dock) in [
+                    (450.0, 320.0, false),
+                    (450.0, 320.0, true),
+                    (800.0, 540.0, true),
+                    (1280.0, 720.0, true),
+                ] {
+                    let ctx = Context::default();
+                    theme::load_fonts(&ctx);
+                    let mut session = Session::new(1, "test".into());
+                    session.menu = Some(Section::Display);
+                    session.dock_position = center_dock.then(|| egui::pos2(w * 0.5, h * 0.5));
+                    let bounds = Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h));
+                    let mut draw = || {
+                        ctx.run(RawInput { screen_rect: Some(bounds), ..Default::default() }, |ctx| {
+                            session.draw(ctx, None);
+                        })
+                    };
+                    draw();
+                    let output = draw();
+                    for (_, label, _) in Section::menu() {
+                        assert!(output.shapes.iter().any(|shape| match &shape.shape {
+                            egui::Shape::Text(text) => text.galley.text() == label
+                                && !text.galley.elided
+                                && shape.clip_rect.intersect(bounds).contains_rect(text.visual_bounding_rect()),
+                            _ => false,
+                        }), "{w}x{h}: missing or clipped {label}");
+                    }
+                }
+            });
         }
     }
 
@@ -3929,8 +3927,11 @@ pub(super) mod tests {
             let output = with_language(language, || {
                 frame(&ctx, 0.0, vec![], |ctx| session.draw_overlay(ctx))
             });
+            let palette = theme::palette();
             let rect = output.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Rect(rect) if rect.fill == Color32::from_black_alpha(205) => Some(rect.rect),
+                egui::Shape::Rect(rect) if rect.fill == theme::color(palette.panel)
+                    && rect.corner_radius == egui::CornerRadius::same(16)
+                    && rect.stroke == egui::Stroke::new(1.0_f32, theme::color(palette.rule)) => Some(rect.rect),
                 _ => None,
             }).expect("the panel background should be painted");
             assert!(viewport.contains_rect(rect), "overlay bounds {rect:?}");
@@ -5402,12 +5403,25 @@ pub(super) mod tests {
             }],
         );
         assert_eq!(session.menu, None);
+        draw(
+            &mut session,
+            2.5,
+            vec![Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(session.menu, Some(Section::Display));
     }
 
     #[test]
     fn disabled_file_row_explains_why_and_long_names_fit_the_column() {
         let ctx = Context::default();
         theme::load_fonts(&ctx);
+        ctx.enable_accesskit();
         let name = "下载 example-very-long-similar-report-name-for-april.pdf";
         let help = "等待当前传输完成，或先取消当前传输。";
         let mut target = Pos2::ZERO;
@@ -5416,7 +5430,7 @@ pub(super) mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.vertical(|ui| {
                         ui.set_width(135.0);
-                        let response = button(ui, name, help, false, false, false);
+                        let response = MenuRow::default().show(ui, name, help, false, false);
                         assert!(!response.enabled() && !response.clicked());
                         assert!(response.rect.width() <= 135.5, "{:?}", response.rect);
                         target = response.rect.center();
@@ -5425,7 +5439,11 @@ pub(super) mod tests {
             });
             (target, output)
         };
-        let (target, _) = render(0.0, vec![]);
+        let (target, initial) = render(0.0, vec![]);
+        let update = initial.platform_output.accesskit_update.unwrap();
+        let node = &update.nodes.iter().find(|(_, node)| node.label() == Some(name)).unwrap().1;
+        assert!(node.is_disabled());
+        assert_eq!(node.description(), Some(help));
         render(0.1, vec![Event::PointerMoved(target)]);
         render(1.0, vec![]);
         let (_, output) = render(1.2, vec![]);
@@ -5445,7 +5463,7 @@ pub(super) mod tests {
                 track_menu_navigation(ctx);
                 egui::CentralPanel::default().show(ctx, |ui| {
                     for (i, label) in ["first", "second"].into_iter().enumerate() {
-                        let r = button(ui, label, label, false, false, true);
+                        let r = MenuRow::default().show(ui, label, label, i == 0, true);
                         rows[i] = r.rect;
                         if r.clicked() {
                             activated = Some(i);
@@ -5457,7 +5475,20 @@ pub(super) mod tests {
         };
         let (_, rows, _) = render(0.0, vec![]);
         assert!(rows.iter().all(|r| r.height() >= 44.0));
-        let pos = rows[0].center();
+        let pos = rows[0].right_center() - egui::vec2(4.0, 0.0);
+        let fill = |output: &FullOutput, row| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.rect == row => Some((rect.fill, rect.stroke.width)),
+                _ => None,
+            }).unwrap()
+        };
+        let (idle, _, _) = render(0.05, vec![]);
+        assert_eq!(fill(&idle, rows[0]).0, menu::selected_surface(theme::palette()));
+        assert_eq!(fill(&idle, rows[1]).0, theme::color(theme::palette().panel));
+        let (hovered, _, action) = render(0.07, vec![Event::PointerMoved(pos)]);
+        assert!(action.is_none());
+        assert_ne!(fill(&hovered, rows[0]).0, fill(&idle, rows[0]).0);
+        assert_eq!(fill(&hovered, rows[1]), fill(&idle, rows[1]));
         let touch = |phase| Event::Touch {
             device_id: egui::TouchDeviceId(1),
             id: egui::TouchId(1),
@@ -5468,21 +5499,8 @@ pub(super) mod tests {
         let (held, _, action) =
             render(0.1, vec![Event::PointerMoved(pos), touch(egui::TouchPhase::Start), pointer(pos, true)]);
         assert!(action.is_none());
-        let bands = |output: &FullOutput| {
-            output
-                .shapes
-                .iter()
-                .filter_map(|s| match &s.shape {
-                    egui::Shape::Rect(s) if s.rect.height() == 3.0 && s.rect.width() > 0.0 => {
-                        Some(s.rect.center())
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        let active = bands(&held);
-        assert_eq!(active.len(), 1);
-        assert!(rows[0].contains(active[0]));
+        assert_eq!(fill(&held, rows[0]).1, 2.0);
+        assert_eq!(fill(&held, rows[1]), fill(&idle, rows[1]));
         let (_, _, action) = render(0.2, vec![touch(egui::TouchPhase::End), pointer(pos, false)]);
         assert_eq!(action, Some(0));
         let key = |key| Event::Key {
@@ -5493,7 +5511,8 @@ pub(super) mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         let (tab, _, _) = render(0.4, vec![key(egui::Key::Tab)]);
-        assert!(bands(&tab).is_empty());
+        assert_eq!(fill(&tab, rows[0]), fill(&idle, rows[0]));
+        assert_eq!(fill(&tab, rows[1]).1, 2.0);
         let (_, _, action) = render(0.5, vec![key(egui::Key::Enter)]);
         assert_eq!(action, Some(1));
     }

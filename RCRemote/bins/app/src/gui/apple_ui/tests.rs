@@ -33,6 +33,8 @@ impl Window {
             toast: Default::default(),
             page: Page::Home,
             note_row: None,
+            #[cfg(windows)]
+            virtual_display: Default::default(),
             status: String::new(),
             account,
             account_from: Page::Home,
@@ -201,6 +203,11 @@ fn apple_settings_show_both_languages_and_put_appearance_last() {
         w.app.set_page(Page::Settings);
         w.frame(vec![]);
         let out = w.frame(vec![]);
+        #[cfg(windows)]
+        {
+            let entry = control_center(&out, "Configure Virtual Display");
+            assert!(entry.y < text_bounds(&out, "Startup & Closing").top());
+        }
         for pair in [
             "Startup & Closing",
             "Software Update",
@@ -429,6 +436,8 @@ fn responsive_navigation_has_named_nonoverlapping_touch_targets_and_centered_edi
         let mut window = Window::new(w, h);
         window.frame(vec![]);
         let output = window.frame(vec![]);
+        let selected = node(&output, Home::Connect.title());
+        assert_eq!(selected.toggled(), Some(accesskit::Toggled::True));
         let rects = Home::ALL.map(|dest| node(&output, dest.title()).bounds().unwrap());
         for r in rects {
             assert!(r.width() >= 44.0 && r.height() >= 44.0);
@@ -439,6 +448,18 @@ fn responsive_navigation_has_named_nonoverlapping_touch_targets_and_centered_edi
         } else {
             assert!(rects[0].y1 <= rects[1].y0 && rects[1].y1 <= rects[2].y0);
         }
+        let p = theme::palette();
+        let tint = theme::color(p.panel).lerp_to_gamma(theme::color(p.accent), 0.13);
+        let active = rects[1];
+        let active = Rect::from_min_max(
+            egui::pos2(active.x0 as f32, active.y0 as f32),
+            egui::pos2(active.x1 as f32, active.y1 as f32),
+        );
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Rect(rect)
+                if rect.fill == tint && rect.corner_radius.nw == 16
+                    && active.contains_rect(rect.rect) && rect.rect.width() >= 44.0)
+        }), "the selected destination has a tinted Material surface");
         let id = egui::Id::new(("connection-field", FIELD_CODE));
         let edit = window.ctx.read_response(id).unwrap().rect;
         assert!(edit.width() >= TOUCH && edit.height() >= TOUCH && edit.right() <= w);

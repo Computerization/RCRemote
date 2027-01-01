@@ -229,7 +229,9 @@ Two-device sessions, public NAT traversal, use on Mac hardware and a full cross-
 
 ## New in v1.8.1
 
-**Appearance** — Desktop clients use the Endfield interface with light, dark, and system themes.
+**Appearance** — Desktop clients use a Material-inspired interface with light, dark and system themes. Click a device preview to enter its desktop. The three-dot menu contains device details, remote update and removal. Removing a device also revokes its sign-in.
+
+**Virtual display on Windows x64** — On the host, open Settings and choose Configure Virtual Display. Setup includes the driver package. The first activation needs administrator approval and Windows may ask for driver approval. Off is the default. Auto adds a display when no monitor is present. A dummy plug counts as a monitor, so use the separate display mode if you plan to keep it. In Control Center, select the virtual display, then choose a resolution and target frame rate. The app matches an available refresh rate. Display refresh, captured frames and network delivery can differ. The app leaves the physical display's EDID unchanged.
 
 **Menu help** — Open Control Center in the session window and hover over any category or option. Disabled controls explain why they are unavailable. In Quality, choose one of the first three profiles at a time.
 

@@ -414,6 +414,23 @@ try {
                 Remove-BridgeService
                 if ([IO.File]::Exists($log)) { [IO.File]::Delete($log) }
                 Remove-HostFirewallRule
+                # Stop-BridgeService released the SWD handle. Never force removal
+                # of a package used by another application or take over its INF.
+                if ($InstallName -eq 'RCRemote') {
+                    $key = 'HKLM:\SOFTWARE\RCRemote\VirtualDisplay'
+                    if (Test-Path -LiteralPath $key) {
+                        $owned = Get-ItemPropertyValue -LiteralPath $key -Name OwnedInf -ErrorAction SilentlyContinue
+                        Remove-ItemProperty -LiteralPath $key -Name Mode -ErrorAction SilentlyContinue
+                        if ($owned -match '\Aoem[0-9]+\.inf\z') {
+                            $inf = Join-Path $env:SystemRoot "INF\$owned"
+                            if ([IO.File]::Exists($inf) -and
+                                (Get-FileHash -LiteralPath $inf -Algorithm SHA256).Hash -eq '2CB2BBF71A3174BC37E5E12BE245EB8B767B6B3AAC0AB2B36DA55CCC61F943B9') {
+                                & "$env:SystemRoot\System32\pnputil.exe" /delete-driver $owned | Out-Null
+                            }
+                        }
+                        Remove-ItemProperty -LiteralPath $key -Name OwnedInf -ErrorAction SilentlyContinue
+                    }
+                }
                 # Remove only the known machine-scope credentials. Never recurse
                 # through content writable by the enrolled account.
                 $prelogin = Join-Path $state 'prelogin'

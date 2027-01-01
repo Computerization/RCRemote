@@ -1,4 +1,5 @@
-use super::{button, text, tr, Agent, Duration};
+use super::{tr, Agent, Duration};
+use crate::gui::admin_panel::material::{self, Action, DialogFocus};
 use eframe::egui;
 use rcremote::hub::DeviceDetails;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -11,6 +12,7 @@ pub(in crate::gui) struct Dialog {
     pending: Option<Receiver<crate::hub::ManagementResult>>,
     confirm: bool,
     error: Option<String>,
+    focus: DialogFocus,
 }
 
 impl Dialog {
@@ -23,17 +25,22 @@ impl Dialog {
             details: None,
             confirm,
             error: None,
+            focus: DialogFocus::default(),
         }
     }
 
     pub(in crate::gui) fn show(&mut self, ctx: &egui::Context, agent: &Agent) -> Option<bool> {
         let state = &agent.state;
         if !state.signed_in || state.github_id != self.owner || state.settings.url != self.origin {
+            self.focus.restore(ctx);
             return Some(false);
         }
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
-                Ok(Ok(None)) => return Some(true),
+                Ok(Ok(None)) => {
+                    self.focus.restore(ctx);
+                    return Some(true);
+                }
                 Ok(Ok(Some(details))) => {
                     self.details = Some(details);
                     self.pending = None;
@@ -48,90 +55,190 @@ impl Dialog {
                 }
             }
         }
-        let mut close = false;
-        let mut refresh = false;
-        let pal = super::theme::palette();
-        let ink = super::theme::color(pal.ink);
-        let area = egui::Modal::default_area("manage-device".into()).fade_in(false);
-        let modal = egui::Modal::new("manage-device".into()).area(area)
-            .frame(egui::Frame::popup(&ctx.style()).fill(super::theme::color(pal.panel)).inner_margin(20).corner_radius(16))
-            .show(ctx, |ui| {
-                super::configure(ui);
-                ui.set_width((ctx.screen_rect().width() - 64.0).clamp(180.0, 536.0));
-                ui.style_mut().override_font_id = Some(super::Face::Body.id(16));
-                ui.horizontal(|ui| {
-                    ui.label(text(if self.confirm { tr!("删除设备", "Remove device") } else { tr!("设备信息", "Device info") }, 20, true));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        close = button(ui, tr!("关闭", "Close"), 76.0, false, true);
-                    });
-                });
-                ui.separator();
-                egui::ScrollArea::vertical().id_salt((&self.id, self.confirm)).auto_shrink([false, false]).max_height((ctx.screen_rect().height() - 136.0).clamp(96.0, if self.confirm { 340.0 } else { 510.0 })).show(ui, |ui| {
+        let initial_focus = self.focus.open(ctx);
+        let busy = self.pending.is_some();
+        let removing = busy && self.confirm && self.details.is_some();
+        let modal = material::modal("manage-device".into()).show(ctx, |ui| {
+            material::configure(ui);
+            let width = material::modal_width(ctx, 520.0);
+            ui.set_width(width);
+            material::heading(
+                ui,
+                if self.confirm {
+                    tr!("删除设备", "Remove device")
+                } else {
+                    tr!("设备信息", "Device info")
+                },
+                23.0,
+            );
+            ui.add_space(4.0);
+            let reserved_height = if width < 264.0 { 180.0 } else { 140.0 };
+            egui::ScrollArea::vertical()
+                .id_salt((&self.id, self.confirm))
+                .max_height((ctx.screen_rect().height() - reserved_height).clamp(36.0, 490.0))
+                .show(ui, |ui| {
                     if let Some(error) = &self.error {
-                        ui.label(error);
-                        refresh = button(ui, tr!("重新读取", "Retry"), 100.0, false, state.online);
-                    } else if self.pending.is_some() {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(if self.confirm && self.details.is_some() { tr!("正在撤销授权…", "Revoking access…") } else { tr!("正在读取配置…", "Loading device details…") });
-                        });
-                    } else if let Some(d) = &self.details {
-                        ui.label(text(&d.name, 19, true));
-                        ui.label(if d.online { tr!("在线", "Online") } else { tr!("离线，显示上次上报的配置", "Offline, last reported configuration") });
-                        ui.add_space(6.0);
-                        let mut field = |name: &str, value: &str| {
-                            ui.horizontal_top(|ui| {
-                                ui.allocate_ui(egui::vec2(98.0, 18.0), |ui| { ui.label(text(name,16,true).color(ink)); });
-                                ui.add(egui::Label::new(text(value,16,false).color(ink)).wrap().selectable(true));
-                            });
-                        };
-                        field(tr!("所属账号", "Account"), &format!("@{}", state.account));
-                        field(tr!("设备标识", "Device ID"), &d.id);
-                        if !self.confirm {
-                            if let Some(at) = d.last_seen { field(tr!("最近在线", "Last seen"), &age(at)); }
-                            if !d.version.is_empty() { field("RCRemote", &format!("v{}", d.version)); }
-                            if let Some(protocol) = d.protocol { field(tr!("协议版本", "Protocol"), &protocol.to_string()); }
-                            if let Some(enabled) = d.can_host {
-                                field(tr!("允许被控", "Hosting"), if enabled { tr!("是", "Yes") } else { tr!("否", "No") });
-                            }
-                            if let Some(h) = &d.hardware {
-                                let unknown = tr!("未上报", "Unavailable");
-                                for (key, value) in [(tr!("操作系统", "System"), &h.platform), ("CPU", &h.cpu),
-                                    ("GPU", &h.gpu), (tr!("显示模式", "Display"), &h.display)] {
-                                    field(key, if value.is_empty() { unknown } else { value });
-                                }
-                                if h.memory_mib > 0 { field(tr!("内存", "RAM"), &format!("{:.1} GiB", h.memory_mib as f64 / 1024.0)); }
-                            } else {
-                                ui.label(tr!("暂无硬件信息，请将设备更新到 v1.9.19 或更高版本后联网同步。", "Hardware details require an online sync from v1.9.19 or later."));
-                            }
-                        }
-                        ui.add_space(8.0);
-                        ui.separator();
-                        if self.confirm {
-                            ui.label(text(tr!("删除这台设备并强制退登？", "Remove this device and sign it out?"), 16, true));
-                            ui.label(tr!("将撤销授权并结束组织连接。新版客户端会退出对应的 RCRemote 账号，离线设备下次联网时生效。不会删除电脑上的文件。", "Revokes organization access and sessions. Updated clients sign out of the matching RCRemote account on their next sync. Local files stay intact."));
-                        }
+                        material::notice(ui, error, true);
+                    } else if let Some(details) = &self.details {
+                        device_details(ui, details, &state.account, self.confirm);
+                    }
+                    if busy {
                         ui.horizontal_wrapped(|ui| {
-                            if self.confirm {
-                                close |= button(ui, tr!("取消", "Cancel"), 88.0, false, true);
+                            ui.spinner();
+                            ui.label(if removing {
+                                tr!("正在撤销授权…", "Revoking access…")
                             } else {
-                                refresh = button(ui, tr!("刷新", "Refresh"), 88.0, false, state.online);
-                                return;
-                            }
-                            let label = tr!("确认删除并退登", "Remove and sign out");
-                            let danger = egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE))
-                                .fill(egui::Color32::from_rgb(177, 43, 53)).min_size(egui::vec2(136.0, 36.0)).corner_radius(8);
-                            if ui.add_enabled(state.online, danger).clicked() {
-                                self.pending = Some(agent.manage_device(self.id.clone(), d.online, true));
-                            }
+                                tr!("正在读取设备信息…", "Loading device details…")
+                            });
                         });
+                    } else if !state.online {
+                        material::supporting(
+                            ui,
+                            tr!(
+                                "组织服务离线，恢复连接后可继续操作。",
+                                "Reconnect to the organization service to continue."
+                            ),
+                        );
                     }
                 });
-            });
-        if refresh {
-            *self = Self::new(agent, self.id.clone(), self.confirm);
+            ui.add_space(4.0);
+            ui.separator();
+            material::dialog_actions(ui, |ui| {
+                if !busy {
+                    if self.error.is_some() || !self.confirm {
+                        let label = if self.error.is_some() {
+                            tr!("重新读取", "Retry")
+                        } else {
+                            tr!("刷新", "Refresh")
+                        };
+                        if material::button(ui, label, Action::Text, state.online).clicked() {
+                            self.pending = Some(agent.manage_device(self.id.clone(), false, false));
+                            self.details = None;
+                            self.error = None;
+                        }
+                    } else if let Some(details) = &self.details {
+                        if material::button(
+                            ui,
+                            tr!("确认删除并退登", "Remove and sign out"),
+                            Action::Danger,
+                            state.online,
+                        )
+                        .clicked()
+                        {
+                            self.pending =
+                                Some(agent.manage_device(self.id.clone(), details.online, true));
+                        }
+                    }
+                }
+                let dismiss_label = if self.confirm {
+                    tr!("取消", "Cancel")
+                } else {
+                    tr!("关闭", "Close")
+                };
+                let dismiss = material::button(ui, dismiss_label, Action::Text, !removing);
+                if initial_focus {
+                    dismiss.request_focus();
+                }
+                dismiss.clicked()
+            })
+        });
+        if !removing && (modal.inner || modal.should_close()) {
+            self.focus.restore(ctx);
+            return Some(false);
         }
-        (close || modal.should_close()).then_some(false)
+        None
+    }
+}
+
+fn device_details(ui: &mut egui::Ui, details: &DeviceDetails, account: &str, confirm: bool) {
+    ui.horizontal_top(|ui| {
+        material::monitor_icon(ui);
+        ui.vertical(|ui| {
+            let name = if details.name.is_empty() {
+                &details.id
+            } else {
+                &details.name
+            };
+            material::heading(ui, name.as_str(), 19.0);
+            material::supporting(
+                ui,
+                if details.online {
+                    tr!("在线", "Online")
+                } else {
+                    tr!(
+                        "离线，显示上次上报的配置",
+                        "Offline, last reported configuration"
+                    )
+                },
+            );
+        });
+    });
+    ui.add_space(6.0);
+    material::detail(ui, tr!("所属账号", "Account"), &format!("@{account}"));
+    material::detail(ui, tr!("设备标识", "Device ID"), &details.id);
+    if confirm {
+        ui.add_space(10.0);
+        material::heading(
+            ui,
+            tr!(
+                "删除这台设备并强制退登？",
+                "Remove this device and sign it out?"
+            ),
+            17.0,
+        );
+        ui.label(tr!(
+            "将撤销授权并结束组织连接。新版客户端会退出对应的 RCRemote 账号，离线设备下次联网时生效。不会删除电脑上的文件。",
+            "Revokes organization access and sessions. Updated clients sign out of the matching RCRemote account on their next sync. Local files stay intact."
+        ));
+        return;
+    }
+    if let Some(at) = details.last_seen {
+        material::detail(ui, tr!("最近在线", "Last seen"), &age(at));
+    }
+    if !details.version.is_empty() {
+        material::detail(ui, "RCRemote", &format!("v{}", details.version));
+    }
+    if let Some(version) = details.protocol {
+        material::detail(ui, tr!("协议版本", "Protocol"), &version.to_string());
+    }
+    if let Some(enabled) = details.can_host {
+        material::detail(
+            ui,
+            tr!("允许被控", "Hosting"),
+            if enabled {
+                tr!("是", "Yes")
+            } else {
+                tr!("否", "No")
+            },
+        );
+    }
+    ui.add_space(10.0);
+    material::heading(ui, tr!("硬件", "Hardware"), 17.0);
+    if let Some(hardware) = &details.hardware {
+        let unknown = tr!("未上报", "Unavailable");
+        for (label, value) in [
+            (tr!("操作系统", "System"), &hardware.platform),
+            ("CPU", &hardware.cpu),
+            ("GPU", &hardware.gpu),
+            (tr!("显示模式", "Display"), &hardware.display),
+        ] {
+            material::detail(ui, label, if value.is_empty() { unknown } else { value });
+        }
+        if hardware.memory_mib > 0 {
+            material::detail(
+                ui,
+                tr!("内存", "RAM"),
+                &format!("{:.1} GiB", hardware.memory_mib as f64 / 1024.0),
+            );
+        }
+    } else {
+        material::supporting(
+            ui,
+            tr!(
+                "暂无硬件信息，请将设备更新到 v1.9.19 或更高版本后联网同步。",
+                "Hardware details require an online sync from v1.9.19 or later."
+            ),
+        );
     }
 }
 
@@ -169,6 +276,7 @@ mod tests {
             pending: None,
             error: None,
             confirm: false,
+            focus: DialogFocus::default(),
             details: Some(DeviceDetails {
                 id: "desk".into(),
                 name: "Office".into(),
@@ -197,7 +305,7 @@ mod tests {
         draw();
         draw();
         let out = draw();
-        for label in ["设备信息", "Office", "@owner", "v1.9.20"] {
+        for label in ["设备信息", "Office", "@owner", "v1.9.20", "关闭", "刷新"] {
             assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
                 if t.galley.text()==label && s.clip_rect.contains_rect(t.visual_bounding_rect()) && t.fallback_color.a()==255)), "{label}");
         }

@@ -14,6 +14,7 @@ pub mod view;
 
 mod admin_panel;
 mod diagnostic_settings;
+pub(crate) mod dropdown;
 #[cfg(windows)]
 mod file_picker;
 #[cfg(windows)]
@@ -41,6 +42,7 @@ mod session {
 mod session_preferences;
 #[path = "session.rs"]
 mod session_state;
+mod virtual_display_settings;
 #[cfg(windows)]
 mod windows;
 

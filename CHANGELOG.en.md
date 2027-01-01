@@ -4,6 +4,12 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.22
+
+- **Desktop interface**　Material-inspired navigation, connection forms, settings, administration and Control Center with consistent focus and selection states in light and dark modes.
+- **Devices**　Enter the desktop directly from a landscape preview. Device actions, account menus and Control Center use full-row choices with icons.
+- **Windows x64 virtual display**　Setup includes an optional driver. Choose Off, Auto when headless or Always add a separate display. First use requires administrator rights and Windows driver approval. The selected virtual display follows the resolution and target frame rate within available modes.
+
 ## v1.9.21
 
 - **Windows motion interpolation.** Preserve whole pixels for integer motion and resample confirmed half-pixel translations. Check neighboring motion and color agreement. Occlusions and uncertain matches fall back to the latest real picture to reduce ghosting during window drags.

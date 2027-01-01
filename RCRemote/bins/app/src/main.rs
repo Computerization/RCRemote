@@ -42,6 +42,9 @@ fn main() {
     {
         let first = std::env::args().nth(1);
         match first.as_deref() {
+            Some("--configure-virtual-display") => {
+                std::process::exit(rcr::virtual_display::configure_elevated(std::env::args().nth(2).as_deref()));
+            }
             Some("--secure-desktop-service") => {
                 std::process::exit(rcr::secure_service::dispatch());
             }

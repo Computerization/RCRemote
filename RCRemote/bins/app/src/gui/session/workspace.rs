@@ -1,4 +1,7 @@
-use super::{button, chrome, theme, CanvasInput, Context, RemoteInput, Section, Session};
+use super::{
+    chrome, menu, theme, track_menu_navigation, CanvasInput, Context, MenuIcon, MenuRow, RemoteInput,
+    Section, Session,
+};
 use crate::{
     tr,
     window_workspace::{Latest, Picture, Update, MAX_EXTRA_WINDOWS},
@@ -298,6 +301,7 @@ impl Session {
             handle.resize_window(window.epoch, size);
         }
         let fullscreen = ctx.input(|i| i.viewport().fullscreen == Some(true));
+        track_menu_navigation(ctx);
         let shortcuts = egui::Modifiers::CTRL | egui::Modifiers::ALT;
         if ctx.input_mut(|input| input.consume_key(shortcuts, egui::Key::F11)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
@@ -305,9 +309,9 @@ impl Session {
         if ctx.input_mut(|input| input.consume_key(shortcuts, egui::Key::Space)) {
             window.menu = !window.menu;
         }
-        if window.menu
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
+        let escape = window.menu
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if escape {
             window.menu = false;
         }
         if !fullscreen {
@@ -322,6 +326,10 @@ impl Session {
             window.texture.is_some(),
             None,
         );
+        if escape {
+            dock.request_focus();
+            ctx.request_repaint();
+        }
         if dock.clicked() {
             window.menu = !window.menu;
         }
@@ -369,10 +377,14 @@ impl Session {
                         if window.paused && self.desktop_available && self.secure_desktop.is_none()
                         {
                             if let Some(handle) = &self.handle {
-                                if ui
-                                    .button(tr!("恢复远端窗口", "Restore remote window"))
-                                    .clicked()
-                                {
+                                let restore = MenuRow {
+                                    icon: MenuIcon::Refresh,
+                                    width: 196.0,
+                                    label_rows: 2,
+                                    style: menu::RowStyle::Filled,
+                                    ..Default::default()
+                                };
+                                if restore.show(ui, tr!("恢复远端窗口", "Restore remote window"), "", false, true).clicked() {
                                     handle.restore_window(request);
                                 }
                             }
@@ -390,18 +402,22 @@ impl Session {
                 .constrain_to(bounds)
                 .fade_in(false)
                 .show(ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(theme::color(palette.panel))
-                        .corner_radius(16)
-                        .stroke(egui::Stroke::new(1.0_f32, theme::color(palette.rule)))
+                    menu::panel_frame(palette)
                         .inner_margin(8)
                         .show(ui, |ui| {
                             ui.set_width(178.0);
-                            if button(
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            let windows = MenuRow {
+                                icon: MenuIcon::Window,
+                                height: 36.0,
+                                style: menu::RowStyle::Tonal,
+                                ..Default::default()
+                            };
+                            let action = |icon| MenuRow { icon, height: 36.0, ..Default::default() };
+                            if windows.show(
                                 ui,
                                 tr!("远端窗口列表", "Remote windows"),
                                 "",
-                                true,
                                 false,
                                 true,
                             )
@@ -416,17 +432,16 @@ impl Session {
                             } else {
                                 tr!("全屏", "Full screen")
                             };
-                            if button(ui, label, "Ctrl+Alt+F11", true, false, true).clicked() {
+                            if action(MenuIcon::Fullscreen).show(ui, label, "Ctrl+Alt+F11", false, true).clicked() {
                                 window.menu = false;
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
                                     !fullscreen,
                                 ));
                             }
-                            if button(
+                            if action(MenuIcon::Minimize).show(
                                 ui,
                                 tr!("最小化视图", "Minimize view"),
                                 "",
-                                true,
                                 false,
                                 true,
                             )
@@ -435,7 +450,7 @@ impl Session {
                                 window.menu = false;
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                             }
-                            if button(ui, tr!("关闭视图", "Close view"), "", true, false, true)
+                            if action(MenuIcon::Close).show(ui, tr!("关闭视图", "Close view"), "", false, true)
                                 .clicked()
                             {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);

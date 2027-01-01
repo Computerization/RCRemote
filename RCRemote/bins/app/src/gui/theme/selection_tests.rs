@@ -1,9 +1,9 @@
-use super::*;
 use super::super::{color, DARK, LIGHT};
+use super::*;
 use egui::vec2;
 
 #[test]
-fn client_uses_endfield_in_both_color_modes() {
+fn client_uses_material_palette_in_both_color_modes() {
     let style = theme_style();
     assert_eq!(style, ThemeStyle::Endfield);
     assert_eq!(style.palette(false).paper, LIGHT.paper);
@@ -79,4 +79,27 @@ fn native_widgets_switch_in_both_appearances_and_restore_the_original_styles() {
     let mut style = egui::Style::default();
     apple::configure(&mut style, false, true);
     assert_eq!(style.animation_time, 0.0);
+}
+
+#[test]
+fn material_native_controls_match_the_canvas_in_both_modes() {
+    for dark in [false, true] {
+        let p = ThemeStyle::Endfield.palette(dark);
+        let mut style = egui::Style::default();
+        material(&mut style, dark);
+        let v = style.visuals;
+        assert_eq!(v.panel_fill, color(p.paper));
+        assert_eq!(v.window_fill, color(p.panel));
+        assert_eq!(v.selection.stroke.color, color(p.ink));
+        for surface in [p.paper, p.panel, p.chip, p.bar_chip] {
+            assert!(contrast(p.ink, surface) >= 4.5);
+            assert!(contrast(p.ink2, surface) >= 4.5);
+            assert!(contrast(p.trace, surface) >= 3.0);
+        }
+        assert_ne!(
+            v.widgets.inactive.weak_bg_fill,
+            v.widgets.hovered.weak_bg_fill
+        );
+        assert_eq!(v.widgets.active.expansion, 0.0);
+    }
 }

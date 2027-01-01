@@ -1,4 +1,4 @@
-use super::{button, chrome, row, CanvasInput, Context, RemoteInput, RichText, Section, Session, Ui};
+use super::{chrome, menu, theme, CanvasInput, Context, MenuIcon, MenuRow, RemoteInput, RichText, Section, Session, Ui};
 use crate::client::FrameInfo;
 use crate::tr;
 use eframe::egui;
@@ -423,18 +423,25 @@ impl Session {
     }
 
     pub(super) fn window_picker(&mut self, ui: &mut Ui, height: f32) {
+        let top = ui.next_widget_position().y;
         ui.horizontal(|ui| {
-            ui.heading(tr!("会话视图", "Session view"));
+            ui.heading(RichText::new(tr!("会话视图", "Session view")).font(theme::Face::Bold.id(18)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.window_view.available {
-                    let refresh = button(
+                    let refresh = MenuRow {
+                        icon: MenuIcon::Refresh,
+                        width: 100.0,
+                        height: 36.0,
+                        style: menu::RowStyle::Outlined,
+                        ..Default::default()
+                    };
+                    let refresh = refresh.show(
                         ui,
                         tr!("刷新", "Refresh"),
                         tr!(
                             "重新读取远端已打开的窗口。",
                             "Reload open windows on the remote device."
                         ),
-                        true,
                         false,
                         true,
                     );
@@ -446,7 +453,11 @@ impl Session {
         });
         ui.add_space(6.0);
         let desktop = !self.window_view.scoped();
-        if row(
+        let desktop_row = MenuRow {
+            icon: MenuIcon::Display,
+            ..Default::default()
+        };
+        if desktop_row.show(
             ui,
             tr!("远程桌面", "Remote desktop"),
             tr!(
@@ -455,7 +466,7 @@ impl Session {
             ),
             desktop,
             self.connected(),
-        ) {
+        ).clicked() {
             if desktop {
                 self.menu = None;
             } else {
@@ -483,17 +494,21 @@ impl Session {
                     ));
                 }
                 let choice = egui::ScrollArea::vertical()
-                    .max_height((height - 130.0).max(64.0))
+                    .max_height((height - (ui.next_widget_position().y - top)).max(44.0))
                     .show(ui, |ui| {
                         entries.iter().find_map(|(id, title)| {
                             ui.push_id(id, |ui| {
-                                row(
+                                let item = MenuRow {
+                                    icon: MenuIcon::Window,
+                                    ..Default::default()
+                                };
+                                item.show(
                                     ui,
                                     title,
                                     title,
                                     Some(*id) == current || self.workspace.contains_app(*id),
                                     self.handover.is_none(),
-                                )
+                                ).clicked()
                             })
                             .inner
                             .then_some(*id)

@@ -1,4 +1,5 @@
 use super::api::{Command, Policy, Relay, Versions};
+use super::material::{self, Action, DialogFocus};
 use crate::tr;
 use eframe::egui::{self, Context, Ui};
 use reqwest::Method;
@@ -16,6 +17,8 @@ pub(super) struct Editor {
     form: Form,
     pub success: &'static str,
     pub error: Option<String>,
+    danger: bool,
+    focus: DialogFocus,
 }
 
 enum Form {
@@ -59,7 +62,14 @@ impl Editor {
             },
             success,
             error: None,
+            danger: false,
+            focus: DialogFocus::default(),
         }
+    }
+
+    pub(super) fn dangerous(mut self) -> Self {
+        self.danger = true;
+        self
     }
 
     pub(super) fn policy(policy: &Policy) -> Self {
@@ -73,6 +83,8 @@ impl Editor {
             },
             success: tr!("已保存组织策略。", "Organization policy saved."),
             error: None,
+            danger: false,
+            focus: DialogFocus::default(),
         }
     }
 
@@ -85,6 +97,8 @@ impl Editor {
             },
             success: tr!("已保存节点设置。", "Relay settings saved."),
             error: None,
+            danger: false,
+            focus: DialogFocus::default(),
         }
     }
 
@@ -102,6 +116,8 @@ impl Editor {
                 "Update scheduled. The relay will install it when idle."
             ),
             error: None,
+            danger: false,
+            focus: DialogFocus::default(),
         }
     }
 
@@ -124,6 +140,7 @@ impl Editor {
         command.prepare_removal = false;
         command.body = Some(json!({ "confirmation": confirmation }));
         self.title = tr!("永久移除中继  2/2", "Permanently remove relay  2/2").into();
+        self.danger = true;
         *label = tr!("永久移除", "Remove permanently");
         *description = format!(
             "{}\n{}",
@@ -133,13 +150,18 @@ impl Editor {
     }
 
     pub(super) fn draw(&mut self, ctx: &Context, busy: bool) -> Event {
-        let result = egui::Modal::new(egui::Id::new("organization-management-edit")).show(ctx, |ui| {
-            ui.set_width(ctx.screen_rect().width().min(550.0) - 36.0);
-            ui.heading(&self.title);
+        let initial_focus = self.focus.open(ctx);
+        let result = material::modal(egui::Id::new("organization-management-edit")).show(ctx, |ui| {
+            material::configure(ui);
+            ui.set_width(material::modal_width(ctx, 520.0));
+            material::heading(ui, self.title.as_str(), 23.0);
+            ui.add_space(4.0);
             let mut event = Event::Stay;
             let mut label = tr!("保存", "Save");
             let mut can_submit = true;
-            egui::ScrollArea::vertical().max_height((ctx.screen_rect().height() - 180.0).max(140.0))
+            egui::ScrollArea::vertical()
+                .id_salt("editor-body")
+                .max_height((ctx.screen_rect().height() - 156.0).clamp(36.0, 460.0))
                 .show(ui, |ui| {
                     ui.add_enabled_ui(!busy, |ui| match &mut self.form {
                         Form::Confirm { description, label: action_label, .. } => {
@@ -147,21 +169,24 @@ impl Editor {
                             label = action_label;
                         }
                         Form::Policy { values, presets, vip_ids, .. } => {
-                            ui.label(tr!("设置应用于新的中继带宽申请。", "Settings apply to new relay bandwidth requests."));
-                            form_grid(ui, "relay-policy-fields", |ui| {
+                            material::supporting(ui, tr!("设置应用于新的中继带宽申请。", "Settings apply to new relay bandwidth requests."));
+                            ui.push_id("relay-policy-fields", |ui| {
                                 number(ui, tr!("带宽准入上限 (%)", "Bandwidth admission limit (%)"), &mut values.admission_percent);
                                 number(ui, tr!("预留余量 (%)", "Reserved headroom (%)"), &mut values.headroom_percent);
                                 field(ui, tr!("码率档位 (Mbps)", "Bitrate presets (Mbps)"), presets);
                             });
                             ui.collapsing(tr!("VIP 成员 GitHub ID", "VIP member GitHub IDs"), |ui| {
-                                ui.add(egui::TextEdit::multiline(vip_ids).desired_rows(2).desired_width(f32::INFINITY));
+                                let field_label = material::supporting(ui, tr!("用逗号分隔 ID", "Separate IDs with commas"));
+                                ui.add(egui::TextEdit::multiline(vip_ids)
+                                    .desired_rows(2).desired_width(ui.available_width()).margin(egui::Margin::same(8)))
+                                    .labelled_by(field_label.id);
                             });
                         }
                         Form::Relay { values, .. } => relay_fields(ui, values),
                         Form::Queue { installed, selected, releases, .. } => {
                             label = tr!("安排更新", "Schedule update");
                             let current = installed.as_deref().unwrap_or("—");
-                            ui.label(format!("{} {current}", tr!("已安装", "Installed")));
+                            material::detail(ui, tr!("已安装版本", "Installed version"), current);
                             if let Some(releases) = releases {
                                 let current = rcremote::relay_update::stable_version(current);
                                 let mut count = 0;
@@ -171,8 +196,11 @@ impl Editor {
                                         continue;
                                     }
                                     count += 1;
-                                    ui.selectable_value(selected, Some(release.version.clone()),
-                                        format!("v{}  {}", release.version, release.published_at.split('T').next().unwrap_or_default()));
+                                    let label = format!("v{}  {}", release.version,
+                                        release.published_at.split('T').next().unwrap_or_default());
+                                    if material::selectable(ui, &label, selected.as_ref() == Some(&release.version), ui.available_width()).clicked() {
+                                        *selected = Some(release.version.clone());
+                                    }
                                     if selected.as_ref() == Some(&release.version) {
                                         if let Some(notes) = &release.notes {
                                             ui.collapsing(tr!("发行说明", "Release notes"), |ui| { ui.label(notes); });
@@ -183,41 +211,52 @@ impl Editor {
                                     ui.label(tr!("没有比已安装版本更新的正式版本。", "No stable release is newer than the installed version."));
                                 }
                             }
-                            if ui.button(tr!("查询正式版本", "Check stable releases")).clicked() {
+                            if material::secondary(ui, tr!("查询正式版本", "Check stable releases")).clicked() {
                                 event = Event::Versions;
                             }
                             can_submit = selected.is_some();
                         }
                     });
+                    if let Some(error) = &self.error {
+                        material::notice(ui, error, true);
+                    }
+                    if busy {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spinner();
+                            ui.label(tr!("等待组织服务响应", "Waiting for the organization service"));
+                        });
+                    }
                 });
-            if let Some(error) = &self.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            if busy {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(tr!("等待组织服务响应", "Waiting for the organization service"));
-                });
-            }
+            ui.add_space(4.0);
             ui.separator();
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!busy && can_submit, egui::Button::new(label)).clicked() {
+            material::dialog_actions(ui, |ui| {
+                let action = if self.danger { Action::Danger } else { Action::Primary };
+                if material::button(ui, label, action, !busy && can_submit).clicked() {
                     match self.command() {
                         Ok(command) => event = Event::Submit(command),
                         Err(message) => self.error = Some(message.into()),
                     }
                 }
-                if ui.add_enabled(!busy, egui::Button::new(tr!("取消", "Cancel"))).clicked() {
+                let cancel = material::button(ui, tr!("取消", "Cancel"), Action::Text, !busy);
+                if initial_focus {
+                    cancel.request_focus();
+                }
+                if cancel.clicked() {
                     event = Event::Close;
                 }
             });
             event
         });
-        if !busy && result.should_close() {
-            Event::Close
-        } else {
-            result.inner
+        let allow_backdrop = matches!(&self.form, Form::Confirm { .. });
+        if matches!(&result.inner, Event::Close)
+            || (!busy
+                && (allow_backdrop || !result.backdrop_response.clicked())
+                && result.should_close())
+        {
+            self.focus.restore(ctx);
+            return Event::Close;
         }
+        result.inner
     }
 
     fn command(&self) -> Result<Command, &'static str> {
@@ -344,7 +383,7 @@ fn relay_fields(ui: &mut Ui, relay: &mut Relay) {
         &mut relay.allow_updates,
         tr!("允许托管更新", "Allow managed updates"),
     );
-    form_grid(ui, "relay-capacity-fields", |ui| {
+    ui.push_id("relay-capacity-fields", |ui| {
         number(
             ui,
             tr!("入口带宽 (Mbps)", "Ingress (Mbps)"),
@@ -368,7 +407,7 @@ fn relay_fields(ui: &mut Ui, relay: &mut Relay) {
     });
     ui.collapsing(tr!("名称和位置", "Name and location"), |ui| {
         let node = &mut relay.node;
-        form_grid(ui, "relay-display-fields", |ui| {
+        ui.push_id("relay-display-fields", |ui| {
             field(
                 ui,
                 tr!("国家或地区代码", "Country or territory code"),
@@ -398,31 +437,46 @@ fn relay_fields(ui: &mut Ui, relay: &mut Relay) {
             );
             let mut sequence = node.display.sequence.map_or(0, std::num::NonZeroU16::get);
             let min = u16::from(sequence > 0);
-            let label = ui.label(tr!("显示顺序", "Display order"));
-            ui.add(egui::DragValue::new(&mut sequence).range(min..=u16::MAX))
-                .labelled_by(label.id);
-            ui.end_row();
+            control(ui, tr!("显示顺序", "Display order"), |ui| {
+                ui.add(egui::DragValue::new(&mut sequence).range(min..=u16::MAX))
+            });
             node.display.sequence = std::num::NonZeroU16::new(sequence);
         });
     });
 }
 
-fn form_grid(ui: &mut Ui, id: &str, content: impl FnOnce(&mut Ui)) {
-    egui::Grid::new(id)
-        .num_columns(2)
-        .spacing([12.0, 8.0])
-        .show(ui, content);
-}
-
 fn field(ui: &mut Ui, label: &str, value: &mut String) {
-    let label = ui.label(label);
-    ui.add(egui::TextEdit::singleline(value).desired_width(210.0))
-        .labelled_by(label.id);
-    ui.end_row();
+    control(ui, label, |ui| {
+        ui.add(
+            egui::TextEdit::singleline(value)
+                .desired_width(ui.available_width())
+                .margin(egui::Margin::symmetric(10, 7)),
+        )
+    });
 }
 
 fn number<T: egui::emath::Numeric>(ui: &mut Ui, label: &str, value: &mut T) {
-    let label = ui.label(label);
-    ui.add(egui::DragValue::new(value)).labelled_by(label.id);
-    ui.end_row();
+    control(ui, label, |ui| ui.add(egui::DragValue::new(value)));
+}
+
+fn control(ui: &mut Ui, label: &str, draw: impl FnOnce(&mut Ui) -> egui::Response) {
+    if ui.available_width() < 350.0 {
+        let label = material::supporting(ui, label);
+        draw(ui).labelled_by(label.id);
+    } else {
+        let width = (ui.available_width() * 0.43).min(212.0);
+        ui.horizontal_top(|ui| {
+            let label = ui
+                .allocate_ui_with_layout(
+                    egui::vec2(width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(width);
+                        material::supporting(ui, label)
+                    },
+                )
+                .inner;
+            draw(ui).labelled_by(label.id);
+        });
+    }
 }

@@ -27,7 +27,7 @@ impl Controller {
             &state.devices, &state.boot_devices, &state.offline_devices, sessions,
         );
         let mut open = None;
-        group(ui, tr!("设备列表", "Devices"), |ui| {
+        widgets::card(ui, |ui| {
             if devices.is_empty() {
                 ui.label(if state.online {
                     tr!("暂无其他设备", "No other devices")
@@ -48,9 +48,10 @@ impl Controller {
         widgets::card(ui, |ui| {
             let field = self.apple_editor(ui, FIELD_CODE, tr!("设备连接码", "Device Connection Code"), tr!("输入或粘贴连接码", "Enter or paste a connection code"));
             let pending = self.snapshot.connecting;
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 if pending {
-                    self.apple_button(ui, tr!("取消连接", "Cancel Connection"), Action::CancelConnect, true, true);
+                    self.apple_button(ui, tr!("取消连接", "Cancel Connection"), Action::CancelConnect, true, false);
                 } else {
                     self.apple_button(
                         ui,
@@ -78,9 +79,9 @@ impl Controller {
             });
             let code = self.fields[FIELD_CODE].trim();
             if code.starts_with(rcremote::hub::JOIN_PREFIX) {
-                ui.label(tr!("组织接入码", "Organization Join Code"));
+                ui.strong(tr!("组织接入码", "Organization Join Code"));
             } else if rcremote::relay::is_invitation(code) {
-                ui.label(tr!("中继接入码", "Relay Join Code"));
+                ui.strong(tr!("中继接入码", "Relay Join Code"));
             }
             for line in &self.snapshot.preview {
                 ui.label(line);
@@ -91,7 +92,7 @@ impl Controller {
     pub(super) fn apple_local(&mut self, ui: &mut Ui) {
         let host = self.snapshot.settings_platform == SettingsPlatform::Windows;
         group(ui, tr!("远程访问", "Remote Access"), |ui| {
-            ui.label(&self.snapshot.host_status);
+            ui.strong(&self.snapshot.host_status);
             if let Some(message) = self.snapshot.host_notice {
                 notice(ui, message);
             }

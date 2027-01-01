@@ -75,6 +75,7 @@ mod widgets;
 use widgets::{button, group, notice};
 const TOUCH: f32 = 44.0;
 const SIDEBAR_BREAKPOINT: f32 = 744.0;
+const SIDEBAR_WIDTH: f32 = 192.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Home {
@@ -101,6 +102,7 @@ pub(super) struct Navigation {
     node_from_local: bool,
     profile: Option<profile::Draft>,
     leave_organization: bool,
+    leave_opener: Option<egui::Id>,
 }
 
 impl Navigation {
@@ -109,6 +111,7 @@ impl Navigation {
             self.home = None;
             self.profile = None;
             self.leave_organization = false;
+            self.leave_opener = None;
             self.joined = Some(joined);
         }
         *self.home.get_or_insert(if joined && !has_code {
@@ -131,13 +134,19 @@ impl Controller {
             || self.apple_navigation.leave_organization
             || self.snapshot.update_prompt.is_some();
         locked |= self.apple_toolbar(ctx, locked);
-        let visuals = ctx.style().visuals.clone();
+        let p = theme::palette();
         if split {
             egui::SidePanel::left("apple-sidebar")
                 .resizable(false)
-                .exact_width(200.0)
-                .frame(Frame::NONE.fill(visuals.window_fill).inner_margin(16))
+                .exact_width(SIDEBAR_WIDTH)
+                .show_separator_line(true)
+                .frame(
+                    Frame::NONE
+                        .fill(theme::color(p.panel))
+                        .inner_margin(egui::Margin::symmetric(12, 20)),
+                )
                 .show(ctx, |ui| {
+                    widgets::style(ui);
                     if locked {
                         ui.disable();
                     }
@@ -145,8 +154,10 @@ impl Controller {
                 });
         } else {
             egui::TopBottomPanel::bottom("apple-tab-bar")
-                .frame(Frame::NONE.fill(visuals.window_fill).inner_margin(8))
+                .show_separator_line(true)
+                .frame(Frame::NONE.fill(theme::color(p.panel)).inner_margin(8))
                 .show(ctx, |ui| {
+                    widgets::style(ui);
                     if locked {
                         ui.disable();
                     }
@@ -157,10 +168,11 @@ impl Controller {
         egui::CentralPanel::default()
             .frame(
                 Frame::NONE
-                    .fill(visuals.panel_fill)
+                    .fill(theme::color(p.paper))
                     .inner_margin(if split { 24 } else { 16 }),
             )
             .show(ctx, |ui| {
+                widgets::style(ui);
                 if locked {
                     ui.disable();
                 }
@@ -200,13 +212,16 @@ impl Controller {
 
     fn apple_toolbar(&mut self, ctx: &Context, locked: bool) -> bool {
         let mut account_input = organization::Page::menu_open(ctx);
+        let p = theme::palette();
         egui::TopBottomPanel::top("apple-toolbar")
+            .show_separator_line(true)
             .frame(
                 Frame::NONE
-                    .fill(ctx.style().visuals.window_fill)
+                    .fill(theme::color(p.panel))
                     .inner_margin(egui::Margin::symmetric(16, 8)),
             )
             .show(ctx, |ui| {
+                widgets::style(ui);
                 if locked {
                     ui.disable();
                 }
@@ -267,7 +282,7 @@ impl Controller {
                                 ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::hover());
                             crate::gui::paint_app_icon(ui.painter(), mark);
                         }
-                        ui.label(RichText::new("RCRemote").size(22.0).strong());
+                        ui.label(RichText::new("RCRemote").size(20.0).strong());
                     },
                 );
             });
@@ -301,7 +316,24 @@ impl Controller {
                 Page::RelayHost => tr!("中继接入", "Relay Access"),
                 _ => unreachable!(),
             };
-            ui.heading(RichText::new(title).size(28.0).strong());
+            let title = RichText::new(title).size(28.0).strong();
+            if cfg!(windows)
+                && page == Page::Settings
+                && self.snapshot.settings_platform == crate::gui::state::SettingsPlatform::Windows
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading(title);
+                    self.apple_button(
+                        ui,
+                        crate::gui::virtual_display_settings::configure_label(),
+                        Action::ConfigureVirtualDisplay,
+                        true,
+                        false,
+                    );
+                });
+            } else {
+                ui.heading(title);
+            }
             organization::control_banner(ui, &self.snapshot);
             match page {
                 Page::Home => match home {
@@ -370,26 +402,19 @@ impl Controller {
         label: &str,
         hint: &str,
     ) -> egui::Response {
-        let caption = ui.label(label);
         let editable = ui.is_enabled()
             && !self.backend.field_read_only(index)
             && !(index == FIELD_CODE && self.snapshot.connecting);
-        let width = ui.available_width();
-        let r = ui
-            .add_enabled(
-                editable,
-                egui::TextEdit::singleline(&mut self.fields[index])
-                    .id(egui::Id::new(("connection-field", index)))
-                    .password(matches!(index, FIELD_CODE | FIELD_INVITATION))
-                    .interactive(editable)
-                    .hint_text(hint)
-                    .char_limit(768)
-                    .desired_width(width)
-                    .min_size(vec2(width, TOUCH))
-                    .margin(egui::Margin::symmetric(12, 0))
-                    .vertical_align(Align::Center),
-            )
-            .labelled_by(caption.id);
+        let r = widgets::text_field(
+            ui,
+            label,
+            egui::TextEdit::singleline(&mut self.fields[index])
+                .id(egui::Id::new(("connection-field", index)))
+                .password(matches!(index, FIELD_CODE | FIELD_INVITATION))
+                .hint_text(RichText::new(hint).color(theme::color(theme::palette().ink2)))
+                .char_limit(768),
+            editable,
+        );
         if r.changed() {
             self.status.clear();
             self.backend
@@ -407,8 +432,7 @@ impl Controller {
 }
 
 fn update_alert(ctx: &Context, version: &str, migration: bool) -> Option<Action> {
-    let modal = egui::Modal::new("apple-update".into()).show(ctx, |ui| {
-        ui.set_width(320.0);
+    let modal = widgets::dialog(ctx, "apple-update", |ui| {
         ui.heading(tr!("软件更新", "Software Update"));
         if migration {
             ui.label(tr!("将保留配置并安装 UAC 安全桌面服务。Windows 会请求管理员确认，完成后重启 RCRemote。", "Keep your settings and install the UAC secure desktop service. Windows will request administrator approval, then RCRemote will restart."));
@@ -416,7 +440,7 @@ fn update_alert(ctx: &Context, version: &str, migration: bool) -> Option<Action>
             format!("RCRemote {version} 已发布。安装并重启时，正在进行的连接会断开。"),
             format!("RCRemote {version} is available. Installing and restarting will disconnect active sessions.")
         )); }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if button(ui, tr!("稍后", "Later"), true, false).clicked() {
                 Some(Action::DeferUpdate)
             } else if button(ui, tr!("立即更新", "Update Now"), true, true).clicked() {

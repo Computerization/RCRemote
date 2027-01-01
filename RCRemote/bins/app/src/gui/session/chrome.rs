@@ -1,11 +1,10 @@
-use super::{button, hint, theme, Section, Session};
+use super::{hint, menu, theme, using_menu_keyboard, MenuIcon, MenuRow, Section, Session};
 use crate::tr;
-use eframe::egui::{self, Color32, Context, Pos2, Rect, Sense, Stroke};
+use eframe::egui::{self, Context, Pos2, Rect, Sense, Stroke, StrokeKind};
 
 const DOCK_SIZE: f32 = 52.0;
 pub(super) const BORDER: f32 = 2.0;
 const EDGE: f32 = 6.0;
-const WINDOW_COLOR: Color32 = Color32::from_rgb(75, 217, 195);
 
 pub(super) fn dock(
     ctx: &Context,
@@ -37,66 +36,51 @@ pub(super) fn dock(
             let (rect, response) =
                 ui.allocate_exact_size(egui::Vec2::splat(DOCK_SIZE), Sense::click_and_drag());
             response.widget_info(|| {
-                egui::WidgetInfo::labeled(
+                egui::WidgetInfo::selected(
                     egui::WidgetType::Button,
                     true,
+                    open,
                     tr!("控制中心", "Controls"),
                 )
             });
+            let keyboard = using_menu_keyboard(ctx);
+            let focused = keyboard && response.has_focus();
             let near_dock = ctx.input(|input| input.pointer.hover_pos().is_some_and(|point| rect.expand(12.0).contains(point)));
             if direct_picture.is_some_and(|picture| picture.intersects(rect))
-                && !open && !near_dock && !response.dragged()
+                && !open && !near_dock && !focused && !response.dragged()
             {
                 return (response, false);
             }
             let painter = ui.painter();
             let center = rect.center();
-            let fill = theme::color(if open { pal.accent } else { pal.bar });
-            let ink = theme::color(if open { pal.on_accent } else { pal.bar_ink });
-            let stroke = Stroke::new(1.65_f32, ink);
-            painter.circle_filled(
-                center + egui::vec2(0.0, 2.0),
-                24.0,
-                Color32::from_black_alpha(180),
-            );
-            painter.circle_filled(
-                center,
-                21.0,
-                if response.hovered() && !open {
-                    theme::color(pal.panel)
-                } else {
-                    fill
-                },
-            );
-            let ring = if window { WINDOW_COLOR } else { theme::color(pal.accent) };
-            painter.circle_stroke(center, 23.0, Stroke::new(5.0_f32, Color32::from_black_alpha(235)));
-            painter.circle_stroke(center, 23.0, Stroke::new(2.5_f32, ring));
-            if open {
-                for direction in [-1.0, 1.0] {
-                    painter.line_segment(
-                        [
-                            center + egui::vec2(-5.0, -5.0 * direction),
-                            center + egui::vec2(5.0, 5.0 * direction),
-                        ],
-                        stroke,
-                    );
-                }
+            let (base, ink, icon) = if open {
+                (menu::selected_surface(pal), theme::color(pal.ink), MenuIcon::Close)
             } else {
-                let shape =
-                    Rect::from_center_size(center - egui::vec2(0.0, 1.0), egui::vec2(18.0, 12.0));
-                painter.rect_stroke(shape, 2, stroke, egui::StrokeKind::Inside);
-                if window {
-                    painter.hline(shape.x_range(), shape.top() + 4.0, stroke);
-                } else {
-                    painter.hline(
-                        center.x - 4.0..=center.x + 4.0,
-                        shape.bottom() + 3.0,
-                        stroke,
-                    );
-                }
-                if !ready {
-                    painter.circle_filled(shape.right_bottom(), 3.2, theme::color(pal.accent));
-                }
+                (theme::color(pal.accent), theme::color(pal.on_accent), if window { MenuIcon::Window } else { MenuIcon::Quality })
+            };
+            let fill = if response.is_pointer_button_down_on() {
+                base.lerp_to_gamma(ink, 0.10)
+            } else if response.hovered() && !keyboard {
+                base.lerp_to_gamma(ink, 0.08)
+            } else {
+                base
+            };
+            let surface = rect.shrink(2.0);
+            painter.add(menu::ELEVATION.as_shape(surface, 16));
+            painter.rect(
+                surface,
+                16,
+                fill,
+                Stroke::new(1.0_f32, theme::color(pal.rule)),
+                StrokeKind::Inside,
+            );
+            if focused {
+                painter.rect_stroke(surface.shrink(3.0), 13, (2.0_f32, ink), StrokeKind::Inside);
+            }
+            icon.paint(painter, center, ink, 1.5);
+            if !open && !ready {
+                let status = center + egui::vec2(13.0, 13.0);
+                painter.circle_stroke(status, 2.5, (1.4_f32, ink));
             }
             (response, true)
         })
@@ -164,7 +148,7 @@ pub(super) fn window_border(ctx: &Context, id: egui::Id) {
     .rect_stroke(
         rect,
         0,
-        Stroke::new(BORDER, WINDOW_COLOR),
+        Stroke::new(BORDER, theme::color(theme::palette().accent)),
         egui::StrokeKind::Inside,
     );
     if ctx.input(|input| input.viewport().maximized == Some(true)) {
@@ -289,7 +273,7 @@ pub(super) fn caption_drag(ui: &egui::Ui, picture: Rect, dock: Rect) -> bool {
         let grip = egui::pos2(center, caption.top() + 2.0);
         ui.painter().line_segment(
             [grip - egui::vec2(11.0, 0.0), grip + egui::vec2(11.0, 0.0)],
-            Stroke::new(2.0_f32, WINDOW_COLOR),
+            Stroke::new(2.0_f32, theme::color(theme::palette().accent)),
         );
     }
     moving
@@ -355,18 +339,31 @@ impl Session {
         let mut dismissed = false;
         ui.horizontal(|ui| {
             let windows = self.menu == Some(Section::Windows);
-            ui.spacing_mut().interact_size.x =
-                ((ui.available_width() - 16.0) / 3.0).clamp(72.0, 130.0);
+            let count = if self.window_view.scoped() { 3.0 } else { 2.0 };
+            let available = ui.available_width();
+            let gap = ui.spacing().item_spacing.x;
+            let width = ((available - (count - 1.0) * gap) / count).clamp(1.0, 130.0);
+            let action = |icon| MenuRow {
+                icon,
+                width,
+                height: 36.0,
+                label_rows: 2,
+                style: menu::RowStyle::Outlined,
+                ..Default::default()
+            };
             let label = if windows {
                 tr!("控制中心", "Controls")
             } else {
                 tr!("窗口", "Windows")
             };
-            if button(
+            let picker = MenuRow {
+                style: menu::RowStyle::Tonal,
+                ..action(if windows { MenuIcon::Back } else { MenuIcon::Window })
+            };
+            if picker.show(
                 ui,
                 label,
                 tr!("远程桌面与应用窗口", "Remote desktop and apps"),
-                true,
                 windows,
                 self.connected(),
             )
@@ -378,23 +375,23 @@ impl Session {
                     self.show_window_picker();
                 }
             }
+            ui.add_space((available - count * width - (count - 1.0) * gap).max(0.0));
             let label = if fullscreen {
                 tr!("退出全屏", "Exit full screen")
             } else {
                 tr!("全屏", "Full screen")
             };
-            if button(ui, label, "Ctrl+Alt+F11", true, false, true).clicked() {
+            if action(MenuIcon::Fullscreen).show(ui, label, "Ctrl+Alt+F11", false, true).clicked() {
                 self.menu = None;
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
                 dismissed = true;
             }
             if self.window_view.scoped()
-                && button(
+                && action(MenuIcon::Close).show(
                     ui,
                     tr!("关闭视图", "Close view"),
                     tr!("返回远程桌面", "Return to the remote desktop"),
-                    true,
                     false,
                     true,
                 )
@@ -404,6 +401,8 @@ impl Session {
                 dismissed = true;
             }
         });
+        let rule_y = ui.next_widget_position().y + 2.0;
+        ui.painter().hline(ui.max_rect().x_range(), rule_y, (1.0_f32, theme::color(theme::palette().rule)));
         ui.add_space(8.0);
         dismissed
     }

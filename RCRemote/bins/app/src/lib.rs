@@ -64,6 +64,8 @@ pub mod secure_desktop;
 #[cfg(windows)]
 pub mod secure_service;
 #[cfg(windows)]
+pub mod virtual_display;
+#[cfg(windows)]
 mod tray;
 #[cfg(windows)]
 mod updater;
