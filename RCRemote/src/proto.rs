@@ -125,6 +125,8 @@ pub enum MsgType {
     /// Controller subscribes to a window epoch (u32 LE), or cancels with an
     /// empty payload. Host echoes the subscription sequence with a cursor shape.
     WindowCursor = 66,
+    /// Authenticated host has started (1) or cancelled (0) an update handoff.
+    HostUpdating = 67,
 }
 
 pub const VIDEO_CODEC_DESKTOP: u8 = 0;
@@ -212,6 +214,7 @@ impl MsgType {
             64 => WindowPicture,
             65 => WindowFocus,
             66 => WindowCursor,
+            67 => HostUpdating,
             _ => return None,
         })
     }

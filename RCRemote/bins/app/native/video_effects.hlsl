@@ -7,6 +7,7 @@ cbuffer VideoSizes : register(b0) {
     float2 sourceSize;
     float2 outputSize;
     float motionBlockSize;
+    float phase;
 };
 
 float4 fullscreen_vertex(uint vertex : SV_VertexID) : SV_Position {
@@ -68,12 +69,31 @@ float4 estimate_motion(float4 pixel : SV_Position) : SV_Target {
         }
     }
 
+    // A wheel scroll can move several text rows between low-rate frames.
+    // Probe longer vertical displacements only when nearby matches are weak.
+    if (bestScore > 0.04) {
+        [loop] for (int i = -12; i <= 12; ++i) {
+            if (abs(i) <= 2) continue;
+            float2 candidate = float2(0, i * 6);
+            if (center.y + candidate.y < 0 || center.y + candidate.y >= sourceSize.y) continue;
+            float score = motion_error(center, candidate, reference) + 0.018 + abs(i) * 0.002;
+            if (score < bestScore) {
+                runnerUp = bestScore;
+                bestScore = score;
+                best = candidate;
+            } else {
+                runnerUp = min(runnerUp, score);
+            }
+        }
+    }
+
     [unroll] for (int step = 3; step >= 1; step /= 2) {
         float2 base = best;
         [unroll] for (int y = -1; y <= 1; ++y) {
             [unroll] for (int x = -1; x <= 1; ++x) {
                 float2 candidate = base + float2(x, y) * step;
-                float score = motion_error(center, candidate, reference) + length(candidate) * 0.002;
+                float penalty = min(length(candidate) * 0.002, 0.018 + length(candidate) / 3000);
+                float score = motion_error(center, candidate, reference) + penalty;
                 if (score < bestScore) {
                     bestScore = score;
                     best = candidate;
@@ -90,13 +110,13 @@ float4 interpolate_frame(float4 pixel : SV_Position) : SV_Target {
     float3 current = secondFrame.SampleLevel(linearClamp, uv, 0).rgb;
     float3 motion = motionField.Load(int3(int2(pixel.xy / motionBlockSize), 0)).xyz;
     if (motion.z == 0 || all(motion.xy == 0)) return float4(current, 1);
-    float2 offset = motion.xy / (2 * sourceSize);
-    float3 before = firstFrame.SampleLevel(linearClamp, uv - offset, 0).rgb;
-    float3 after = secondFrame.SampleLevel(linearClamp, uv + offset, 0).rgb;
+    float2 offset = motion.xy / sourceSize;
+    float3 before = firstFrame.SampleLevel(linearClamp, uv - offset * phase, 0).rgb;
+    float3 after = secondFrame.SampleLevel(linearClamp, uv + offset * (1 - phase), 0).rgb;
     float3 difference = abs(before - after);
     // Favor the current picture at occlusions, discontinuities and scene cuts.
     float weight = motion.z * (1 - smoothstep(0.05, 0.17, max(difference.r, max(difference.g, difference.b))));
-    return float4(lerp(current, (before + after) * 0.5, weight), 1);
+    return float4(lerp(current, lerp(before, after, phase), weight), 1);
 }
 
 #define A_GPU 1

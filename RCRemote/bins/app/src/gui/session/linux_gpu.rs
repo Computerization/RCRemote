@@ -36,6 +36,10 @@ impl Default for GpuVideo {
 }
 
 impl GpuVideo {
+    pub(super) fn snapshot(&self) -> Self {
+        Self { state: self.state.clone(), latest: self.latest.clone() }
+    }
+
     pub(super) fn clear(&mut self) {
         self.latest = None;
     }

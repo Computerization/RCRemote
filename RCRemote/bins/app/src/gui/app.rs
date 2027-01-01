@@ -452,6 +452,12 @@ impl Controller {
                 }
                 hub::Event::PersonalSessionExpired => self.account.invalidate_session(),
                 hub::Event::Stop(id, message) => {
+                    if let Some(window) = self.sessions.get(&Target::Organization(id.clone())) {
+                        let mut session = window.lock();
+                        if session.updating() && !session.connected() && session.wait_for_update(&self.organization.state, &id) {
+                            continue;
+                        }
+                    }
                     if let Some(window) = self.sessions.remove(&Target::Organization(id)) {
                         let session = window.lock();
                         if session.opened() {
@@ -636,6 +642,11 @@ impl Controller {
         self.sessions.retain(|target, window| {
             let managed = if let Target::Organization(id) = target { Some(id.as_str()) } else { None };
             let mut session = window.lock();
+            if session.update_expired() {
+                if let Some(id) = managed { organization.cancel(id); }
+                self.toast.push(tr!("等待被控端更新超时，请重新连接", "Remote update timed out. Please reconnect."));
+                return false;
+            }
             if session.close_requested(ctx) {
                 if session.waiting_for_desktop() {
                     return false;
@@ -701,6 +712,7 @@ impl Controller {
                 Some(Lifecycle::Failed(message)) => {
                     if let Some(id) = managed {
                         session.report(organization, id, rcremote::hub::Phase::Failed);
+                        session.wait_for_update(&organization.state, id);
                     } else if session.schedule_code_retry() {
                         ctx.request_repaint_after(std::time::Duration::from_millis(250));
                     } else {
@@ -713,7 +725,9 @@ impl Controller {
                         session.cancel_switch(organization);
                         session.report(organization, id, rcremote::hub::Phase::Finished);
                     }
-                    if let Some(id) = managed.filter(|_| organization.state.online && session.retry()) {
+                    if managed.is_some_and(|id| session.wait_for_update(&organization.state, id)) {
+                        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                    } else if let Some(id) = managed.filter(|_| organization.state.online && session.retry()) {
                         session.reconnect(organization, id);
                     } else if managed.is_none() && session.schedule_code_retry() {
                         ctx.request_repaint_after(std::time::Duration::from_millis(250));

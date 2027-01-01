@@ -42,6 +42,16 @@ impl Default for GpuVideo {
 }
 
 impl GpuVideo {
+    // Detached snapshot: no live sink, decoder state or direct visual.
+    pub(super) fn snapshot(&self) -> Self {
+        Self {
+            latest: self.latest.clone(),
+            state: Some(Arc::new(AtomicU8::new(READY))),
+            direct: false,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn can_present_directly(&self) -> bool {
         self.direct && self.accepts_frames() && self.plane.lock().unwrap().allows_direct()
     }
@@ -57,6 +67,14 @@ impl GpuVideo {
 
     pub(super) fn set_effects(&self, interpolate: bool, upscale: bool) {
         self.plane.lock().unwrap().set_effects(interpolate, upscale);
+    }
+
+    pub(super) fn stats_corner(&self, corner: Option<[i32; 2]>) {
+        self.plane.lock().unwrap().stats_corner = corner;
+    }
+
+    pub(super) fn rates(&self) -> Option<(f64, f64)> {
+        self.plane.lock().unwrap().rates()
     }
 
     pub(super) fn effect_pressure(&self) -> Option<std::time::Instant> {

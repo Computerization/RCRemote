@@ -39,6 +39,10 @@ impl Default for GpuVideo {
 }
 
 impl GpuVideo {
+    pub(super) fn snapshot(&self) -> Self {
+        Self { state: self.state.clone(), latest: self.latest.clone() }
+    }
+
     /// Pass this mask through to the decoder. Zero selects the CPU path,
     /// including while the first Glow callback is still pending.
     fn formats(&self) -> u8 {

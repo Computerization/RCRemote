@@ -4,6 +4,13 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.18
+
+- **Controls.** The menu adapts to window size and dock position, with compact rows and scrolling for small windows.
+- **Windows motion interpolation.** The statistics overlay now works with direct presentation. Steady low-rate streams can generate up to three frames per pair using a shared motion field. The panel separates received, submitted and generated frame rates. Visible results depend on refresh rate, motion and GPU load.
+- **Desktop transitions.** The controller briefly retains the last ordinary desktop picture while switching to UAC. Input stays suspended during the transition and Windows still handles consent on its secure desktop.
+- **Host updates.** With both ends updated, an in-app Windows installation signals the controller to hold the picture and show an animated notice. Eligible connections can wait up to three minutes for the host to return.
+
 ## v1.9.17
 
 - **Automatic video workload.** Windows controllers use negotiated hardware video, host encoding time and local presentation to schedule interpolation and upscaling. Sustained host encoder pressure can temporarily lower the send target so a capable controller can interpolate. Both effects allow manual overrides.

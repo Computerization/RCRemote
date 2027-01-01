@@ -121,6 +121,7 @@ pub enum NetEvent {
     HardwareVideoFallback,
     DesktopAvailable(bool),
     DesktopPauseHint(bool),
+    HostUpdating(bool),
     /// The host is showing a Winlogon secure desktop through its bridge.
     /// 0 clears it; 1 UAC consent, 2 lock / sign-in screen, 3 other.
     SecureDesktop(u8),
@@ -2768,6 +2769,13 @@ fn receive(
                         out.send(MsgType::RequestKeyFrame, Vec::new());
                     }
                     emit(events, NetEvent::DesktopAvailable(*available == 1));
+                }
+            }
+            Some(MsgType::HostUpdating) => {
+                if let [active] = f.payload.as_slice() {
+                    if *active <= 1 {
+                        emit(events, NetEvent::HostUpdating(*active == 1));
+                    }
                 }
             }
             Some(MsgType::DesktopPauseHint) => {

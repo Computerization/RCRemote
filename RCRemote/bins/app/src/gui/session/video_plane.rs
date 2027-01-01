@@ -22,6 +22,8 @@ unsafe extern "C" {
         height: i32,
         new_frame: i32,
         sequence: u32,
+        clip_x: i32,
+        clip_y: i32,
     ) -> i32;
     fn rcr_plane_status(ctx: *mut c_void) -> i32;
     fn rcr_plane_synchronize(ctx: *mut c_void, enabled: i32);
@@ -39,6 +41,7 @@ struct Worker {
     device: ID3D11Device,
     reported_at: Instant,
     effect_pressure: Option<Instant>,
+    rates: Option<(f64, f64)>,
 }
 
 #[repr(C)]
@@ -71,6 +74,10 @@ impl Worker {
             completed, replaced, gaps_over_50_ms, gap_p95_us, gap_p99_us, gap_max_us,
             interpolated, upscaled, effect_fallbacks, late_midpoints,
         } = stats;
+        self.rates = (completed > 0).then(|| (
+            completed as f64 / elapsed.as_secs_f64(),
+            interpolated as f64 / elapsed.as_secs_f64(),
+        ));
         let effects_active = interpolated != 0 || upscaled != 0 || late_midpoints != 0;
         let overwhelmed = effects_active && (late_midpoints >= 3
             || (replaced >= 3 && replaced.saturating_mul(4) > completed));
@@ -161,6 +168,7 @@ fn only_continuous_submissions_without_present_trigger_recovery() {
 
 #[derive(Default)]
 pub(super) struct Plane {
+    pub(super) stats_corner: Option<[i32; 2]>,
     progress: Progress,
     worker: Option<Worker>,
     retiring: Option<(Worker, Instant)>,
@@ -211,6 +219,11 @@ impl Plane {
         }
     }
 
+    pub(super) fn rates(&self) -> Option<(f64, f64)> {
+        let worker = self.worker.as_ref()?;
+        worker.rates.filter(|_| self.hidden_since.is_none() && worker.reported_at.elapsed() < Duration::from_secs(3))
+    }
+
     pub(super) fn effect_pressure(&self) -> Option<Instant> {
         self.worker.as_ref()?.effect_pressure
     }
@@ -257,9 +270,10 @@ impl Plane {
             self.fail(-2);
         } else {
             let [x, y, w, h] = self.rect;
+            let [cx, cy] = self.stats_corner.unwrap_or([-1, -1]);
             let queued = unsafe {
                 rcr_plane_present(worker.handle.as_ptr(), texture.as_raw(), x, y, w, h,
-                                  i32::from(sequence.is_some()), sequence.unwrap_or_default())
+                                  i32::from(sequence.is_some()), sequence.unwrap_or_default(), cx, cy)
             };
             if queued != 1 {
                 self.fail(worker.status().min(-1));
@@ -375,7 +389,14 @@ impl Plane {
             self.failed_device = None;
             unsafe { rcr_plane_synchronize(handle.as_ptr(), i32::from(self.synchronized)) };
             unsafe { rcr_plane_effects(handle.as_ptr(), i32::from(self.interpolate), i32::from(self.upscale)) };
-            self.worker = Some(Worker { handle, device, reported_at: Instant::now(), effect_pressure: None });
+            self.worker = Some(Worker { handle, device, reported_at: Instant::now(), effect_pressure: None, rates: None });
+        }
+        if resume {
+            if let Some(worker) = &mut self.worker {
+                unsafe { rcr_plane_take_stats(worker.handle.as_ptr(), &mut PresentStats::default()) };
+                worker.reported_at = Instant::now();
+                worker.rates = None;
+            }
         }
         if create || resume {
             self.awaiting_present = self
@@ -524,8 +545,12 @@ mod tests {
     }
 
     fn moving_texture(device: &ID3D11Device, size: u32, offset: Option<u32>) -> ID3D11Texture2D {
+        moving_rect(device, size, size, offset)
+    }
+
+    fn moving_rect(device: &ID3D11Device, size: u32, height: u32, offset: Option<u32>) -> ID3D11Texture2D {
         let pixels = offset.map(|offset| {
-            (0..size * size).map(|index| {
+            (0..size * height).map(|index| {
                 let x = (index % size + size - offset) % size;
                 let y = index / size;
                 let level = (x * 3 + y * 5 + ((x / 12 + y / 8) % 2) * 120) % 256;
@@ -540,7 +565,7 @@ mod tests {
         let mut texture = None;
         let desc = D3D11_TEXTURE2D_DESC {
             Width: size,
-            Height: size,
+            Height: height,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -562,18 +587,58 @@ mod tests {
     #[test]
     #[ignore = "requires a Windows desktop with hardware DirectComposition and a 60 Hz output"]
     fn presents_motion_midpoints_and_fsr_passes_then_clears_history_on_hide() {
+        check_interpolation(33_333, 8);
+    }
+
+    #[test]
+    #[ignore = "requires hardware DirectComposition and a 60 Hz output"]
+    fn low_refresh_motion_with_stats_overlay() {
+        check_interpolation(58_824, 18);
+    }
+
+    #[test]
+    #[ignore = "requires a hardware D3D11 desktop capable of UHD playback"]
+    fn uhd_motion_at_17_hz_with_overlay() {
+        let window = TestWindow::new();
+        let device = device();
+        let frames: Vec<_> = (0..5).map(|i| moving_rect(&device, 3840, 2160, Some(i * 6))).collect();
+        let rect = [0, 0, 640, 360];
+        let mut plane = Plane { connected: true, stats_corner: Some([360, 140]), ..Default::default() };
+        plane.set_effects(true, false);
+        plane.receive(Some(&frames[0]), 0);
+        wait_for(|| matches!(plane.paint(window.raw(), rect, true, &frames[0]), Presentation::Direct));
+        let handle = plane.worker.as_ref().unwrap().handle;
+        let start = Instant::now();
+        for seq in 1..=51 {
+            let deadline = start + Duration::from_micros(seq * 58_824);
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            let index = 4 - (4_i32 - (seq % 8) as i32).unsigned_abs();
+            plane.receive(Some(&frames[index as usize]), seq as u32);
+        }
+        thread::sleep(Duration::from_millis(60));
+        let mut stats = PresentStats::default();
+        unsafe { rcr_plane_take_stats(handle.as_ptr(), &mut stats) };
+        println!("UHD elapsed_ms={} presented={} generated={} p95_us={} replaced={} late={}",
+            start.elapsed().as_millis(), stats.completed, stats.interpolated, stats.gap_p95_us,
+            stats.replaced, stats.late_midpoints);
+        assert_eq!(stats.effect_fallbacks, 0);
+        assert!(stats.interpolated > 51);
+    }
+
+    fn check_interpolation(interval: u64, minimum: u64) {
         let window = TestWindow::new();
         let device = device();
         let frames: Vec<_> = (0..18).map(|i| moving_texture(&device, 240, Some(i * 6))).collect();
         let rect = [0, 0, 480, 480];
         let mut plane = Plane { connected: true, ..Default::default() };
+        plane.stats_corner = Some([330, 240]);
         plane.set_effects(true, true);
         plane.receive(Some(&frames[0]), 0);
         wait_for(|| matches!(plane.paint(window.raw(), rect, true, &frames[0]), Presentation::Direct));
         let handle = plane.worker.as_ref().unwrap().handle;
         let start = Instant::now();
         for (sequence, frame) in frames.iter().enumerate().skip(1) {
-            let deadline = start + Duration::from_micros(sequence as u64 * 33_333);
+            let deadline = start + Duration::from_micros(sequence as u64 * interval);
             thread::sleep(deadline.saturating_duration_since(Instant::now()));
             plane.receive(Some(frame), sequence as u32);
         }
@@ -583,7 +648,7 @@ mod tests {
         println!("presented={} generated={} upscaled={} p95_us={} replaced={}",
                  stats.completed, stats.interpolated, stats.upscaled, stats.gap_p95_us, stats.replaced);
         assert_eq!(stats.effect_fallbacks, 0);
-        assert!(stats.interpolated >= 8);
+        assert!(stats.interpolated >= minimum);
         assert_eq!(stats.completed, stats.upscaled);
 
         wait_for(|| matches!(plane.paint(window.raw(), rect, false, &frames[0]), Presentation::Composited(_)));

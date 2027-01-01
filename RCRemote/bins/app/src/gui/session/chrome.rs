@@ -117,7 +117,7 @@ pub(super) fn panel_bounds(screen: Rect, dock: Rect, width: f32) -> (Rect, egui:
     let top = screen.top() + 8.0;
     let below = dock.bottom() + 8.0;
     let above = dock.top() - 8.0;
-    if (bottom - below).max(above - top) < 440.0 {
+    if (bottom - below).max(above - top) < 480.0 {
         let left_edge = screen.left() + 8.0;
         let right_edge = screen.right() - 8.0;
         let gap = 8.0;
@@ -130,7 +130,12 @@ pub(super) fn panel_bounds(screen: Rect, dock: Rect, width: f32) -> (Rect, egui:
             return (Rect::from_min_max(egui::pos2(x, top), egui::pos2(x + side_width, bottom)), pivot);
         }
     }
-    if bottom - below >= 244.0 || bottom - below >= above - top {
+    // A central dock can leave two short strips. Use the full height
+    // when neither strip nor side can hold the navigation.
+    if (bottom - below).max(above - top) < 450.0 && bottom - top > 0.0 {
+        return (Rect::from_min_max(egui::pos2(left, top), egui::pos2(left + width, bottom)), egui::Align2::LEFT_TOP);
+    }
+    if bottom - below >= above - top {
         (
             Rect::from_min_max(
                 egui::pos2(left, below.min(bottom - 1.0)),

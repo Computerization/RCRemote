@@ -38,14 +38,14 @@ ComPtr<ID3D11Texture2D> texture(ID3D11Device* device, UINT size, UINT bind,
 
 std::vector<UINT> render(VideoEffects& effects, ID3D11Device* device, ID3D11DeviceContext* context,
                          const std::vector<UINT>* previous, const std::vector<UINT>& frame,
-                         UINT output_size) {
+                         UINT output_size, float phase = 0.5f) {
     auto before = previous ? texture(device, test_size, D3D11_BIND_SHADER_RESOURCE, previous->data()) : nullptr;
     auto current = texture(device, test_size, D3D11_BIND_SHADER_RESOURCE, frame.data());
     auto output = texture(device, output_size, D3D11_BIND_RENDER_TARGET);
     ComPtr<ID3D11RenderTargetView> target;
     check(device->CreateRenderTargetView(output.Get(), nullptr, &target));
     effects.draw(device, context, target.Get(), before.Get(), current.Get(), test_size, test_size,
-                 output_size, output_size, output_size != test_size);
+                 output_size, output_size, output_size != test_size, phase);
 
     auto staging = texture(device, output_size, 0, nullptr, true);
     context->CopyResource(staging.Get(), output.Get());
@@ -97,6 +97,22 @@ extern "C" int rcr_video_effects_readback(float* midpoint_mae, float* latest_mae
             *midpoint_mae += std::abs(int(midpoint[index] & 255) - expected) / 1024.0f;
             *latest_mae += std::abs(int(latest[index] & 255) - expected) / 1024.0f;
         }
+    }
+
+    // A six-pixel translation should produce distinct two- and four-pixel
+    // displacements; counting calls to Present alone cannot verify this.
+    for (const int shift : {2, 4}) {
+        auto phase = render(effects, device.Get(), context.Get(), &earlier, latest, test_size, shift / 6.0f);
+        int error = 0, repeat = 0;
+        for (int y = 16; y < 48; ++y) {
+            for (int x = 16; x < 48; ++x) {
+                const auto index = y * test_size + x;
+                const auto expected = repeating_pattern(x - shift, y);
+                error += std::abs(int(phase[index] & 255) - expected);
+                repeat += std::abs(int(midpoint[index] & 255) - expected);
+            }
+        }
+        if (error >= repeat) return E_FAIL;
     }
 
     const UINT flat_color = 0xff605040;

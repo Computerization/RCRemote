@@ -8,6 +8,8 @@ mod auto_relay;
 mod automatic_video;
 #[path = "session/desktop_wait.rs"]
 mod desktop_wait;
+#[path = "session/transition.rs"]
+mod transition;
 #[path = "session/remember.rs"]
 mod remember;
 pub(super) use remember::code_key;
@@ -427,6 +429,7 @@ pub struct Session {
     can_retry: bool,
     peer: Option<PeerInfo>,
     status: String,
+    transition: transition::Transition,
     texture: VideoTexture,
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     gpu_video: gpu_video::GpuVideo,
@@ -629,6 +632,7 @@ impl Session {
             can_retry: true,
             peer: None,
             status: String::new(),
+            transition: Default::default(),
             texture: VideoTexture::default(),
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             gpu_video: gpu_video::GpuVideo::default(),
@@ -705,17 +709,19 @@ impl Session {
         self.code_destination = Some((address, token));
     }
 
-    /// Retry a code connection only when it disconnected on the login screen.
+    /// Only a sign-in handover or an announced installation can retry a verified code connection.
     pub(super) fn schedule_code_retry(&mut self) -> bool {
         let now = Instant::now();
         if self.code_retry_until.is_none() && self.code_retry_eligible {
-            self.code_retry_until = Some(now + Duration::from_secs(45));
+            self.code_retry_until = Some(self.transition.deadline.unwrap_or(now + Duration::from_secs(45)));
         }
         if !self.code_retry_until.is_some_and(|until| now < until) {
             return false;
         }
         self.code_retry_at = Some(now + Duration::from_secs(1));
-        self.status = tr!("正在等待登录后的桌面", "Waiting for the signed-in desktop…").into();
+        if !self.updating() {
+            self.status = tr!("正在等待登录后的桌面", "Waiting for the signed-in desktop…").into();
+        }
         true
     }
 
@@ -1432,6 +1438,7 @@ impl Session {
     }
 
     fn detach(&mut self) {
+        if !self.updating() { self.transition.clear_picture(); }
         self.control_notice = None;
         if let Some((rate, _)) = self.bitrate_edit.take() {
             let previous = self.current_preferences();
@@ -1539,7 +1546,7 @@ impl Session {
                 }
                 NetEvent::Disconnected(_) => {
                     self.code_retry_eligible = self.code_destination.is_some()
-                        && self.secure_desktop == Some(2) && self.authenticated_device.is_some();
+                        && (self.secure_desktop == Some(2) || self.updating()) && self.authenticated_device.is_some();
                     if self.code_retry_eligible { self.code_retry_device = self.authenticated_device; }
                     self.detach();
                     return Some(Lifecycle::Disconnected);
@@ -1583,7 +1590,16 @@ impl Session {
                     self.unbind_primary_input();
                 }
                 NetEvent::Frame(latest) => self.pending_frame = Some(latest),
+                NetEvent::HostUpdating(active) => self.host_updating(active),
                 NetEvent::DesktopAvailable(available) => {
+                    if !available {
+                        if self.secure_desktop == Some(1) {
+                            self.transition.resume();
+                        } else {
+                            self.freeze_desktop();
+                        }
+                        self.transition.ordinary = false;
+                    }
                     self.desktop_available = available;
                     self.uac_pause_hint = false;
                     if !available {
@@ -1623,6 +1639,14 @@ impl Session {
                     }
                 }
                 NetEvent::SecureDesktop(label) => {
+                    if label == 1 {
+                        self.freeze_desktop();
+                    } else if label == 0 {
+                        self.transition.resume();
+                    } else {
+                        self.transition.clear_picture();
+                    }
+                    self.transition.ordinary = false;
                     self.secure_desktop = (label != 0).then_some(label);
                     if label != 0 {
                         self.pause_app_windows();
@@ -1745,6 +1769,7 @@ impl Session {
         self.code_retry_at = None;
         self.code_retry_device = None;
         self.code_retry_eligible = false;
+        self.transition = Default::default();
         self.activate_route(route, peer, false);
     }
 
@@ -1859,7 +1884,7 @@ impl Session {
     }
 
     fn present_pending_frame(&mut self, ctx: &Context) {
-        if !self.desktop_available {
+        if !self.desktop_available || self.updating() {
             return;
         }
         // Leave the slot with the decoder until the session window is ready to draw.
@@ -1881,6 +1906,10 @@ impl Session {
 
             if current && self.accepts_window_frame(&frame) {
                 self.present(ctx, &frame);
+                if self.secure_desktop.is_none() {
+                    self.transition.clear_picture();
+                }
+                self.transition.ordinary = self.secure_desktop.is_none() && !self.window_view.scoped();
                 self.window_picture_ready(ctx, &frame);
                 self.repaint_system_prompt(ctx);
             }
@@ -1961,6 +1990,11 @@ impl Session {
         rates: Option<RelayRates<'_>>,
     ) -> bool {
         let pal = theme::palette();
+        if self.updating() {
+            egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::from_rgb(16, 17, 19)))
+                .show(ctx, |ui| self.show_transition(ui));
+            return false;
+        }
         track_menu_navigation(ctx);
         let fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let menu_was_open = self.menu.is_some();
@@ -1994,7 +2028,7 @@ impl Session {
         let direct_picture = {
             self.automatic_video.record_controller_pressure(self.gpu_video.effect_pressure());
             let area = fitted_picture(screen, self.size);
-            let native = ready && !self.overlay && self.can_present_directly();
+            let native = ready && !self.updating() && self.can_present_directly();
             let (motion, upscale) = self.video_effects(ctx, area, native);
             self.gpu_video.set_effects(motion, upscale);
             (native && (self.low_latency_video || (self.view_only && self.synchronized_video) || motion || upscale))
@@ -2032,7 +2066,7 @@ impl Session {
             .show(ctx, |ui| self.picture(ui, input, dock.rect, unobstructed));
 
         if self.menu.is_some() {
-            let width = (screen.width() - 24.0).clamp(1.0, 460.0);
+            let width = (screen.width() - 24.0).clamp(1.0, 540.0);
             let (bounds, pivot) = chrome::panel_bounds(screen, dock.rect, width);
             let origin = pivot.pos_in_rect(&bounds);
             let panel = egui::Area::new(self.id.0.with("session-controls"))
@@ -2040,6 +2074,7 @@ impl Session {
                 .fade_in(false)
                 .pivot(pivot)
                 .fixed_pos(origin)
+                .default_size(egui::vec2(bounds.width(), bounds.height().min(530.0)))
                 .constrain_to(bounds)
                 .show(ctx, |ui| {
                     egui::Frame::NONE
@@ -2050,7 +2085,8 @@ impl Session {
                         .inner_margin(12)
                         .show(ui, |ui| {
                             let available = bounds.size() - egui::Vec2::splat(26.0);
-                            ui.set_width(available.x);
+                            ui.set_width(available.x.max(1.0));
+                            ui.set_max_height(available.y.max(1.0));
                             if self.session_actions(ui, fullscreen) {
                                 return;
                             }
@@ -2069,8 +2105,11 @@ impl Session {
             }
         }
 
-        if self.overlay && self.desktop_available && self.connected() {
+        if self.overlay && !self.updating() && self.desktop_available && self.connected() {
             self.draw_overlay(ctx);
+        } else {
+            #[cfg(windows)]
+            self.gpu_video.stats_corner(None);
         }
         if let Some((at, message)) = &self.file_notice {
             if self.status == *message && at.elapsed() > Duration::from_secs(8)
@@ -2085,13 +2124,16 @@ impl Session {
         super::toast::notice(ctx, status);
         super::toast::draw_notices(ctx);
         let dropped = ctx.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
-        if !dropped.is_empty() && !self.waiting_for_desktop() {
+        if !dropped.is_empty() && !self.updating() && !self.waiting_for_desktop() {
             self.send_local_files(dropped.into_iter().filter_map(|file| file.path).collect());
         }
         false
     }
 
     fn picture(&mut self, ui: &mut Ui, input: CanvasInput, dock: egui::Rect, unobstructed: bool) {
+        if self.show_transition(ui) {
+            return;
+        }
         if self.window_system_prompt_active() {
             self.system_prompt_notice(ui);
             return;
@@ -2188,15 +2230,21 @@ impl Session {
     ) {
         let pal = theme::palette();
         let width = available.x.max(1.0);
-        let height = available.y.clamp(1.0, 400.0);
+        let height = available.y.clamp(1.0, 456.0);
         ui.set_width(width);
         ui.visuals_mut().override_text_color = Some(theme::color(pal.ink));
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width((width * 0.32).min(120.0));
-                egui::ScrollArea::vertical().id_salt("sections").max_height(height).show(ui, |ui| {
+                // Keep all eight destinations visible at the minimum session
+                // height. Only the detail pane needs to scroll in this layout.
+                let gap = ui.spacing().item_spacing.y.min((height / 100.0).floor());
+                let row_height = ((height - 7.0 * gap) / 8.0).floor().clamp(24.0, 44.0);
+                ui.spacing_mut().item_spacing.y = gap;
+                ui.spacing_mut().interact_size.y = row_height;
+                egui::ScrollArea::vertical().id_salt("sections").auto_shrink([false, false]).max_height(height).show(ui, |ui| {
                     for (section, label, hint) in Section::menu() {
-                        if row(ui, label, hint, self.menu == Some(section), true) {
+                        if button_sized(ui, label, "", hint, false, self.menu == Some(section), true, row_height).clicked() {
                             self.menu = Some(section);
                         }
                     }
@@ -2210,7 +2258,7 @@ impl Session {
                         Section::VideoCodec => self.delta_menu_open,
                         _ => false,
                     };
-                    egui::ScrollArea::vertical().id_salt((section, submenu)).max_height(height).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt((section, submenu)).auto_shrink([false, false]).max_height(height).show(ui, |ui| {
                         ui.push_id(section, |ui| match section {
                             Section::Windows => {},
                             Section::Display => self.display_controls(ui),
@@ -2896,7 +2944,7 @@ impl Session {
         let motion_hint = if !shader { shader_required } else if !interpolation_fits {
             tr!("源画面需为 3840×2160 或更小。", "Requires a source of 3840×2160 or smaller.")
         } else {
-            tr!("键鼠操作时也可使用。低帧率稳定时生成中间帧，30 FPS 约多等 17 ms 才看到最新画面。", "Works during remote input. Generates frames at steady low frame rates and delays the latest image by about 17 ms at 30 FPS.")
+            tr!("键鼠操作时也可使用。低帧率稳定时生成中间帧，17 FPS 时最新画面最多延后约 44 ms，30 FPS 时约 17 ms。", "Works during remote input. Generates frames at steady low frame rates and delays the latest image by up to 44 ms at 17 FPS or 17 ms at 30 FPS.")
         };
         if row(ui, tr!("运动补帧", "Motion interpolation"), motion_hint, self.interpolate_video.unwrap_or(motion),
                shader && interpolation_fits) {
@@ -3027,6 +3075,17 @@ impl Session {
             view_only: self.view_only,
             clipboard: self.clipboard,
         }.rows();
+        #[cfg(windows)]
+        let rows = {
+            let mut rows = rows;
+            let value = match self.gpu_video.rates() {
+                Some((total, generated)) => format!("{total:.1} / {generated:.1} FPS"),
+                None if !self.can_present_directly() => tr!("合成显示 · 无补帧", "Composited · no interpolation").into(),
+                None => tr!("等待直呈数据", "Awaiting direct video").into(),
+            };
+            rows.insert(1, (tr!("提交 / 其中补帧", "Presented / generated"), value));
+            rows
+        };
         // Paint between the video and the controls without registering any hit targets.
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, self.id.0.with("session-parameters")));
         let style = ctx.style();
@@ -3066,6 +3125,14 @@ impl Session {
 
         let size = egui::vec2(width, height) + 2.0 * padding;
         let rect = egui::Rect::from_min_size((viewport.max - inset - size).max(viewport.min), size);
+        #[cfg(windows)]
+        {
+            let ppp = ctx.pixels_per_point();
+            self.gpu_video.stats_corner(Some([(rect.min.x * ppp).floor() as i32, (rect.min.y * ppp).floor() as i32]));
+            if self.can_present_directly() {
+                painter.rect_filled(egui::Rect::from_min_max(rect.min, viewport.max), 0.0, Color32::from_rgb(17, 19, 23));
+            }
+        }
         painter.rect_filled(rect, 0.0, Color32::from_black_alpha(205));
         let origin = rect.min + padding;
         let mut y = origin.y;
@@ -3172,6 +3239,10 @@ fn button(ui: &mut Ui, label: &str, message: &str, bar: bool, selected: bool, en
 }
 
 fn button_with_detail(ui: &mut Ui, label: &str, detail: &str, message: &str, bar: bool, selected: bool, enabled: bool) -> egui::Response {
+    button_sized(ui, label, detail, message, bar, selected, enabled, if bar { 36.0 } else { 44.0 })
+}
+
+fn button_sized(ui: &mut Ui, label: &str, detail: &str, message: &str, bar: bool, selected: bool, enabled: bool, height: f32) -> egui::Response {
     let pal = theme::palette();
     let (fill, ink) = if selected {
         (pal.accent, pal.on_accent)
@@ -3188,7 +3259,7 @@ fn button_with_detail(ui: &mut Ui, label: &str, detail: &str, message: &str, bar
         .stroke(egui::Stroke::NONE)
         .corner_radius(if bar { 16 } else { 8 })
         .truncate()
-        .min_size(egui::vec2(width, if bar { 36.0 } else { 44.0 }));
+        .min_size(egui::vec2(width, height));
     let response = ui.add_enabled(enabled, widget);
     if response.enabled() {
         let pressed = response.is_pointer_button_down_on() || response.clicked();
@@ -3616,6 +3687,72 @@ pub(super) mod tests {
             assert!(old_slot.lock().unwrap().is_none());
             assert_eq!(session.size, [2, 2]);
         }
+    }
+
+    #[test]
+    fn menu_navigation_fits_short_and_center_docked_windows() {
+        for (w, h) in [(450.0, 320.0), (800.0, 540.0), (1280.0, 720.0)] {
+            let ctx = Context::default();
+            theme::load_fonts(&ctx);
+            let mut session = Session::new(1, "test".into());
+            session.menu = Some(Section::Display);
+            session.dock_position = Some(egui::pos2(w * 0.5, h * 0.5));
+            let bounds = Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h));
+            let mut draw = || ctx.run(RawInput { screen_rect: Some(bounds), ..Default::default() },
+                |ctx| { session.draw(ctx, None); });
+            draw();
+            let output = draw();
+            for (_, label, _) in Section::menu() {
+                let text = visible_text(&output, label).unwrap_or_else(|| panic!("{w}x{h}: missing {label}"));
+                assert!(bounds.contains_rect(text));
+            }
+        }
+    }
+
+    #[test]
+    fn only_normal_desktop_can_supply_a_consent_transition() {
+        let ctx = Context::default();
+        let mut session = Session::new(1, "test".into());
+        let (events, rx) = std::sync::mpsc::channel();
+        session.events = Some(rx);
+        session.screen_size = [2, 2];
+        queue_frame(&events, synthetic_frame(2, 2, 0, 1, 33));
+        session.poll();
+        session.present_pending_frame(&ctx);
+        events.send(NetEvent::DesktopAvailable(false)).unwrap();
+        session.poll();
+        assert!(session.texture.handle.is_none());
+        let draw = |session: &mut Session| frame(&ctx, 0.0, vec![], |ctx| { session.draw(ctx, None); });
+        assert!(visible_text(&draw(&mut session), "正在切换桌面").is_some());
+        events.send(NetEvent::SecureDesktop(2)).unwrap();
+        session.poll();
+        assert!(visible_text(&draw(&mut session), "正在切换桌面").is_none());
+    }
+
+    #[test]
+    fn update_freeze_survives_disconnect_and_cancel_releases_snapshot() {
+        let ctx = Context::default();
+        let mut session = Session::new(1, "test".into());
+        let (events, rx) = std::sync::mpsc::channel();
+        session.events = Some(rx);
+        session.route = Some(TransportKind::Direct);
+        session.screen_size = [2, 2];
+        queue_frame(&events, synthetic_frame(2, 2, 0, 1, 33));
+        session.poll();
+        session.present_pending_frame(&ctx);
+        events.send(NetEvent::HostUpdating(true)).unwrap();
+        session.poll();
+        assert!(session.updating());
+        let output = frame(&ctx, 0.0, vec![], |ctx| { session.draw(ctx, None); });
+        assert!(visible_text(&output, "被控端正在更新").is_some());
+        events.send(NetEvent::HostUpdating(false)).unwrap();
+        session.poll();
+        assert!(!session.updating());
+        events.send(NetEvent::HostUpdating(true)).unwrap();
+        events.send(NetEvent::Disconnected("restart".into())).unwrap();
+        assert!(matches!(session.poll(), Some(Lifecycle::Disconnected)));
+        assert!(session.updating());
+        assert!(!session.connected());
     }
 
     #[test]

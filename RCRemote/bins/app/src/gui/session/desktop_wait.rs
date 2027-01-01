@@ -11,6 +11,7 @@ pub(super) struct Wait {
     hub: String,
     device: String,
     deadline: Instant,
+    retry_after: Option<Instant>,
 }
 
 impl Session {
@@ -41,9 +42,27 @@ impl Session {
             hub: state.settings.url.clone(),
             device: id.to_owned(),
             deadline: Instant::now() + WAIT_LIMIT,
+            retry_after: None,
         });
         self.opened = true;
         self.focus();
+        true
+    }
+
+    pub(in crate::gui) fn wait_for_update(&mut self, state: &State, id: &str) -> bool {
+        let Some(deadline) = self.transition.deadline else { return false };
+        if self.closed || !state.signed_in || !state.online || state.github_id == 0
+            || state.settings.url.is_empty() || Instant::now() >= deadline {
+            return false;
+        }
+        // Give a stale online heartbeat time to expire before asking the Hub.
+        self.desktop_wait = Some(Wait {
+            owner: state.github_id,
+            hub: state.settings.url.clone(),
+            device: id.to_owned(),
+            deadline,
+            retry_after: Some(Instant::now() + Duration::from_secs(6)),
+        });
         true
     }
 
@@ -71,6 +90,9 @@ impl Session {
         {
             return Err(cancelled);
         }
+        if wait.retry_after.is_some_and(|after| now < after) {
+            return Ok(false);
+        }
         if let Some(device) = state.devices.iter().find(|d| d.id == id) {
             if !device.can_host
                 || device.protocol != rcremote::quic::VERSION
@@ -83,6 +105,7 @@ impl Session {
             self.repaint = true;
             return Ok(true);
         }
+        if wait.retry_after.is_some() { return Ok(false); }
         if !state
             .boot_devices
             .iter()
@@ -127,6 +150,25 @@ mod tests {
             protocol: rcremote::quic::VERSION,
             host_epoch: None,
         }
+    }
+
+    #[test]
+    fn update_wait_tolerates_offline_gap_but_checks_owner_and_deadline() {
+        let (mut session, mut agent) = pending();
+        let state = &mut agent.state;
+        state.boot_devices.clear();
+        let now = Instant::now();
+        session.transition.deadline = Some(now + Duration::from_secs(180));
+        assert!(session.wait_for_update(state, "id"));
+        let later = now + Duration::from_secs(10);
+        assert_eq!(session.poll_desktop_wait(state, "id", later), Ok(false));
+        state.devices.push(ready());
+        assert_eq!(session.poll_desktop_wait(state, "id", now), Ok(false));
+        assert!(session.poll_desktop_wait(state, "id", now + WAIT_LIMIT).is_err());
+        state.github_id += 1;
+        assert!(session.poll_desktop_wait(state, "id", later).is_err());
+        state.github_id -= 1;
+        assert_eq!(session.poll_desktop_wait(state, "id", later), Ok(true));
     }
 
     #[test]

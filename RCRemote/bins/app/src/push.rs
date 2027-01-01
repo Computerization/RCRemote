@@ -374,6 +374,8 @@ struct TickTimes {
     confirm: Option<Duration>,
 }
 
+pub(crate) static INSTALLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn run(ctx: PushCtx) -> Result<(), String> {
     let monitor = ctx.state.lock().unwrap().monitor;
     // The pre-login host captures the sign-in screen: this thread must live on
@@ -437,6 +439,8 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut encoder_restart = EncoderRestart::default();
     let mut full_chroma = crate::full_chroma_session::Encoder::default();
     let mut desktop_waiting = false;
+    let mut announced_install = false;
+    let mut paused_at = Instant::now();
     let mut uac_hint = false;
     let mut next_prompt_probe = Instant::now();
     // Winlogon desktop label most recently announced to the controller.
@@ -449,6 +453,13 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut refresh_monitor = None;
 
     loop {
+        let installing = INSTALLING.load(Ordering::Acquire);
+        if installing != announced_install {
+            ctx.writer.lock().unwrap().send(&Frame::new(
+                MsgType::HostUpdating, 0, vec![u8::from(installing)],
+            )).map_err(|error| error.to_string())?;
+            announced_install = installing;
+        }
         let desktop_active = cap.poll_desktop();
         let (
             alive,
@@ -536,6 +547,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             uac_hint = false;
             secure_label = None;
             next_prompt_probe = Instant::now();
+            paused_at = next_prompt_probe;
             if !desktop_waiting {
                 rcremote::info!("[host:{:016x}] desktop_paused", ctx.session);
             }
@@ -544,7 +556,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         if !desktop_active {
             let now = Instant::now();
             if desktop_waiting && now >= next_prompt_probe {
-                next_prompt_probe = now + Duration::from_millis(750);
+                next_prompt_probe = now + Duration::from_millis(if paused_at.elapsed().as_secs() < 2 { 120 } else { 750 });
                 let hint = crate::capture::uac_prompt_may_be_active();
                 if hint != uac_hint {
                     ctx.writer.lock().unwrap().send(&Frame::new(
@@ -556,7 +568,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             last_tick = None;
             path_observer.reset();
             path = PathObservation::InsufficientData;
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(if paused_at.elapsed().as_secs() < 2 { 16 } else { 100 }));
             continue;
         }
         // Winlogon secure desktop streaming through the SYSTEM bridge: announce the
@@ -1655,6 +1667,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut frames = 0;
         let mut reports = 0;
+        let mut announcements = Vec::new();
         while let Ok(event) = receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             match event {
                 NetEvent::Frame(slot) => {
@@ -1669,7 +1682,12 @@ mod tests {
                     println!("Loopback display={refresh} Hz, capture={capture:.1} FPS, sent={fps} FPS");
                     assert!(fps <= refresh + 1);
                     reports += 1;
+                    if reports == 1 { INSTALLING.store(true, Ordering::Release); }
                     if reports == 3 { break; }
+                }
+                NetEvent::HostUpdating(active) => {
+                    announcements.push(active);
+                    if active { INSTALLING.store(false, Ordering::Release); }
                 }
                 NetEvent::ConnectionFailed(error) | NetEvent::Disconnected(error) => panic!("{error}"),
                 _ => {}
@@ -1681,6 +1699,7 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for hardware capture");
         }
         handle.disconnect();
+        assert_eq!(announcements, [true, false]);
         assert_eq!(reports, 3, "expected repeated HEVC reports at the detected refresh rate");
     }
 

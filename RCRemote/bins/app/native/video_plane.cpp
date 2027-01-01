@@ -48,6 +48,7 @@ struct Frame {
     int x = 0, y = 0, width = 0, height = 0;
     Clock::time_point arrived{};
     uint32_t sequence = 0;
+    int clip_x = 0, clip_y = 0;
 };
 
 class Interpolation {
@@ -71,15 +72,22 @@ public:
         if (previous.Width != next.Width || previous.Height != next.Height) return;
         gap_ = frame.arrived - previous_.arrived;
         const auto jitter = (std::max)(gap_, last_gap_) - (std::min)(gap_, last_gap_);
-        midpoint = gap_ >= 24ms && gap_ <= 70ms && jitter <= gap_ / 3;
+        midpoint = gap_ >= 24ms && gap_ <= 76ms && jitter <= gap_ / 3;
+        // Carry fractional slots so a steady 17 Hz source alternates 3 and 4 presents.
+        if (midpoint) {
+            const double slots = std::chrono::duration<double>(gap_).count() * 60 + remainder_;
+            count_ = std::clamp(int(slots), 2, 4);
+            remainder_ = slots - int(slots);
+            step_ = 1;
+        }
     }
 
     ID3D11Texture2D* previous() const { return midpoint ? previous_.texture.Get() : nullptr; }
 
     void presented(const Frame& frame, bool enabled) {
         if (midpoint) {
-            midpoint = false;
-            real_due = frame.arrived + gap_ / 2;
+            real_due = frame.arrived + gap_ * step_ / count_;
+            midpoint = ++step_ < count_;
         } else if (enabled && frame.arrived != Clock::time_point{}) {
             previous_ = frame;
             last_gap_ = gap_;
@@ -89,13 +97,17 @@ public:
     }
 
     bool late(const Frame& frame, Clock::time_point now) const {
-        return midpoint && now - frame.arrived > gap_ / 2;
+        return midpoint && now - frame.arrived > gap_ * step_ / count_;
     }
 
+    float phase() const { return float(step_) / count_; }
+    bool reuse_motion() const { return midpoint && step_ > 1; }
     bool midpoint = false;
     Clock::time_point real_due{};
 
 private:
+    int step_ = 1, count_ = 2;
+    double remainder_ = 0.5;
     Frame previous_;
     Clock::duration last_gap_{};
     Clock::duration gap_{};
@@ -220,6 +232,10 @@ public:
         check(DCompositionCreateDevice2(nullptr, IID_PPV_ARGS(&composition_)));
         check(composition_->CreateTargetForHwnd(hwnd, TRUE, &target_));
         check(composition_->CreateVisual(&visual_));
+        check(composition_->CreateVisual(&lower_));
+        check(composition_->CreateVisual(&root_));
+        check(root_->AddVisual(visual_.Get(), FALSE, nullptr));
+        check(root_->AddVisual(lower_.Get(), TRUE, visual_.Get()));
     }
 
     bool show(IDXGISwapChain1* swap, const Frame& frame, UINT width, UINT height,
@@ -229,7 +245,7 @@ public:
             return false;
         }
         if (!attached_ || swap != swap_.Get() || x_ != frame.x || y_ != frame.y ||
-            draw_width_ != frame.width || draw_height_ != frame.height) {
+            draw_width_ != frame.width || draw_height_ != frame.height || clip_x_ != frame.clip_x || clip_y_ != frame.clip_y) {
             D2D_MATRIX_3X2_F transform{};
             transform._11 = static_cast<float>(frame.width) / width;
             transform._22 = static_cast<float>(frame.height) / height;
@@ -237,7 +253,17 @@ public:
             transform._32 = static_cast<float>(frame.y);
             if (swap != swap_.Get()) check(visual_->SetContent(swap));
             check(visual_->SetTransform(transform));
-            if (!attached_) check(target_->SetRoot(visual_.Get()));
+            // Two regions of one swap chain leave the statistics panel to egui.
+            clip_x_ = frame.clip_x;
+            clip_y_ = frame.clip_y;
+            const float w = float(width), h = float(height);
+            const float x = std::clamp((clip_x_ - frame.x) / transform._11, 0.f, w);
+            const float y = clip_y_ < 0 ? h : std::clamp((clip_y_ - frame.y) / transform._22, 0.f, h);
+            check(visual_->SetClip(D2D_RECT_F{0, 0, w, y}));
+            check(lower_->SetTransform(transform));
+            check(lower_->SetContent(y < h && x > 0 ? swap : nullptr));
+            check(lower_->SetClip(D2D_RECT_F{0, y, x, h}));
+            if (!attached_) check(target_->SetRoot(root_.Get()));
             check(composition_->Commit());
             attached_ = true;
             swap_ = swap;
@@ -265,6 +291,8 @@ public:
         }
         attached_ = false;
         visual_.Reset();
+        lower_.Reset();
+        root_.Reset();
         target_.Reset();
         composition_.Reset();
         swap_.Reset();
@@ -276,7 +304,8 @@ private:
     std::mutex mutex_;
     ComPtr<IDCompositionDesktopDevice> composition_;
     ComPtr<IDCompositionTarget> target_;
-    ComPtr<IDCompositionVisual2> visual_;
+    ComPtr<IDCompositionVisual2> visual_, lower_, root_;
+    int clip_x_ = 0, clip_y_ = 0;
     ComPtr<IDXGISwapChain1> swap_;
     int x_ = 0, y_ = 0, draw_width_ = 0, draw_height_ = 0;
     bool attached_ = false;
@@ -358,7 +387,7 @@ public:
     }
 
     bool present(const Frame& frame, ID3D11Texture2D* midpoint_from,
-                 const std::atomic<bool>& stopped, bool synchronized) {
+                 const std::atomic<bool>& stopped, bool synchronized, float phase, bool reuse_motion) {
         if (!slot_ready_) {
             const DWORD ready = WaitForSingleObject(ready_, 0);
             if (ready == WAIT_TIMEOUT) return false;
@@ -372,7 +401,7 @@ public:
                 if (!render_target_) check(device_->CreateRenderTargetView(back_buffer_.Get(), nullptr, &render_target_));
                 ContextLock lock(threading_.Get());
                 effects_.draw(device_.Get(), context_.Get(), render_target_.Get(), midpoint_from,
-                              frame.texture.Get(), source_width_, source_height_, width_, height_, upscale_);
+                              frame.texture.Get(), source_width_, source_height_, width_, height_, upscale_, phase, reuse_motion);
             } else {
                 context_->CopySubresourceRegion(back_buffer_.Get(), 0, 0, 0, 0, frame.texture.Get(), 0, nullptr);
             }
@@ -570,6 +599,7 @@ private:
                 if (!hidden()) {
                     lock.unlock();
                     frame = {};
+                    interpolation.reset();
                     overlay_.hide();
                     lock.lock();
                     if (!visible()) hidden_.store(true, std::memory_order_release);
@@ -617,10 +647,12 @@ private:
                     swap.replace_frame();
                     late_midpoint = true;
                 }
+                // The high-resolution timer already spaces phases. Forcing an extra
+                // vblank here can queue a synthetic frame ahead of a newer real one.
                 presented = !stopped() && visible() &&
                             swap.present(frame, interpolation.previous(), stopped_,
-                                         interpolation.midpoint || interpolation.real_due != Clock::time_point{} ||
-                                         synchronized_.load(std::memory_order_acquire)) &&
+                                         synchronized_.load(std::memory_order_acquire),
+                                         interpolation.phase(), interpolation.reuse_motion()) &&
                             swap.show(overlay_, frame, stopped_, visible_);
             } catch (HRESULT) {
                 if (!swap.upscaled() && !interpolation.midpoint) throw;
@@ -687,7 +719,7 @@ extern "C" void* rcr_plane_new(void* hwnd) noexcept {
 // and leave the submitted resource immutable. Worker failures are reported
 // as 0 on the next call. Coordinates are in HWND client pixels.
 extern "C" int rcr_plane_present(void* ctx, void* texture, int x, int y, int width, int height,
-                                 int new_frame, uint32_t sequence) noexcept {
+                                 int new_frame, uint32_t sequence, int clip_x, int clip_y) noexcept {
     auto* plane = static_cast<PlaneHandle*>(ctx);
     auto* source = static_cast<ID3D11Texture2D*>(texture);
     D3D11_TEXTURE2D_DESC desc{};
@@ -695,6 +727,8 @@ extern "C" int rcr_plane_present(void* ctx, void* texture, int x, int y, int wid
     try {
         Frame frame;
         frame.texture = source;
+        frame.clip_x = clip_x;
+        frame.clip_y = clip_y;
         frame.x = x;
         frame.y = y;
         frame.width = width;

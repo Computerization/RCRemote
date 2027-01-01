@@ -250,6 +250,10 @@ impl WindowsBackend {
             std::thread::spawn(move || {
                 let version = update.version.clone();
                 rcremote::info!("[update] handoff_start version={version}");
+                // Give active authenticated streams a chance to announce the restart
+                // before Setup can close the process. Never block on a slow peer.
+                crate::push::INSTALLING.store(true, std::sync::atomic::Ordering::Release);
+                std::thread::sleep(std::time::Duration::from_millis(300));
                 let result = match request.as_deref() {
                     Some(id) => update.install_for_request(id),
                     None if unattended => update.install_unattended(),
@@ -281,6 +285,7 @@ impl WindowsBackend {
         }) {
             self.install_result = None;
             if let Err(error) = result {
+                crate::push::INSTALLING.store(false, std::sync::atomic::Ordering::Release);
                 self.update_status = UpdateStatus::Failed;
                 self.remote_updates.finish("failed");
                 self.notice = error;
