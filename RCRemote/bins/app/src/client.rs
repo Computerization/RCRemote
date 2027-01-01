@@ -1476,6 +1476,13 @@ impl ClientHandle {
         lock_after_disconnect: bool,
         profile: rcremote::rate::adaptive::Profile,
     ) {
+        self.set_stream_quality(quality, fps, fps, kbps, true_color, lock_after_disconnect, profile);
+    }
+
+    pub(crate) fn set_stream_quality(
+        &self, quality: u32, fps: u32, display_hz: u32, kbps: u32,
+        true_color: bool, lock_after_disconnect: bool, profile: rcremote::rate::adaptive::Profile,
+    ) {
         self.out.target_fps.store(fps, Ordering::Relaxed);
         let mut w = Writer::new();
         w.u32(quality)
@@ -1483,9 +1490,10 @@ impl ClientHandle {
             .u32(kbps)
             .u8(u8::from(true_color))
             .u8(u8::from(lock_after_disconnect))
-            .u8(profile as u8);
+            .u8(profile as u8)
+            .u32(display_hz);
         rcremote::info!(
-            "[client:{:016x}] settings target_fps={fps} bitrate_kbps={kbps} true_color={true_color}",
+            "[client:{:016x}] settings target_fps={fps} display_hz={display_hz} bitrate_kbps={kbps} true_color={true_color}",
             self.session
         );
         self.send(MsgType::SetQuality, w.finish());

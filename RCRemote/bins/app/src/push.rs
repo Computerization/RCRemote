@@ -465,6 +465,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         let (
             alive,
             target_fps,
+            display_goal,
             quality,
             bitrate,
             paused,
@@ -487,6 +488,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             (
                 s.alive.load(Ordering::Acquire),
                 s.fps,
+                s.display_goal,
                 s.quality,
                 s.workspace_bitrate().0,
                 s.paused,
@@ -765,10 +767,11 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         }
 
         let display_request = display_request.filter(|_| !window_selected);
-        let adjust_virtual_refresh = epoch != 0 && !paused && !desktop_waiting
+        let display_hz = display_goal.unwrap_or(target_fps);
+        let adjust_virtual_refresh = display_goal.is_some() && epoch != 0 && !paused && !desktop_waiting
             && display_change.is_none()
             && refresh_source == Some(cap.monitor_index)
-            && last_refresh_request != Some((monitor, target_fps));
+            && last_refresh_request != Some((monitor, display_hz));
         let automatic_change_pending = display_change.as_ref().is_some_and(|(_, _, automatic)| *automatic);
         if let Some(request) = display_request.filter(|(index, _)| {
             usize::from(*index) == monitor && automatic_change_pending
@@ -781,18 +784,18 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
             // Use the FPS received from the controller, before applying host pacing caps.
             let result = match display_request {
                 Some((index, resolution)) if usize::from(index) == monitor && display_change.is_none() => {
-                    DisplayChange::apply(index, resolution, target_fps)
+                    DisplayChange::apply(index, resolution, display_hz)
                 }
                 Some(_) => Err("请选择当前的单个远端屏幕，等待上一次切换完成".into()),
-                None => DisplayChange::apply_virtual_refresh(monitor, target_fps),
+                None => DisplayChange::apply_virtual_refresh(monitor, display_hz),
             };
             if automatic || result.is_ok() {
-                last_refresh_request = Some((monitor, target_fps));
+                last_refresh_request = Some((monitor, display_hz));
             }
             match result {
                 Ok(Some(change)) => {
                     rcremote::info!(
-                        "[host:{:016x}] display_mode monitor={monitor} size={}x{} refresh_hz={} target_fps={target_fps} elapsed_ms={}",
+                        "[host:{:016x}] display_mode monitor={monitor} size={}x{} refresh_hz={} display_hz={display_hz} target_fps={target_fps} elapsed_ms={}",
                         ctx.session,
                         change.target.0,
                         change.target.1,
@@ -812,7 +815,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 }
                 Ok(None) => {}
                 Err(error) if automatic => rcremote::warn2!(
-                    "[host:{:016x}] virtual_refresh_failed monitor={monitor} target_fps={target_fps} error={error}",
+                    "[host:{:016x}] virtual_refresh_failed monitor={monitor} display_hz={display_hz} error={error}",
                     ctx.session
                 ),
                 Err(error) => send_error(&ctx.writer, &error)?,

@@ -1440,12 +1440,18 @@ impl Session {
         if let Some(handle) = &self.handle {
             let cap = if self.route == Some(TransportKind::Relay) { self.bitrate } else { 0 };
             #[cfg(windows)]
-            let goal = self.automatic_video.target(self.goal);
+            let goal = if supports_display_goal(self.peer.as_ref()) {
+                self.automatic_video.target(self.goal)
+            } else {
+                // Older hosts apply every stream rate to their virtual display.
+                self.goal
+            };
             #[cfg(not(windows))]
             let goal = self.goal;
-            handle.set_quality(
+            handle.set_stream_quality(
                 78,
                 goal,
+                self.goal,
                 cap,
                 self.true_color,
                 lock,
@@ -5578,5 +5584,22 @@ pub(super) mod tests {
         assert_eq!(fill(&tab, rows[1]).1, 2.0);
         let (_, _, action) = render(0.5, vec![key(egui::Key::Enter)]);
         assert_eq!(action, Some(1));
+    }
+}
+
+#[cfg(windows)]
+fn supports_display_goal(peer: Option<&PeerInfo>) -> bool {
+    let Some(version) = peer.and_then(|peer| peer.version.as_deref()) else { return false };
+    let mut parts = version.trim_start_matches('v').split('.');
+    let mut next = || parts.next()?.parse::<u32>().ok();
+    matches!((next(), next(), next()), (Some(a), Some(b), Some(c)) if (a,b,c) >= (1,9,25))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn adaptive_stream_rates_require_a_separate_display_goal() {
+    assert!(!supports_display_goal(None));
+    for (version, supported) in [("1.9.24", false), ("1.9.25", true), ("1.10.0", true), ("unknown", false)] {
+        assert_eq!(supports_display_goal(Some(&PeerInfo::new(version.into(), 1))), supported);
     }
 }

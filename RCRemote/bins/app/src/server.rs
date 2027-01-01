@@ -355,6 +355,7 @@ fn host_video_codecs_gate_raw_by_transport_and_hardware_by_capability() {
 }
 
 pub struct SessionState {
+    pub display_goal: Option<u32>,
     pub quality: u32,
     pub fps: u32,
     /// 码率上限 kbps，0 = 不限
@@ -846,6 +847,7 @@ pub(crate) fn handle_client_with_offer(
     let state = Arc::new(Mutex::new(SessionState {
         quality: cfg.quality,
         fps: cfg.fps,
+        display_goal: None,
         bitrate_kbps: if relay { cfg.bitrate_kbps } else { 0 },
         max_bitrate_kbps: if relay { cfg.max_bitrate_kbps } else { Some(0) },
         monitor: 0,
@@ -1452,11 +1454,13 @@ fn handle_control(
             s.want_keyframe |= s.quality != q;
             s.quality = q;
             s.fps = fps;
+            let display_hz = display_goal(s.display_goal, fps, r.u32().ok());
+            s.display_goal = Some(display_hz);
             if let Some(b) = bitrate {
                 s.bitrate_kbps = s.max_bitrate_kbps.map_or(b, |cap| if b == 0 { cap } else { b.min(cap) });
             }
             info!(
-                "[host:{session:016x}] settings quality={q} fps={fps} bitrate={}",
+                "[host:{session:016x}] settings quality={q} fps={fps} display_hz={display_hz} bitrate={}",
                 if s.bitrate_kbps == 0 {
                     "不限".to_string()
                 } else {
@@ -2078,4 +2082,24 @@ mod tests {
         ));
         assert!(!state.closed);
     }
+}
+
+// Legacy controllers send the same field for the user setting and temporary
+// load shedding. Keep the session high-water mark until an explicit goal arrives.
+fn display_goal(previous: Option<u32>, stream_fps: u32, explicit: Option<u32>) -> u32 {
+    explicit.filter(|hz| (1..=240).contains(hz))
+        .unwrap_or_else(|| previous.unwrap_or(0).max(stream_fps))
+}
+
+#[test]
+fn adaptive_fps_changes_do_not_reconfigure_the_virtual_monitor() {
+    let mut previous = None;
+    for fps in [60, 30, 60, 30, 60, 30] {
+        assert_eq!(display_goal(previous, fps, None), 60);
+        assert_eq!(display_goal(previous, fps, Some(60)), 60);
+        previous = Some(60);
+    }
+    assert_eq!(display_goal(previous, 30, Some(30)), 30);
+    assert_eq!(display_goal(previous, 60, Some(120)), 120);
+    assert_eq!(display_goal(previous, 30, Some(u32::MAX)), 60);
 }

@@ -4,6 +4,10 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.25
+
+- Fixed Windows virtual display flicker when automatic interpolation changes the stream rate. With both ends updated, the display follows the selected refresh rate while streaming can adapt independently.
+
 ## v1.9.24
 
 - The device home shows two columns of desktop previews. Select a preview to connect, or use the menu beside its name and status.
