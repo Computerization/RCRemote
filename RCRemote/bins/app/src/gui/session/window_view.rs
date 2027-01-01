@@ -566,9 +566,9 @@ impl Session {
         if self.window_view.title_dirty && !self.window_view.pending() {
             self.window_view.title_dirty = false;
             let title = if self.window_view.title.is_empty() {
-                format!("{} · RCRemote", self.title)
+                format!("{}  RCRemote", self.title)
             } else {
-                format!("{} · {}", self.window_view.title, self.title)
+                format!("{}  {}", self.window_view.title, self.title)
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }

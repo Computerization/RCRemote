@@ -502,7 +502,7 @@ impl SessionWindow {
     pub(super) fn from_state(session: Session) -> Self {
         let title = session.title().to_owned();
         let builder = egui::ViewportBuilder::default()
-            .with_title(format!("{title} · RCRemote"))
+            .with_title(format!("{title}  RCRemote"))
             .with_icon(super::window_icon())
             .with_drag_and_drop(true)
             .with_inner_size([1080.0, 680.0])
@@ -884,7 +884,7 @@ impl Session {
         let method = method_label(choice.method);
         choice.relay_node.as_deref()
             .and_then(|id| self.relay_name(id))
-            .map_or_else(|| method.into(), |name| format!("{method} · {name}"))
+            .map_or_else(|| method.into(), |name| format!("{method}  {name}"))
     }
 
     fn automatic_route_allowed(&self, agent: &Agent) -> bool {
@@ -998,7 +998,7 @@ impl Session {
             let method = self.connection_label(&self.choice);
             self.switch_result = tr!(
                 format!("已使用{route}线路，重连方式已设为{method}"),
-                format!("Using {route} · Reconnect via {method}"),
+                format!("Using {route}  Reconnect via {method}"),
             );
             return None;
         }
@@ -1050,13 +1050,13 @@ impl Session {
         let handover = self.handover.take().unwrap();
         self.switch_result = if let Some(mut message) = reason {
             if let Some(detail) = &handover.dial_error {
-                message.push_str(&format!(" · {detail}"));
+                message.push_str(&format!("  {detail}"));
             }
             if handover.refresh_reservation {
-                tr!(format!("中继额度申请失败 · {message}"), format!("Relay bandwidth request failed · {message}"))
+                tr!(format!("中继额度申请失败  {message}"), format!("Relay bandwidth request failed  {message}"))
             } else {
                 let method = self.connection_label(&handover.choice);
-                tr!(format!("切换到{method}失败 · {message}"), format!("Could not switch to {method} · {message}"))
+                tr!(format!("切换到{method}失败  {message}"), format!("Could not switch to {method}  {message}"))
             }
         } else {
             tr!("已取消切换", "Route change cancelled").into()
@@ -1290,12 +1290,12 @@ impl Session {
         self.switch_result = match self.allocated_cap.filter(|_| handover.refresh_reservation) {
             Some(cap) => {
                 let limit = preset_label(cap);
-                tr!(format!("已更新中继额度 · {limit}"), format!("Relay allocation updated · {limit}"))
+                tr!(format!("已更新中继额度  {limit}"), format!("Relay allocation updated  {limit}"))
             }
             None => {
                 let name = self.current_relay.as_ref().and_then(|relay| self.relay_name(&relay.id))
                     .unwrap_or_else(|| route_label(route).into());
-                tr!(format!("已切换 · {name}"), format!("Route changed · {name}"))
+                tr!(format!("已切换  {name}"), format!("Route changed  {name}"))
             }
         };
         agent.accept_switch(handover.switch.clone(), id.clone());
@@ -2277,11 +2277,11 @@ impl Session {
     }
 
     fn route_controls(&mut self, ui: &mut Ui) {
-        ui.heading(if self.relay_menu_open { tr!("连接方式 · 中继", "Connection method · Relay") } else { tr!("连接方式", "Connection method") });
+        ui.heading(if self.relay_menu_open { tr!("连接方式  中继", "Connection method  Relay") } else { tr!("连接方式", "Connection method") });
         let route = self.route.map_or(tr!("连接中", "Connecting…"), route_label);
         ui.label(self.current_relay.as_ref().and_then(|relay| self.relay_name(&relay.id)).map_or_else(
-            || tr!(format!("当前线路 · {route}"), format!("Current route · {route}")),
-            |node| tr!(format!("当前线路 · {route} · {node}"), format!("Current route · {route} · {node}")),
+            || tr!(format!("当前线路  {route}"), format!("Current route  {route}")),
+            |node| tr!(format!("当前线路  {route}  {node}"), format!("Current route  {route}  {node}")),
         ));
         if self.window_view.scoped() {
             ui.label(tr!("切回远程桌面后可更改线路。", "Return to the remote desktop to change routes."));
@@ -2289,7 +2289,7 @@ impl Session {
         }
         if let Some(h) = &self.handover {
             let target = self.connection_label(&h.choice);
-            ui.label(tr!(format!("目标方式 · {target}"), format!("Target method · {target}")));
+            ui.label(tr!(format!("目标方式  {target}"), format!("Target method  {target}")));
             let automatic = h.automatic.is_some();
             self.handover_controls(ui);
             if !automatic {
@@ -2297,7 +2297,7 @@ impl Session {
             }
         }
         let target = self.connection_label(&self.choice);
-        ui.label(tr!(format!("目标方式 · {target}"), format!("Target method · {target}")));
+        ui.label(tr!(format!("目标方式  {target}"), format!("Target method  {target}")));
         if let Some(reason) = self.switch_unavailable {
             ui.label(reason);
         }
@@ -2397,9 +2397,9 @@ impl Session {
         let current = self.current_relay.as_ref().is_some_and(|relay| relay.id == node.id);
         let selected = self.choice.relay_node.as_deref() == Some(node.id.as_str());
         let marker = match (current, selected) {
-            (true, true) => tr!(" · 当前 · 已选", " · Current · Selected"),
-            (true, false) => tr!(" · 当前", " · Current"),
-            (false, true) => tr!(" · 已选", " · Selected"),
+            (true, true) => tr!("  当前  已选", "  Current  Selected"),
+            (true, false) => tr!("  当前", "  Current"),
+            (false, true) => tr!("  已选", "  Selected"),
             (false, false) => "",
         };
         let percent = load.percent.min(100);
@@ -2418,7 +2418,7 @@ impl Session {
             .into_iter()
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
-            .join(" · ");
+            .join("  ");
         let unavailable = self.switch_unavailable.or(unavailable);
         ui.push_id(&node.id, |ui| {
             if row(
@@ -2440,7 +2440,7 @@ impl Session {
                 RelayLatency::Unavailable => tr!("延迟不可用", "Latency unavailable").into(),
             };
             let meter = ui.horizontal(|ui| {
-                ui.label(format!("{status} {percent}% · {latency}"));
+                ui.label(format!("{status} {percent}%  {latency}"));
                 let width = ui.available_width();
                 ui.add(
                     egui::ProgressBar::new(f32::from(percent) / 100.0)
@@ -2522,7 +2522,7 @@ impl Session {
         #[cfg(windows)]
         if self.automatic_video.target(self.goal) < self.goal {
             let fps = self.automatic_video.target(self.goal);
-            ui.label(tr!(format!("编码负载高，正在以 {fps} FPS 为发送目标"), format!("High encoder load · sending target {fps} FPS")));
+            ui.label(tr!(format!("编码负载高，正在以 {fps} FPS 为发送目标"), format!("High encoder load  sending target {fps} FPS")));
         }
         for &fps in FRAME_RATES {
             if row(
@@ -2617,19 +2617,19 @@ impl Session {
             (
                 VideoMode::Av1,
                 "AV1",
-                tr!("高效压缩 · 新硬件", "Efficient · New hardware"),
+                tr!("高效压缩  新硬件", "Efficient  New hardware"),
                 tr!("使用本次连接协商的 AV1 硬件编码和解码，双方需具备兼容硬件。压缩效率较高，实际速度取决于硬件和驱动。", "Use AV1 hardware encoding and decoding negotiated for this connection. Both devices need compatible hardware. AV1 offers efficient compression, while speed depends on the hardware and drivers."),
             ),
             (
                 VideoMode::H264444,
                 "H.264 4:4:4",
-                tr!("完整色度 · 文字清晰", "Full chroma · Sharp text"),
+                tr!("完整色度  文字清晰", "Full chroma  Sharp text"),
                 tr!("使用 High 4:4:4 Predictive 压缩完整色度，需要双方安装带 libx264 的 FFmpeg 并通过检测。使用软件处理，CPU 和带宽开销高于 4:2:0。", "Compress full chroma with High 4:4:4 Predictive. Both peers need FFmpeg with libx264 and a successful capability check. Software processing uses more CPU and bandwidth than 4:2:0."),
             ),
             (
                 VideoMode::Avc444,
                 "AVC444v2",
-                tr!("双 AVC · 完整色度", "Dual AVC · Full chroma"),
+                tr!("双 AVC  完整色度", "Dual AVC  Full chroma"),
                 tr!("使用 RDP AVC444v2 色度布局，经两路 H.264 4:2:0 重建完整色度。需要双方安装带 libx264 的 FFmpeg。使用 RCRemote 传输封装，不是 RDP 协议连接。", "Reconstruct full chroma from two H.264 4:2:0 components using the RDP AVC444v2 layout. Requires FFmpeg with libx264 on both peers. Uses RCRemote transport, not an RDP connection."),
             ),
             (
@@ -2662,7 +2662,7 @@ impl Session {
                 if button_with_detail(
                     ui,
                     tr!("差分压缩", "Delta compression"),
-                    tr!("自适应 · 无损 ›", "Adaptive · Lossless ›"),
+                    tr!("自适应  无损 ›", "Adaptive  Lossless ›"),
                     tr!("选择自适应桌面差分或无损全 RGB，并设置桌面差分的真彩色。", "Choose adaptive desktop delta or lossless full RGB, and configure true color for desktop delta."),
                     false,
                     matches!(selected, Some(VideoMode::Desktop | VideoMode::Lossless)),
@@ -2697,7 +2697,7 @@ impl Session {
                 },
             };
             let retry = enabled && handle.is_some_and(|h| h.video_mode_failed(mode));
-            let detail = if retry { tr!("已回退 · 点击重试", "Retry codec") } else { detail };
+            let detail = if retry { tr!("已回退  点击重试", "Retry codec") } else { detail };
             let backend_hint;
             let hint = if retry {
                 tr!("上次使用此编码时发生错误。点击可在当前连接中重试，无需断开。", "This codec failed earlier. Click to retry without disconnecting.")
@@ -2733,7 +2733,7 @@ impl Session {
                         && self.presentation.last_frame.is_some()));
             if row(
                 ui,
-                if self.true_color { tr!("24 位真彩色 · 开", "24-bit true color · On") } else { tr!("24 位真彩色 · 关", "24-bit true color · Off") },
+                if self.true_color { tr!("24 位真彩色  开", "24-bit true color  On") } else { tr!("24 位真彩色  关", "24-bit true color  Off") },
                 tr!("自适应桌面差分下请求 24 位 RGB，实际色深受画质策略和可用带宽影响。自动模式回退到桌面差分时也可调整。无损全 RGB 始终保留完整色彩。", "Request 24-bit RGB for adaptive desktop delta. Actual color depth depends on the quality profile and available bandwidth. This also applies when Automatic falls back to desktop delta. Lossless full RGB always preserves full color."),
                 self.true_color,
                 true_color_enabled,
@@ -2751,7 +2751,7 @@ impl Session {
         }
         if self.route != Some(TransportKind::Relay) {
             hint(
-                ui.label(RichText::new(tr!("直连 · 不限码率", "Direct · Unlimited bitrate")).font(theme::Face::Bold.id(14))),
+                ui.label(RichText::new(tr!("直连  不限码率", "Direct  Unlimited bitrate")).font(theme::Face::Bold.id(14))),
                 tr!("此连接直接传输画面。实际码率取决于画面内容和网络。", "Actual bitrate on this direct connection depends on screen activity and network."),
             );
             return;
@@ -3038,7 +3038,7 @@ impl Session {
                 let help = unavailable.unwrap_or(tr!("将这个文件下载到本机桌面。", "Download this file to the local desktop."));
                 let hint = tr!(format!("{help}\n{name}（{size} 字节）"), format!("{help}\n{name} ({size} bytes)"));
                 if ui
-                    .push_id(name, |ui| row(ui, &tr!(format!("下载 {name} · {size} B"), format!("Download {name} · {size} B")), &hint, false, enabled))
+                    .push_id(name, |ui| row(ui, &tr!(format!("下载 {name}  {size} B"), format!("Download {name}  {size} B")), &hint, false, enabled))
                     .inner
                     && handle.download_file(name.clone())
                 {
@@ -3080,7 +3080,7 @@ impl Session {
             let mut rows = rows;
             let value = match self.gpu_video.rates() {
                 Some((total, generated)) => format!("{total:.1} / {generated:.1} FPS"),
-                None if !self.can_present_directly() => tr!("合成显示 · 无补帧", "Composited · no interpolation").into(),
+                None if !self.can_present_directly() => tr!("合成显示  无补帧", "Composited  no interpolation").into(),
                 None => tr!("等待直呈数据", "Awaiting direct video").into(),
             };
             rows.insert(1, (tr!("提交 / 其中补帧", "Presented / generated"), value));
@@ -3895,18 +3895,18 @@ pub(super) mod tests {
         let viewport = Rect::from_min_size(Pos2::ZERO, egui::vec2(450.0, 320.0));
         let labels = [
             (Language::English, [
-                "Capture 12.875 · Encode 18.844 ms",
-                "Enqueue 24.122 · Keyframe wait 101.023 ms",
-                "QUIC read 45.150 · Decode 12.354 · Texture prep 8.072 ms",
+                "Capture 12.875  Encode 18.844 ms",
+                "Enqueue 24.122  Keyframe wait 101.023 ms",
+                "QUIC read 45.150  Decode 12.354  Texture prep 8.072 ms",
                 "Round-trip latency (RTT)",
                 "Relay allocation",
                 "Effective limit",
                 "Bitrate limited",
             ]),
             (Language::Chinese, [
-                "采集 12.875 · 编码 18.844 ms",
-                "入队 24.122 · 关键帧等待 101.023 ms",
-                "QUIC 读取 45.150 · 解码 12.354 · 纹理准备 8.072 ms",
+                "采集 12.875  编码 18.844 ms",
+                "入队 24.122  关键帧等待 101.023 ms",
+                "QUIC 读取 45.150  解码 12.354  纹理准备 8.072 ms",
                 "往返延迟（RTT）",
                 "中继额度",
                 "生效上限",
@@ -4337,11 +4337,11 @@ pub(super) mod tests {
         };
         draw(&mut s, 0.0, vec![]);
         let first = draw(&mut s, 0.2, vec![]);
-        assert!(visible_text(&first, "当前线路 · 中继 · 上海1").is_some());
+        assert!(visible_text(&first, "当前线路  中继  上海1").is_some());
         assert!(visible_text(&first, "自动最优").is_some());
         assert!(visible_text(&first, "东亚").is_some());
         assert!(visible_text(&first, "中国").is_some());
-        let scroll_position = visible_text(&first, "当前线路 · 中继 · 上海1").unwrap().center();
+        let scroll_position = visible_text(&first, "当前线路  中继  上海1").unwrap().center();
         let wheel = || Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -28.0),
@@ -4360,12 +4360,12 @@ pub(super) mod tests {
         };
         let mut scrolled = first;
         for _ in 0..8 {
-            if visible_text(&scrolled, "空闲 22% · 13 ms").is_some_and(|rect| rect.height() >= 8.0) {
+            if visible_text(&scrolled, "空闲 22%  13 ms").is_some_and(|rect| rect.height() >= 8.0) {
                 break;
             }
             scrolled = scroll(&mut s, &mut time);
         }
-        let load = visible_text(&scrolled, "空闲 22% · 13 ms").unwrap().center();
+        let load = visible_text(&scrolled, "空闲 22%  13 ms").unwrap().center();
         draw(&mut s, time + 0.1, vec![Event::PointerMoved(load)]);
         draw(&mut s, time + 0.5, vec![]);
         time += 0.9;
@@ -4376,14 +4376,14 @@ pub(super) mod tests {
         let mut pending_choice = None;
         for (label, click) in [
             ("last-node", true),
-            ("拥挤 94% · 42 ms", false),
+            ("拥挤 94%  42 ms", false),
             ("full-node", true),
-            ("已满 95% · 78 ms", false),
-            ("拥挤 75% · 延迟未测", false),
+            ("已满 95%  78 ms", false),
+            ("拥挤 75%  延迟未测", false),
             ("closed-node", true),
-            ("已满 45% · 延迟不可用", false),
+            ("已满 45%  延迟不可用", false),
             ("offline-node", true),
-            ("离线 0% · 延迟不可用", false),
+            ("离线 0%  延迟不可用", false),
         ] {
             let mut rect = visible_text(&output, label);
             for _ in 0..24 {
@@ -4433,8 +4433,8 @@ pub(super) mod tests {
             draw(s, time + 0.01, vec![pointer(pos, false)]);
         };
         let initial = draw(&mut session, 0.0, vec![]);
-        assert!(visible_text(&initial, "当前线路 · 直连").is_some());
-        assert!(visible_text(&initial, "目标方式 · 自动").is_some());
+        assert!(visible_text(&initial, "当前线路  直连").is_some());
+        assert!(visible_text(&initial, "目标方式  自动").is_some());
         assert!(visible_text(&initial, "连接码会话使用自动选路，无法手动切换。").is_some());
         click(
             &mut session,
@@ -4461,7 +4461,7 @@ pub(super) mod tests {
         );
         session.update_handover(&hub, "pc");
         let pending = draw(&mut session, 0.5, vec![]);
-        assert!(visible_text(&pending, "目标方式 · 中继").is_some());
+        assert!(visible_text(&pending, "目标方式  中继").is_some());
         assert!(visible_text(&pending, "正在由组织服务选择中继节点").is_some());
         click(
             &mut session,
@@ -4471,7 +4471,7 @@ pub(super) mod tests {
         session.update_handover(&hub, "pc");
         let cancelled = draw(&mut session, 0.7, vec![]);
         assert!(visible_text(&cancelled, "已取消切换").is_some());
-        assert!(visible_text(&cancelled, "当前线路 · 直连").is_some());
+        assert!(visible_text(&cancelled, "当前线路  直连").is_some());
     }
 
     #[test]
@@ -5336,7 +5336,7 @@ pub(super) mod tests {
         draw(&mut session, 1.6, vec![pointer(av1, true)]);
         draw(&mut session, 1.7, vec![pointer(av1, false)]);
         assert_eq!(session.preferred_video_mode, VideoMode::Auto);
-        assert!(visible_text(&output, "24 位真彩色 · 关").is_none());
+        assert!(visible_text(&output, "24 位真彩色  关").is_none());
         let wheel = Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -250.0), modifiers: egui::Modifiers::NONE };
         let mut scrolled = draw(&mut session, 1.8, vec![Event::PointerMoved(av1), wheel]);
         for tick in 1..=25 {
@@ -5347,10 +5347,10 @@ pub(super) mod tests {
         draw(&mut session, 2.3, vec![Event::PointerMoved(position), pointer(position, true)]);
         draw(&mut session, 2.4, vec![pointer(position, false)]);
         let output = draw(&mut session, 2.5, vec![]);
-        assert!(visible_text(&output, "24 位真彩色 · 关").is_some());
+        assert!(visible_text(&output, "24 位真彩色  关").is_some());
         assert!(visible_text(&output, "自适应桌面差分").is_some());
         assert!(visible_text(&output, "无损全 RGB").is_some());
-        let position = visible_text(&output, "24 位真彩色 · 关").unwrap().center();
+        let position = visible_text(&output, "24 位真彩色  关").unwrap().center();
         draw(&mut session, 2.6, vec![Event::PointerMoved(position), pointer(position, true)]);
         draw(&mut session, 2.7, vec![pointer(position, false)]);
         assert!(!session.true_color);
@@ -5384,7 +5384,7 @@ pub(super) mod tests {
         assert_eq!(session.profile, Profile::Sharp);
         let output = click(&mut session, 1.7, pos("码率"));
         assert_eq!(session.menu, Some(Section::Bitrate));
-        assert!(visible_text(&output, "直连 · 不限码率").is_some());
+        assert!(visible_text(&output, "直连  不限码率").is_some());
         assert!(visible_text(&output, help).is_none());
         click(&mut session, 1.9, egui::pos2(444.0, 312.0));
         assert_eq!(session.menu, None);

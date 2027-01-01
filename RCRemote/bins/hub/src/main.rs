@@ -307,7 +307,7 @@ async fn main() -> Result<(), String> {
     tokio::spawn(refresh_authorizations(app.clone()));
     tokio::spawn(telemetry::expire(app.clone()));
     println!(
-        "RCRemote Hub {} · {}",
+        "RCRemote Hub {}  {}",
         rcremote::VERSION_STR,
         listener.local_addr().map_err(|error| error.to_string())?
     );
@@ -330,7 +330,7 @@ fn router_with_identity(app: App, identity: Router<App>) -> Router {
         .route("/health", get(|| async { "ok" }))
         .route("/login", post(oauth::begin))
         .route("/login/poll", post(oauth::poll))
-        .route("/sync", post(sync))
+        .route("/sync", post(sync).layer(DefaultBodyLimit::max(rcremote::hub::HD_SYNC_BYTES)))
         .route("/direct-candidate", post(directory::exchange_direct_candidate))
         .route("/device/boot-heartbeat", post(boot_presence::heartbeat))
         .route("/device/rotate-token", post(rotate_token))

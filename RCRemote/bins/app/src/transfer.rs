@@ -231,10 +231,10 @@ pub fn run(
     }
     if unconfirmed == 0 {
         if saved.iter().all(String::is_empty) {
-            format!("已保存到远端  /  {total} 个文件 · 旧版未报告保存位置，请查看 Received")
+            format!("已保存到远端  /  {total} 个文件  旧版未报告保存位置，请查看 Received")
         } else {
             let names = saved.iter().take(3).cloned().collect::<Vec<_>>().join("、");
-            format!("已保存到远端  /  {names}  ·  共 {total} 个文件")
+            format!("已保存到远端  /  {names}    共 {total} 个文件")
         }
     } else {
         format!("文件已发送  /  {unconfirmed} 个文件的保存状态未确认")

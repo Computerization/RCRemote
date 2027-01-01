@@ -28,7 +28,7 @@ mod tests {
             state.status = "已接入组织服务".into();
             state.devices.push(rcremote::hub::Device {
                 host_epoch: None,
-                id: "desk".into(), name: "上海设计教室 · 三楼主机 · ".repeat(8),
+                id: "desk".into(), name: "上海设计教室  三楼主机  ".repeat(8),
                 account: "qa-member".into(), version: "1.8.1".into(),
                 protocol: rcremote::quic::VERSION, can_host: true,
             });
@@ -40,8 +40,9 @@ mod tests {
             }).collect();
             assert!(!text.iter().any(|(t, _)| t.galley.text() == "组织服务在线"));
             assert!(!text.iter().any(|(t, _)| t.galley.text() == "已接入组织服务"));
-            let (detail, clip) = text.iter().find(|(t, _)| t.galley.text().contains("v1.8.1"))
-                .expect("the version remains visible in the narrower device information area");
+            assert!(!text.iter().any(|(t, _)| t.galley.text().contains("v1.8.1")));
+            let (detail, clip) = text.iter().find(|(t, _)| t.galley.text().starts_with("上海设计教室"))
+                .expect("the device name remains visible in compact mode");
             assert!(clip.contains_rect(detail.visual_bounding_rect()));
             let tabs = node(&out, "本机").bounds().unwrap();
             assert!(detail.visual_bounding_rect().bottom() < tabs.y0 as f32);

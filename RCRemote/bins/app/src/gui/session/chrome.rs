@@ -105,7 +105,7 @@ pub(super) fn dock(
         *position = Some(clamp(pos + response.drag_delta()));
         ctx.request_repaint();
     }
-    (hint(response, tr!("控制中心 · Ctrl+Alt+Space · 可拖动", "Controls · Ctrl+Alt+Space · drag to move")), visible)
+    (hint(response, tr!("控制中心  Ctrl+Alt+Space  可拖动", "Controls  Ctrl+Alt+Space  drag to move")), visible)
 }
 
 pub(super) fn panel_bounds(screen: Rect, dock: Rect, width: f32) -> (Rect, egui::Align2) {

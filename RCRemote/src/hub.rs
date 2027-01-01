@@ -245,8 +245,21 @@ pub fn encode_desktop_preview(jpeg: &[u8]) -> Option<String> {
         .then(|| URL_SAFE_NO_PAD.encode(jpeg))
 }
 
+pub const HD_PREVIEW_BYTES: usize = 48 * 1024;
+pub const HD_PREVIEW_EDGE: u32 = 960;
+pub const HD_SYNC_BYTES: usize = 96 * 1024;
+
+pub fn encode_hd_preview(jpeg: &[u8]) -> Option<String> {
+    (!jpeg.is_empty() && jpeg.len() <= HD_PREVIEW_BYTES).then(|| URL_SAFE_NO_PAD.encode(jpeg))
+}
+
 pub fn decode_desktop_preview(encoded: &str) -> Option<Vec<u8>> {
-    if encoded.len() > MAX_DESKTOP_PREVIEW_BYTES * 4 / 3 {
+    if encoded.len() > MAX_DESKTOP_PREVIEW_BYTES * 4 / 3 { return None; }
+    decode_hd_preview(encoded)
+}
+
+pub fn decode_hd_preview(encoded: &str) -> Option<Vec<u8>> {
+    if encoded.len() > HD_PREVIEW_BYTES * 4 / 3 {
         return None;
     }
     let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
@@ -255,6 +268,10 @@ pub fn decode_desktop_preview(encoded: &str) -> Option<Vec<u8>> {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct DeviceCardRequest {
+    #[serde(default)]
+    pub wants_hd: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hd_wallpaper: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware: Option<DeviceHardware>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -272,6 +289,8 @@ pub enum DesktopPreviewReport {
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub struct DeviceCards {
+    #[serde(default)]
+    pub supports_hd: bool,
     pub offline_devices: Vec<OfflineDevice>,
     pub preview_devices: Vec<String>,
     pub previews: BTreeMap<String, DesktopPreview>,

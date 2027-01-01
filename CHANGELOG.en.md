@@ -4,6 +4,12 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.20
+
+- **Device tiles.** The full wallpaper keeps its aspect ratio. The monitor icon and name sit at the upper left. Offline tiles turn gray. Click a tile to connect or use the three-dot menu for device information, remote updates and removal.
+- **Device information.** Account and software version now appear in a larger, higher-contrast dialog. Removal has a separate confirmation.
+- **HD wallpapers.** Updated Windows hosts, Hub and viewers support previews up to 960 pixels on the long edge. Older versions retain a smaller preview. Only the wallpaper is shared, never the contents of open windows.
+
 ## v1.9.19
 
 - **Device management.** Open Manage on an online or offline device card to check the device ID, last activity, system, CPU, GPU, memory and hosting capability. Windows also reports its display mode.

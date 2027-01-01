@@ -78,7 +78,7 @@ impl Editor {
 
     pub(super) fn relay(name: &str, relay: &Relay) -> Self {
         Self {
-            title: format!("{} · {name}", tr!("节点设置", "Relay settings")),
+            title: format!("{}  {name}", tr!("节点设置", "Relay settings")),
             form: Form::Relay {
                 original: relay_patch(relay),
                 values: Box::new(relay.clone()),
@@ -90,7 +90,7 @@ impl Editor {
 
     pub(super) fn queue(name: &str, relay: &Relay) -> Self {
         Self {
-            title: format!("{} · {name}", tr!("安排节点更新", "Schedule relay update")),
+            title: format!("{}  {name}", tr!("安排节点更新", "Schedule relay update")),
             form: Form::Queue {
                 id: relay.node.id.clone(),
                 installed: relay.version.clone(),
@@ -123,7 +123,7 @@ impl Editor {
         command.path.pop();
         command.prepare_removal = false;
         command.body = Some(json!({ "confirmation": confirmation }));
-        self.title = tr!("永久移除中继 · 2/2", "Permanently remove relay · 2/2").into();
+        self.title = tr!("永久移除中继  2/2", "Permanently remove relay  2/2").into();
         *label = tr!("永久移除", "Remove permanently");
         *description = format!(
             "{}\n{}",
@@ -172,7 +172,7 @@ impl Editor {
                                     }
                                     count += 1;
                                     ui.selectable_value(selected, Some(release.version.clone()),
-                                        format!("v{} · {}", release.version, release.published_at.split('T').next().unwrap_or_default()));
+                                        format!("v{}  {}", release.version, release.published_at.split('T').next().unwrap_or_default()));
                                     if selected.as_ref() == Some(&release.version) {
                                         if let Some(notes) = &release.notes {
                                             ui.collapsing(tr!("发行说明", "Release notes"), |ui| { ui.label(notes); });

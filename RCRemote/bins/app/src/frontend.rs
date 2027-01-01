@@ -68,19 +68,19 @@ impl SessionStats<'_> {
             tr!(format!("屏幕 {index}/{count}"), format!("Display {index}/{count}"))
         };
         let color = if self.codec == "h264_444" {
-            "H.264 · 4:4:4"
+            "H.264  4:4:4"
         } else if self.codec == "avc444" {
-            "AVC444v2 · 4:4:4"
+            "AVC444v2  4:4:4"
         } else if self.codec == "av1" {
-            "AV1 · 4:2:0"
+            "AV1  4:2:0"
         } else if self.codec == "hevc" {
-            "HEVC · 4:2:0"
+            "HEVC  4:2:0"
         } else if self.codec == "raw" {
             tr!("原始 BGRA", "Raw BGRA")
         } else if self.codec == "lossless" {
             tr!("无损 BGRA", "Lossless BGRA")
         } else if self.codec == "h264" {
-            "H.264 · 4:2:0"
+            "H.264  4:2:0"
         } else if self.true_color {
             tr!("RGB 24 位", "24-bit RGB")
         } else {
@@ -169,7 +169,7 @@ fn add_timing_row(
         })
         .collect();
     if !values.is_empty() {
-        rows.push((label, format!("{} ms", values.join(" · "))));
+        rows.push((label, format!("{} ms", values.join("  "))));
     }
 }
 
@@ -233,6 +233,6 @@ mod tests {
         assert!(rows.contains(&("往返延迟（RTT）", "28 ms".into())));
         assert!(rows.contains(&("被控端画面", "编码 2.875 ms".into())));
         assert!(rows.contains(&("被控端发送", "入队 0.000 ms".into())));
-        assert!(rows.contains(&("主控端处理", "解码 0.009 · 纹理准备 1.520 ms".into())));
+        assert!(rows.contains(&("主控端处理", "解码 0.009  纹理准备 1.520 ms".into())));
     }
 }

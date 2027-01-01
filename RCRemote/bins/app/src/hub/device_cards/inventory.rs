@@ -4,7 +4,7 @@ use rcremote::hub::DeviceHardware;
 
 pub(super) fn collect() -> DeviceHardware {
     let mut info = DeviceHardware {
-        platform: format!("{} · {}", std::env::consts::OS, std::env::consts::ARCH),
+        platform: format!("{}  {}", std::env::consts::OS, std::env::consts::ARCH),
         ..Default::default()
     };
     platform(&mut info);
@@ -25,9 +25,9 @@ fn platform(info: &mut DeviceHardware) {
         $cards = Get-CimInstance Win32_VideoController
         $mode = $cards | Where-Object CurrentHorizontalResolution | Select-Object -First 1
         $display = ''
-        if ($mode) { $display = '{0} × {1} · {2} Hz' -f $mode.CurrentHorizontalResolution,$mode.CurrentVerticalResolution,$mode.CurrentRefreshRate }
+        if ($mode) { $display = '{0} × {1}  {2} Hz' -f $mode.CurrentHorizontalResolution,$mode.CurrentVerticalResolution,$mode.CurrentRefreshRate }
         [pscustomobject]@{
-            platform = [string](Get-CimInstance Win32_OperatingSystem).Caption + ' · ' + $env:PROCESSOR_ARCHITECTURE
+            platform = [string](Get-CimInstance Win32_OperatingSystem).Caption + '  ' + $env:PROCESSOR_ARCHITECTURE
             cpu = [string](Get-CimInstance Win32_Processor | Select-Object -First 1).Name
             gpu = ($cards.Name -join ' / ')
             memory_mib = [long]((Get-CimInstance Win32_PhysicalMemory | Measure-Object -Property Capacity -Sum).Sum / 1MB)

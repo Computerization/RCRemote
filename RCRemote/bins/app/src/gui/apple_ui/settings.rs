@@ -50,7 +50,7 @@ impl Controller {
         #[cfg(windows)]
         if windows {
             use crate::gui::secure_desktop_settings;
-            ui.label(format!("UAC · {}", secure_desktop_settings::status()));
+            ui.label(format!("UAC  {}", secure_desktop_settings::status()));
         }
         group(ui, tr!("软件更新", "Software Update"), |ui| {
             let version = rcremote::VERSION_STR;

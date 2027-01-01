@@ -558,7 +558,7 @@ fn clipboard_worker(
     let mut files_seen = SystemClipboard.paste_sequence();
     #[cfg(windows)]
     let mut sent_files = None::<(ClipboardVersion, u32)>;
-    let cancelled = |message: &str| emit(events, NetEvent::Error(tr!(format!("粘贴已取消：{message}"), format!("Paste cancelled · {message}"))));
+    let cancelled = |message: &str| emit(events, NetEvent::Error(tr!(format!("粘贴已取消：{message}"), format!("Paste cancelled  {message}"))));
     while !out.closed.load(Ordering::Acquire) {
         let request = match requests.recv_timeout(crate::clip_sync::POLL) {
             Ok(request) => Some(request),
@@ -1813,7 +1813,7 @@ pub(crate) fn start_organization_with_frame_wake(
                 rcremote::info!("[client] authenticated managed direct UDP rendezvous");
                 return Ok(authenticated);
             }
-            Err(tr!(format!("直连失败 · {error}"), format!("Direct connection failed · {error}")))
+            Err(tr!(format!("直连失败  {error}"), format!("Direct connection failed  {error}")))
         }
     })
 }
@@ -2850,8 +2850,8 @@ fn download_frame(
             *checked = Some(bytes);
             file.last = Instant::now();
             Some(tr!(
-                format!("远端正在准备文件 · 已校验 {bytes} 字节"),
-                format!("Preparing remote file · {bytes} bytes checksummed")
+                format!("远端正在准备文件  已校验 {bytes} 字节"),
+                format!("Preparing remote file  {bytes} bytes checksummed")
             ))
         }
         MsgType::FileOffer if matches!(file.phase, DownloadPhase::Preparing { .. }) => {

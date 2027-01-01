@@ -283,12 +283,12 @@ fn draw_home(
             #[cfg(target_os = "macos")]
             (SettingsPlatform::MacOS, _) if state.macos_host => (tr!("可使用自建中继跨网连接", "Use a relay across networks").to_owned(), false),
             (SettingsPlatform::Linux | SettingsPlatform::MacOS, _) => {
-                (tr!("此版本仅支持主控，无法接受公网直连", "Controller only · cannot host").to_owned(), false)
+                (tr!("此版本仅支持主控，无法接受公网直连", "Controller only  cannot host").to_owned(), false)
             }
             (_, PublicStatus::Open) => {
                 let address = state.public_address.map_or_else(
                     || tr!("已开放", "Open").to_owned(),
-                    |address| tr!(format!("已开放 · {address}"), address.to_string()),
+                    |address| tr!(format!("已开放  {address}"), address.to_string()),
                 );
                 (address, true)
             }
@@ -352,8 +352,8 @@ fn draw_settings(
     let p = |n| scale(n, layout.dpi);
     let t = motion.scene_ms;
     let version = tr!(
-        format!("软件更新 · V{}", rcremote::VERSION_STR),
-        format!("App Update · v{}", rcremote::VERSION_STR),
+        format!("软件更新  V{}", rcremote::VERSION_STR),
+        format!("App Update  v{}", rcremote::VERSION_STR),
     );
     let labels = [
         tr!("开机自启", "Start at Login"),
@@ -386,7 +386,7 @@ fn draw_settings(
                 Some(_) => tr!("正在接入", "Connecting…"),
                 None => tr!("未接入", "Offline"),
             },
-            SettingRow::Close if !windows => tr!("直接退出 · 不可更改", "Always Quit"),
+            SettingRow::Close if !windows => tr!("直接退出  不可更改", "Always Quit"),
             SettingRow::Close | SettingRow::Appearance | SettingRow::Language => "",
             SettingRow::SecureDesktop => {
                 #[cfg(windows)]

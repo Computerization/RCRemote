@@ -154,7 +154,7 @@ pub(super) fn show(ui: &mut Ui, tab: Tab, data: &Data, account: u64, query: &Que
                     ui,
                     index,
                     &format!(
-                        "{} · {} · {}",
+                        "{}  {}  {}",
                         value(sample, "codec").to_uppercase(),
                         value(sample, "platform"),
                         value(sample, "version")
@@ -165,13 +165,13 @@ pub(super) fn show(ui: &mut Ui, tab: Tab, data: &Data, account: u64, query: &Que
                             ui.label(status(sample["role"].as_str().unwrap_or_default()));
                             ui.label(status(sample["route"].as_str().unwrap_or_default()));
                             ui.label(format!(
-                                "{} FPS · {} ms · {} kbps",
+                                "{} FPS  {} ms  {} kbps",
                                 value(sample, "fps"),
                                 value(sample, "rtt_ms"),
                                 value(sample, "kbps")
                             ));
                             ui.label(format!(
-                                "{} {} · {} {}",
+                                "{} {}  {} {}",
                                 value(sample, "samples"),
                                 tr!("样本", "samples"),
                                 value(sample, "drops"),
@@ -196,13 +196,13 @@ pub(super) fn show(ui: &mut Ui, tab: Tab, data: &Data, account: u64, query: &Que
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(format!("{:?}", data.codec).to_uppercase());
                     ui.label(format!(
-                        "{} · v{} · {}",
+                        "{}  v{}  {}",
                         report.device,
                         report.version,
                         age(report.at)
                     ));
                     ui.label(format!(
-                        "{:?} · {:?} · {} ms",
+                        "{:?}  {:?}  {} ms",
                         data.stage, data.result, data.elapsed_ms
                     ));
                     if let Some(error) = data.native_error {
@@ -235,7 +235,7 @@ pub(super) fn show(ui: &mut Ui, tab: Tab, data: &Data, account: u64, query: &Que
                 ui.push_id(&log.batch.id, |ui| {
                     ui.collapsing(
                         format!(
-                            "{} · v{} · {} · {}",
+                            "{}  v{}  {}  {}",
                             log.device,
                             log.version,
                             age(log.received_at),
@@ -250,7 +250,7 @@ pub(super) fn show(ui: &mut Ui, tab: Tab, data: &Data, account: u64, query: &Que
                                     .collect::<Vec<_>>()
                                     .join(" ");
                                 ui.label(format!(
-                                    "{} · {}:{} · ×{}",
+                                    "{}  {}:{}  ×{}",
                                     event.template, event.module, event.line, event.count
                                 ));
                                 if !fields.is_empty() {
@@ -338,7 +338,7 @@ fn device_row(ui: &mut Ui, device: &Device, result: &mut Interaction) {
             } else {
                 status(&device.status)
             });
-            ui.label(format!("{} · GitHub {}", device.login, device.github_id));
+            ui.label(format!("{}  GitHub {}", device.login, device.github_id));
             if let Some(version) = &device.version {
                 ui.label(format!("v{version}"));
             }
@@ -410,7 +410,7 @@ fn relay_row(ui: &mut Ui, relay: &Relay, updates: &[RelayUpdate], result: &mut I
         });
         if let Some(removal) = &relay.removal_state {
             ui.label(format!(
-                "{} · {}",
+                "{}  {}",
                 tr!("中继移除", "Relay removal"),
                 status(removal)
             ));
@@ -421,7 +421,7 @@ fn relay_row(ui: &mut Ui, relay: &Relay, updates: &[RelayUpdate], result: &mut I
         let update = updates.iter().find(|update| update.node == node.id);
         if let Some(update) = update {
             ui.label(format!(
-                "{} v{} · {}",
+                "{} v{}  {}",
                 tr!("更新", "Update"),
                 update.version,
                 status(&update.state)
@@ -431,7 +431,7 @@ fn relay_row(ui: &mut Ui, relay: &Relay, updates: &[RelayUpdate], result: &mut I
             }
         }
         ui.collapsing(tr!("节点详情", "Relay details"), |ui| {
-            ui.label(format!("{} · {} · {}", node.id, node.address, node.region));
+            ui.label(format!("{}  {}  {}", node.id, node.address, node.region));
             ui.label(format!(
                 "{} / {} Mbps",
                 relay.ingress_mbps, relay.egress_mbps
@@ -466,7 +466,7 @@ fn relay_row(ui: &mut Ui, relay: &Relay, updates: &[RelayUpdate], result: &mut I
             if let Some(update) = update.filter(|update| matches!(update.state.as_str(), "queued" | "waiting_for_idle" | "downloading")) {
                 let label = tr!("取消更新", "Cancel update");
                 if ui.button(label).clicked() {
-                    result.editor = Some(Editor::confirm(label, format!("{name} · v{}", update.version), label,
+                    result.editor = Some(Editor::confirm(label, format!("{name}  v{}", update.version), label,
                         Command::new(Method::DELETE, &["relay-updates", &node.id], None),
                         tr!("已取消中继更新。", "Relay update cancelled.")));
                 }
@@ -474,7 +474,7 @@ fn relay_row(ui: &mut Ui, relay: &Relay, updates: &[RelayUpdate], result: &mut I
             if relay.removal_ready && ui.button(tr!("移除节点", "Remove relay")).clicked() {
                 let mut command = Command::new(Method::POST, &["relays", &node.id, "removal", "prepare"], None);
                 command.prepare_removal = true;
-                result.editor = Some(Editor::confirm(tr!("移除中继 · 1/2", "Remove relay · 1/2"),
+                result.editor = Some(Editor::confirm(tr!("移除中继  1/2", "Remove relay  1/2"),
                     format!("{name}\n{}", tr!("节点将在空闲后清理 RCRemote 程序、配置和密钥。", "RCRemote, its configuration, and its key will be removed from the relay when it is idle.")),
                     tr!("继续确认", "Continue"), command,
                     tr!("已安排中继清理。", "Relay removal scheduled.")));
@@ -544,7 +544,7 @@ fn pagination<T>(ui: &mut Ui, page: &Page<T>, result: &mut Interaction) {
     ui.horizontal_wrapped(|ui| {
         let page_count = page.total.div_ceil(page.page_size.max(1)).max(1);
         ui.label(format!(
-            "{} {} · {} / {}",
+            "{} {}  {} / {}",
             page.total,
             tr!("项", "items"),
             page.page,

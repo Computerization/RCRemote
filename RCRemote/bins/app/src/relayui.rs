@@ -395,7 +395,7 @@ impl Registration {
     pub fn status(&self) -> String {
         match &*self.status.lock().unwrap() {
             RegistrationStatus::Connecting => tr!("正在连接节点", "Connecting to the relay…").into(),
-            RegistrationStatus::Waiting => tr!("已上线 · 等待主控连接", "Online · Waiting for controller").into(),
+            RegistrationStatus::Waiting => tr!("已上线  等待主控连接", "Online  Waiting for controller").into(),
             RegistrationStatus::Authenticating => tr!("正在验证主控", "Verifying the controller…").into(),
             RegistrationStatus::Connected(peer) => {
                 crate::connection::peer_line(tr!("主控端", "Controller"), peer, true)

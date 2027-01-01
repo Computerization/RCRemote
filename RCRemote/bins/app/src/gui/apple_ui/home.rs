@@ -115,7 +115,7 @@ impl Controller {
             }
             if host {
                 if let Some(addr) = self.snapshot.host_address {
-                    ui.label(tr!(format!("局域网 · UDP {addr}"), format!("LAN · UDP {addr}")));
+                    ui.label(tr!(format!("局域网  UDP {addr}"), format!("LAN  UDP {addr}")));
                 }
                 ui.horizontal_wrapped(|ui| {
                     if self.snapshot.organization_home {
@@ -145,7 +145,7 @@ impl Controller {
                 match &self.snapshot.public_status {
                     PublicStatus::Open => {
                         if let Some(address) = self.snapshot.public_address {
-                            ui.label(tr!(format!("已开启 · {address}"), format!("On · {address}")));
+                            ui.label(tr!(format!("已开启  {address}"), format!("On  {address}")));
                         } else {
                             ui.label(tr!("已开启", "On"));
                         }
@@ -263,8 +263,8 @@ impl Controller {
                     let version = rcremote::VERSION_STR;
                     let protocol = rcremote::quic::relay::VERSION;
                     ui.label(tr!(
-                        format!("本机中继 v{version} · 协议 {protocol}"),
-                        format!("Local relay v{version} · Protocol {protocol}"),
+                        format!("本机中继 v{version}  协议 {protocol}"),
+                        format!("Local relay v{version}  Protocol {protocol}"),
                     ));
                 }
             });
@@ -276,7 +276,7 @@ impl Controller {
                     let ready = r.code.is_some();
                     let copy = match r.copy_result {
                         Some(true) => tr!("已复制", "Copied"),
-                        Some(false) => tr!("复制失败 · 重试", "Copy Failed · Retry"),
+                        Some(false) => tr!("复制失败  重试", "Copy Failed  Retry"),
                         None => tr!("复制中继连接码", "Copy Relay Code"),
                     };
                     ui.horizontal_wrapped(|ui| {

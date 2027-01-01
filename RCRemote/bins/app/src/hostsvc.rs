@@ -144,7 +144,7 @@ pub fn start(state: SharedState, initial_token: String) {
     {
         let mut st = state.lock().unwrap();
         st.host_code = code(ip, port, &token);
-        st.host_status = format!("等待连接 · 端口 {port}");
+        st.host_status = format!("等待连接  端口 {port}");
         st.host_notice = notice;
         st.session = Some((ip, port, cfg.token.clone()));
     }

@@ -21,7 +21,7 @@ pub(super) fn status() -> &'static str {
         sample
     });
     if service == ServiceStatus::Running && enrolled && secure_desktop::normal_input_ready() {
-        return tr!("已就绪 · 可控制管理员窗口", "Ready · Elevated-window control");
+        return tr!("已就绪  可控制管理员窗口", "Ready  Elevated-window control");
     }
     label(service, enrolled, secure_desktop::connected(), secure_desktop::secure_active())
 }
@@ -33,7 +33,7 @@ fn label(service: ServiceStatus, enrolled: bool, connected: bool, active: bool) 
         ServiceStatus::Starting => tr!("服务正在启动", "Service starting"),
         ServiceStatus::Stopped => tr!("服务未运行", "Service stopped"),
         ServiceStatus::Running if !enrolled => tr!("无法确认账户登记", "Enrollment unverified"),
-        ServiceStatus::Running if !connected => tr!("服务运行中 · 未连接", "Service running · Disconnected"),
+        ServiceStatus::Running if !connected => tr!("服务运行中  未连接", "Service running  Disconnected"),
         ServiceStatus::Running if active => tr!("正在回传安全桌面画面（锁屏 / 登录 / UAC）", "Streaming secure desktop (lock / sign-in / UAC)"),
         ServiceStatus::Running => tr!("已连接", "Connected"),
     }
@@ -48,7 +48,7 @@ mod tests {
     fn running_service_is_not_a_connection() {
         with_language(Language::Chinese, || {
             for active in [false, true] {
-                assert_eq!(label(ServiceStatus::Running, true, false, active), "服务运行中 · 未连接");
+                assert_eq!(label(ServiceStatus::Running, true, false, active), "服务运行中  未连接");
             }
             assert_eq!(label(ServiceStatus::Running, true, true, false), "已连接");
         });

@@ -97,7 +97,7 @@ struct Session {
     accepts_updates: bool,
     requested_update: Option<String>,
     device: Device,
-    preview: Option<(DesktopPreview, Instant)>,
+    preview: Option<(DesktopPreview, Option<String>, Instant)>,
     updated: Instant,
     seen_at: u64,
     saved_seen_at: u64,
@@ -666,12 +666,18 @@ impl Directory {
             match report {
                 Some(DesktopPreviewReport::Clear) => preview = None,
                 Some(DesktopPreviewReport::Image(jpeg)) if decode_desktop_preview(jpeg).is_some() => {
-                    if let Some((_, updated)) = preview.as_mut().filter(|(old, _)| old.jpeg == *jpeg) {
+                    let hd = request.device_cards.as_ref().and_then(|c| c.hd_wallpaper.as_ref())
+                        .filter(|data| rcremote::hub::decode_hd_preview(data).is_some());
+                    if let Some((old, cached, updated)) = preview.as_mut().filter(|(old, _, _)| old.jpeg == *jpeg) {
+                        if hd.is_some() && cached.as_ref() != hd {
+                            *cached = hd.cloned();
+                            old.revision = random_secret();
+                        }
                         *updated = now;
                     } else {
                         preview = Some((DesktopPreview {
                             revision: random_secret(), jpeg: jpeg.clone(), wallpaper: true,
-                        }, now));
+                        }, hd.cloned(), now));
                     }
                 }
                 Some(DesktopPreviewReport::Image(_)) => preview = None,
@@ -941,18 +947,24 @@ impl Directory {
         offline_devices.retain(|device| {
             !self.sessions.contains_key(&device.id) && !boot.iter().any(|lease| lease.id == device.id)
         });
-        let mut cards = DeviceCards { offline_devices, supports_wallpaper: true, ..Default::default() };
+        let mut cards = DeviceCards { offline_devices, supports_hd: true, supports_wallpaper: true, ..Default::default() };
         for device in online {
             let session = &self.sessions[&device.id];
             if session.owner != from.owner {
                 continue;
             }
-            let Some((preview, _)) = session.preview.as_ref().filter(|(_, at)| {
+            let Some((preview, hd, _)) = session.preview.as_ref().filter(|(_, _, at)| {
                 now.saturating_duration_since(*at) < DESKTOP_PREVIEW_TTL
             }) else { continue };
             cards.preview_devices.push(device.id.clone());
-            if cards.previews.len() < 3 && request.known_previews.get(&device.id) != Some(&preview.revision) {
-                cards.previews.insert(device.id.clone(), preview.clone());
+            let mut item = preview.clone();
+            if let Some(hd) = hd.as_ref().filter(|_| request.wants_hd) {
+                item.revision.push_str("-hd");
+                if request.known_previews.get(&device.id) == Some(&item.revision) { continue; }
+                item.jpeg.clone_from(hd);
+            }
+            if cards.previews.len() < 3 && request.known_previews.get(&device.id) != Some(&item.revision) {
+                cards.previews.insert(device.id.clone(), item);
             }
         }
         Ok(cards)

@@ -470,7 +470,7 @@ impl Layout {
                         main,
                         match host.copy_result {
                             Some(true) => tr!("已复制", "Copied"),
-                            Some(false) => tr!("复制失败 · 重试", "Retry Copy"),
+                            Some(false) => tr!("复制失败  重试", "Retry Copy"),
                             None => tr!("复制中继连接码", "Copy Code"),
                         },
                         Kind::Primary,

@@ -571,7 +571,7 @@ impl Backend for WindowsBackend {
                 if self.relay.node.is_some() {
                     self.relay.node_status = if rcremote::clipboard::set_text(&self.relay.invitation()) {
                         let port = self.relay.profile.port;
-                        tr!(format!("已复制接入信息 · UDP {port}"), format!("Relay node code copied · UDP {port}"))
+                        tr!(format!("已复制接入信息  UDP {port}"), format!("Relay node code copied  UDP {port}"))
                     } else {
                         tr!("无法访问剪贴板", "Could not access the clipboard").into()
                     };

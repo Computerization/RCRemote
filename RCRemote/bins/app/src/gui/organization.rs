@@ -33,7 +33,7 @@ pub enum Action {
     Cancel,
     OpenDevice(String),
     UpdateDevice(String),
-    ManageDevice(String),
+    ManageDevice(String, bool),
     CopyHost,
     CopyStandalone,
     CopyOrganization,
@@ -602,12 +602,7 @@ impl ListedDevice<'_> {
         }
     }
 
-    pub fn details(&self, status: &str) -> String {
-        match self.device {
-            Some(d) => format!("{status} · @{} · v{}", d.account, d.version),
-            None => status.to_owned(),
-        }
-    }
+
 }
 
 pub fn dashboard(
@@ -787,7 +782,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compact_dashboard_keeps_targets_and_device_version_visible() {
+    fn compact_dashboard_keeps_targets_and_hides_device_metadata() {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         theme::load_fonts(&ctx);
@@ -796,7 +791,7 @@ mod tests {
         let device = Device {
             host_epoch: None,
             id: "desk".into(),
-            name: "上海设计教室 · 三楼主机 · 长设备名称".into(),
+            name: "上海设计教室  三楼主机  长设备名称".into(),
             account: "long-organization-account-name".into(),
             version: "1.8.1-rc.12".into(),
             protocol: rcremote::quic::VERSION,
@@ -837,19 +832,9 @@ mod tests {
             }
         }
         assert!(targets.len() >= 3, "device, paste and code-connect actions");
-        let detail = out.shapes.iter().find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.text() == "在线 · v1.8.1-rc.12" => {
-                let bounds = t.visual_bounding_rect();
-                assert!(!t.galley.elided && s.clip_rect.contains_rect(bounds) && body.contains_rect(bounds));
-                Some(bounds.center())
-            }
-            _ => None,
-        }).expect("visible version");
-        frame(0.2, vec![egui::Event::PointerMoved(detail)]);
-        frame(1.2, vec![]);
-        let hovered = frame(1.3, vec![]);
-        assert!(hovered.shapes.iter().any(|s| matches!(&s.shape,
-            egui::Shape::Text(t) if t.galley.text() == row.details("在线"))));
+        assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.text().contains(&device.version) || t.galley.text().contains(&device.account))));
+
     }
 
     #[test]

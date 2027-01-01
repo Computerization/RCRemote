@@ -6,10 +6,10 @@ pub(super) fn label() -> &'static str {
 
 pub(super) fn status() -> &'static str {
     match (crate::telemetry::enabled_by_org(), crate::telemetry::opted_out()) {
-        (true, false) => tr!("组织已启用 · 允许上传", "Org on · Uploads allowed"),
-        (true, true) => tr!("组织已启用 · 本机已拒绝", "Org on · Uploads blocked"),
-        (false, false) => tr!("组织未启用 · 暂停上传", "Org off · Uploads inactive"),
-        (false, true) => tr!("组织未启用 · 本机已拒绝", "Org off · Uploads blocked"),
+        (true, false) => tr!("组织已启用  允许上传", "Org on  Uploads allowed"),
+        (true, true) => tr!("组织已启用  本机已拒绝", "Org on  Uploads blocked"),
+        (false, false) => tr!("组织未启用  暂停上传", "Org off  Uploads inactive"),
+        (false, true) => tr!("组织未启用  本机已拒绝", "Org off  Uploads blocked"),
     }
 }
 

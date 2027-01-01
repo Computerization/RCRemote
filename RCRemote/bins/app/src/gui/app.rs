@@ -540,8 +540,8 @@ impl Controller {
                     self.status = self.account.logout().err().unwrap_or_default().into();
                 }
             }
-            Org::ManageDevice(id) => {
-                self.device_dialog = Some(organization::device_management::Dialog::new(&self.organization, id));
+            Org::ManageDevice(id, remove) => {
+                self.device_dialog = Some(organization::device_management::Dialog::new(&self.organization, id, remove));
             }
             Org::UpdateDevice(id) => {
                 self.pending_update = organization::UpdateConfirmation::new(&self.organization.state, id);
@@ -603,7 +603,7 @@ impl Controller {
         if self.page == Page::Home && code.starts_with(copy_route::PREFIX) {
             self.preview.set_target(None);
             self.snapshot.preview = vec![match copy_route::resolve(&self.organization.state, code) {
-                Ok(d) => format!("{} · {} · v{}", tr!("组织服务", "Organization"), d.name, d.version),
+                Ok(d) => format!("{}  {}  v{}", tr!("组织服务", "Organization"), d.name, d.version),
                 Err(reason) => reason.into(),
             }];
             return;
@@ -1073,7 +1073,7 @@ impl Controller {
                 if let Some(peer) = &self.snapshot.controller {
                     super::toast::notice(
                         ctx,
-                        &format!("{} · {peer}", tr!("正在被控制", "Under remote control")),
+                        &format!("{}  {peer}", tr!("正在被控制", "Under remote control")),
                     );
                 }
                 if let super::state::PublicStatus::Unavailable(reason) = &self.snapshot.public_status {

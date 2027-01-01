@@ -99,7 +99,7 @@ impl Session {
             request,
             AppWindow {
                 catalog_id: id,
-                title: format!("{title} · {}", self.title),
+                title: format!("{title}  {}", self.title),
                 viewport: ViewportId(self.id.0.with(("remote-app", request))),
                 picture: None,
                 texture: None,
