@@ -386,8 +386,9 @@ public:
         clear();
     }
 
+    template<class Superseded>
     bool present(const Frame& frame, ID3D11Texture2D* midpoint_from,
-                 const std::atomic<bool>& stopped, bool synchronized, float phase, bool reuse_motion) {
+                 const std::atomic<bool>& stopped, bool synchronized, float phase, bool reuse_motion, Superseded superseded) {
         if (!slot_ready_) {
             const DWORD ready = WaitForSingleObject(ready_, 0);
             if (ready == WAIT_TIMEOUT) return false;
@@ -408,6 +409,12 @@ public:
             copied_ = true;
         }
         if (stopped.load(std::memory_order_acquire)) return false;
+        // A newer frame or a settings change may arrive while drawing or
+        // retrying a busy back buffer. Do not submit a stale synthetic frame.
+        if (midpoint_from && superseded()) {
+            replace_frame();
+            return false;
+        }
         const HRESULT result = swap_->Present(synchronized ? 1 : 0, DXGI_PRESENT_DO_NOT_WAIT);
         if (result == DXGI_ERROR_WAS_STILL_DRAWING) return false;
         check(result);
@@ -635,6 +642,7 @@ private:
             bool presented = false;
             bool fallback = false;
             bool late_midpoint = false;
+            bool obsolete = false;
             try {
                 if (!configured) {
                     swap.configure(frame, upscale);
@@ -652,7 +660,12 @@ private:
                 presented = !stopped() && visible() &&
                             swap.present(frame, interpolation.previous(), stopped_,
                                          synchronized_.load(std::memory_order_acquire),
-                                         interpolation.phase(), interpolation.reuse_motion()) &&
+                                         interpolation.phase(), interpolation.reuse_motion(), [&] {
+                                             std::lock_guard<std::mutex> guard(mutex_);
+                                             obsolete = pending_.texture || revision != effect_revision_ ||
+                                                        !visible() || interpolation.late(frame, Clock::now());
+                                             return obsolete;
+                                         }) &&
                             swap.show(overlay_, frame, stopped_, visible_);
             } catch (HRESULT) {
                 if (!swap.upscaled() && !interpolation.midpoint) throw;
@@ -675,7 +688,7 @@ private:
                 const int previous = status();
                 status_.store(previous == INT_MAX ? 1 : previous + 1, std::memory_order_release);
             }
-            if (!presented && !fallback && !stopped() && visible() && !pending_.texture) {
+            if (!presented && !obsolete && !fallback && !stopped() && visible() && !pending_.texture) {
                 lock.unlock();
                 swap.wait_for_slot(wake_.get());
                 lock.lock();

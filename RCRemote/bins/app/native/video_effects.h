@@ -47,7 +47,8 @@ public:
         check(device->CreateShaderResourceView(current, nullptr, &source));
         // Keep the cost of searching for motion bounded at UHD. The synthetic
         // picture is still rendered at the source resolution.
-        const UINT block = source_width > 2560 || source_height > 1440 ? 48 : 16;
+        const UINT block = source_width > 2560 || source_height > 1440 ? 48 :
+                           source_width >= 1920 || source_height >= 1080 ? 28 : 16;
         const Sizes sizes{float(source_width), float(source_height), float(output_width), float(output_height), float(block), phase};
         context->UpdateSubresource(constants_.Get(), 0, nullptr, &sizes, 0, 0);
 

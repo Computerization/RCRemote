@@ -4,6 +4,11 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.21
+
+- **Windows motion interpolation.** Preserve whole pixels for integer motion and resample confirmed half-pixel translations. Check neighboring motion and color agreement. Occlusions and uncertain matches fall back to the latest real picture to reduce ghosting during window drags.
+- **Presentation and load.** Recheck incoming frames and deadlines before presenting synthetic frames. Reduce motion-search overhead on HD inputs. Interpolation stays on the viewer. Very slow motion can advance in one-pixel steps.
+
 ## v1.9.20
 
 - **Device tiles.** The full wallpaper keeps its aspect ratio. The monitor icon and name sit at the upper left. Offline tiles turn gray. Click a tile to connect or use the three-dot menu for device information, remote updates and removal.
