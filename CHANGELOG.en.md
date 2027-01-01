@@ -9,6 +9,7 @@ Each entry describes the features and limitations at the time of release. See th
 - The device home shows two columns of desktop previews. Select a preview to connect, or use the menu beside its name and status.
 - Windows desktop and app streams report standard cursor shapes, including text, link and resize pointers. Mac sharing excludes the cursor from video and reports common cursor shapes where available.
 - Scroll over an inactive remote view when the OS delivers hover scrolling. Keyboard, IME and clipboard follow focus. View-only sessions block remote input.
+- Windows app capture recovers static content after resizing and checks texture bounds.
 
 ## v1.9.23
 

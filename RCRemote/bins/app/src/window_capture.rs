@@ -360,8 +360,17 @@ impl Stream {
         let pixels = source
             .grab(bounds, &mut self.buffered)
             .map_err(|e| e.to_string())?;
+        // A static app may stop presenting after the resize frame was consumed
+        // by Recreate. Restart only when the last delivered geometry is stale.
+        let size = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+        if pixels.is_some() || source.delivered == Some(size) {
+            self.waiting_since = Instant::now();
+        } else if source.delivered.is_some() && self.waiting_since.elapsed() >= Duration::from_millis(350) {
+            self.suspend();
+            return Ok(None);
+        }
         if pixels.is_some()
-            || source.delivered
+            || source.delivered.is_some()
             || self.waiting_since.elapsed() < Duration::from_secs(4)
         {
             Ok(pixels)
@@ -486,7 +495,7 @@ struct Source {
     runtime_device: IDirect3DDevice,
     staging: Option<ID3D11Texture2D>,
     size: SizeInt32,
-    delivered: bool,
+    delivered: Option<(i32, i32)>,
     _apartment: Apartment,
 }
 
@@ -534,7 +543,7 @@ impl Source {
             runtime_device,
             staging: None,
             size,
-            delivered: false,
+            delivered: None,
             _apartment: apartment,
         })
     }
@@ -574,9 +583,16 @@ impl Source {
         }
         let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
         let texture: ID3D11Texture2D = unsafe { surface.GetInterface()? };
+        // During a rapid resize, an older pool surface can carry the new
+        // content size. Never read beyond the actual mapped texture.
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        if desc.Width != size.Width as u32 || desc.Height != size.Height as u32
+            || desc.Format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM
+        {
+            return Ok(None);
+        }
         if self.staging.is_none() {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            unsafe { texture.GetDesc(&mut desc) };
             desc.Usage = D3D11_USAGE_STAGING;
             desc.BindFlags = 0;
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -594,13 +610,17 @@ impl Source {
             self.context.CopyResource(staging, &texture);
             self.context
                 .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            if mapped.pData.is_null() || (mapped.RowPitch as usize) < stride {
+                self.context.Unmap(staging, 0);
+                return Err(windows::Win32::Foundation::E_FAIL.into());
+            }
             for (y, row) in buffer.chunks_exact_mut(stride).enumerate() {
                 let source = (mapped.pData as *const u8).add(y * mapped.RowPitch as usize);
                 std::ptr::copy_nonoverlapping(source, row.as_mut_ptr(), stride);
             }
             self.context.Unmap(staging, 0);
         }
-        self.delivered = true;
+        self.delivered = Some((size.Width, size.Height));
         Ok(Some(Pixels {
             window: self.target,
             bounds,
