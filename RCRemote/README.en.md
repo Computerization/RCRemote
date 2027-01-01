@@ -28,7 +28,7 @@ If clicks fail only in elevated windows, install machine Setup v1.8.84 or later 
 
 ## Windows interpolation and upscaling
 
-Open **Control Center → Input** in a session. In **View only**, enable **Motion interpolation** for steady low-frame-rate hardware video, such as 30 FPS. It supports sources up to 1440p and adds about half a source frame of delay. **FSR 1 upscaling** uses AMD FidelityFX Super Resolution 1 to enlarge a smaller hardware-decoded picture in the controller window, up to 4K. Both run on the Windows controller with the same session protocol and bandwidth.
+Windows controllers select interpolation and upscaling automatically based on host encoding time, local decoding and presentation. Both effects run on the controller, while the network carries the encoded source video. For full-desktop hardware video, use **Control Center → Input** to override either effect or restore automatic behavior. Motion interpolation supports steady low-rate sources up to 4K and delays the latest picture by about 17 ms at 30 FPS. FSR 1 applies when the controller window enlarges the picture, up to a 4K output. The **Frame rate** page shows the remote display refresh rate and the rate of new captures when the host reports them.
 
 For presentation alone, try **Low-latency direct presentation**, which sends full-desktop hardware-decoded video through a dedicated presentation thread. Move the pointer to the floating button or press `Ctrl+Alt+Space` to open Control Center. Unavailable modes are disabled. Hover over one to see why.
 

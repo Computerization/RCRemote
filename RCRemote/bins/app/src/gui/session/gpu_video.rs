@@ -59,6 +59,10 @@ impl GpuVideo {
         self.plane.lock().unwrap().set_effects(interpolate, upscale);
     }
 
+    pub(super) fn effect_pressure(&self) -> Option<std::time::Instant> {
+        self.plane.lock().unwrap().effect_pressure()
+    }
+
     pub(super) fn synchronize(&self, enabled: bool) {
         self.plane.lock().unwrap().synchronize(enabled);
     }

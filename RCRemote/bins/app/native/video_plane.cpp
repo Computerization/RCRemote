@@ -111,6 +111,7 @@ struct PresentStats {
     uint64_t interpolated = 0;
     uint64_t upscaled = 0;
     uint64_t effect_fallbacks = 0;
+    uint64_t late_midpoints = 0;
 };
 
 class Cadence {
@@ -129,6 +130,8 @@ public:
         }
         previous_ = now;
     }
+
+    void late_midpoint() { ++stats_.late_midpoints; }
 
     void replaced() { ++stats_.replaced; }
     void effect_fallback() { ++stats_.effect_fallbacks; }
@@ -345,7 +348,7 @@ public:
 
     bool upscaled() const { return upscale_; }
     bool can_interpolate() const {
-        return shader_source_ && !effects_disabled_ && source_width_ <= 2560 && source_height_ <= 1440;
+        return shader_source_ && !effects_disabled_ && source_width_ <= 3840 && source_height_ <= 2160;
     }
 
     void disable_effects() {
@@ -601,6 +604,7 @@ private:
             lock.unlock();
             bool presented = false;
             bool fallback = false;
+            bool late_midpoint = false;
             try {
                 if (!configured) {
                     swap.configure(frame, upscale);
@@ -611,10 +615,12 @@ private:
                 if (interpolation.late(frame, Clock::now())) {
                     interpolation.midpoint = false;
                     swap.replace_frame();
+                    late_midpoint = true;
                 }
                 presented = !stopped() && visible() &&
                             swap.present(frame, interpolation.previous(), stopped_,
-                                         interpolate || synchronized_.load(std::memory_order_acquire)) &&
+                                         interpolation.midpoint || interpolation.real_due != Clock::time_point{} ||
+                                         synchronized_.load(std::memory_order_acquire)) &&
                             swap.show(overlay_, frame, stopped_, visible_);
             } catch (HRESULT) {
                 if (!swap.upscaled() && !interpolation.midpoint) throw;
@@ -630,6 +636,7 @@ private:
             }
             lock.lock();
             if (fallback) cadence_.effect_fallback();
+            if (late_midpoint) cadence_.late_midpoint();
             if (presented && visible()) {
                 // Count completed presents, including the first visual commit.
                 cadence_.presented(synthesized, swap.upscaled());

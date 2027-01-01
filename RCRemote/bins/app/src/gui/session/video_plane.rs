@@ -38,6 +38,7 @@ struct Worker {
     handle: NonNull<c_void>,
     device: ID3D11Device,
     reported_at: Instant,
+    effect_pressure: Option<Instant>,
 }
 
 #[repr(C)]
@@ -52,6 +53,7 @@ struct PresentStats {
     interpolated: u64,
     upscaled: u64,
     effect_fallbacks: u64,
+    late_midpoints: u64,
 }
 // Public calls exchange COM references and signal the native worker. Calls
 // on the handle, including dropping it, are serialized by the plane mutex.
@@ -67,11 +69,17 @@ impl Worker {
         unsafe { rcr_plane_take_stats(self.handle.as_ptr(), &mut stats) };
         let PresentStats {
             completed, replaced, gaps_over_50_ms, gap_p95_us, gap_p99_us, gap_max_us,
-            interpolated, upscaled, effect_fallbacks,
+            interpolated, upscaled, effect_fallbacks, late_midpoints,
         } = stats;
+        let effects_active = interpolated != 0 || upscaled != 0 || late_midpoints != 0;
+        let overwhelmed = effects_active && (late_midpoints >= 3
+            || (replaced >= 3 && replaced.saturating_mul(4) > completed));
+        if overwhelmed || effect_fallbacks != 0 {
+            self.effect_pressure = Some(self.reported_at);
+        }
         if completed != 0 || replaced != 0 || effect_fallbacks != 0 {
             let fps = completed as f64 / elapsed.as_secs_f64();
-            rcremote::info!("video_present video_session=0x{video_session:08x} epoch={epoch} frame_id={frame_id} elapsed_ms={} fps={fps:.1} frames={completed} replaced={replaced} gaps_over_50_ms={gaps_over_50_ms} gap_p95_us={gap_p95_us} gap_p99_us={gap_p99_us} gap_max_us={gap_max_us} interpolated={interpolated} upscaled={upscaled} effect_fallbacks={effect_fallbacks}", elapsed.as_millis());
+            rcremote::info!("video_present video_session=0x{video_session:08x} epoch={epoch} frame_id={frame_id} elapsed_ms={} fps={fps:.1} frames={completed} replaced={replaced} gaps_over_50_ms={gaps_over_50_ms} gap_p95_us={gap_p95_us} gap_p99_us={gap_p99_us} gap_max_us={gap_max_us} interpolated={interpolated} upscaled={upscaled} effect_fallbacks={effect_fallbacks} late_midpoints={late_midpoints}", elapsed.as_millis());
         }
     }
 
@@ -190,6 +198,7 @@ impl Plane {
     }
 
     pub(super) fn set_effects(&mut self, interpolate: bool, upscale: bool) {
+        if (self.interpolate, self.upscale) == (interpolate, upscale) { return; }
         self.interpolate = interpolate;
         self.upscale = upscale;
         if let Some(worker) = &self.worker {
@@ -200,6 +209,10 @@ impl Plane {
                 self.send(&texture, None);
             }
         }
+    }
+
+    pub(super) fn effect_pressure(&self) -> Option<Instant> {
+        self.worker.as_ref()?.effect_pressure
     }
 
     pub(super) fn synchronize(&mut self, enabled: bool) {
@@ -362,7 +375,7 @@ impl Plane {
             self.failed_device = None;
             unsafe { rcr_plane_synchronize(handle.as_ptr(), i32::from(self.synchronized)) };
             unsafe { rcr_plane_effects(handle.as_ptr(), i32::from(self.interpolate), i32::from(self.upscale)) };
-            self.worker = Some(Worker { handle, device, reported_at: Instant::now() });
+            self.worker = Some(Worker { handle, device, reported_at: Instant::now(), effect_pressure: None });
         }
         if create || resume {
             self.awaiting_present = self

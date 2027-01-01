@@ -3,6 +3,9 @@
 
 #[path = "session/auto_relay.rs"]
 mod auto_relay;
+#[cfg(windows)]
+#[path = "session/automatic_video.rs"]
+mod automatic_video;
 #[path = "session/desktop_wait.rs"]
 mod desktop_wait;
 #[path = "session/remember.rs"]
@@ -463,11 +466,13 @@ pub struct Session {
     #[cfg(windows)]
     synchronized_video: bool,
     #[cfg(windows)]
-    interpolate_video: bool,
+    interpolate_video: Option<bool>,
     #[cfg(windows)]
     low_latency_video: bool,
     #[cfg(windows)]
-    upscale_video: bool,
+    upscale_video: Option<bool>,
+    #[cfg(windows)]
+    automatic_video: automatic_video::AutomaticVideo,
     lock_after_disconnect: bool,
     #[cfg(windows)]
     audio: bool,
@@ -663,11 +668,13 @@ impl Session {
             #[cfg(windows)]
             synchronized_video: false,
             #[cfg(windows)]
-            interpolate_video: false,
+            interpolate_video: None,
             #[cfg(windows)]
             low_latency_video: false,
             #[cfg(windows)]
-            upscale_video: false,
+            upscale_video: None,
+            #[cfg(windows)]
+            automatic_video: Default::default(),
             lock_after_disconnect: false,
             #[cfg(windows)]
             audio: false,
@@ -1409,9 +1416,13 @@ impl Session {
     fn tune_lock(&self, lock: bool) {
         if let Some(handle) = &self.handle {
             let cap = if self.route == Some(TransportKind::Relay) { self.bitrate } else { 0 };
+            #[cfg(windows)]
+            let goal = self.automatic_video.target(self.goal);
+            #[cfg(not(windows))]
+            let goal = self.goal;
             handle.set_quality(
                 78,
-                self.goal,
+                goal,
                 cap,
                 self.true_color,
                 lock,
@@ -1467,7 +1478,7 @@ impl Session {
             #[cfg(windows)]
             {
                 self.gpu_video.synchronize(self.view_only && self.synchronized_video);
-                self.gpu_video.set_effects(self.view_only && self.interpolate_video, self.upscale_video);
+                self.automatic_video = Default::default();
             }
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             { self.gpu_source = None; }
@@ -1546,6 +1557,7 @@ impl Session {
                     }
                 }
                 NetEvent::ScreenInfo { w, h, monitor, monitors } => {
+                    self.host_timings = HostTimings::default();
                     // UAC and the user desktop often have identical geometry.
                     // Never leave the previous desktop bound to the new stream.
                     self.texture = VideoTexture::default();
@@ -1657,6 +1669,8 @@ impl Session {
                     }
                     self.quic_read_us = quic_read_us;
                     self.decode_us = decode_us;
+                    #[cfg(windows)]
+                    self.automatic_video.record_decode(fps, decode_us);
                     if !self.closed {
                         if let (Some(offer_id), Some(route)) = (self.route_id.as_deref(), self.route) {
                             let route = match route {
@@ -1679,6 +1693,15 @@ impl Session {
                     self.limited = limited;
                     self.effective_cap = bitrate_cap;
                     self.host_timings = timings;
+                    #[cfg(windows)]
+                    {
+                        let can_interpolate = self.interpolate_video != Some(false)
+                            && self.interpolation_fits() && self.can_present_directly()
+                            && self.gpu_video.effects_source() && self.automatic_video.controller_ready(Instant::now());
+                        if self.automatic_video.observe_host(self.goal, timings, can_interpolate, limited) {
+                            self.tune();
+                        }
+                    }
                 }
                 NetEvent::FileStatus { message, .. } => {
                     self.file_notice = Some((Instant::now(), message.clone()));
@@ -1968,12 +1991,15 @@ impl Session {
         }
         let ready = self.connected() && self.desktop_available && !self.window_view.pending();
         #[cfg(windows)]
-        let direct_picture = (ready && !self.overlay && self.can_present_directly())
-            .then(|| fitted_picture(screen, self.size))
-            .filter(|area| self.low_latency_video
-                || (self.upscale_video && self.upscale_fits(ctx, *area))
-                || (self.view_only && (self.synchronized_video
-                    || (self.interpolate_video && self.interpolation_fits()))));
+        let direct_picture = {
+            self.automatic_video.record_controller_pressure(self.gpu_video.effect_pressure());
+            let area = fitted_picture(screen, self.size);
+            let native = ready && !self.overlay && self.can_present_directly();
+            let (motion, upscale) = self.video_effects(ctx, area, native);
+            self.gpu_video.set_effects(motion, upscale);
+            (native && (self.low_latency_video || (self.view_only && self.synchronized_video) || motion || upscale))
+                .then_some(area)
+        };
         #[cfg(not(windows))]
         let direct_picture: Option<egui::Rect> = None;
         let (dock, dock_visible) = chrome::dock(ctx, self.id.0, &mut self.dock_position, self.menu.is_some(), scoped, ready, direct_picture);
@@ -2438,6 +2464,18 @@ impl Session {
     }
 
     fn fps_controls(&mut self, ui: &mut Ui) {
+        if let Some(hz) = self.host_timings.display_hz {
+            ui.label(tr!(format!("被控端屏幕 {hz} Hz"), format!("Remote display {hz} Hz")));
+        }
+        if let Some(tenths) = self.host_timings.capture_fps_tenths {
+            let captured = tenths as f64 / 10.0;
+            ui.label(tr!(format!("采集新画面 {captured:.1} FPS"), format!("New frames captured {captured:.1} FPS")));
+        }
+        #[cfg(windows)]
+        if self.automatic_video.target(self.goal) < self.goal {
+            let fps = self.automatic_video.target(self.goal);
+            ui.label(tr!(format!("编码负载高，正在以 {fps} FPS 为发送目标"), format!("High encoder load · sending target {fps} FPS")));
+        }
         for &fps in FRAME_RATES {
             if row(
                 ui,
@@ -2777,8 +2815,6 @@ impl Session {
             self.view_only = !self.view_only;
             #[cfg(windows)]
             self.gpu_video.synchronize(self.view_only && self.synchronized_video);
-            #[cfg(windows)]
-            self.gpu_video.set_effects(self.view_only && self.interpolate_video, self.upscale_video);
             handle.set_clipboard_sync(self.clipboard && !self.view_only);
             if self.view_only {
                 handle.cancel_files();
@@ -2806,7 +2842,7 @@ impl Session {
     #[cfg(windows)]
     fn interpolation_fits(&self) -> bool {
         let [width, height] = self.size;
-        (1..=2560).contains(&width) && (1..=1440).contains(&height)
+        (1..=3840).contains(&width) && (1..=2160).contains(&height)
     }
 
     #[cfg(windows)]
@@ -2817,6 +2853,19 @@ impl Session {
         let [width, height] = self.size;
         width > 0 && height > 0 && output.width_px > width as i32 && output.height_px > height as i32
             && output.width_px <= 3840 && output.height_px <= 2160
+    }
+
+    #[cfg(windows)]
+    fn video_effects(&self, ctx: &Context, area: egui::Rect, native: bool) -> (bool, bool) {
+        if !native || !self.gpu_video.effects_source() {
+            return (false, false);
+        }
+        let automatic = self.automatic_video.controller_ready(Instant::now());
+        let motion = self.interpolation_fits()
+            && self.interpolate_video.unwrap_or(automatic && self.automatic_video.steady_low_rate_candidate());
+        let meaningful_scale = area.width() * ctx.pixels_per_point() >= self.size[0] as f32 * 1.25;
+        let upscale = self.upscale_fits(ctx, area) && self.upscale_video.unwrap_or(automatic && meaningful_scale);
+        (motion, upscale)
     }
 
     #[cfg(windows)]
@@ -2842,26 +2891,31 @@ impl Session {
         }
 
         let interpolation_fits = self.interpolation_fits();
-        let motion_hint = if !shader { shader_required } else if !self.view_only { view_required } else if !interpolation_fits {
-            tr!("源画面需为 2560×1440 或更小。", "Requires a source of 2560×1440 or smaller.")
+        let area = fitted_picture(ui.ctx().screen_rect(), self.size);
+        let (motion, upscale) = self.video_effects(ui.ctx(), area, native);
+        let motion_hint = if !shader { shader_required } else if !interpolation_fits {
+            tr!("源画面需为 3840×2160 或更小。", "Requires a source of 3840×2160 or smaller.")
         } else {
-            tr!("为稳定的低帧率视频生成中间帧，约增加半个源帧的等待。", "Generates intermediate frames for steady low-frame-rate video with about half a source frame of added wait.")
+            tr!("键鼠操作时也可使用。低帧率稳定时生成中间帧，30 FPS 约多等 17 ms 才看到最新画面。", "Works during remote input. Generates frames at steady low frame rates and delays the latest image by about 17 ms at 30 FPS.")
         };
-        if row(ui, tr!("运动补帧", "Motion interpolation"), motion_hint, self.interpolate_video,
-               shader && self.view_only && interpolation_fits) {
-            self.interpolate_video = !self.interpolate_video;
-            self.gpu_video.set_effects(self.interpolate_video, self.upscale_video);
+        if row(ui, tr!("运动补帧", "Motion interpolation"), motion_hint, self.interpolate_video.unwrap_or(motion),
+               shader && interpolation_fits) {
+            self.interpolate_video = Some(!self.interpolate_video.unwrap_or(motion));
         }
 
-        let upscale_fits = self.upscale_fits(ui.ctx(), fitted_picture(ui.ctx().screen_rect(), self.size));
+        let upscale_fits = self.upscale_fits(ui.ctx(), area);
         let upscale_hint = if !shader { shader_required } else if !upscale_fits {
-            tr!("当前窗口中的画面须大于源分辨率，且输出最高为 4K。", "Requires a picture larger than the source in this window, with output up to 4K.")
+            tr!("仅在放大时生效，最高输出 4K。可选较低的远端分辨率，再放大主控窗口。", "Applies only when enlarging the picture, up to 4K. Select a lower remote resolution and enlarge the controller window.")
         } else {
             tr!("用 AMD FSR 1 放大硬件解码画面。", "Upscales hardware-decoded video with AMD FSR 1.")
         };
-        if row(ui, tr!("FSR 1 超分", "FSR 1 upscaling"), upscale_hint, self.upscale_video, shader && upscale_fits) {
-            self.upscale_video = !self.upscale_video;
-            self.gpu_video.set_effects(self.view_only && self.interpolate_video, self.upscale_video);
+        if row(ui, tr!("FSR 1 超分", "FSR 1 upscaling"), upscale_hint, self.upscale_video.unwrap_or(upscale), shader && upscale_fits) {
+            self.upscale_video = Some(!self.upscale_video.unwrap_or(upscale));
+        }
+        if (self.interpolate_video.is_some() || self.upscale_video.is_some())
+            && ui.button(tr!("恢复自动视频效果", "Restore automatic video effects")).clicked() {
+            self.interpolate_video = None;
+            self.upscale_video = None;
         }
     }
 
@@ -3696,6 +3750,7 @@ pub(super) mod tests {
             encode_us: Some(18_844),
             enqueue_us: Some(24_122),
             confirm_us: Some(101_023),
+            ..Default::default()
         };
         session.quic_read_us = Some(45_150);
         session.decode_us = Some(12_354);
@@ -5099,7 +5154,7 @@ pub(super) mod tests {
         let hover = draw(&mut session, 6.0, vec![]);
         assert!(visible_text(&hover, "需要支持 D3D11 着色器的全桌面硬件视频。").is_some());
         assert!(!session.low_latency_video && !session.synchronized_video);
-        assert!(!session.interpolate_video && !session.upscale_video);
+        assert_eq!((session.interpolate_video, session.upscale_video), (None, None));
     }
 
     #[test]

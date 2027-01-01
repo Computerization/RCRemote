@@ -3160,6 +3160,8 @@ mod tests {
             encode_us: Some(2500),
             enqueue_us: Some(0),
             confirm_us: None,
+            capture_fps_tenths: Some(171),
+            display_hz: Some(17),
         };
         samples.write_stat_tail(&mut payload);
         assert!(payload.buf.starts_with(&legacy));

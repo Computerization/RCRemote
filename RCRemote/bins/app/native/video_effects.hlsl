@@ -6,6 +6,7 @@ SamplerState linearClamp : register(s0);
 cbuffer VideoSizes : register(b0) {
     float2 sourceSize;
     float2 outputSize;
+    float motionBlockSize;
 };
 
 float4 fullscreen_vertex(uint vertex : SV_VertexID) : SV_Position {
@@ -13,7 +14,6 @@ float4 fullscreen_vertex(uint vertex : SV_VertexID) : SV_Position {
     return float4(corner * float2(2, -2) + float2(-1, 1), 0, 1);
 }
 
-static const float blockSize = 16;
 static const int probeCount = 9;
 static const float2 probes[probeCount] = {
     float2(0, 0), float2(-5, -5), float2(-5, 5), float2(5, -5), float2(5, 5),
@@ -24,20 +24,25 @@ float luma(float3 rgb) {
     return dot(rgb, float3(0.2126, 0.7152, 0.0722));
 }
 
+float2 probe_offset(int probe) {
+    return probes[probe] * min(motionBlockSize / 16, 2);
+}
+
 float motion_error(float2 center, float2 motion, float reference[probeCount]) {
     float error = 0;
     [unroll] for (int probe = 0; probe < probeCount; ++probe) {
-        float2 uv = (center + probes[probe] + motion) / sourceSize;
+        float2 uv = (center + probe_offset(probe) + motion) / sourceSize;
         error += abs(luma(secondFrame.SampleLevel(linearClamp, uv, 0).rgb) - reference[probe]);
     }
     return error / probeCount;
 }
 
 float4 estimate_motion(float4 pixel : SV_Position) : SV_Target {
-    float2 center = min(pixel.xy * blockSize, sourceSize - 0.5);
+    float2 center = min(pixel.xy * motionBlockSize, sourceSize - 0.5);
     float reference[probeCount];
     [unroll] for (int probe = 0; probe < probeCount; ++probe) {
-        reference[probe] = luma(firstFrame.SampleLevel(linearClamp, (center + probes[probe]) / sourceSize, 0).rgb);
+        float2 uv = (center + probe_offset(probe)) / sourceSize;
+        reference[probe] = luma(firstFrame.SampleLevel(linearClamp, uv, 0).rgb);
     }
 
     float2 best = 0;
@@ -83,7 +88,8 @@ float4 estimate_motion(float4 pixel : SV_Position) : SV_Target {
 float4 interpolate_frame(float4 pixel : SV_Position) : SV_Target {
     float2 uv = pixel.xy / sourceSize;
     float3 current = secondFrame.SampleLevel(linearClamp, uv, 0).rgb;
-    float3 motion = motionField.Load(int3(int2(pixel.xy / blockSize), 0)).xyz;
+    float3 motion = motionField.Load(int3(int2(pixel.xy / motionBlockSize), 0)).xyz;
+    if (motion.z == 0 || all(motion.xy == 0)) return float4(current, 1);
     float2 offset = motion.xy / (2 * sourceSize);
     float3 before = firstFrame.SampleLevel(linearClamp, uv - offset, 0).rgb;
     float3 after = secondFrame.SampleLevel(linearClamp, uv + offset, 0).rgb;

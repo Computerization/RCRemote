@@ -21,28 +21,32 @@ const TIMING_BUCKET_US: [u64; 32] = [
     50_000, 66_000, 100_000, 150_000, 200_000, 350_000, 500_000, 750_000, 1_000_000,
 ];
 
-/// Average stage durations in microseconds from the latest host stream window.
+/// Stage durations and source cadence from the latest host stream window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostTimings {
     pub capture_us: Option<u64>,
     pub encode_us: Option<u64>,
     pub enqueue_us: Option<u64>,
     pub confirm_us: Option<u64>,
+    pub capture_fps_tenths: Option<u64>,
+    pub display_hz: Option<u64>,
 }
 
 impl HostTimings {
     // Stat extension v1: version, presence mask, then present u64 values in field order.
+    // Older controllers read only the first four fields and ignore the appended values.
     #[cfg(any(windows, test))]
     pub(crate) fn write_stat_tail(self, w: &mut Writer) {
-        let values = [self.capture_us, self.encode_us, self.enqueue_us, self.confirm_us];
+        let values = [self.capture_us, self.encode_us, self.enqueue_us, self.confirm_us,
+            self.capture_fps_tenths, self.display_hz];
         let mut present = 0;
         for (index, value) in values.iter().enumerate() {
             present |= u8::from(value.is_some()) << index;
         }
         if present != 0 {
             w.u8(HOST_TIMINGS_VERSION).u8(present);
-            for us in values.into_iter().flatten() {
-                w.u64(us);
+            for value in values.into_iter().flatten() {
+                w.u64(value);
             }
         }
     }
@@ -52,14 +56,14 @@ impl HostTimings {
             return None;
         }
         let present = r.u8().ok()?;
-        let mut values = [None; 4];
+        let mut values = [None; 6];
         for (index, value) in values.iter_mut().enumerate() {
             if present & (1 << index) != 0 {
                 *value = Some(r.u64().ok()?);
             }
         }
-        let [capture_us, encode_us, enqueue_us, confirm_us] = values;
-        Some(Self { capture_us, encode_us, enqueue_us, confirm_us })
+        let [capture_us, encode_us, enqueue_us, confirm_us, capture_fps_tenths, display_hz] = values;
+        Some(Self { capture_us, encode_us, enqueue_us, confirm_us, capture_fps_tenths, display_hz })
     }
 }
 

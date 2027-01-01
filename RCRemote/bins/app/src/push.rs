@@ -26,6 +26,21 @@ use picture::Picture;
 
 const ENCODER_RESTART_COOLDOWN: Duration = Duration::from_secs(30);
 
+fn display_limited_fps(requested: u32, refresh: Option<u32>) -> u32 {
+    // Windows rounds some displays down to 59 or 119 Hz. Let the original
+    // cadence stand when the mode is within one Hz of the request.
+    refresh.filter(|hz| hz.saturating_add(1) < requested).unwrap_or(requested)
+}
+
+#[test]
+fn hardware_video_respects_known_display_cadence() {
+    assert_eq!(display_limited_fps(60, Some(17)), 17);
+    assert_eq!(display_limited_fps(60, Some(30)), 30);
+    assert_eq!(display_limited_fps(60, Some(59)), 60);
+    assert_eq!(display_limited_fps(30, Some(60)), 30);
+    assert_eq!(display_limited_fps(60, None), 60);
+}
+
 #[derive(Default)]
 struct EncoderRestart {
     last: Option<(u32, Instant)>,
@@ -103,7 +118,7 @@ impl StreamWindow {
         waits.max(writes.min(100) as u64) as u32
     }
 
-    fn report(&self, ctx: &PushCtx, elapsed: Duration, backend: &str, live_fps: u32, video: &rcremote::quic::video::Sender) {
+    fn report(&self, ctx: &PushCtx, elapsed: Duration, backend: &str, live_fps: u32, refresh: Option<u32>, video: &rcremote::quic::video::Sender) {
         let frames = self.frames;
         let seconds = elapsed.as_secs_f64();
         let fps = (frames as f64 / seconds).round() as u64;
@@ -119,6 +134,8 @@ impl StreamWindow {
             encode_us: self.encode.average_us(),
             enqueue_us: self.queue.average_us(),
             confirm_us: self.confirm.average_us(),
+            capture_fps_tenths: Some((capture_fps * 10.0).round() as u64),
+            display_hz: refresh.map(u64::from),
         });
         let (target_fps, selected_codec) = {
             let state = ctx.state.lock().unwrap();
@@ -428,6 +445,8 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
     let mut window_selected = false;
     let mut window_failed = false;
     let mut window_secure = None;
+    let mut display_refresh = None;
+    let mut refresh_monitor = None;
 
     loop {
         let desktop_active = cap.poll_desktop();
@@ -571,12 +590,19 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         }
         adaptive.configure(&policy, profile, bitrate);
         let elapsed = last_report.elapsed();
+        let refresh_source = (!window_selected && secure_label.is_none()
+            && monitor != usize::from(ALL_MONITORS)).then_some(monitor);
+        let previous_refresh = display_refresh;
+        if refresh_monitor != refresh_source || elapsed >= report_interval {
+            refresh_monitor = refresh_source;
+            display_refresh = refresh_source.and_then(crate::display::refresh_hz);
+        }
         let completed_window = if elapsed >= report_interval {
             if !paused && !desktop_waiting {
                 adaptive.observe(&policy, window.pressure(elapsed), window.frames);
             }
             let completed = std::mem::take(&mut window);
-            completed.report(&ctx, elapsed, cap.backend_name(), last_fps, &video);
+            completed.report(&ctx, elapsed, cap.backend_name(), last_fps, previous_refresh, &video);
             let current = video.transport_stats();
             rcremote::info!("[host:{:016x}] quic_path window_ms={} observation={path:?} rtt_ms={} min_rtt_ms={} cwnd_bytes={} udp_tx_bytes={} packets_sent={} packets_lost={} bytes_lost={} congestion_events={}",
                 ctx.session, elapsed.as_millis(), current.path.rtt.as_millis(), current.path.min_rtt.as_millis(), current.path.cwnd,
@@ -598,6 +624,10 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         } else {
             target_fps.min(stage.max_fps)
         };
+        // Match hardware-video pacing to a single desktop display. Re-encoding
+        // the previous picture at the requested rate wastes bandwidth and hides
+        // the cadence that the controller can use for motion interpolation.
+        let fps = if hardware_video { display_limited_fps(fps, display_refresh) } else { fps };
         let hardware_settings = (hardware_video || is_full_chroma).then_some((fps, bitrate));
         let encoder_settings = |(fps, limit)| {
             (fps, h264::target_bitrate(cap.width as u32, cap.height as u32, fps, limit))
@@ -725,6 +755,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                             mode_started.elapsed().as_millis(),
                         );
                         last_capture = None;
+                        display_refresh = Some(change.refresh_hz);
                         display_change = Some((change, Instant::now()));
                         pending = None;
                         previous = None;
@@ -745,6 +776,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         {
             let (change, started) = display_change.take().unwrap();
             let restored = change.restore();
+            display_refresh = refresh_source.and_then(crate::display::refresh_hz);
             rcremote::warn2!("[host:{:016x}] display_mode_unconfirmed restored={restored} recovery_ms={}", ctx.session, started.elapsed().as_millis());
             pending = None;
             previous = None;
@@ -1241,7 +1273,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
                 if !ctx.state.lock().unwrap().alive.load(Ordering::Acquire) || util::is_shutdown() {
                     break;
                 }
-                window.report(&ctx, last_report.elapsed(), cap.backend_name(), last_fps, &video);
+                window.report(&ctx, last_report.elapsed(), cap.backend_name(), last_fps, display_refresh, &video);
                 return Err(error.to_string());
             }
         };
@@ -1310,7 +1342,7 @@ pub fn run(ctx: PushCtx) -> Result<(), String> {
         || window.rate_debt_ticks != 0
         || window.network_waits != 0
     {
-        window.report(&ctx, last_report.elapsed(), cap.backend_name(), last_fps, &video);
+        window.report(&ctx, last_report.elapsed(), cap.backend_name(), last_fps, display_refresh, &video);
     }
     Ok(())
 }
@@ -1594,6 +1626,63 @@ fn send_screen_info(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an active Windows desktop below 59 Hz and hardware HEVC"]
+    fn hardware_loopback_paces_to_the_display_refresh() {
+        use crate::client::{self, NetEvent, VideoMode};
+        use crate::server::ServerConfig;
+        use rcremote::rate::adaptive::Profile;
+
+        let refresh = crate::display::refresh_hz(0).filter(|hz| *hz < 59).unwrap();
+        let listener = rcremote::quic::Listener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let token = rcremote::crypto::gen_token();
+        let config = ServerConfig {
+            token: Arc::new(Mutex::new(token.clone())),
+            fps: 60,
+            ..ServerConfig::default()
+        };
+        std::thread::spawn(move || crate::server::run_listener(Arc::new(config), listener).unwrap());
+        let transport = rcremote::quic::QuicTransport::connect(
+            &address.to_string(), Duration::from_secs(5), &Default::default(),
+        ).unwrap();
+        let mut connection = rcremote::net::Conn::new(Box::new(transport)).unwrap();
+        let version = rcremote::session::authenticate_client(&mut connection, "cadence fixture", &token, true).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let handle = client::start_authenticated_for_test(connection, version, send);
+        handle.set_gpu_decode_enabled(true);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut frames = 0;
+        let mut reports = 0;
+        while let Ok(event) = receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            match event {
+                NetEvent::Frame(slot) => {
+                    if let Some(frame) = slot.lock().unwrap().take().filter(|f| f.codec_label == "hevc") {
+                        assert!(frame.hardware_video);
+                        frames += 1;
+                    }
+                }
+                NetEvent::ServerStat { fps, timings, .. } if frames > 0 && fps > 0 => {
+                    assert_eq!(timings.display_hz, Some(u64::from(refresh)));
+                    let capture = timings.capture_fps_tenths.unwrap() as f64 / 10.0;
+                    println!("Loopback display={refresh} Hz, capture={capture:.1} FPS, sent={fps} FPS");
+                    assert!(fps <= refresh + 1);
+                    reports += 1;
+                    if reports == 3 { break; }
+                }
+                NetEvent::ConnectionFailed(error) | NetEvent::Disconnected(error) => panic!("{error}"),
+                _ => {}
+            }
+            if handle.video_mode() != VideoMode::Hevc && handle.supports_mode(VideoMode::Hevc) {
+                handle.set_video_mode(VideoMode::Hevc);
+                handle.set_quality(78, 60, 20_000, true, false, Profile::Balanced);
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for hardware capture");
+        }
+        handle.disconnect();
+        assert_eq!(reports, 3, "expected repeated HEVC reports at the detected refresh rate");
+    }
 
     #[test]
     #[ignore = "requires an active Windows desktop with changing pixels"]

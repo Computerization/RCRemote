@@ -45,14 +45,17 @@ public:
               UINT output_width, UINT output_height, bool upscale) {
         ComPtr<ID3D11ShaderResourceView> source;
         check(device->CreateShaderResourceView(current, nullptr, &source));
-        const Sizes sizes{float(source_width), float(source_height), float(output_width), float(output_height)};
+        // Keep the cost of searching for motion bounded at UHD. The synthetic
+        // picture is still rendered at the source resolution.
+        const UINT block = source_width > 2560 || source_height > 1440 ? 48 : 16;
+        const Sizes sizes{float(source_width), float(source_height), float(output_width), float(output_height), float(block)};
         context->UpdateSubresource(constants_.Get(), 0, nullptr, &sizes, 0, 0);
 
         if (previous) {
             ComPtr<ID3D11ShaderResourceView> earlier;
             check(device->CreateShaderResourceView(previous, nullptr, &earlier));
-            const auto columns = (source_width + 15) / 16;
-            const auto rows = (source_height + 15) / 16;
+            const auto columns = (source_width + block - 1) / block;
+            const auto rows = (source_height + block - 1) / block;
             motion_.resize(device, columns, rows, DXGI_FORMAT_R16G16B16A16_FLOAT);
             pass(context, motion_shader_.Get(), motion_.target.Get(), columns, rows,
                  earlier.Get(), source.Get());
@@ -76,7 +79,10 @@ public:
     }
 
 private:
-    struct Sizes { float source_width, source_height, output_width, output_height; };
+    struct Sizes {
+        float source_width, source_height, output_width, output_height;
+        float motion_block, padding[3]{};
+    };
 
     struct Target {
         ComPtr<ID3D11RenderTargetView> target;

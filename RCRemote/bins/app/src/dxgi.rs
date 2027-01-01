@@ -341,13 +341,16 @@ impl DxgiCapturer {
                 None => output.cast::<IDXGIOutput1>().and_then(|out| out.DuplicateOutput(&device))
                     .map_err(|e| format!("DuplicateOutput 失败: {e}"))?,
             };
-            let format = dupl.GetDesc().ModeDesc.Format;
+            let mode = dupl.GetDesc().ModeDesc;
+            let format = mode.Format;
             let scrgb = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
             if !scrgb && format != DXGI_FORMAT_B8G8R8A8_UNORM {
                 return Err("不支持的桌面像素格式".into());
             }
-            let width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1);
-            let height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1);
+            let width = i32::try_from(mode.Width).ok().filter(|size| *size > 0)
+                .ok_or("桌面复制报告了无效宽度")?;
+            let height = i32::try_from(mode.Height).ok().filter(|size| *size > 0)
+                .ok_or("桌面复制报告了无效高度")?;
             let stride = width as usize * 4;
 
             Ok(DxgiCapturer {
@@ -522,6 +525,15 @@ impl DxgiCapturer {
             .ok_or_else(|| GrabError::Capture("AcquireNextFrame returned no resource".into()))?
             .cast()
             .map_err(|e| GrabError::Capture(format!("cast texture: {e}")))?;
+        // A mode transition can reach the duplication texture before its
+        // reported geometry. Rebuild rather than passing mismatched pixels or
+        // a texture that would force the encoder onto the CPU readback path.
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut desc);
+        if (desc.Width, desc.Height) != (self.width as u32, self.height as u32) {
+            return Err(GrabError::Capture(format!("DXGI surface changed from {}x{} to {}x{}",
+                self.width, self.height, desc.Width, desc.Height)));
+        }
         if self.texture_mode {
             if self.retained.is_none() {
                 self.retained = Snapshot::new(&self.device, &texture, self.copy_counts.is_some()).ok();

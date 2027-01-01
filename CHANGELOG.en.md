@@ -4,6 +4,14 @@
 
 Each entry describes the features and limitations at the time of release. See the [user guide](RCRemote/README.en.md) for current behavior.
 
+## v1.9.17
+
+- **Automatic video workload.** Windows controllers use negotiated hardware video, host encoding time and local presentation to schedule interpolation and upscaling. Sustained host encoder pressure can temporarily lower the send target so a capable controller can interpolate. Both effects allow manual overrides.
+- **Windows motion interpolation.** You can enable it during remote input with sources up to 4K. It presents real frames directly when the incoming cadence is too fast or irregular to interpolate.
+- **Windows source cadence.** Single-display hardware video follows the remote display's refresh rate when it is below the target, reducing repeated frames. The Frame rate page shows remote refresh and new captures per second.
+- **Windows DXGI capture.** During a display mode change, the capture dimensions and texture are validated before encoding.
+- **FSR 1 upscaling.** Control Center explains when upscaling applies and how a lower remote resolution and a larger controller window can make it available.
+
 ## v1.9.16
 
 - **Window drag.** Dragging the center seam below a custom title bar moves the local window. The press, movement, and release stay on the controller.
